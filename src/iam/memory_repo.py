@@ -8,7 +8,7 @@ from dataclasses import replace
 from typing import Sequence
 from src.iam.memory_store import MemoryIAMStore, now_utc, require_email
 from src.iam.memory_teams_repo import MemoryTeamsMixin
-from src.iam.models import AdminGuardrailError, AdminSource, DuplicatePendingRequestError, IAMNotFoundError, ResourceType, TeamRole, normalize_email
+from src.iam.models import ROLE_RANK, AdminGuardrailError, AdminSource, DuplicatePendingRequestError, IAMNotFoundError, ResourceType, TeamRole, normalize_email
 from src.iam.records import AssistanceRequestRecord, IamAuditRecord, JoinRequestRecord, ResourceBindingRecord, TeamMemberRecord, UserRecord, validate_admin_demotion
 _JOIN_ROLES = frozenset({"viewer", "member", "maintainer"})
 class InMemoryIAMRepository(MemoryTeamsMixin):
@@ -46,7 +46,7 @@ class InMemoryIAMRepository(MemoryTeamsMixin):
         cur = self._store.users.get(target)
         if cur is None: raise IAMNotFoundError(f"User not found: {target}")
         cnt = sum(1 for u in self._store.users.values() if u.is_platform_admin)
-        validate_admin_demotion(target_email=target, actor_email=actor, is_admin=is_admin, current_source=cur.is_platform_admin_source, current_is_admin=cur.is_platform_admin, admin_count=cnt)
+        validate_admin_demotion(target_email=target, actor_email=actor, is_admin=is_admin, current_source=cur.is_platform_admin_source, current_is_admin=cur.is_platform_admin, admin_count=cnt, force=force)
         self._store.users[target] = replace(cur, is_platform_admin=is_admin, is_platform_admin_source="manual")
         self._store.append_audit(actor, "set_platform_admin", "user", target, {"is_platform_admin": is_admin})
         return replace(self._store.users[target], team_memberships=self._store.claims_for(target))
@@ -81,7 +81,8 @@ class InMemoryIAMRepository(MemoryTeamsMixin):
         self._store.join_requests[request_id] = upd
         if approve:
             ex = self._store.memberships.get((cur.team_slug, cur.requester_email))
-            self._store.memberships[(cur.team_slug, cur.requester_email)] = TeamMemberRecord(cur.team_slug, cur.requester_email, final_role, "idp" if (ex and ex.source == "idp") else "join_request", actor, ex.created_at if ex else now_utc())
+            eff_role = ex.role if (ex and ROLE_RANK.get(ex.role, 0) > ROLE_RANK.get(final_role, 0)) else final_role
+            self._store.memberships[(cur.team_slug, cur.requester_email)] = TeamMemberRecord(cur.team_slug, cur.requester_email, eff_role, "idp" if (ex and ex.source == "idp") else "join_request", actor, ex.created_at if ex else now_utc())
         self._store.append_audit(actor, f"join_request_{st}", "team_join_request", request_id); return upd
     async def create_assistance_request(self, *, requester_email: str, message: str = "") -> AssistanceRequestRecord: return self._store.create_assistance_request(requester_email=requester_email, message=message)
     async def list_assistance_requests(self, *, status: str = "pending") -> list[AssistanceRequestRecord]: return [r for r in self._store.assistance_requests.values() if r.status == status]

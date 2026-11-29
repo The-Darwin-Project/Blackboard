@@ -5,11 +5,15 @@
 """IAM principal identity resolution and auth-aware authentication dependencies."""
 from __future__ import annotations
 
+import logging
+
 from fastapi import HTTPException, Request
 
 from src import auth
 from src.iam.models import PrincipalContext
 from src.iam.runtime import get_iam_cache, is_iam_enabled
+
+logger = logging.getLogger("darwin.iam.authz_identity")
 
 
 def _lower_set(values: object) -> frozenset[str]:
@@ -51,7 +55,8 @@ async def resolve_principal_from_user(user: auth.UserContext) -> PrincipalContex
         )
     try:
         return await cache.resolve(user)
-    except Exception:
+    except Exception as exc:
+        logger.warning("IAM principal resolution degraded (%s): %s", type(exc).__name__, exc)
         return PrincipalContext.from_user(
             user, resolution="degraded", iam_degraded=True, break_glass_eligible=break_glass,
         )
@@ -64,8 +69,13 @@ async def resolve_principal(request: Request) -> PrincipalContext:
 
 
 async def require_authenticated_if_enabled(request: Request) -> PrincipalContext:
-    """Enforce named identity (401) only when auth is enabled; pass statelessly when auth is off."""
-    principal = await resolve_principal(request)
-    if auth.is_auth_enabled() and not principal.email:
+    """Enforce named identity (401) only when auth is enabled; pass statelessly without DB/Redis hits."""
+    user = auth.get_user_from_request(request)
+    if auth.is_auth_enabled() and not getattr(user, "email", None):
         raise HTTPException(status_code=401, detail="Authentication required")
-    return principal
+    return PrincipalContext.from_user(
+        user,
+        resolution="stateless",
+        is_platform_admin=not auth.is_auth_enabled() or has_stateless_admin(user),
+        break_glass_eligible=has_stateless_admin(user),
+    )

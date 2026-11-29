@@ -65,21 +65,26 @@ class AuthzCacheSubscriber:
             except asyncio.CancelledError: pass
         self._task = None
     async def _listen_loop(self) -> None:
+        backoff = 1.0
         while not self._stopped:
             client, owned, pubsub = self._redis, False, None
             try:
                 kwargs = getattr(getattr(self._redis, "connection_pool", None), "connection_kwargs", None)
                 if isinstance(kwargs, dict) and "Fake" not in type(self._redis).__name__:
                     import redis.asyncio as aioredis
-                    client, owned = aioredis.Redis(**{**kwargs, "socket_timeout": None}), True
+                    client, owned = aioredis.Redis(**{**kwargs, "socket_timeout": None, "socket_keepalive": True}), True
                 pubsub = client.pubsub(); await pubsub.subscribe(IAM_INVALIDATE_CHANNEL)
                 while not self._stopped:
                     msg = await pubsub.get_message(ignore_subscribe_messages=True, timeout=5.0)
                     if msg and msg.get("data"):
+                        backoff = 1.0
                         d = json.loads(msg["data"] if isinstance(msg["data"], str) else msg["data"].decode("utf-8"))
                         self._on_global() if d.get("type") == "global" else (self._on_user(str(d["email"])) if d.get("email") else None)
             except asyncio.CancelledError: raise
-            except (RedisError, OSError, TimeoutError, Exception) as exc: logger.warning("IAM cache pubsub error: %s", exc); await asyncio.sleep(1.0)
+            except (RedisError, OSError, TimeoutError, Exception) as exc:
+                logger.warning("IAM cache pubsub error: %s", exc)
+                await asyncio.sleep(backoff)
+                backoff = min(backoff * 2.0, 30.0)
             finally:
                 for res in (pubsub, client if owned else None):
                     if res is not None:

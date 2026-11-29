@@ -5,21 +5,21 @@
 # 3. [Gotcha]: Slack users always have named identity regardless of DEX_ENABLED setting.
 # 4. [Pattern]: _validate_jwt() is pure crypto -- zero network calls. Keys provided by OIDCKeyAdapter.
 # 5. [Pattern]: get_user_from_request/get_user_from_slack are forward-looking scaffolding (RBAC v2).
-# 6. [Pattern]: require_auth is a FastAPI Depends() that enforces named identity (raises 401 if anonymous).
+# 6. [Pattern]: require_auth enforces named identity (401); require_authenticated_if_enabled delegates authN-only gate to src/iam/authz_identity.py.
 # 7. [Pattern]: Trusted-proxy path (TRUSTED_PROXY_ENABLED) is checked BEFORE JWT. Uses hmac.compare_digest for timing-safe secret comparison.
 # 8. [Gotcha]: TRUSTED_PROXY_ENABLED and TRUSTED_PROXY_SECRET are read at import time. Tests must patch module constants directly, not env vars.
-# 9. [Pattern]: require_obs_admin layers a group-membership check on top of require_auth for
-#    irreversible/global-scope mutations. Checks OBS_ADMIN_GROUPS and IAM platform_admin. Fails closed (403).
+# 9. [Pattern]: require_obs_admin layers a group-membership check (OBS_ADMIN_GROUPS) with IAM platform_admin fallback (src/iam/) on top of require_auth; fails closed (403/503).
 # 10. [Pattern]: can_append_message / can_override_domain are PURE boolean predicates -- zero side effects,
 #     zero logging. Callers (dashboard_ws.py, chat.py, queue.py) own all structured audit/rejection logging.
-# 11. [Pattern]: can_append_message accepts explicit auth_enabled param; when None, falls back to module globals.
+# 11. [Pattern]: can_append_message accepts explicit auth_enabled param; when None, falls back to module globals. require_authenticated_if_enabled & require_obs_admin delegate IAM resolution to src/iam/.
 """User identity domain -- pure JWT validation and UserContext abstraction.
 
 When dex.enabled=false (default): returns anonymous UserContext for Dashboard users.
 When dex.enabled=true:  validates JWT against pre-cached keys, returns named UserContext.
 When TRUSTED_PROXY_ENABLED=true: accepts X-Forwarded-Email + X-BFF-Token from in-cluster BFF.
 
-Network concerns (JWKS fetch, SSL) live in adapters/oidc_adapter.py, not here.
+Network concerns (JWKS fetch, SSL) live in adapters/oidc_adapter.py, not here;
+require_authenticated_if_enabled and require_obs_admin delegate IAM resolution/fallback to src/iam/.
 """
 from __future__ import annotations
 

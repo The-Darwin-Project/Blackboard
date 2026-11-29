@@ -84,6 +84,7 @@ class PrincipalContext(UserContext):
             "user_id": getattr(user, "user_id", "anonymous"), "display_name": getattr(user, "display_name", None),
             "email": getattr(user, "email", None), "source": getattr(user, "source", "dashboard"),
             "roles": list(getattr(user, "roles", ()) or ()), "full_name": getattr(user, "full_name", None),
+            "jwt_exp": getattr(user, "jwt_exp", None),
         }
         if "roles" in overrides and overrides["roles"] is not None:
             overrides["roles"] = list(overrides["roles"])

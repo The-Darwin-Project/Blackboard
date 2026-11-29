@@ -3,9 +3,10 @@
 # 1. [Constraint]: C6-L1 -- NEVER wrap pool.acquire() in asyncio.wait_for(); pass timeout= natively to asyncpg.
 # 2. [Constraint]: Bounded 3s connect/command timeout; supports discrete IAM_PG_* vars so passwords never break DSN URLs.
 """Bounded asyncpg connection pool for the authoritative darwin_iam database."""
-import json; import os; import asyncio; import asyncpg
+import json; import logging; import os; import asyncio; import asyncpg
 from typing import Any, AsyncIterator; from contextlib import asynccontextmanager
 from src.iam.models import IAMDatabaseUnavailableError
+logger = logging.getLogger("darwin.iam.pool")
 async def _init_conn(conn: asyncpg.Connection) -> None:
     await conn.set_type_codec("jsonb", encoder=json.dumps, decoder=json.loads, schema="pg_catalog")
 class IAMDatabasePool:
@@ -27,44 +28,49 @@ class IAMDatabasePool:
         self.unhealthy_event: asyncio.Event = asyncio.Event()
         self.unhealthy_event.set()
         self.last_error: str | None = None
+        self._consecutive_timeouts: int = 0
     @property
     def connected(self) -> bool: return self._pool is not None
     def mark_healthy(self) -> None:
-        self.is_healthy, self.last_error = True, None
+        self.is_healthy, self.last_error, self._consecutive_timeouts = True, None, 0
         self.unhealthy_event.clear()
     def mark_unhealthy(self, reason: str = "unavailable") -> None:
         self.is_healthy, self.last_error = False, reason
         self.unhealthy_event.set()
+    def record_timeout(self, *, threshold: int = 2) -> None:
+        self._consecutive_timeouts += 1
+        if self._consecutive_timeouts >= threshold:
+            logger.error("IAM PG pool tripped unhealthy after %d consecutive timeouts", self._consecutive_timeouts)
+            self.mark_unhealthy("TimeoutError")
+    def record_success(self) -> None: self._consecutive_timeouts = 0
     async def connect(self, *, mark_healthy: bool = False) -> None:
-        if self._pool is not None:
-            return
-        kw: dict[str, Any] = {
-            "min_size": self._min_size, "max_size": self._max_size,
-            "timeout": self._connect_timeout, "command_timeout": self._command_timeout, "init": _init_conn,
-        }
+        if self._pool is not None: return
+        kw: dict[str, Any] = {"min_size": self._min_size, "max_size": self._max_size, "timeout": self._connect_timeout, "command_timeout": self._command_timeout, "init": _init_conn}
         try:
-            if self._dsn:
-                self._pool = await asyncpg.create_pool(self._dsn, **kw)
-            else:
-                self._pool = await asyncpg.create_pool(
-                    host=self._host, port=self._port, database=self._database,
-                    user=self._user, password=self._password, **kw,
-                )
-            if mark_healthy:
-                self.mark_healthy()
+            self._pool = await (asyncpg.create_pool(self._dsn, **kw) if self._dsn else asyncpg.create_pool(
+                host=self._host, port=self._port, database=self._database, user=self._user, password=self._password, **kw,
+            ))
+            if mark_healthy: self.mark_healthy()
         except (asyncpg.PostgresError, OSError, TimeoutError) as exc:
             self.mark_unhealthy(type(exc).__name__)
             raise IAMDatabaseUnavailableError(f"IAM PG connect failed: {exc}") from exc
     async def ping(self) -> bool:
         try:
             if not self._pool: await self.connect()
-            async with self._pool.acquire(timeout=self._acquire_timeout) as c: return await c.fetchval("SELECT 1") == 1
-        except Exception: return False
+            async with self._pool.acquire(timeout=self._acquire_timeout) as c:
+                ok = await c.fetchval("SELECT 1") == 1
+                if ok: self.record_success()
+                return ok
+        except Exception as exc:
+            logger.warning("IAM PG ping failed (%s): %s", type(exc).__name__, exc)
+            return False
     async def close(self) -> None:
         pool = self._pool
         self._pool, self.is_healthy = None, False
         if pool is not None:
-            await pool.close()
+            try: await asyncio.wait_for(pool.close(), timeout=5.0)
+            except (TimeoutError, asyncio.TimeoutError, Exception) as exc:
+                logger.warning("IAM PG pool close failed (%s): %s", type(exc).__name__, exc)
     @asynccontextmanager
     async def acquire(self) -> AsyncIterator[asyncpg.Connection]:
         pool = self._pool
@@ -73,12 +79,14 @@ class IAMDatabasePool:
         try:
             conn = await pool.acquire(timeout=self._acquire_timeout)
         except TimeoutError as exc:
+            self.record_timeout()
             raise IAMDatabaseUnavailableError("IAM PG acquire timed out") from exc
         except (asyncpg.PostgresConnectionError, asyncpg.CannotConnectNowError, asyncpg.OperatorInterventionError, asyncpg.InterfaceError, OSError) as exc:
             self.mark_unhealthy(type(exc).__name__)
             raise IAMDatabaseUnavailableError("IAM PG acquire connection failed") from exc
         try:
             yield conn
+            self.record_success()
         finally:
             await pool.release(conn)
     def health_snapshot(self) -> dict[str, Any]:

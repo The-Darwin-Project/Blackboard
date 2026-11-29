@@ -4,6 +4,7 @@
 # 2. [Pattern]: Maps unexpected asyncpg.PostgresError / OSError / TimeoutError to IAMDatabaseUnavailableError.
 """PostgreSQL IAM repository facade implementing IAMRepositoryPort."""
 from __future__ import annotations
+import logging
 from typing import Any, Callable, Coroutine, Sequence, TypeVar
 import asyncpg
 from src.iam import repo_admin, repo_bindings, repo_requests, repo_teams, repo_team_reconcile, repo_users
@@ -11,29 +12,37 @@ from src.iam.models import IAMDatabaseUnavailableError, IAMError, IAMValidationE
 from src.iam.pool import IAMDatabasePool
 from src.iam.records import TeamMemberRecord, TeamRecord
 from src.iam.schema import ensure_iam_schema
+logger = logging.getLogger("darwin.iam.repository")
 T = TypeVar("T")
 async def _run(pool: IAMDatabasePool, fn: Callable[..., Coroutine[Any, Any, T]], *args: Any, **kwargs: Any) -> T:
-    try:
-        return await fn(pool, *args, **kwargs)
-    except IAMError:
-        raise
-    except ValueError as exc:
-        raise IAMValidationError(str(exc))
-    except asyncpg.ForeignKeyViolationError as exc:
-        raise IAMNotFoundError(str(exc))
-    except asyncpg.UniqueViolationError as exc:
-        raise IAMError(str(exc))
-    except (asyncpg.DataError, asyncpg.CheckViolationError, asyncpg.ProgramLimitExceededError):
-        raise IAMValidationError("Invalid IAM input")
+    try: res = await fn(pool, *args, **kwargs)
+    except IAMError: raise
+    except ValueError as exc: raise IAMValidationError(str(exc))
+    except asyncpg.ForeignKeyViolationError as exc: raise IAMNotFoundError(str(exc))
+    except asyncpg.UniqueViolationError as exc: raise IAMError(str(exc))
+    except (asyncpg.DataError, asyncpg.CheckViolationError, asyncpg.ProgramLimitExceededError): raise IAMValidationError("Invalid IAM input")
     except (asyncpg.DeadlockDetectedError, asyncpg.SerializationError, TimeoutError) as exc:
+        if isinstance(exc, TimeoutError) and hasattr(pool, "record_timeout"):
+            pool.record_timeout()
+        logger.warning("IAM transient error (%s): %s", type(exc).__name__, exc)
         raise IAMDatabaseUnavailableError(str(exc))
     except (asyncpg.PostgresConnectionError, asyncpg.CannotConnectNowError, asyncpg.OperatorInterventionError, asyncpg.InterfaceError, OSError) as exc:
         pool.mark_unhealthy(type(exc).__name__)
+        logger.error("IAM Postgres failure tripped unhealthy (%s): %s", type(exc).__name__, exc)
         raise IAMDatabaseUnavailableError(f"IAM Postgres operation failed: {exc}") from exc
+    except asyncpg.PostgresError as exc:
+        pool.mark_unhealthy(type(exc).__name__)
+        logger.error("IAM PostgresError tripped unhealthy (%s): %s", type(exc).__name__, exc)
+        raise IAMDatabaseUnavailableError(f"IAM Postgres operation failed: {exc}") from exc
+    if hasattr(pool, "record_success"):
+        pool.record_success()
+    return res
 async def _ensure_team(pool: IAMDatabasePool, *, slug: str, name: str, idp_groups: Sequence[str] = ()) -> TeamRecord:
     async with pool.acquire() as conn:
         async with conn.transaction():
-            row = await conn.fetchrow("INSERT INTO teams (slug, name, idp_groups) VALUES ($1, $2, $3) ON CONFLICT (slug) DO UPDATE SET name = EXCLUDED.name, idp_groups = EXCLUDED.idp_groups RETURNING *", slug, name, list(idp_groups))
+            row = await conn.fetchrow("INSERT INTO teams (slug, name, idp_groups) VALUES ($1, $2, $3) ON CONFLICT (slug) DO NOTHING RETURNING *", slug, name, list(idp_groups))
+            if row is None:
+                row = await conn.fetchrow("SELECT * FROM teams WHERE slug = $1", slug)
             await conn.execute("INSERT INTO workspaces (id, scope, team_slug, name) VALUES ($1, 'team', $2, $3) ON CONFLICT (id) DO NOTHING", f"team:{slug}", slug, name)
     return repo_teams.row_to_team(row)
 async def _list_teams(pool: IAMDatabasePool) -> list[TeamRecord]:

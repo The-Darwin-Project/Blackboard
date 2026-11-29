@@ -21,7 +21,6 @@ import inspect
 import json
 import logging
 import time
-from dataclasses import replace
 from typing import TYPE_CHECKING
 
 from fastapi import WebSocket, WebSocketDisconnect
@@ -43,11 +42,29 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
+def _is_jwt_expired(user) -> bool:
+    if user is None:
+        return False
+    jwt_exp = getattr(user, "jwt_exp", None)
+    return isinstance(jwt_exp, (int, float)) and not isinstance(jwt_exp, bool) and time.time() > float(jwt_exp)
+
+
+def _expired_principal(user) -> PrincipalContext:
+    return PrincipalContext(
+        user_id="anonymous",
+        display_name=None,
+        email=None,
+        source=getattr(user, "source", "dashboard"),
+        roles=[],
+        jwt_exp=getattr(user, "jwt_exp", None),
+        resolution="stateless",
+        is_platform_admin=False,
+    )
+
+
 def _strip_expired_roles(user):
-    if user is not None:
-        jwt_exp = getattr(user, "jwt_exp", None)
-        if isinstance(jwt_exp, (int, float)) and not isinstance(jwt_exp, bool) and time.time() > float(jwt_exp):
-            return replace(user, roles=[])
+    if _is_jwt_expired(user):
+        return _expired_principal(user)
     return user
 
 
@@ -73,8 +90,12 @@ class DashboardWSAdapter:
 
     async def _resolve_live_user(self, user):
         """Re-resolve principal for live WS mutations; degrades safely without dropping socket."""
-        user = _strip_expired_roles(user)
-        if not self._auth_enabled or self._iam_resolver is None:
+        if not self._auth_enabled:
+            return user
+        if _is_jwt_expired(user):
+            logger.warning("WS JWT expired during session; rejecting privileged action")
+            return _expired_principal(user)
+        if self._iam_resolver is None:
             return user
         try:
             return await self._iam_resolver(user)
@@ -163,6 +184,17 @@ class DashboardWSAdapter:
             logger.info("UI WebSocket disconnected (%d clients)", len(self._clients))
 
     async def _handle_chat(self, ws: WebSocket, data: dict, user) -> None:
+        if self._auth_enabled:
+            live_user = await self._resolve_live_user(user)
+            if not getattr(live_user, "email", None):
+                await ws.send_json({
+                    "type": "error",
+                    "kind": "iam_unavailable" if getattr(live_user, "iam_degraded", False) is True else "auth_rejected",
+                    "event_id": "",
+                    "message": "Authentication expired or unavailable",
+                })
+                return
+            user = live_user
         raw_msg = data.get("message")
         message = raw_msg if isinstance(raw_msg, str) else str(raw_msg or "")
         service = data.get("service", "general")
@@ -221,6 +253,17 @@ class DashboardWSAdapter:
 
     async def _handle_user_message(self, ws: WebSocket, data: dict, user) -> None:
         event_id = data.get("event_id", "")
+        if self._auth_enabled:
+            live_user = await self._resolve_live_user(user)
+            if not getattr(live_user, "email", None):
+                await ws.send_json({
+                    "type": "error",
+                    "kind": "iam_unavailable" if getattr(live_user, "iam_degraded", False) is True else "auth_rejected",
+                    "event_id": event_id,
+                    "message": "Authentication expired or unavailable",
+                })
+                return
+            user = live_user
         message = data.get("message", "")
         image = data.get("image")
         if image and len(image) > 1_400_000:
@@ -486,7 +529,15 @@ class DashboardWSAdapter:
 
     async def _handle_emergency_stop(self, ws: WebSocket, user=None) -> None:
         if self._auth_enabled:
-            user = _strip_expired_roles(user)
+            if _is_jwt_expired(user):
+                logger.warning("WS JWT expired during session; rejecting emergency_stop")
+                await ws.send_json({
+                    "type": "error",
+                    "kind": "auth_rejected",
+                    "event_id": "",
+                    "message": "Forbidden: Admin privileges required for emergency stop",
+                })
+                return
             if not has_stateless_admin(user):
                 live_user = await self._resolve_live_user(user)
                 if getattr(live_user, "is_platform_admin", False) is not True and not has_stateless_admin(live_user):

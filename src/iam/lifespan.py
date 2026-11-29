@@ -45,7 +45,7 @@ async def init_iam_lifespan(redis: Any, access_gate: Any = None) -> asyncio.Task
     ocp_gate = access_gate if is_ocp_group_sync_enabled() else None
     if ocp_gate is None and is_ocp_group_sync_enabled():
         from src.slack_gate import SlackAccessGate
-        ocp_gate = SlackAccessGate([], set(), "", 300, slack_access_enabled=False)
+        ocp_gate = SlackAccessGate([], set(), os.getenv("SLACK_ACCESS_EMAIL_DOMAIN", ""), 300, slack_access_enabled=False)
         ocp_gate.set_extra_lookup_groups(collect_extra_lookup_groups([]))
         await ocp_gate.start()
 
@@ -60,8 +60,8 @@ async def init_iam_lifespan(redis: Any, access_gate: Any = None) -> asyncio.Task
 
     try:
         await pool.connect()
-    except Exception:
-        pass
+    except Exception as exc:
+        logger.warning("Initial IAM Postgres connect failed (background recovery active): %s", exc)
 
     if pool.connected:
         try:

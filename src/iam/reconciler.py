@@ -32,11 +32,10 @@ class JITIdentityReconciler:
 
         jwt_roles = _lower_set(getattr(user, "roles", None))
         obs_admins = _lower_set(auth.OBS_ADMIN_GROUPS)
-        p_groups: frozenset[str] = frozenset()
-        fetched_raw: frozenset[str] = frozenset()
-        provider_healthy = False
-        if self._group_provider is not None:
-            p_groups, fetched_raw, provider_healthy = self._group_provider.get_user_group_snapshot(norm)
+        jwt_auth = self._group_provider is None and getattr(user, "jwt_exp", None) is not None and getattr(user, "source", "dashboard") == "dashboard"
+        p_groups, fetched_raw, provider_healthy = (
+            self._group_provider.get_user_group_snapshot(norm) if self._group_provider is not None else (frozenset(), frozenset(), False)
+        )
 
         user_groups = jwt_roles | _lower_set(p_groups)
         fetched_lower = _lower_set(fetched_raw)
@@ -46,7 +45,7 @@ class JITIdentityReconciler:
         admin_src: AdminSource | None = None
         if obs_admins and not obs_admins.isdisjoint(user_groups):
             is_idp_admin, admin_src = True, "idp"
-        elif provider_healthy and obs_admins and obs_admins <= fetched_lower:
+        elif obs_admins and ((provider_healthy and obs_admins <= fetched_lower) or jwt_auth):
             is_idp_admin, admin_src = False, None
         elif existing is not None and existing.is_platform_admin and existing.is_platform_admin_source == "idp":
             is_idp_admin, admin_src = True, "idp"
@@ -71,12 +70,9 @@ class JITIdentityReconciler:
         revocable: list[str] = []
         for team in await self._repo.list_teams():
             t_groups = _lower_set(team.idp_groups)
-            if not t_groups:
-                continue
-            if not t_groups.isdisjoint(user_groups):
-                matched.append(team.slug)
-            elif provider_healthy and t_groups <= fetched_lower:
-                revocable.append(team.slug)
+            if not t_groups: continue
+            if not t_groups.isdisjoint(user_groups): matched.append(team.slug)
+            elif (provider_healthy and t_groups <= fetched_lower) or jwt_auth: revocable.append(team.slug)
 
         if matched or revocable:
             await self._repo.reconcile_idp_memberships(norm, matched, revocable)
@@ -85,15 +81,9 @@ class JITIdentityReconciler:
                 user_rec = refreshed
 
         return PrincipalContext.from_user(
-            user, resolution="db", iam_degraded=False,
-            break_glass_eligible=bool(obs_admins & jwt_roles),
-            is_platform_admin=user_rec.is_platform_admin,
-            is_platform_admin_source=user_rec.is_platform_admin_source,
-            onboarding_completed_at=user_rec.onboarding_completed_at,
-            ai_governance_ack_at=user_rec.ai_governance_ack_at,
-            github_username=user_rec.github_username,
-            gitlab_username=user_rec.gitlab_username,
-            default_view=user_rec.default_view,
-            default_scope=user_rec.default_scope,
-            team_memberships=user_rec.team_memberships,
+            user, resolution="db", iam_degraded=False, break_glass_eligible=bool(obs_admins & jwt_roles),
+            is_platform_admin=user_rec.is_platform_admin, is_platform_admin_source=user_rec.is_platform_admin_source,
+            onboarding_completed_at=user_rec.onboarding_completed_at, ai_governance_ack_at=user_rec.ai_governance_ack_at,
+            github_username=user_rec.github_username, gitlab_username=user_rec.gitlab_username,
+            default_view=user_rec.default_view, default_scope=user_rec.default_scope, team_memberships=user_rec.team_memberships,
         )

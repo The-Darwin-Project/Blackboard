@@ -17,7 +17,7 @@ import asyncio
 import inspect
 import logging
 import time
-from typing import Iterable, Sequence
+from typing import Any, Iterable, Sequence
 
 logger = logging.getLogger("darwin.slack_gate")
 
@@ -244,18 +244,21 @@ class SlackAccessGate:
                 else:
                     logger.warning("OCP group '%s' fetch failed (%d), skipping", name, e.status)
                 continue
-            fetched.add(name)
             members = group_members.setdefault(name, set())
+            group_unmapped = 0
             for username in group.get("users") or []:
                 if "@" in username:
                     email = username.lower()
                 elif self._email_domain:
                     email = f"{username}@{self._email_domain}".lower()
                 else:
+                    group_unmapped += 1
                     unmapped += 1
                     continue
                 members.add(email)
                 user_to_groups.setdefault(email, set()).add(name)
+            if group_unmapped == 0:
+                fetched.add(name)
         if unmapped:
             logger.warning(
                 "Access sync: %d usernames could not be mapped to email "

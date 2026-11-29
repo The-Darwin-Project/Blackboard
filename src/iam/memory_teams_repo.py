@@ -13,10 +13,11 @@ class MemoryTeamsMixin:
     """Team and membership operations sharing validate_membership_change with Postgres."""
     _store: MemoryIAMStore
     async def ensure_team(self, *, slug: str, name: str, idp_groups: Sequence[str] = ()) -> TeamRecord:
-        existing = self._store.teams.get(slug)
-        rec = TeamRecord(slug, name, existing.description if existing else "", tuple(idp_groups), existing.created_at if existing else now_utc())
-        self._store.teams[slug] = rec
         self._store.workspaces.setdefault(f"team:{slug}", {"id": f"team:{slug}", "scope": "team", "team_slug": slug, "name": name})
+        if (existing := self._store.teams.get(slug)) is not None:
+            return existing
+        rec = TeamRecord(slug, name, "", tuple(idp_groups), now_utc())
+        self._store.teams[slug] = rec
         return rec
     async def delete_team(self, slug: str, actor_email: str = "system") -> None:
         if slug == "global": raise IAMError("Cannot delete global team")
@@ -75,7 +76,7 @@ class MemoryTeamsMixin:
         for slug in dict.fromkeys(matched_team_slugs):
             if slug in self._store.teams and (slug, norm) not in self._store.memberships:
                 self._store.memberships[(slug, norm)] = TeamMemberRecord(slug, norm, "member", "idp", "idp_sync", now_utc())
-                self._store.append_audit('idp_sync', 'idp_grant', 'team_membership', f'{slug}:{norm}')
+                self._store.append_audit("idp_sync", "idp_membership_grant", "team_membership", f"{slug}:{norm}")
         for slug in dict.fromkeys(revocable_team_slugs):
             cur = self._store.memberships.get((slug, norm))
             if cur is not None and cur.source == "idp":
@@ -83,4 +84,4 @@ class MemoryTeamsMixin:
                     self._store.append_audit("idp_sync", "idp_revoke_skipped_sole_team_admin", "team_membership", f"{slug}:{norm}")
                     continue
                 del self._store.memberships[(slug, norm)]
-                self._store.append_audit('idp_sync', 'idp_revoke', 'team_membership', f'{slug}:{norm}')
+                self._store.append_audit("idp_sync", "idp_membership_revoke", "team_membership", f"{slug}:{norm}")

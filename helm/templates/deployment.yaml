@@ -231,8 +231,14 @@ spec:
               value: {{ .Values.iam.bootstrapAdmins | default list | toJson | quote }}
             - name: OIDC_REQUIRE_EMAIL_VERIFIED
               value: {{ .Values.iam.requireVerifiedEmail | default false | quote }}
+            {{- if and .Values.dex.enabled (gt (len (.Values.dex.connectors | default list)) 1) (not ((.Values.iam | default dict).requireVerifiedEmail | default false)) }}
+            {{- fail "iam.requireVerifiedEmail=true is required when multiple dex.connectors are configured" }}
+            {{- end }}
             {{- if and .Values.iam.enabled (not .Values.postgres.enabled) (not .Values.knowledgeGraph.enabled) (not .Values.postgres.host) }}
             {{- fail "iam.enabled=true requires postgres.enabled=true, knowledgeGraph.enabled=true, or an explicit postgres.host" }}
+            {{- end }}
+            {{- if and .Values.iam.enabled .Values.postgres.host (not .Values.postgres.enabled) (not .Values.knowledgeGraph.enabled) (not (.Values.postgres.createSecret | default false)) (not (.Values.postgres.existingSecret | default "")) (not (.Values.knowledgeGraph.secretName | default "")) }}
+            {{- fail "iam.enabled=true with external postgres.host requires postgres.existingSecret, knowledgeGraph.secretName, or postgres.createSecret=true" }}
             {{- end }}
             {{- if or .Values.postgres.enabled .Values.iam.enabled }}
             - name: IAM_PG_HOST
