@@ -53,7 +53,7 @@ import time
 
 from typing import Any, Literal, Optional
 
-from fastapi import APIRouter, Body, Depends, HTTPException, Query, Request, Path
+from fastapi import APIRouter, Body, Depends, HTTPException, Query, Request, Path, params as fastapi_params
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 from redis.exceptions import RedisError, WatchError
@@ -65,9 +65,14 @@ from ..auth import (
     can_override_domain,
     can_rename_event,
     require_auth,
+    require_authenticated_if_enabled,
     get_user_from_request,
     resolve_approval_identity,
 )
+from ..iam.authz_identity import has_stateless_approver, resolve_principal, resolve_principal_from_user
+from ..iam.authz_privilege import require_platform_admin_if_enabled
+from ..iam.models import PrincipalContext, normalize_email
+from ..iam.runtime import is_iam_enabled
 from ..models import ConversationTurn, EventDocument, EventEvidence, EventStatus, JenkinsPendingItem, PendingAnomaly, PendingApproval
 from ..state.blackboard import BlackboardState
 from ..agents.headhunter_models import HeadhunterOperationError, redact_error_text
@@ -390,7 +395,7 @@ async def update_event_title(
 
     user = get_user_from_request(request)
     from .. import auth
-    auth_enabled = bool(auth.DEX_ENABLED or auth.TRUSTED_PROXY_ENABLED)
+    auth_enabled = auth.is_auth_enabled()
     if auth_enabled and not user.email:
         raise HTTPException(status_code=401, detail="Authentication required")
 
@@ -513,11 +518,16 @@ async def approve_event(
     # value at import time and would never see a later monkeypatch.
     user = get_user_from_request(request)
 
-    auth_enabled = bool(auth.DEX_ENABLED or auth.TRUSTED_PROXY_ENABLED)
+    auth_enabled = auth.is_auth_enabled()
     if auth_enabled and not user.email:
         raise HTTPException(status_code=401, detail="Authentication required")
 
+    if auth_enabled and is_iam_enabled():
+        user = await resolve_principal_from_user(user)
+
     if not can_approve_event(user, event, auth_enabled=auth_enabled):
+        if getattr(user, "iam_degraded", False) is True:
+            raise HTTPException(status_code=503, detail="iam_unavailable")
         logger.warning(
             "Forbidden approval attempt on event %s by user %s (roles=%s)",
             event_id, user.email, user.roles,
@@ -655,11 +665,16 @@ async def reject_event(
     from .. import auth  # see approve_event -- module reference so monkeypatched
     # src.auth.DEX_ENABLED/TRUSTED_PROXY_ENABLED are observed, not the frozen import above.
     user = get_user_from_request(request)
-    auth_enabled = bool(auth.DEX_ENABLED or auth.TRUSTED_PROXY_ENABLED)
+    auth_enabled = auth.is_auth_enabled()
     if auth_enabled and not user.email:
         raise HTTPException(status_code=401, detail="Authentication required")
 
+    if auth_enabled and is_iam_enabled():
+        user = await resolve_principal_from_user(user)
+
     if not can_approve_event(user, event, auth_enabled=auth_enabled):
+        if getattr(user, "iam_degraded", False) is True:
+            raise HTTPException(status_code=503, detail="iam_unavailable")
         logger.warning(
             "Forbidden rejection attempt on event %s by user %s (roles=%s)",
             event_id, user.email, user.roles,
@@ -743,12 +758,39 @@ class CloseRequest(BaseModel):
 async def close_event_by_user(
     event_id: str,
     body: CloseRequest = CloseRequest(),
+    request: Request = None,
     blackboard: BlackboardState = Depends(get_blackboard),
+    principal: Any = Depends(resolve_principal),
 ):
     """Force-close an event from the UI. Uses existing close_event state machine."""
+    from .. import auth
+
+    auth_enabled = auth.is_auth_enabled()
+    if isinstance(principal, fastapi_params.Depends):
+        if request is not None:
+            principal = await resolve_principal_from_user(get_user_from_request(request))
+        elif auth_enabled:
+            raise HTTPException(status_code=401, detail="Authentication required")
+        else:
+            principal = PrincipalContext(resolution="stateless", is_platform_admin=True)
+    if principal is None:
+        raise HTTPException(status_code=401, detail="Authentication required")
+    if auth_enabled and not getattr(principal, "email", None):
+        raise HTTPException(status_code=401, detail="Authentication required")
+
     event = await blackboard.get_event(event_id)
     if not event:
         raise HTTPException(status_code=404, detail=f"Event {event_id} not found")
+    if auth_enabled:
+        norm_owner = normalize_email(getattr(event, "created_by_email", None))
+        norm_caller = normalize_email(getattr(principal, "email", None))
+        is_owner = norm_owner is not None and norm_owner == norm_caller
+        is_admin = getattr(principal, "is_platform_admin", False) is True or has_stateless_approver(principal)
+        if not is_owner and not is_admin:
+            if getattr(principal, "iam_degraded", False) is True:
+                raise HTTPException(status_code=503, detail="iam_unavailable")
+            raise HTTPException(status_code=403, detail="Forbidden: User not authorized to close this event")
+
     if event.status == EventStatus.CLOSED:
         raise HTTPException(status_code=409, detail="Event already closed")
 
@@ -913,6 +955,7 @@ async def list_closed_events(
 @router.post("/admin/rebuild-deep-memory")
 async def rebuild_deep_memory(
     blackboard: BlackboardState = Depends(get_blackboard),
+    _user=Depends(require_platform_admin_if_enabled),
 ):
     """Re-archive all closed events to Qdrant deep memory.
 
@@ -984,6 +1027,7 @@ async def scroll_memories(
     cursor: Optional[str] = Query(default=None, max_length=500, description="Opaque cursor from a prior page's next_cursor"),
     service: Optional[str] = Query(default=None, max_length=200, description="Filter by service (indexed)"),
     q: Optional[str] = Query(default=None, max_length=200, description="Substring match on symptom/service, applied to this page only"),
+    _user=Depends(require_authenticated_if_enabled),
 ):
     """One page of archived event memories from Qdrant. Envelope: {items, next_cursor, has_more}."""
     try:
@@ -1005,7 +1049,7 @@ async def scroll_memories(
 
 
 @router.get("/admin/memories/{event_id}")
-async def get_memory(event_id: str):
+async def get_memory(event_id: str, _user=Depends(require_authenticated_if_enabled)):
     """Get a single event memory by event_id."""
     try:
         archivist = await get_archivist()
@@ -1018,7 +1062,7 @@ async def get_memory(event_id: str):
 
 
 @router.post("/admin/correct-memory")
-async def correct_memory(req: CorrectMemoryRequest):
+async def correct_memory(req: CorrectMemoryRequest, _user=Depends(require_platform_admin_if_enabled)):
     """Overwrite a contaminated event memory with corrected root cause."""
     try:
         archivist = await get_archivist()
@@ -1041,6 +1085,7 @@ async def scroll_lessons(
     cursor: Optional[str] = Query(default=None, max_length=500, description="Opaque cursor from a prior page's next_cursor"),
     channel: Optional[str] = Query(default=None, max_length=200, description="Filter by channel (external/experience) -- no Qdrant index, applied to this page only"),
     q: Optional[str] = Query(default=None, max_length=200, description="Substring match on title/pattern, applied to this page only"),
+    _user=Depends(require_authenticated_if_enabled),
 ):
     """One page of lessons learned from Qdrant. Envelope: {items, next_cursor, has_more}."""
     try:
@@ -1066,7 +1111,7 @@ async def scroll_lessons(
 
 
 @router.get("/admin/lessons/{lesson_id}")
-async def get_lesson(lesson_id: str):
+async def get_lesson(lesson_id: str, _user=Depends(require_authenticated_if_enabled)):
     """Get a single lesson by lesson_id."""
     try:
         archivist = await get_archivist()
@@ -1079,7 +1124,7 @@ async def get_lesson(lesson_id: str):
 
 
 @router.post("/admin/lessons")
-async def create_lesson(req: LessonRequest):
+async def create_lesson(req: LessonRequest, _user=Depends(require_platform_admin_if_enabled)):
     """Store a new lesson learned."""
     try:
         archivist = await get_archivist()
@@ -1102,7 +1147,7 @@ CHANNEL_DEMOTION = {"external": "experience"}
 
 
 @router.patch("/admin/lessons/{lesson_id}/demote")
-async def demote_lesson(lesson_id: str):
+async def demote_lesson(lesson_id: str, _user=Depends(require_platform_admin_if_enabled)):
     """Demote a lesson: external -> experience.
 
     Returns 409 if already at experience (lowest).
@@ -1148,7 +1193,7 @@ async def demote_lesson(lesson_id: str):
 
 
 @router.patch("/admin/lessons/{lesson_id}/verify")
-async def verify_lesson(lesson_id: str):
+async def verify_lesson(lesson_id: str, _user=Depends(require_platform_admin_if_enabled)):
     """Increment verification_count for a lesson. Auto-promotes experience→external at count >= 3.
 
     Missing verification_count on legacy lessons defaults to 0.
@@ -1200,7 +1245,7 @@ async def verify_lesson(lesson_id: str):
 
 
 @router.delete("/admin/lessons/{lesson_id}")
-async def delete_lesson(lesson_id: str):
+async def delete_lesson(lesson_id: str, _user=Depends(require_platform_admin_if_enabled)):
     """Delete a lesson by ID.
 
     Uses get_lesson() (direct point lookup) rather than scanning list_lessons(limit=500) --
@@ -1234,6 +1279,7 @@ class LessonApplyRequest(BaseModel):
 async def extract_lessons(
     req: LessonExtractionRequest,
     blackboard: BlackboardState = Depends(get_blackboard),
+    _user=Depends(require_platform_admin_if_enabled),
 ):
     """Extract structured lessons + corrections from a raw document using Claude.
 
@@ -1263,7 +1309,7 @@ async def extract_lessons(
 
 
 @router.post("/admin/lessons/apply")
-async def apply_lessons(req: LessonApplyRequest):
+async def apply_lessons(req: LessonApplyRequest, _user=Depends(require_platform_admin_if_enabled)):
     """Store confirmed lessons and apply confirmed corrections in one call."""
     try:
         archivist = await get_archivist()
@@ -1326,7 +1372,7 @@ class KnowledgeUpdateRequest(BaseModel):
 
 
 @router.post("/admin/knowledge")
-async def create_knowledge(req: KnowledgeRequest):
+async def create_knowledge(req: KnowledgeRequest, _user=Depends(require_platform_admin_if_enabled)):
     """Store a knowledge fact (upsert: one fact per topic+scope)."""
     try:
         archivist = await get_archivist()
@@ -1345,6 +1391,7 @@ async def scroll_knowledge(
     scope: Optional[str] = Query(default=None, max_length=200, description="Filter by scope (indexed)"),
     service: Optional[str] = Query(default=None, max_length=200, description="Filter by service (indexed)"),
     q: Optional[str] = Query(default=None, max_length=200, description="Substring match on topic/fact, applied to this page only"),
+    _user=Depends(require_authenticated_if_enabled),
 ):
     """One page of knowledge facts from Qdrant. Envelope: {items, next_cursor, has_more}.
 
@@ -1376,7 +1423,7 @@ async def scroll_knowledge(
 
 
 @router.get("/admin/knowledge/{knowledge_id}")
-async def get_knowledge(knowledge_id: str):
+async def get_knowledge(knowledge_id: str, _user=Depends(require_authenticated_if_enabled)):
     """Get a single knowledge fact by ID."""
     try:
         archivist = await get_archivist()
@@ -1389,7 +1436,7 @@ async def get_knowledge(knowledge_id: str):
 
 
 @router.delete("/admin/knowledge/{knowledge_id}")
-async def delete_knowledge(knowledge_id: str):
+async def delete_knowledge(knowledge_id: str, _user=Depends(require_platform_admin_if_enabled)):
     """Delete a knowledge fact by ID."""
     try:
         archivist = await get_archivist()
@@ -1402,7 +1449,7 @@ async def delete_knowledge(knowledge_id: str):
 
 
 @router.patch("/admin/knowledge/{knowledge_id}")
-async def update_knowledge(knowledge_id: str, req: KnowledgeUpdateRequest):
+async def update_knowledge(knowledge_id: str, req: KnowledgeUpdateRequest, _user=Depends(require_platform_admin_if_enabled)):
     """Update mutable fields of a knowledge fact (re-embeds + upserts).
 
     Identity fields (topic, scope) are immutable. KnowledgeUpdateRequest with
@@ -1658,34 +1705,64 @@ async def _read_headhunter_snapshot_safe(blackboard: BlackboardState | None, pla
         return None
 
 
-def _require_headhunter_operator(request: Request, action: str) -> None:
+async def _require_headhunter_operator(request: Request, action: str) -> PrincipalContext:
     from .. import auth
 
-    auth_enabled = bool(auth.DEX_ENABLED or auth.TRUSTED_PROXY_ENABLED)
-    if not auth_enabled:
-        return
+    auth_enabled = auth.is_auth_enabled()
     user = auth.get_user_from_request(request)
+    if not auth_enabled:
+        return PrincipalContext.from_user(user, resolution="stateless", is_platform_admin=True)
     if not user or not getattr(user, "email", None):
         logger.warning("[Audit] Denied Headhunter operator %s: unauthenticated", action)
         raise HTTPException(status_code=401, detail="Authentication required")
-    allowed_groups = {
-        str(g).strip().lower() for g in (auth.OBS_ADMIN_GROUPS or ()) if str(g).strip()
-    } | {
-        str(g).strip().lower() for g in (auth.APPROVER_GROUPS or ()) if str(g).strip()
-    }
-    user_roles = {str(r).strip().lower() for r in (user.roles or ()) if str(r).strip()}
-    if not allowed_groups or not (user_roles & allowed_groups):
-        logger.warning(
-            "[Audit] Denied Headhunter operator %s for %s (roles=%s)",
-            action, user.email, user.roles,
-        )
-        raise HTTPException(status_code=403, detail="Forbidden: Headhunter operator group membership required")
-    logger.info("[Audit] Allowed Headhunter operator %s for %s", action, user.email)
+    if has_stateless_approver(user):
+        logger.info("[Audit] Allowed Headhunter operator %s for %s (stateless)", action, user.email)
+        return PrincipalContext.from_user(user, resolution="stateless")
+    if is_iam_enabled():
+        principal = await resolve_principal_from_user(user)
+        if getattr(principal, "is_platform_admin", False) is True:
+            logger.info("[Audit] Allowed Headhunter operator %s for %s (platform_admin)", action, user.email)
+            return principal
+        if getattr(principal, "iam_degraded", False) is True:
+            raise HTTPException(status_code=503, detail="iam_unavailable")
+    logger.warning(
+        "[Audit] Denied Headhunter operator %s for %s (roles=%s)",
+        action, user.email, user.roles,
+    )
+    raise HTTPException(status_code=403, detail="Forbidden: Headhunter operator group membership required")
 
 
-async def _get_headhunter_or_503():
+async def _hh_poll_dep(request: Request) -> PrincipalContext:
+    return await _require_headhunter_operator(request, "poll")
+
+
+async def _hh_breaker_dep(request: Request, platform: Literal["gitlab", "github"]) -> PrincipalContext:
+    return await _require_headhunter_operator(request, f"breaker_reset:{platform}")
+
+
+async def _hh_item_dep(request: Request, action: Literal["promote", "dismiss", "requeue"]) -> PrincipalContext:
+    label = f"item_{action}"
     try:
-        brain = await get_brain()
+        raw = await request.json()
+        if isinstance(raw, dict) and raw.get("platform") in ("gitlab", "github") and type(raw.get("item_number")) is int:
+            label = f"item_{action}:{raw['platform']}:{raw['item_number']}"
+    except Exception:
+        pass
+    return await _require_headhunter_operator(request, label)
+
+
+async def _resolve_di(request: Request | None, dep_fn):
+    if request is not None and hasattr(request, "app"):
+        override = getattr(request.app, "dependency_overrides", {}).get(dep_fn)
+        if override is not None:
+            val = override()
+            return await val if inspect.isawaitable(val) else val
+    return await dep_fn()
+
+
+async def _get_headhunter_or_503(request: Request | None = None):
+    try:
+        brain = await _resolve_di(request, get_brain)
     except RuntimeError:
         raise HTTPException(status_code=503, detail="Brain not initialized")
     hh = brain.agents.get("_headhunter") if brain else None
@@ -1965,12 +2042,11 @@ async def headhunter_platform_status():
     return {"platforms": platforms}
 
 
-@router.post("/headhunter/poll")
+@router.post("/headhunter/poll", dependencies=[Depends(_hh_poll_dep)])
 async def trigger_headhunter_poll(request: Request):
     """Trigger an immediate non-blocking Headhunter poll cycle (10s debounced, RBAC gated)."""
     global _hh_last_poll_ts
-    _require_headhunter_operator(request, "poll")
-    hh = await _get_headhunter_or_503()
+    hh = await _get_headhunter_or_503(request)
     acquired, lock = await _acquire_hh_poll_lock(hh)
     if not acquired:
         return _busy_lock_response()
@@ -1986,14 +2062,13 @@ async def trigger_headhunter_poll(request: Request):
             lock.release()
 
 
-@router.post("/headhunter/breaker/{platform}/reset")
+@router.post("/headhunter/breaker/{platform}/reset", dependencies=[Depends(_hh_breaker_dep)])
 async def reset_headhunter_breaker(
     platform: Literal["gitlab", "github"],
     request: Request,
 ):
     """Manually reset a platform circuit breaker to closed and wake the poll loop."""
-    _require_headhunter_operator(request, f"breaker_reset:{platform}")
-    hh = await _get_headhunter_or_503()
+    hh = await _get_headhunter_or_503(request)
     acquired, lock = await _acquire_hh_poll_lock(hh)
     if not acquired:
         return _busy_lock_response()
@@ -2014,16 +2089,15 @@ async def reset_headhunter_breaker(
     return {"reset": True, "debounced": False, "platform": platform, "state": "closed"}
 
 
-@router.post("/headhunter/items/{action}")
+@router.post("/headhunter/items/{action}", dependencies=[Depends(_hh_item_dep)])
 async def headhunter_item_action(
     action: Literal["promote", "dismiss", "requeue"],
     req: HeadhunterItemActionRequest,
     request: Request,
 ):
     """Operator control for a queued/pending Headhunter item (exact snapshot membership required)."""
-    _require_headhunter_operator(request, f"item_{action}:{req.platform}:{req.item_number}")
     try:
-        blackboard = await get_blackboard()
+        blackboard = await _resolve_di(request, get_blackboard)
     except RuntimeError:
         raise HTTPException(status_code=503, detail="Blackboard not initialized")
 
@@ -2045,7 +2119,7 @@ async def headhunter_item_action(
         )
     matched_item, matched_raw = matched
 
-    hh = await _get_headhunter_or_503()
+    hh = await _get_headhunter_or_503(request)
     acquired, lock = await _acquire_hh_poll_lock(hh)
     if not acquired:
         return _busy_lock_response()
@@ -2089,9 +2163,12 @@ async def post_approval_decision(
     from .. import auth
 
     user = auth.get_user_from_request(request)
-    auth_enabled = bool(auth.DEX_ENABLED or auth.TRUSTED_PROXY_ENABLED)
+    auth_enabled = auth.is_auth_enabled()
     if auth_enabled and not user.email:
         raise HTTPException(status_code=401, detail="Authentication required")
+
+    if auth_enabled and is_iam_enabled():
+        user = await resolve_principal_from_user(user)
 
     outcome = await execute_approval_decision(
         blackboard=blackboard,
@@ -2102,6 +2179,8 @@ async def post_approval_decision(
         req=decision,
         head_sha_resolver=None,
     )
+    if outcome.kind == "auth_rejected" and getattr(user, "iam_degraded", False) is True:
+        return JSONResponse(status_code=503, content={"code": "iam_unavailable", "detail": "IAM service temporarily unavailable"})
     if outcome.kind != "ok":
         return _map_decision_error_response(outcome)
     return {"code": "ok"}
