@@ -26,6 +26,9 @@ venv/
 ENV/
 env/
 .venv/
+.env
+.env.*
+!.env.example
 
 # IDE
 .idea/

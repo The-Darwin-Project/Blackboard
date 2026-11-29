@@ -1,8 +1,8 @@
 # BlackBoard/docker-compose.yml
 # @ai-rules:
-# 1. [Constraint]: Dev dependencies ONLY (Redis, Qdrant). Brain server runs via uvicorn, not in compose.
-# 2. [Pattern]: Image versions must match helm/values.yaml defaults (redis:7-alpine, qdrant:v1.16.3).
-# 3. [Constraint]: No secrets or env vars here. Brain env is set in shell or .env (gitignored).
+# 1. [Constraint]: Dev dependencies ONLY (Redis, Qdrant, Postgres 16). Brain server runs via uvicorn, not in compose.
+# 2. [Pattern]: Image versions match helm/values.yaml (redis:7-alpine, qdrant:v1.16.3, postgres:16-alpine) and reuse helm/files/10-ensure-databases.sh.
+# 3. [Constraint]: Local dev-only credentials match .env.example; never put prod secrets here. Brain env is set in shell or .env (gitignored).
 
 services:
   redis:
@@ -20,6 +20,24 @@ services:
     volumes:
       - qdrant-data:/qdrant/storage
 
+  postgres:
+    image: postgres:16-alpine
+    ports:
+      - "5432:5432"
+    environment:
+      POSTGRES_USER: darwin
+      POSTGRES_PASSWORD: darwin-dev-only
+      POSTGRES_DB: knowledge_graph
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+      - ./helm/files/10-ensure-databases.sh:/docker-entrypoint-initdb.d/10-ensure-databases.sh:ro,z
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U darwin -d postgres"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
 volumes:
   redis-data:
   qdrant-data:
+  postgres-data:

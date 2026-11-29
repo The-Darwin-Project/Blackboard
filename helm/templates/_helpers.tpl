@@ -176,3 +176,11 @@ Usage: {{ include "darwin.storageEnv" (dict "root" $ "mount" "/data/gitops-devel
 {{- end }}
 {{- end }}
 {{- end -}}
+
+{{/*
+Shared PostgreSQL Secret name containing 'password' key.
+Precedence: postgres.existingSecret -> knowledgeGraph.secretName -> {release}-kg-postgres.
+*/}}
+{{- define "darwin.postgresSecretName" -}}
+{{- (.Values.postgres | default dict).existingSecret | default ((.Values.knowledgeGraph | default dict).secretName | default (printf "%s-kg-postgres" .Release.Name)) -}}
+{{- end -}}

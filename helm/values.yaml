@@ -59,6 +59,27 @@ qdrant:
   port: 6333 # HTTP API
   grpcPort: 6334 # gRPC API
 # =============================================================================
+# Shared PostgreSQL 16 (IAM + Knowledge Graph)
+# =============================================================================
+postgres:
+  enabled: true
+  host: ""
+  createSecret: false # Opt-in only; ignored if existingSecret or knowledgeGraph.secretName is set
+  existingSecret: "" # Pre-created Secret name containing 'password' key (takes precedence over knowledgeGraph.secretName)
+  password: "darwin-dev-only" # Used only when createSecret=true
+  iamDatabase: "darwin_iam"
+# =============================================================================
+# Identity & Access Management (PostgreSQL 16 + JIT Group Reconciliation)
+# =============================================================================
+iam:
+  enabled: true
+  enforceOnboarding: false
+  requireVerifiedEmail: false # Single-connector OpenShift Dex omits EmailVerified; set true for multi-connector Dex
+  ocpGroupSync:
+    enabled: true
+  bootstrapTeams: []
+  bootstrapAdmins: []
+# =============================================================================
 # Knowledge Graph Postgres (adjacency tables for entity/relationship storage)
 # =============================================================================
 knowledgeGraph:
@@ -721,6 +742,10 @@ dex:
   # Static client for Dashboard (public: true = PKCE, no client secret)
   clientId: "darwin-dashboard"
   # Connector configuration (maps directly to Dex connectors: block)
+  # NOTE on requireVerifiedEmail (iam.requireVerifiedEmail):
+  # Single-connector OpenShift Dex omits EmailVerified (`requireVerifiedEmail: false`).
+  # Multi-connector Dex setups MUST set `iam.requireVerifiedEmail: true` (or restrict
+  # federated:id connector allowlists) to prevent cross-connector email spoofing.
   # OpenShift OAuth example:
   #   connectors:
   #     - type: openshift

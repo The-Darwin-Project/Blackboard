@@ -86,7 +86,7 @@ roleRef:
   name: {{ .Release.Name }}-cluster-reader
   apiGroup: rbac.authorization.k8s.io
 {{- end }}
-{{- if .Values.slackAccess.enabled }}
+{{- if or .Values.slackAccess.enabled (and .Values.iam.enabled .Values.iam.ocpGroupSync.enabled) }}
 ---
 # Minimal ClusterRole for Slack access gate -- OCP Group membership lookup only
 apiVersion: rbac.authorization.k8s.io/v1

@@ -23,7 +23,7 @@ spec:
         {{- include "darwin.selectorLabels" . | nindent 8 }}
     spec:
       {{- $ghSecret := trim (toString ((.Values.github | default dict).existingSecret | default "")) }}
-      {{- if or .Values.observer.enabled .Values.slackAccess.enabled .Values.ephemeralAgents.enabled }}
+      {{- if or .Values.observer.enabled .Values.slackAccess.enabled .Values.ephemeralAgents.enabled (and .Values.iam.enabled .Values.iam.ocpGroupSync.enabled) }}
       serviceAccountName: {{ .Release.Name }}-brain
       {{- end }}
       securityContext:
@@ -213,10 +213,41 @@ spec:
             - name: KG_POSTGRES_PASSWORD
               valueFrom:
                 secretKeyRef:
-                  name: {{ .Values.knowledgeGraph.secretName | default (printf "%s-kg-postgres" .Release.Name) }}
+                  name: {{ include "darwin.postgresSecretName" . }}
                   key: password
             - name: KG_POSTGRES_URL
-              value: "postgresql://darwin:$(KG_POSTGRES_PASSWORD)@{{ .Release.Name }}-kg-postgres:5432/{{ .Values.knowledgeGraph.database }}"
+              value: {{ .Values.knowledgeGraph.url | default (printf "postgresql://darwin:$(KG_POSTGRES_PASSWORD)@%s-kg-postgres:5432/%s" .Release.Name .Values.knowledgeGraph.database) | quote }}
+            {{- end }}
+            # IAM PostgreSQL 16 & Feature Gates
+            - name: IAM_ENABLED
+              value: {{ .Values.iam.enabled | default false | quote }}
+            - name: IAM_ENFORCE_ONBOARDING
+              value: {{ .Values.iam.enforceOnboarding | default false | quote }}
+            - name: IAM_OCP_GROUP_SYNC_ENABLED
+              value: {{ (.Values.iam.ocpGroupSync | default dict).enabled | default false | quote }}
+            - name: IAM_BOOTSTRAP_TEAMS
+              value: {{ .Values.iam.bootstrapTeams | default list | toJson | quote }}
+            - name: IAM_BOOTSTRAP_ADMINS
+              value: {{ .Values.iam.bootstrapAdmins | default list | toJson | quote }}
+            - name: OIDC_REQUIRE_EMAIL_VERIFIED
+              value: {{ .Values.iam.requireVerifiedEmail | default false | quote }}
+            {{- if and .Values.iam.enabled (not .Values.postgres.enabled) (not .Values.knowledgeGraph.enabled) (not .Values.postgres.host) }}
+            {{- fail "iam.enabled=true requires postgres.enabled=true, knowledgeGraph.enabled=true, or an explicit postgres.host" }}
+            {{- end }}
+            {{- if or .Values.postgres.enabled .Values.iam.enabled }}
+            - name: IAM_PG_HOST
+              value: {{ .Values.postgres.host | default (printf "%s-kg-postgres" .Release.Name) | quote }}
+            - name: IAM_PG_PORT
+              value: "5432"
+            - name: IAM_PG_DB
+              value: {{ .Values.postgres.iamDatabase | default "darwin_iam" | quote }}
+            - name: IAM_PG_USER
+              value: "darwin"
+            - name: IAM_PG_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "darwin.postgresSecretName" . }}
+                  key: password
             {{- end }}
             {{- if $ghSecret }}
             # GitHub App configuration
@@ -738,8 +769,6 @@ spec:
               value: "true"
             - name: SLACK_ACCESS_GROUPS
               value: {{ .Values.slackAccess.groups | quote }}
-            - name: SLACK_ACCESS_EMAIL_DOMAIN
-              value: {{ .Values.slackAccess.emailDomain | quote }}
             - name: SLACK_ACCESS_SYNC_INTERVAL
               value: {{ if and (hasKey .Values.slackAccess "syncIntervalSeconds") (not (kindIs "invalid" .Values.slackAccess.syncIntervalSeconds)) (ne (trim (toString .Values.slackAccess.syncIntervalSeconds)) "") }}{{ .Values.slackAccess.syncIntervalSeconds | toString | trim | quote }}{{ else }}"300"{{ end }}
             {{- if .Values.slackAccess.existingSecret }}
@@ -749,6 +778,10 @@ spec:
                   name: {{ .Values.slackAccess.existingSecret }}
                   key: maintainer-emails
             {{- end }}
+            {{- end }}
+            {{- if or .Values.slackAccess.enabled (and .Values.iam.enabled .Values.iam.ocpGroupSync.enabled) }}
+            - name: SLACK_ACCESS_EMAIL_DOMAIN
+              value: {{ .Values.slackAccess.emailDomain | quote }}
             {{- end }}
             {{- if .Values.obsAdmin.groups }}
             - name: OBS_ADMIN_GROUPS
