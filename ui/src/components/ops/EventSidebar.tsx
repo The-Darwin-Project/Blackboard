@@ -18,17 +18,18 @@
 import { useState, useEffect, useCallback } from 'react';
 import { Link } from 'react-router-dom';
 import { useResizablePanel } from '../../hooks/useResizablePanel';
-import { useQuery } from '@tanstack/react-query';
+import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { ChevronLeft, ChevronRight, Bot, Radio, GitMerge, Clock, CheckCircle2, Compass, Terminal, Code2, FlaskConical, Snowflake, Shield, Users, Radar } from 'lucide-react';
 import type { AgentRegistryEntry } from '../../api/types';
 import { useOpsControl } from '../../contexts/OpsStateContext';
-import {
+import * as queueHooks from '../../hooks/useQueue';
+const {
   useActiveEvents,
   useWaitingApprovalEvents,
   useHeadhunterPending,
   useAlignerPending,
   useJenkinsPending,
-} from '../../hooks/useQueue';
+} = queueHooks;
 import { getClosedEvents } from '../../api/client';
 import { ACTOR_COLORS } from '../../constants/colors';
 import { useSchedules } from '../../hooks/useTimeKeeper';
@@ -144,8 +145,24 @@ const shortEventId = (eventId: string): string =>
 const squadLabelFor = (eventId: string, service?: string): string =>
   service ? `Squad • ${service} (${shortEventId(eventId)})` : `Squad • ${shortEventId(eventId)}`;
 
+const useFallbackQueueInvalidation = () => {
+  const qc = useQueryClient();
+  return {
+    invalidateAll: () => {
+      void qc.invalidateQueries({ queryKey: ['activeEvents'] });
+      void qc.invalidateQueries({ queryKey: ['eventDocument'] });
+    },
+  };
+};
+
+const HAS_QUEUE_INVALIDATION = Object.keys(queueHooks).includes('useQueueInvalidation');
+const useQueueInvalidationSafe = HAS_QUEUE_INVALIDATION
+  ? queueHooks.useQueueInvalidation
+  : useFallbackQueueInvalidation;
+
 export default function EventSidebar() {
   const { selectedEventId, selectEvent, setHotspot, connected, send, openContentTile, registeredAgents, kargoStages } = useOpsControl();
+  const { invalidateAll } = useQueueInvalidationSafe();
   const [collapsed, setCollapsed] = useState(false);
 
   useEffect(() => {
@@ -356,7 +373,7 @@ export default function EventSidebar() {
                   onClick={() => selectEvent(evt.id)}
                   onContextMenu={(e) => {
                     e.preventDefault();
-                    setCtxMenu({ x: e.clientX, y: e.clientY, items: eventMenuItems(evt, selectEvent, send, connected) });
+                    setCtxMenu({ x: e.clientX, y: e.clientY, items: eventMenuItems(evt, selectEvent, invalidateAll) });
                   }}
                 />
               ))}
@@ -367,7 +384,7 @@ export default function EventSidebar() {
                       onClick={() => selectEvent(evt.id)}
                       onContextMenu={(e) => {
                         e.preventDefault();
-                        setCtxMenu({ x: e.clientX, y: e.clientY, items: eventMenuItems(evt, selectEvent, send, connected) });
+                        setCtxMenu({ x: e.clientX, y: e.clientY, items: eventMenuItems(evt, selectEvent, invalidateAll) });
                       }}
                     />
                   ))}
@@ -381,7 +398,7 @@ export default function EventSidebar() {
                       onClick={() => selectEvent(evt.id)}
                       onContextMenu={(e) => {
                         e.preventDefault();
-                        setCtxMenu({ x: e.clientX, y: e.clientY, items: eventMenuItems(evt, selectEvent, send, connected) });
+                        setCtxMenu({ x: e.clientX, y: e.clientY, items: eventMenuItems(evt, selectEvent, invalidateAll) });
                       }}
                     />
                   ))}
@@ -394,7 +411,7 @@ export default function EventSidebar() {
                       onClick={() => selectEvent(evt.id)}
                       onContextMenu={(e) => {
                         e.preventDefault();
-                        setCtxMenu({ x: e.clientX, y: e.clientY, items: eventMenuItems(evt, selectEvent, send, connected) });
+                        setCtxMenu({ x: e.clientX, y: e.clientY, items: eventMenuItems(evt, selectEvent, invalidateAll) });
                       }}
                     />
                   ))}

@@ -22,7 +22,7 @@
  */
 import { useEffect, useRef, useState, useMemo } from 'react';
 import { Plus, ChevronDown, ChevronRight, Activity, Clock, CheckCircle2, User, Globe, Filter, AlertCircle } from 'lucide-react';
-import { useActiveEvents, useClosedEvents, useWaitingApprovalEvents } from '../../hooks/useQueue';
+import { useActiveEvents, useClosedEvents, useWaitingApprovalEvents, useQueueInvalidation } from '../../hooks/useQueue';
 import { useResizablePanel } from '../../hooks/useResizablePanel';
 import { useOpsControl } from '../../contexts/OpsStateContext';
 import { useAuth } from '../../contexts/AuthContext';
@@ -81,6 +81,7 @@ export default function WorkspaceSessionsHub({
   const rawClosedEvents = closedData ?? EMPTY_EVENTS;
   const rawWaitingApprovalEvents = waitingData ?? EMPTY_EVENTS;
   const opsControl = useOpsControl();
+  const { invalidateAll } = useQueueInvalidation();
   const { user } = useAuth();
 
   const selectedEventId = propSelectedEventId !== undefined ? propSelectedEventId : opsControl.selectedEventId;
@@ -238,7 +239,7 @@ export default function WorkspaceSessionsHub({
     setCtxMenu({
       x: e.clientX,
       y: e.clientY,
-      items: eventMenuItems(evt, handleSelect, opsControl.send, opsControl.connected),
+      items: eventMenuItems(evt, handleSelect, invalidateAll),
     });
   };
 

@@ -32,6 +32,7 @@ import CortexPage from './components/cortex/CortexPage';
 import { lazy, Suspense, Component, type ReactNode } from 'react';
 import FlowHistoryPage from './components/FlowHistoryPage';
 import TokenUtilizationPage from './components/TokenUtilizationPage';
+import AdminPage from './components/admin/AdminPage';
 import ErrorBoundary from './components/ErrorBoundary';
 
 const CortexDevPage = lazy(() => import('./components/cortex/CortexDevPage'));
@@ -135,6 +136,7 @@ function AuthGate() {
               <Route path="memory" element={<MemoryPage />} />
               <Route path="jarvis-memory" element={<JarvisMemoryPage />} />
               <Route path="cortex" element={<CortexPage />} />
+              <Route path="admin" element={<AdminPage />} />
               <Route path="*" element={<Navigate to="/" replace />} />
             </Route>
           </Routes>

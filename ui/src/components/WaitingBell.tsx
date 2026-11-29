@@ -26,7 +26,7 @@ export default function WaitingBell({ onEventClick }: { onEventClick: (eventId: 
   const { data: waitingData } = useWaitingApprovalEvents();
   const [waitingEvents, setWaitingEvents] = useState<WaitingEvent[]>([]);
   const [isOpen, setIsOpen] = useState(false);
-  const [now, setNow] = useState(Date.now());
+  const [now, setNow] = useState(() => Date.now());
 
   // Tick every 30s to update relative times and urgency colors
   useEffect(() => {
@@ -36,12 +36,12 @@ export default function WaitingBell({ onEventClick }: { onEventClick: (eventId: 
 
   // Fetch full event docs for active events and find ones waiting for user
   useEffect(() => {
-    const allEvents = [...(activeEvents || []), ...(waitingData || [])];
+    let cancelled = false;
+    const allEvents = [
+      ...(Array.isArray(activeEvents) ? activeEvents : []),
+      ...(Array.isArray(waitingData) ? waitingData : []),
+    ];
     const uniqueEvents = Array.from(new Map(allEvents.map(e => [e.id, e])).values());
-    if (!uniqueEvents.length) {
-      setWaitingEvents([]);
-      return;
-    }
 
     const fetchWaiting = async () => {
       const waiting: WaitingEvent[] = [];
@@ -64,10 +64,12 @@ export default function WaitingBell({ onEventClick }: { onEventClick: (eventId: 
           // Event may have been closed between listing and fetching
         }
       }
-      setWaitingEvents(waiting);
+      await Promise.resolve();
+      if (!cancelled) setWaitingEvents(waiting);
     };
 
-    fetchWaiting();
+    void fetchWaiting();
+    return () => { cancelled = true; };
   }, [activeEvents, waitingData]);
 
   const count = waitingEvents.length;

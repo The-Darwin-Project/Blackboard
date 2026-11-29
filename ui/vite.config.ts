@@ -1,4 +1,6 @@
 // BlackBoard/ui/vite.config.ts
+// @ai-rules:
+// 1. [Constraint]: Vite configuration definitions.
 import { defineConfig } from 'vite'
 import react from '@vitejs/plugin-react'
 import tailwindcss from '@tailwindcss/vite'
@@ -15,6 +17,8 @@ function devAuthMock() {
           feedbackFormUrl: '',
           appVersion: 'dev',
           auth: { enabled: false },
+          trustedProxyEnabled: false,
+          iam: { enabled: false, enforceOnboarding: false },
         }));
       });
     },
@@ -74,6 +78,10 @@ export default defineConfig({
         changeOrigin: true,
       },
       '/api': {
+        target: 'http://localhost:8000',
+        changeOrigin: true,
+      },
+      '/auth': {
         target: 'http://localhost:8000',
         changeOrigin: true,
       },

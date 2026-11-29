@@ -27,7 +27,7 @@ export default function FlowHealthWidget() {
     );
   }
 
-  if (isError || !data) {
+  if (isError || !data || !data.agents_by_role) {
     return (
       <div className="p-2 text-[11px] text-text-muted italic">
         Flow data unavailable
