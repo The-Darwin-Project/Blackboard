@@ -1,7 +1,7 @@
 # BlackBoard/src/routes/shifts.py
 # @ai-rules:
 # 1. [Pattern]: Read-only endpoints. Blackboard handles persistence + caching.
-# 2. [Pattern]: Route gated on DEX_ENABLED (same as TimeKeeper). Reads are open when route is mounted.
+# 2. [Pattern]: Route gated on is_auth_enabled() in main.py and reads enforce Depends(require_authenticated_if_enabled).
 # 3. [Pattern]: /shifts/current computes next sweep time from croniter for live status.
 """
 Shifts API -- Nightwatcher shift reports for the Shifts UI.
@@ -18,6 +18,7 @@ from typing import Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 
+from ..auth import require_authenticated_if_enabled
 from ..dependencies import get_blackboard
 from ..state.blackboard import BlackboardState
 
@@ -29,6 +30,7 @@ router = APIRouter(prefix="/shifts", tags=["shifts"])
 @router.get("/current")
 async def get_current_shift(
     blackboard: BlackboardState = Depends(get_blackboard),
+    _user=Depends(require_authenticated_if_enabled),
 ) -> dict:
     """Live shift status: pending count and next sweep time."""
     pending = await blackboard.count_pending_escalations()
@@ -53,6 +55,7 @@ async def list_shifts(
     week: Optional[str] = Query(None, description="ISO week (e.g., 2026-W18)"),
     days: int = Query(7, ge=1, le=30, description="Number of days to look back"),
     blackboard: BlackboardState = Depends(get_blackboard),
+    _user=Depends(require_authenticated_if_enabled),
 ) -> list[dict]:
     """List shift report metadata for a week or date range."""
     if week:
@@ -74,6 +77,7 @@ async def get_shift_detail(
     date: str,
     window: str,
     blackboard: BlackboardState = Depends(get_blackboard),
+    _user=Depends(require_authenticated_if_enabled),
 ) -> dict:
     """Full shift report with incidents, investigations, and manifest."""
     if window not in ("morning", "evening"):

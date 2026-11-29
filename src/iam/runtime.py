@@ -1,0 +1,82 @@
+# BlackBoard/src/iam/runtime.py
+# @ai-rules:
+# 1. [Constraint]: <= 100L; NEVER import src.dependencies, src.agents, or src.adapters.
+# 2. [Constraint]: IAM_ENABLED defaults to 'false' in code (Helm enables true); read dynamically for tests/rollback.
+"""Runtime state holder and feature flags for the IAM subsystem."""
+from __future__ import annotations
+
+import asyncio
+import os
+from typing import Any
+
+
+def is_iam_enabled() -> bool:
+    """Return True when IAM_ENABLED=true (evaluated dynamically)."""
+    return os.getenv("IAM_ENABLED", "false").lower() == "true"
+
+
+def is_enforce_onboarding() -> bool:
+    """Return True when IAM_ENFORCE_ONBOARDING=true (PR 2 onboarding gate)."""
+    return os.getenv("IAM_ENFORCE_ONBOARDING", "false").lower() == "true"
+
+
+def is_ocp_group_sync_enabled() -> bool:
+    """Return True when IAM_OCP_GROUP_SYNC_ENABLED=true (default true)."""
+    return os.getenv("IAM_OCP_GROUP_SYNC_ENABLED", "true").lower() == "true"
+
+
+class _IamRuntime:
+    def __init__(self) -> None:
+        self.pool: Any = None
+        self.repo: Any = None
+        self.cache: Any = None
+        self.ocp_group_gate: Any = None
+        self.reconnect_task: asyncio.Task | None = None
+
+
+_RUNTIME = _IamRuntime()
+
+
+def set_iam_runtime(
+    *,
+    pool: Any = None,
+    repo: Any = None,
+    cache: Any = None,
+    ocp_group_gate: Any = None,
+    reconnect_task: asyncio.Task | None = None,
+) -> None:
+    """Install IAM runtime singletons during application lifespan or tests."""
+    _RUNTIME.pool = pool
+    _RUNTIME.repo = repo
+    _RUNTIME.cache = cache
+    _RUNTIME.ocp_group_gate = ocp_group_gate
+    _RUNTIME.reconnect_task = reconnect_task
+
+
+def reset_iam_runtime() -> None:
+    """Reset IAM runtime singletons cleanly on shutdown or test teardown."""
+    _RUNTIME.pool = None
+    _RUNTIME.repo = None
+    _RUNTIME.cache = None
+    _RUNTIME.ocp_group_gate = None
+    _RUNTIME.reconnect_task = None
+
+
+def get_iam_pool() -> Any:
+    return _RUNTIME.pool
+
+
+def get_iam_repo() -> Any:
+    return _RUNTIME.repo
+
+
+def get_iam_cache() -> Any:
+    return _RUNTIME.cache
+
+
+def get_ocp_group_gate() -> Any:
+    return _RUNTIME.ocp_group_gate
+
+
+def get_iam_reconnect_task() -> asyncio.Task | None:
+    return _RUNTIME.reconnect_task

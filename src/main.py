@@ -37,6 +37,8 @@ from .routes import (
     events_router,
     feedback_router,
     flow_router,
+    iam_router,
+    auth_me_router,
     incidents_router,
     jira_router,
     journal_router,
@@ -53,7 +55,12 @@ from .routes import (
     timekeeper_router,
     topology_router,
 )
-from .auth import DEX_ENABLED, TRUSTED_PROXY_ENABLED, set_oidc_adapter
+from . import auth as _auth
+from .auth import DEX_ENABLED, TRUSTED_PROXY_ENABLED, is_auth_enabled, set_oidc_adapter
+from .iam.authz_identity import resolve_principal_from_user
+from .iam.lifespan import init_iam_lifespan, shutdown_iam_lifespan
+from .iam.runtime import is_enforce_onboarding, is_iam_enabled
+from .oidc_prewarm import OIDCKeyPrewarmMiddleware
 from .state.blackboard import BlackboardState
 from .state.redis_client import RedisClient, close_redis
 from .observers.kargo import KargoObserver, KARGO_OBSERVER_ENABLED
@@ -166,6 +173,7 @@ async def lifespan(app: FastAPI):
         # kargo_observer may not exist yet; attached after Kargo init below
         from .adapters.dashboard_ws import DashboardWSAdapter
         dashboard_adapter = DashboardWSAdapter(brain=brain, blackboard=blackboard, auth_enabled=(DEX_ENABLED or TRUSTED_PROXY_ENABLED))
+        dashboard_adapter.set_iam_resolver(resolve_principal_from_user)
         brain.register_channel(dashboard_adapter)
         app.state.dashboard_adapter = dashboard_adapter
         logger.info("Brain orchestrator initialized with Dashboard WS adapter")
@@ -321,6 +329,9 @@ async def lifespan(app: FastAPI):
             logger.info("Slack channel started (Socket Mode)")
         else:
             logger.info("Slack channel disabled (SLACK_BOT_TOKEN/SLACK_APP_TOKEN not set)")
+
+        # === IAM POSTGRES + REDIS L1 + OCP GROUP SYNC ===
+        await init_iam_lifespan(redis, access_gate=access_gate)
         
         # === HEADHUNTER (VCS Todo/PR Poller) ===
         headhunter = None
@@ -413,12 +424,12 @@ async def lifespan(app: FastAPI):
 
         # === TIMEKEEPER OBSERVER ===
         timekeeper_observer = None
-        if DEX_ENABLED and TIMEKEEPER_ENABLED:
+        if is_auth_enabled() and TIMEKEEPER_ENABLED:
             timekeeper_observer = TimeKeeperObserver(blackboard=blackboard)
             await timekeeper_observer.start()
-            logger.info("TimeKeeperObserver started (DEX + TIMEKEEPER enabled)")
-        elif TIMEKEEPER_ENABLED and not DEX_ENABLED:
-            logger.warning("TIMEKEEPER_ENABLED=true but DEX_ENABLED=false -- TimeKeeper requires auth, disabled")
+            logger.info("TimeKeeperObserver started (Auth + TIMEKEEPER enabled)")
+        elif TIMEKEEPER_ENABLED and not is_auth_enabled():
+            logger.warning("TIMEKEEPER_ENABLED=true but auth is disabled -- TimeKeeper requires auth, disabled")
         else:
             logger.info("TimeKeeperObserver disabled (TIMEKEEPER_ENABLED=false)")
         
@@ -589,6 +600,13 @@ async def lifespan(app: FastAPI):
         await jenkins_observer.stop()
         logger.info("JenkinsObserver stopped")
     
+    await shutdown_iam_lifespan(slack_access_gate=access_gate)
+    if kg_store is not None:
+        try:
+            await kg_store.close()
+        except Exception as e:
+            logger.warning("Failed to close KnowledgeGraphStore: %s", e)
+
     await close_redis()
     logger.info("Redis connection closed")
 
@@ -600,6 +618,7 @@ app = FastAPI(
     version="1.0.0",
     lifespan=lifespan,
 )
+app.add_middleware(OIDCKeyPrewarmMiddleware)
 
 
 # =============================================================================
@@ -632,13 +651,20 @@ async def health_check() -> HealthResponse:
 
 @app.get("/config", tags=["config"])
 async def get_config() -> dict:
-    """Public configuration for the UI (no secrets)."""
-    config = {
+    """Public configuration for the UI (no secrets). Reads auth/IAM state dynamically."""
+    dex_on = bool(_auth.DEX_ENABLED)
+    proxy_on = bool(_auth.TRUSTED_PROXY_ENABLED)
+    config: dict = {
         "contactEmail": os.getenv("DARWIN_CONTACT_EMAIL", ""),
         "feedbackFormUrl": os.getenv("DARWIN_FEEDBACK_FORM_URL", ""),
         "appVersion": os.getenv("APP_VERSION", "1.0.0"),
+        "trustedProxyEnabled": proxy_on,
+        "iam": {
+            "enabled": bool(is_iam_enabled() and _auth.is_auth_enabled()),
+            "enforceOnboarding": is_enforce_onboarding(),
+        },
     }
-    if DEX_ENABLED:
+    if dex_on:
         config["auth"] = {
             "enabled": True,
             "issuerUrl": os.getenv("DEX_ISSUER_URL", ""),
@@ -719,8 +745,11 @@ app.include_router(reports_router)
 app.include_router(incidents_router)
 app.include_router(kargo_router)
 app.include_router(jira_router)
+app.include_router(iam_router)
+app.include_router(auth_me_router)
 if DEX_ENABLED:
     app.include_router(dex_proxy_router)
+if is_auth_enabled():
     app.include_router(timekeeper_router)
     app.include_router(shifts_router)
     app.include_router(knowledge_graph_router)

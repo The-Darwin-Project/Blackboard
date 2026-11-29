@@ -9,7 +9,7 @@
 # 7. [Pattern]: Trusted-proxy path (TRUSTED_PROXY_ENABLED) is checked BEFORE JWT. Uses hmac.compare_digest for timing-safe secret comparison.
 # 8. [Gotcha]: TRUSTED_PROXY_ENABLED and TRUSTED_PROXY_SECRET are read at import time. Tests must patch module constants directly, not env vars.
 # 9. [Pattern]: require_obs_admin layers a group-membership check on top of require_auth for
-#    irreversible/global-scope mutation endpoints. Fails closed (403) if OBS_ADMIN_GROUPS is unset.
+#    irreversible/global-scope mutations. Checks OBS_ADMIN_GROUPS and IAM platform_admin. Fails closed (403).
 # 10. [Pattern]: can_append_message / can_override_domain are PURE boolean predicates -- zero side effects,
 #     zero logging. Callers (dashboard_ws.py, chat.py, queue.py) own all structured audit/rejection logging.
 # 11. [Pattern]: can_append_message accepts explicit auth_enabled param; when None, falls back to module globals.
@@ -27,7 +27,7 @@ import hmac
 import logging
 import os
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Optional
+from typing import TYPE_CHECKING, Any, Optional
 
 import jwt
 from starlette.requests import Request
@@ -42,25 +42,40 @@ logger = logging.getLogger(__name__)
 DEX_ENABLED = os.getenv("DEX_ENABLED", "false").lower() == "true"
 DEX_ISSUER_URL = os.getenv("DEX_ISSUER_URL", "")
 DEX_CLIENT_ID = os.getenv("DEX_CLIENT_ID", "darwin-dashboard")
+OIDC_REQUIRE_EMAIL_VERIFIED = os.getenv("OIDC_REQUIRE_EMAIL_VERIFIED", "false").lower() == "true"
 
 TRUSTED_PROXY_ENABLED = os.getenv("TRUSTED_PROXY_ENABLED", "false").lower() == "true"
 TRUSTED_PROXY_SECRET = os.getenv("TRUSTED_PROXY_SECRET", "")
 
 # Dex groups (JWT "groups" claim, see _claims_to_user) allowed to perform irreversible,
 # global-scope observation-series mutations (delete/rename/bulk-delete). Comma-separated.
-OBS_ADMIN_GROUPS = frozenset(
-    g.strip().lower() for g in os.getenv("OBS_ADMIN_GROUPS", "").split(",") if g.strip()
+OBS_ADMIN_GROUPS_RAW = frozenset(
+    g.strip() for g in os.getenv("OBS_ADMIN_GROUPS", "").split(",") if g.strip()
 )
+OBS_ADMIN_GROUPS = frozenset(g.lower() for g in OBS_ADMIN_GROUPS_RAW)
 
 # Dex groups allowed to approve unowned automation events when DEX is enabled. Comma-separated.
 # Fails closed like OBS_ADMIN_GROUPS: unset means deny-all, NOT a permissive built-in default --
 # generic names like "admin"/"maintainer" risk silently granting approval rights if they
 # collide with pre-existing corporate IdP groups once Dex is enabled.
-APPROVER_GROUPS = frozenset(
-    g.strip().lower()
-    for g in os.getenv("APPROVER_GROUPS", "").split(",")
-    if g.strip()
+APPROVER_GROUPS_RAW = frozenset(
+    g.strip() for g in os.getenv("APPROVER_GROUPS", "").split(",") if g.strip()
 )
+APPROVER_GROUPS = frozenset(g.lower() for g in APPROVER_GROUPS_RAW)
+
+
+def is_auth_enabled() -> bool:
+    """Return True when either Dex OIDC or Trusted Proxy BFF auth is enabled."""
+    return bool(DEX_ENABLED or TRUSTED_PROXY_ENABLED)
+
+
+def is_valid_bff_token(raw_token: str | None) -> bool:
+    """Timing-safe check of X-BFF-Token against TRUSTED_PROXY_SECRET; fails closed if secret unset."""
+    if not TRUSTED_PROXY_SECRET or not raw_token:
+        return False
+    if not isinstance(raw_token, str) or not isinstance(TRUSTED_PROXY_SECRET, str):
+        return False
+    return hmac.compare_digest(raw_token.encode("utf-8"), TRUSTED_PROXY_SECRET.encode("utf-8"))
 
 _oidc_adapter: OIDCKeyAdapter | None = None
 
@@ -85,6 +100,7 @@ class UserContext:
     source: str = "dashboard"
     roles: list[str] = field(default_factory=list)
     full_name: Optional[str] = None  # JWT "name" claim (profile scope) -- prompt display only
+    jwt_exp: float | None = field(default=None, repr=False, compare=False)
 
     @property
     def label(self) -> str:
@@ -134,14 +150,31 @@ def _validate_jwt(token: str) -> dict:
 
 def _claims_to_user(claims: dict) -> UserContext:
     """Map JWT claims to UserContext."""
+    if OIDC_REQUIRE_EMAIL_VERIFIED and claims.get("email_verified") is not True:
+        raise ValueError("OIDC email_verified claim is required")
+    email = _validate_raw_email(claims.get("email"))
+    exp = claims.get("exp")
     return UserContext(
         user_id=claims.get("sub", "unknown"),
-        display_name=claims.get("preferred_username") or claims.get("name") or claims.get("email"),
-        email=claims.get("email"),
+        display_name=claims.get("preferred_username") or claims.get("name") or email or "unknown",
+        email=email,
         source="dashboard",
         roles=claims.get("groups", []),
         full_name=claims.get("name"),
+        jwt_exp=float(exp) if exp is not None else None,
     )
+
+
+def _get_header(headers: Any, name: str) -> str:
+    """Case-insensitive header lookup supporting both Starlette Headers and plain dicts in tests."""
+    val = headers.get(name)
+    if val:
+        return val
+    target = name.lower()
+    for k, v in headers.items():
+        if isinstance(k, str) and k.lower() == target:
+            return v
+    return ""
 
 
 def get_user_from_websocket(websocket) -> UserContext:
@@ -155,16 +188,18 @@ def get_user_from_websocket(websocket) -> UserContext:
     On validation failure: returns anonymous (caller decides whether to reject).
     """
     if TRUSTED_PROXY_ENABLED:
-        bff_token = websocket.headers.get("x-bff-token", "")
-        forwarded_email = websocket.headers.get("x-forwarded-email", "")
-        if bff_token and forwarded_email and hmac.compare_digest(bff_token, TRUSTED_PROXY_SECRET):
-            logger.info("Trusted proxy auth: %s (source=release-console)", forwarded_email)
-            return UserContext(
-                user_id=forwarded_email,
-                display_name=forwarded_email.split("@")[0],
-                email=forwarded_email,
-                source="release-console",
-            )
+        bff_token = _get_header(websocket.headers, "x-bff-token")
+        forwarded_email = _get_header(websocket.headers, "x-forwarded-email")
+        if forwarded_email and is_valid_bff_token(bff_token):
+            forwarded_email = _validate_raw_email(forwarded_email)
+            if forwarded_email:
+                logger.info("Trusted proxy auth: %s (source=release-console)", forwarded_email)
+                return UserContext(
+                    user_id=forwarded_email,
+                    display_name=forwarded_email.split("@")[0],
+                    email=forwarded_email,
+                    source="release-console",
+                )
 
     if not DEX_ENABLED:
         return UserContext()
@@ -188,12 +223,11 @@ def get_user_from_request(request) -> UserContext:
     When DEX_ENABLED=true: validates JWT, returns named UserContext.
     """
     if TRUSTED_PROXY_ENABLED:
-        email = request.headers.get("x-forwarded-email", "")
-        token = request.headers.get("x-bff-token", "")
-        if email and token and TRUSTED_PROXY_SECRET:
-            if isinstance(token, str) and isinstance(TRUSTED_PROXY_SECRET, str) and hmac.compare_digest(
-                token.encode("utf-8"), TRUSTED_PROXY_SECRET.encode("utf-8")
-            ):
+        email = _get_header(request.headers, "x-forwarded-email")
+        token = _get_header(request.headers, "x-bff-token")
+        if email and is_valid_bff_token(token):
+            email = _validate_raw_email(email)
+            if email:
                 return UserContext(
                     user_id=email,
                     display_name=email.split("@")[0] if "@" in email else email,
@@ -204,7 +238,7 @@ def get_user_from_request(request) -> UserContext:
     if not DEX_ENABLED:
         return UserContext()
 
-    auth_header = request.headers.get("authorization", "")
+    auth_header = _get_header(request.headers, "authorization")
     if not auth_header.lower().startswith("bearer "):
         return UserContext()
 
@@ -247,31 +281,44 @@ async def require_auth(request: Request) -> UserContext:
     return user
 
 
+async def require_authenticated_if_enabled(request: Request) -> UserContext:
+    """FastAPI Depends() -- enforces 401 when auth is enabled; returns stateless principal when auth is off."""
+    from .iam.authz_identity import require_authenticated_if_enabled as _impl
+
+    return await _impl(request)
+
+
 async def require_obs_admin(request: Request) -> UserContext:
-    """FastAPI Depends() -- enforces named identity AND observation-admin group membership.
+    """FastAPI Depends() -- enforces named identity AND observation-admin group or IAM platform_admin.
 
-    Layered on top of require_auth. Use on irreversible, global (cross-event) mutation
-    endpoints -- e.g. observation delete/rename/bulk-delete -- where proving the caller is
-    *someone* is not enough: these operations have no per-caller ownership to check, unlike
-    e.g. event-scoped overrides gated by created_by_email.
-
-    Fails closed: if OBS_ADMIN_GROUPS is unset, every request is denied (403) rather than
-    silently falling back to identity-only auth. Operators must explicitly configure the
-    allowed Dex groups via the OBS_ADMIN_GROUPS env var to enable these endpoints.
+    Layered on top of require_auth. Checks OBS_ADMIN_GROUPS statelessly first (survives PG outage),
+    then falls back to IAM principal.is_platform_admin is True when IAM is active (503 if degraded).
     """
     from fastapi import HTTPException
 
     user = await require_auth(request)
     user_roles_lower = {str(r).strip().lower() for r in (user.roles or ()) if str(r).strip()}
     obs_admin_groups_lower = {str(g).strip().lower() for g in (OBS_ADMIN_GROUPS or ()) if str(g).strip()}
-    if not obs_admin_groups_lower or obs_admin_groups_lower.isdisjoint(user_roles_lower):
-        logger.warning(
-            "Denied observation-admin action for %s: roles=%s do not intersect configured "
-            "OBS_ADMIN_GROUPS=%s",
-            user.email, user.roles, sorted(OBS_ADMIN_GROUPS),
-        )
-        raise HTTPException(status_code=403, detail="Observation-admin group membership required")
-    return user
+    if obs_admin_groups_lower and not obs_admin_groups_lower.isdisjoint(user_roles_lower):
+        return user
+
+    from .iam.runtime import is_iam_enabled
+
+    if is_iam_enabled() and is_auth_enabled():
+        from .iam.authz_identity import resolve_principal_from_user
+
+        principal = await resolve_principal_from_user(user)
+        if getattr(principal, "is_platform_admin", False) is True:
+            return principal
+        if getattr(principal, "iam_degraded", False) is True:
+            raise HTTPException(status_code=503, detail="iam_unavailable")
+
+    logger.warning(
+        "Denied observation-admin action for %s: roles=%s do not intersect configured "
+        "OBS_ADMIN_GROUPS=%s",
+        user.email, user.roles, sorted(OBS_ADMIN_GROUPS),
+    )
+    raise HTTPException(status_code=403, detail="Observation-admin group membership required")
 
 
 # =============================================================================
@@ -279,11 +326,24 @@ async def require_obs_admin(request: Request) -> UserContext:
 # =============================================================================
 
 
+def _validate_raw_email(email: str | None) -> str | None:
+    """Validate email preserving original case."""
+    if not email or not isinstance(email, str) or not email.isascii():
+        return None
+    cleaned = email.strip()
+    if not cleaned or len(cleaned) > 254 or any(ord(c) < 32 or ord(c) == 127 for c in cleaned):
+        return None
+    return cleaned
+
 def _normalize_email(email: str | None) -> str | None:
     if not email or not isinstance(email, str):
         return None
+    if not email.isascii():
+        return None
     s = email.strip().lower()
-    return s if s else None
+    if not s or len(s) > 254 or any(ord(c) < 32 or ord(c) == 127 for c in s):
+        return None
+    return s
 
 
 def can_append_message(
@@ -363,6 +423,9 @@ def can_approve_event(
     norm_user = _normalize_email(user.email)
     if not norm_user:
         return False
+
+    if getattr(user, "is_platform_admin", False) is True:
+        return True
 
     user_roles_lower = {str(r).strip().lower() for r in (user.roles or ()) if str(r).strip()}
     approver_groups_lower = {str(g).strip().lower() for g in (APPROVER_GROUPS or ()) if str(g).strip()}
