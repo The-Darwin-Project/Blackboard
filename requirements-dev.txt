@@ -9,7 +9,8 @@
 
 pytest>=8.0.0
 pytest-asyncio>=0.25.0
-fakeredis>=2.26.0
+fakeredis[lua]>=2.26.0
+lupa>=2.0
 # fakeredis 2.40.0 crashes on redis 8.2.0 (_get_args_to_warn __closure__ AttributeError).
 redis<8.2.0
 
