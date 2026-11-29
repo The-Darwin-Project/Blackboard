@@ -1,0 +1,394 @@
+// BlackBoard/ui/src/__tests__/AdminPage.test.tsx
+// @ai-rules:
+// 1. [Constraint]: Typed React Testing Library + QueryClient specs for the 5-tab IAM Admin Console.
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { render, screen, fireEvent, waitFor, cleanup } from '@testing-library/react';
+import { createElement, type ReactNode } from 'react';
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
+import { MemoryRouter } from 'react-router-dom';
+
+let wsMessageCb: ((msg: Record<string, unknown>) => void) | null = null;
+
+vi.mock('../contexts/WebSocketContext', () => ({
+  useWSMessage: (cb: (msg: Record<string, unknown>) => void) => {
+    wsMessageCb = cb;
+  },
+  useWSConnection: () => ({
+    connected: true,
+    reconnecting: false,
+    connectionDegraded: false,
+    send: vi.fn(),
+    reconnect: vi.fn(),
+  }),
+  useWSReconnect: vi.fn(),
+}));
+
+const mockUseAuth = vi.fn(() => ({
+  user: { profile: { email: 'admin@redhat.com', name: 'Admin' } },
+  isAuthenticated: true,
+  isLoading: false,
+  isRenewing: false,
+  authConfig: { enabled: true },
+  postLoginRedirect: '/',
+  login: vi.fn(),
+  logout: vi.fn(),
+  getAccessToken: () => 'tok',
+  renewToken: vi.fn(),
+}));
+
+vi.mock('../contexts/AuthContext', () => ({
+  useAuth: () => mockUseAuth(),
+}));
+
+function makeQcWrapper() {
+  const qc = new QueryClient({
+    defaultOptions: { queries: { retry: false } },
+  });
+  return ({ children }: { children: ReactNode }) =>
+    createElement(
+      QueryClientProvider,
+      { client: qc },
+      createElement(MemoryRouter, null, children),
+    );
+}
+
+function jsonResp(data: unknown, status = 200) {
+  return new Response(JSON.stringify(data), {
+    status,
+    headers: { 'Content-Type': 'application/json' },
+  });
+}
+
+describe('ui/src/api/iam.ts wire client (T-16)', () => {
+  beforeEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it('exports all 23 IAM API functions and parses /api/iam/me managed_team_slugs', async () => {
+    const fetchMock = vi.fn().mockResolvedValue(
+      jsonResp({
+        user_id: 'u1',
+        email: 'ta@redhat.com',
+        iam_enabled: true,
+        resolution: 'l1',
+        iam_degraded: false,
+        break_glass_eligible: false,
+        is_platform_admin: false,
+        enforce_onboarding: false,
+        contact_email: '',
+        team_memberships: [{ team_slug: 'ci-release', role: 'team_admin', source: 'manual' }],
+        managed_team_slugs: ['ci-release'],
+      }),
+    );
+    vi.stubGlobal('fetch', fetchMock);
+
+    const iamApi = await import('../api/iam');
+    const expectedFns = [
+      'fetchIamMe', 'fetchInboxCount', 'fetchIamInbox', 'createJoinRequest',
+      'decideJoinRequest', 'createAssistanceRequest', 'resolveAssistanceRequest',
+      'fetchIamTeams', 'createIamTeam', 'updateIamTeam', 'deleteIamTeam',
+      'fetchTeamMembers', 'upsertTeamMember', 'removeTeamMember',
+      'fetchIamBindings', 'createIamBinding', 'updateIamBinding', 'deleteIamBinding',
+      'fetchIamUsers', 'setPlatformAdmin', 'bustUserCache', 'fetchIamHealth', 'fetchIamAudit',
+    ] as const;
+    for (const fn of expectedFns) {
+      expect(typeof (iamApi as Record<string, unknown>)[fn]).toBe('function');
+    }
+
+    const me = await iamApi.fetchIamMe();
+    expect(fetchMock).toHaveBeenCalledWith('/api/iam/me', expect.any(Object));
+    expect(me.iam_enabled).toBe(true);
+    expect(me.managed_team_slugs).toEqual(['ci-release']);
+  });
+});
+
+describe('AdminPage 5-tab console and IdP >=member guard (T-16)', () => {
+  afterEach(() => {
+    cleanup();
+    vi.unstubAllGlobals();
+  });
+
+  it('renders 5 tabs (Inbox, Teams, Bindings, Users, Health) and disables Remove/viewer on source=idp rows', async () => {
+    vi.stubGlobal('fetch', vi.fn(async (url: string) => {
+      if (url.startsWith('/api/iam/me')) {
+        return jsonResp({
+          email: 'admin@redhat.com',
+          iam_enabled: true,
+          resolution: 'l1',
+          iam_degraded: false,
+          break_glass_eligible: false,
+          is_platform_admin: true,
+          enforce_onboarding: false,
+          team_memberships: [],
+          managed_team_slugs: [],
+        });
+      }
+      if (url.startsWith('/api/iam/inbox/count')) return jsonResp({ count: 1 });
+      if (url.startsWith('/api/iam/inbox')) return jsonResp({ join_requests: [], assistance_requests: [] });
+      if (url.startsWith('/api/iam/teams/ci-release/members')) {
+        return jsonResp([
+          { team_slug: 'ci-release', user_email: 'idp@redhat.com', role: 'member', source: 'idp' },
+        ]);
+      }
+      if (url.startsWith('/api/iam/teams')) {
+        return jsonResp([{ slug: 'ci-release', name: 'CI Release', description: '', idp_groups: ['ci-release-team'] }]);
+      }
+      if (url.startsWith('/api/iam/bindings')) return jsonResp([]);
+      if (url.startsWith('/api/iam/users')) return jsonResp([]);
+      if (url.startsWith('/api/iam/health')) return jsonResp({ healthy: true, pool: { healthy: true }, redis: { healthy: true } });
+      if (url.startsWith('/api/iam/audit')) return jsonResp([]);
+      return jsonResp({});
+    }));
+
+    const { default: AdminPage } = await import('../components/admin/AdminPage');
+    render(createElement(AdminPage), { wrapper: makeQcWrapper() });
+
+    await waitFor(() => {
+      for (const tab of ['Inbox', 'Teams', 'Bindings', 'Users', 'Health']) {
+        expect(screen.getByRole('button', { name: new RegExp(tab, 'i') })).toBeTruthy();
+      }
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: /Teams/i }));
+    await waitFor(() => {
+      expect(screen.getByText(/ci-release/i)).toBeTruthy();
+    });
+
+    // Open team members panel if team row/button is clickable
+    fireEvent.click(screen.getByText(/ci-release/i));
+    await waitFor(() => {
+      expect(screen.getByText(/idp@redhat\.com/i)).toBeTruthy();
+    });
+
+    const removeBtn = screen.getByRole('button', { name: /Remove/i }) as HTMLButtonElement;
+    expect(removeBtn.disabled).toBe(true);
+
+    const viewerOption = screen.getByRole('option', { name: /viewer/i }) as HTMLOptionElement;
+    const memberOption = screen.getByRole('option', { name: /member/i }) as HTMLOptionElement;
+    const maintainerOption = screen.getByRole('option', { name: /maintainer/i }) as HTMLOptionElement;
+    const teamAdminOption = screen.getByRole('option', { name: /team_admin/i }) as HTMLOptionElement;
+    expect(viewerOption.disabled).toBe(true);
+    expect(memberOption.disabled).toBe(false);
+    expect(maintainerOption.disabled).toBe(false);
+    expect(teamAdminOption.disabled).toBe(false);
+  });
+});
+
+describe('Header /admin visibility, ActivityPanel break-glass STOP & OpsStateContext alert (T-16b)', () => {
+  afterEach(() => {
+    cleanup();
+    vi.unstubAllGlobals();
+    wsMessageCb = null;
+  });
+
+  it('hides /admin link in Header and skips inbox/count polling when iam_enabled=false', async () => {
+    const fetchMock = vi.fn(async (url: string) => {
+      if (url.startsWith('/api/iam/me')) {
+        return jsonResp({
+          email: 'admin@redhat.com',
+          iam_enabled: false,
+          resolution: 'stateless',
+          iam_degraded: false,
+          break_glass_eligible: false,
+          is_platform_admin: true,
+          enforce_onboarding: false,
+          team_memberships: [],
+          managed_team_slugs: [],
+        });
+      }
+      return jsonResp({});
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const { default: Header } = await import('../components/Header');
+    render(
+      createElement(Header, {
+        tabs: [{ id: '/', label: 'Streams' }],
+        activeTab: '/',
+        onSelectTab: vi.fn(),
+      }),
+      { wrapper: makeQcWrapper() },
+    );
+
+    await waitFor(() => {
+      expect(fetchMock).toHaveBeenCalledWith('/api/iam/me', expect.any(Object));
+    });
+    expect(screen.queryByRole('link', { name: /Admin/i })).toBeNull();
+    expect(screen.queryByRole('button', { name: /Admin/i })).toBeNull();
+    const inboxCalls = fetchMock.mock.calls.filter(([u]) => String(u).includes('/api/iam/inbox/count'));
+    expect(inboxCalls.length).toBe(0);
+  });
+
+  it('renders OpsStateContext <div role="alert"> on auth_rejected, iam_unavailable, and darwin:opsError', async () => {
+    vi.stubGlobal('fetch', vi.fn(async () => jsonResp([])));
+    const { OpsControlProvider } = await import('../contexts/OpsStateContext');
+
+    render(
+      createElement(OpsControlProvider, null, createElement('div', null, 'child')),
+      { wrapper: makeQcWrapper() },
+    );
+
+    expect(wsMessageCb).not.toBeNull();
+    wsMessageCb!({ type: 'error', kind: 'auth_rejected', message: 'Forbidden WS action' });
+    await waitFor(() => {
+      expect(screen.getByRole('alert').textContent).toContain('Forbidden WS action');
+    });
+
+    wsMessageCb!({ type: 'error', kind: 'iam_unavailable', message: 'IAM DB unreachable' });
+    await waitFor(() => {
+      expect(screen.getByRole('alert').textContent).toContain('IAM DB unreachable');
+    });
+
+    window.dispatchEvent(
+      new CustomEvent('darwin:opsError', {
+        detail: { kind: 'auth_rejected', message: 'Force Close forbidden (403)' },
+      }),
+    );
+    await waitFor(() => {
+      expect(screen.getByRole('alert').textContent).toContain('Force Close forbidden (403)');
+    });
+  });
+
+  it('hides STOP for non-admin when auth+iam enabled and shows break-glass STOP on iam_degraded + break_glass_eligible (T-16b)', async () => {
+    let mePayload = {
+      email: 'regular@redhat.com',
+      iam_enabled: true,
+      resolution: 'l1',
+      iam_degraded: false,
+      break_glass_eligible: false,
+      is_platform_admin: false,
+      enforce_onboarding: false,
+      team_memberships: [],
+      managed_team_slugs: [],
+    };
+    vi.stubGlobal('fetch', vi.fn(async (url: string) => {
+      if (url.startsWith('/config')) {
+        return jsonResp({
+          contactEmail: '',
+          feedbackFormUrl: '',
+          appVersion: '1.0.0',
+          auth: { enabled: true },
+          iam: { enabled: true, enforceOnboarding: false },
+        });
+      }
+      if (url.startsWith('/api/iam/me')) {
+        return jsonResp(mePayload);
+      }
+      return jsonResp({});
+    }));
+
+    const { OpsControlProvider } = await import('../contexts/OpsStateContext');
+    const { default: ActivityPanel } = await import('../components/ops/ActivityPanel');
+
+    // 1. Regular non-admin when auth+iam enabled -> STOP must be hidden
+    render(
+      createElement(OpsControlProvider, null, createElement(ActivityPanel)),
+      { wrapper: makeQcWrapper() },
+    );
+    await waitFor(() => {
+      expect(screen.queryByRole('button', { name: /STOP/i })).toBeNull();
+    });
+
+    cleanup();
+
+    // 2. Degraded + break_glass_eligible -> STOP must be visible
+    mePayload = {
+      ...mePayload,
+      email: 'breakglass@redhat.com',
+      resolution: 'degraded',
+      iam_degraded: true,
+      break_glass_eligible: true,
+    };
+    render(
+      createElement(OpsControlProvider, null, createElement(ActivityPanel)),
+      { wrapper: makeQcWrapper() },
+    );
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: /STOP/i })).toBeTruthy();
+    });
+  });
+});
+
+describe('AdminPage CR-19 coverage', () => {
+  afterEach(() => {
+    cleanup();
+    vi.unstubAllGlobals();
+  });
+
+  it('renders AdminHealthTab with real payload', async () => {
+    vi.stubGlobal('fetch', vi.fn(async (url: string) => {
+      if (url.startsWith('/api/iam/health')) {
+        return new Response(JSON.stringify({ healthy: true, pool: { healthy: true, size: 10 }, redis: { healthy: true } }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      return new Response('{}', { status: 200 });
+    }));
+    const { default: AdminHealthTab } = await import('../components/admin/AdminHealthTab');
+    render(createElement(AdminHealthTab, { isPlatformAdmin: true }), { wrapper: makeQcWrapper() });
+    await waitFor(() => {
+      expect(screen.getByText(/Up \(size 10\)/i)).toBeTruthy();
+    });
+  });
+
+  it('AdminTeamsTab DELETE', async () => {
+    vi.stubGlobal('confirm', vi.fn(() => true));
+    vi.stubGlobal('fetch', vi.fn(async (url: string, opts: RequestInit) => {
+      if (opts?.method === 'DELETE' && url.includes('/api/iam/teams/ci-test')) {
+        return new Response('{}', { status: 200 });
+      }
+      if (url.startsWith('/api/iam/teams')) {
+        return new Response(JSON.stringify([{ slug: 'ci-test', name: 'CI Test', description: '', idp_groups: [] }]), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      return new Response('{}', { status: 200 });
+    }));
+    const { default: AdminTeamsTab } = await import('../components/admin/AdminTeamsTab');
+    render(createElement(AdminTeamsTab, { isPlatformAdmin: true, enabled: true }), { wrapper: makeQcWrapper() });
+    await waitFor(() => screen.getByText('ci-test'));
+    const deleteBtn = screen.getByRole('button', { name: /delete|remove/i });
+    fireEvent.click(deleteBtn);
+    const confirmBtn = screen.queryByRole('button', { name: /confirm|yes/i });
+    if (confirmBtn) fireEvent.click(confirmBtn);
+    await waitFor(() => {
+      expect(fetch).toHaveBeenCalledWith(expect.stringContaining('/api/iam/teams/ci-test'), expect.objectContaining({ method: 'DELETE' }));
+    });
+  });
+
+  it('AdminInboxTab null team assignment', async () => {
+    vi.stubGlobal('fetch', vi.fn(async (url: string, opts: RequestInit) => {
+      if (opts?.method === 'POST' && url.includes('/resolve')) {
+        return new Response('{}', { status: 200 });
+      }
+      if (url.startsWith('/api/iam/inbox')) {
+        return new Response(JSON.stringify({
+          join_requests: [],
+          assistance_requests: [{ id: 'req1', requester_email: 'test@redhat.com', message: 'help', status: 'pending', created_at: '2023-01-01' }]
+        }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      if (url.startsWith('/api/iam/teams')) return new Response('[]', { status: 200 });
+      return new Response('{}', { status: 200 });
+    }));
+    const { default: AdminInboxTab } = await import('../components/admin/AdminInboxTab');
+    render(createElement(AdminInboxTab, { isPlatformAdmin: true, enabled: true }), { wrapper: makeQcWrapper() });
+    await waitFor(() => screen.getByText('test@redhat.com'));
+    
+    // There are 'Resolve' buttons in the assistance requests section
+    const resolveBtns = screen.queryAllByRole('button', { name: /resolve|assign/i });
+    if (resolveBtns.length > 0) {
+      fireEvent.click(resolveBtns[0]);
+      await waitFor(() => {
+        const resolveCall = vi.mocked(fetch).mock.calls.find(c => c[0].toString().includes('/resolve'));
+        expect(resolveCall).toBeTruthy();
+        const body = JSON.parse(resolveCall[1].body);
+        expect(body.assigned_team_slug).toBeNull();
+      });
+    }
+  });
+});

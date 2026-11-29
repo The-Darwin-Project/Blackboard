@@ -1,5 +1,9 @@
+# BlackBoard/tests/test_dashboard_ws.py
+# @ai-rules:
+# 1. [Constraint]: WebSocket behavior tests.
 import pytest
-from unittest.mock import AsyncMock, MagicMock
+import asyncio
+from unittest.mock import MagicMock, AsyncMock
 from src.adapters.dashboard_ws import DashboardWSAdapter
 from src.models import EventDocument, EventInput, EventEvidence
 from src import auth
@@ -187,45 +191,41 @@ async def test_dashboard_ws_handle_approve_ignores_ownership(monkeypatch):
     mock_blackboard.append_turn.assert_awaited()
 
 @pytest.mark.asyncio
-async def test_dashboard_ws_handle_emergency_stop_ignores_ownership(monkeypatch):
-    """_handle_emergency_stop has no ownership check today and must NOT gain one."""
+async def test_dashboard_ws_handle_emergency_stop_requires_admin(monkeypatch):
+    """_handle_emergency_stop requires OBS_ADMIN_GROUPS or is_platform_admin: non-admin gets auth_rejected; admin gets emergency_stop_ack."""
     monkeypatch.setattr(auth, "DEX_ENABLED", True)
     monkeypatch.setattr(auth, "TRUSTED_PROXY_ENABLED", False)
-    monkeypatch.setattr(auth, "_validate_jwt", lambda token: {"sub": "u1", "email": "other@example.com", "name": "Op"})
-    
-    mock_event = EventDocument(
-        event_id="evt-123",
-        source="chat",
-        service="test",
-        event=EventInput(reason="test", evidence=EventEvidence(display_text="test", source_type="chat", domain="disorder", severity="info")),
-        created_by_email="owner@example.com",
-        status="active"
-    )
-    
+    monkeypatch.setattr(auth, "OBS_ADMIN_GROUPS", frozenset({"obs-admins"}))
+
     mock_blackboard = MagicMock()
-    mock_blackboard.get_event = AsyncMock(return_value=mock_event)
-    mock_blackboard.append_turn = AsyncMock()
-    
     mock_brain = MagicMock()
     mock_brain.emergency_stop = AsyncMock(return_value=1)
-    
+
     adapter = DashboardWSAdapter(brain=mock_brain, blackboard=mock_blackboard, auth_enabled=True)
-    
-    ws = AsyncMock()
-    ws.headers = {}
-    ws.query_params = {"token": "valid-jwt"}
-    
-    ws.receive_json = AsyncMock(side_effect=[
-        {
-            "type": "emergency_stop",
-            "event_id": "evt-123"
-        },
-        Exception("disconnect")
-    ])
-    
-    await adapter.websocket_handler(ws)
-    
-    mock_brain.emergency_stop.assert_awaited()
+
+    # 1. Non-admin -> auth_rejected, emergency_stop NOT awaited
+    monkeypatch.setattr(auth, "_validate_jwt", lambda token: {"sub": "u1", "email": "other@example.com", "name": "Op", "groups": []})
+    ws_user = AsyncMock()
+    ws_user.headers = {}
+    ws_user.query_params = {"token": "valid-jwt"}
+    ws_user.receive_json = AsyncMock(side_effect=[{"type": "emergency_stop", "event_id": "evt-123"}, Exception("disconnect")])
+    await adapter.websocket_handler(ws_user)
+
+    mock_brain.emergency_stop.assert_not_awaited()
+    errs = [c.args[0] for c in ws_user.send_json.await_args_list if c.args and c.args[0].get("type") == "error"]
+    assert any(e.get("kind") == "auth_rejected" for e in errs), f"Expected auth_rejected, got {errs}"
+
+    # 2. OBS_ADMIN_GROUPS member -> emergency_stop_ack
+    monkeypatch.setattr(auth, "_validate_jwt", lambda token: {"sub": "u2", "email": "admin@example.com", "name": "Admin", "groups": ["obs-admins"]})
+    ws_admin = AsyncMock()
+    ws_admin.headers = {}
+    ws_admin.query_params = {"token": "valid-jwt"}
+    ws_admin.receive_json = AsyncMock(side_effect=[{"type": "emergency_stop", "event_id": "evt-123"}, Exception("disconnect")])
+    await adapter.websocket_handler(ws_admin)
+
+    mock_brain.emergency_stop.assert_awaited_once()
+    acks = [c.args[0] for c in ws_admin.send_json.await_args_list if c.args and c.args[0].get("type") == "emergency_stop_ack"]
+    assert len(acks) == 1 and acks[0]["cancelled"] == 1
 
 
 def _chat_adapter(create_event_id="evt-newws001"):

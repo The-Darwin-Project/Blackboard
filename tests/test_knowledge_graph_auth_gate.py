@@ -50,16 +50,19 @@ class TestAuthGateDisabledByDefault:
 
 
 class TestAuthGateEnabled:
-    """DEX_ENABLED=true -- router must be mounted and reachable (still fail-open on no store)."""
+    """DEX_ENABLED=true -- router must be mounted, 401 when unauthenticated, and 200/200/404 when authenticated."""
 
     def test_kg_routes_reachable_when_dex_enabled(self):
         script = (
             "from fastapi.testclient import TestClient\n"
+            "import src.auth as auth\n"
             "from src.main import app\n"
             "c = TestClient(app)\n"
-            "codes = [c.get(p).status_code for p in %r]\n"
-            "print(codes)\n"
-        ) % KG_PATHS
+            "unauthed = [c.get(p).status_code for p in %r]\n"
+            "auth._validate_jwt = lambda _t: {'sub': 'u1', 'email': 'u1@test.com', 'groups': []}\n"
+            "authed = [c.get(p, headers={'Authorization': 'Bearer tok'}).status_code for p in %r]\n"
+            "print({'unauthed': unauthed, 'authed': authed})\n"
+        ) % (KG_PATHS, KG_PATHS)
 
         result = subprocess.run(
             [sys.executable, "-c", script],
@@ -70,8 +73,6 @@ class TestAuthGateEnabled:
             timeout=60,
         )
         assert result.returncode == 0, result.stderr
-        codes = eval(result.stdout.strip().splitlines()[-1])
-        # Fail-open (no store configured) -> 200 for services/stats, 404 for the
-        # specific-entity lookup (no such entity) -- none of these are 404-because-
-        # unmounted, unlike the disabled case above.
-        assert codes == [200, 200, 404]
+        parsed = eval(result.stdout.strip().splitlines()[-1])
+        assert parsed["unauthed"] == [401, 401, 401]
+        assert parsed["authed"] == [200, 200, 404]

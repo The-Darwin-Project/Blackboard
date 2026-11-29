@@ -919,19 +919,26 @@ async def test_reject_event_enforces_same_rbac_as_approve(monkeypatch):
         app.dependency_overrides.clear()
 
 @pytest.mark.asyncio
-async def test_close_event_by_user_ignores_ownership(monkeypatch):
-    """close_event_by_user has no ownership check today and must NOT gain one."""
+async def test_close_event_by_user_enforces_ownership_and_admin(monkeypatch):
+    """close_event_by_user enforces ownership/admin: non-owner gets 403; owner or OBS_ADMIN_GROUPS gets 200."""
     monkeypatch.setattr("src.auth.DEX_ENABLED", True)
-    monkeypatch.setattr("src.auth._validate_jwt", lambda token: {"sub": "u1", "email": "other@example.com", "name": "Op"})
-    
+    monkeypatch.setattr("src.auth.TRUSTED_PROXY_ENABLED", False)
+    monkeypatch.setattr("src.auth.OBS_ADMIN_GROUPS", frozenset({"obs-admins"}))
+    monkeypatch.setattr("src.auth.APPROVER_GROUPS", frozenset())
+
     event = _make_event_document("evt-close0002")
     event.created_by_email = "owner@example.com"
 
     mock_bb = AsyncMock()
     mock_bb.get_event = AsyncMock(return_value=event)
     mock_bb.append_turn = AsyncMock()
-    
+
     mock_brain = MagicMock()
+    mock_brain.cancel_active_task = AsyncMock()
+    mock_brain.cancel_subscription = MagicMock()
+    mock_brain.clear_cycle_id = MagicMock()
+    mock_brain.clear_waiting = MagicMock()
+    mock_brain.cleanup_jarvis_event_state = MagicMock()
     mock_brain.resume_if_parked = AsyncMock(return_value=True)
     mock_brain.enqueue_for_processing = MagicMock(return_value=True)
 
@@ -943,17 +950,34 @@ async def test_close_event_by_user_ignores_ownership(monkeypatch):
 
         app.dependency_overrides[dependencies.get_blackboard] = lambda: mock_bb
         app.dependency_overrides[dependencies.get_brain] = lambda: mock_brain
-        
+
         from httpx import ASGITransport, AsyncClient
         async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
-            resp = await client.post(
+            # 1. Non-owner without admin group -> 403
+            monkeypatch.setattr("src.auth._validate_jwt", lambda token: {"sub": "u1", "email": "other@example.com", "name": "Op", "groups": []})
+            resp_forbidden = await client.post(
                 "/queue/evt-close0002/close",
                 headers={"Authorization": "Bearer valid-jwt"}
             )
-            
-        app.dependency_overrides.clear()
+            assert resp_forbidden.status_code == 403
 
-    assert resp.status_code == 200
+            # 2. Event owner -> 200
+            monkeypatch.setattr("src.auth._validate_jwt", lambda token: {"sub": "u2", "email": "owner@example.com", "name": "Owner", "groups": []})
+            resp_owner = await client.post(
+                "/queue/evt-close0002/close",
+                headers={"Authorization": "Bearer valid-jwt"}
+            )
+            assert resp_owner.status_code == 200
+
+            # 3. OBS_ADMIN_GROUPS member -> 200
+            monkeypatch.setattr("src.auth._validate_jwt", lambda token: {"sub": "u3", "email": "admin@example.com", "name": "Admin", "groups": ["obs-admins"]})
+            resp_admin = await client.post(
+                "/queue/evt-close0002/close",
+                headers={"Authorization": "Bearer valid-jwt"}
+            )
+            assert resp_admin.status_code == 200
+
+        app.dependency_overrides.clear()
 
 
 # =============================================================================
