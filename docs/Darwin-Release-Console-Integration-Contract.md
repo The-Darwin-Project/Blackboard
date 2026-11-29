@@ -248,3 +248,9 @@ Key `action` values: `triage`, `investigate`, `plan`, `execute`, `approve`, `rej
 - WebSocket `approval_decision` accepts the same `DecisionRequest` fields (`event_id`, `approval_id`, `option_id`, `message`, `write_in_text`, `image`, `reject_reason`, `expected_sha`) and broadcasts `turn_updated` for swept `pendingApproval` turns.
 - Legacy `/approve` and `/reject` shims (HTTP and WebSocket) route through `execute_approval_decision` when `pending_approval` is present.
 - Event status transitions and approvals are atomic via Redis WATCH/MULTI/EXEC.
+
+## IAM & P0 Control-Plane Gates (VMER-2506 PR 1)
+- **WebSocket handshake & errors**: Invalid/anonymous BFF or JWT handshakes close strictly with code `4001` (`1013` is reserved for uninitialized server adapters). Live action errors emit `{"type": "error", "kind": "auth_rejected" | "iam_unavailable", ...}` without dropping the socket.
+- **Admin `emergency_stop` & `create_kargo_event`**: `emergency_stop` requires `OBS_ADMIN_GROUPS` (checked statelessly first for PG outage break-glass) or IAM `is_platform_admin`. `create_kargo_event` requires authenticated identity when auth is enabled.
+- **Raw `created_by_email` case**: `UserContext.email` preserves the caller's exact `X-Forwarded-Email` / JWT `email` casing so BFF `created_by_email === email` filters remain compatible while IAM storage keys normalize case internally.
+- **Identity & Control-Plane REST**: `GET /api/iam/me` (alias `GET /auth/me`) exposes resolved `PrincipalContext` + `iam_enabled`. `POST /queue/{event_id}/close` requires owner, `OBS_ADMIN_GROUPS`/`APPROVER_GROUPS`, or `is_platform_admin` (`503 iam_unavailable` when IAM DB is unreachable and no stateless grant applies). `GET /queue/active` stays untouched in PR 1 (multi-tenant scoping deferred to PR 3).

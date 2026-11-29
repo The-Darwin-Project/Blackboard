@@ -100,7 +100,34 @@ POST /queue/headhunter/items/requeue
 
 ### Admin Endpoints
 
-Memory/lesson/knowledge list endpoints use cursor-based scroll pagination (see [Knowledge Admin](#knowledge-admin) for the shared envelope shape).
+Memory/lesson/knowledge list endpoints use cursor-based scroll pagination (see [Knowledge Admin](#knowledge-admin) for the shared envelope shape). Mutating `/queue/admin/*` routes require Platform Admin (`OBS_ADMIN_GROUPS` or IAM `is_platform_admin`); `GET /queue/admin/*` routes require authentication when auth is enabled.
+
+### IAM & Identity Endpoints (`src/routes/iam_*.py`)
+
+```text
+GET    /api/iam/me                                # Resolved PrincipalContext + iam_enabled (alias: GET /auth/me)
+GET    /api/iam/health                            # PG pool, L1 cache & OCP group sync diagnostics (admin / break-glass)
+GET    /api/iam/audit                             # Recent IAM audit log entries (Platform Admin)
+GET    /api/iam/inbox                             # Pending join & assistance requests (Admin)
+GET    /api/iam/inbox/count                       # Pending inbox badge count (0 when IAM disabled)
+POST   /api/iam/join-requests                     # Submit team join request (409 on pending duplicate)
+POST   /api/iam/join-requests/{id}/decision       # Approve/reject join request (Admin)
+POST   /api/iam/assistance-request                # Submit onboarding assistance request (409 on pending duplicate)
+POST   /api/iam/assistance-requests/{id}/resolve  # Resolve assistance request (Platform Admin)
+GET    /api/iam/teams                             # List teams
+POST   /api/iam/teams                             # Create team (Platform Admin)
+PATCH  /api/iam/teams/{slug}                      # Update team metadata / IdP groups (Platform Admin)
+GET    /api/iam/teams/{slug}/members              # List team memberships (Admin)
+PUT    /api/iam/teams/{slug}/members/{email}      # Upsert member role (409 idp_managed on viewer for IdP rows)
+DELETE /api/iam/teams/{slug}/members/{email}      # Remove manual membership (409 idp_managed on IdP rows)
+GET    /api/iam/bindings                          # List team resource bindings
+POST   /api/iam/bindings                          # Create unique resource binding (Platform Admin; 409 on collision)
+PATCH  /api/iam/bindings/{id}                     # Reassign binding team (Platform Admin)
+DELETE /api/iam/bindings/{id}                     # Delete binding (Platform Admin)
+GET    /api/iam/users                             # List IAM users (Platform Admin)
+PATCH  /api/iam/users/{email}/platform-admin      # Toggle manual platform-admin grant (Platform Admin)
+POST   /api/iam/users/{email}/bust-cache          # Invalidate user L1 authz cache (Platform Admin)
+```
 
 ```text
 POST /queue/admin/rebuild-deep-memory # Re-index deep memory from closed events
