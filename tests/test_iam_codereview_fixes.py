@@ -14,6 +14,13 @@ import src.iam.runtime as runtime
 
 pytestmark = pytest.mark.filterwarnings("error::RuntimeWarning")
 
+
+@pytest.fixture(autouse=True)
+def _clean_iam_runtime():
+    runtime.reset_iam_runtime()
+    yield
+    runtime.reset_iam_runtime()
+
 def test_cr12_validate_raw_email():
     assert _validate_raw_email("  Dev@RedHat.com  ") == "Dev@RedHat.com"
     assert _validate_raw_email("Dev@RedHat.com\x00") is None
@@ -96,15 +103,24 @@ async def test_cr06_authz_privilege():
 async def test_cr07_memory_repo():
     from src.iam.memory_repo import InMemoryIAMRepository
     repo = InMemoryIAMRepository()
-    
-    await repo.upsert_jit_user(email="test1@test.com", is_platform_admin=True, is_platform_admin_source="idp")
+
+    u1 = await repo.upsert_jit_user(email="test1@test.com", is_platform_admin=True, is_platform_admin_source="idp")
+    assert u1.is_platform_admin is True
     logs = await repo.list_audit_log()
     assert any(log.action == "idp_admin_change" and log.detail == {"is_platform_admin": True} for log in logs)
-    
+
+    # Sole platform admin cannot be auto-revoked by IdP sync
+    kept = await repo.upsert_jit_user(email="test1@test.com", is_platform_admin=False, is_platform_admin_source="idp")
+    assert kept.is_platform_admin is True
+    logs = await repo.list_audit_log()
+    assert any(log.action == "idp_admin_revoke_skipped_sole_admin" and log.target_id == "test1@test.com" for log in logs)
+
+    # Seed a 2nd admin so IdP revocation can proceed when non-sole
+    await repo.upsert_jit_user(email="second@test.com", is_platform_admin=True, is_platform_admin_source="manual")
     await repo.upsert_jit_user(email="test1@test.com", is_platform_admin=False, is_platform_admin_source="idp")
     logs = await repo.list_audit_log()
     assert any(log.action == "idp_admin_change" and log.detail == {"is_platform_admin": False} for log in logs)
-    
+
     await repo.promote_bootstrap_admins(["test2@test.com"])
     logs = await repo.list_audit_log()
     assert not any(log.action == "idp_admin_change" and log.target_id == "test2@test.com" for log in logs)
@@ -503,9 +519,16 @@ async def test_h3_force_admin_override_and_jwt_only_idp_revocation(monkeypatch):
     assert bff_kept.is_platform_admin is True
     assert any(m.team_slug == "ci-release" for m in bff_kept.team_memberships)
 
-    # JWT user with group removed from JWT roles DOES revoke IdP grants
+    # JWT user WITHOUT groups claim (groups_claim_present=False) must NOT revoke IdP grants
+    no_claim_kept = await reconciler.reconcile_user(
+        UserContext(user_id="u1", email="dev@redhat.com", roles=[], source="dashboard", jwt_exp=time.time() + 300, groups_claim_present=False)
+    )
+    assert no_claim_kept.is_platform_admin is True
+    assert any(m.team_slug == "ci-release" for m in no_claim_kept.team_memberships)
+
+    # JWT user with explicit empty groups claim (groups_claim_present=True) DOES revoke IdP grants
     revoked = await reconciler.reconcile_user(
-        UserContext(user_id="u1", email="dev@redhat.com", roles=[], source="dashboard", jwt_exp=time.time() + 300)
+        UserContext(user_id="u1", email="dev@redhat.com", roles=[], source="dashboard", jwt_exp=time.time() + 300, groups_claim_present=True)
     )
     assert revoked.is_platform_admin is False
     assert not any(m.team_slug == "ci-release" for m in revoked.team_memberships)
@@ -526,7 +549,7 @@ def test_h4_m4_helm_multi_connector_and_external_pg_secret_guards():
         capture_output=True, text=True,
     )
     assert r_bad_dex.returncode != 0
-    assert "iam.requireVerifiedEmail=true is required when multiple dex.connectors are configured" in r_bad_dex.stderr
+    assert "iam.requireVerifiedEmail=true is required unless using single-connector OpenShift Dex" in r_bad_dex.stderr
 
     r_ok_dex = subprocess.run(
         base + [

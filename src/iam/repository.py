@@ -1,7 +1,7 @@
 # BlackBoard/src/iam/repository.py
 # @ai-rules:
 # 1. [Constraint]: <= 100L; facade implementing IAMRepositoryPort over PostgresIAMRepository.
-# 2. [Pattern]: Maps unexpected asyncpg.PostgresError / OSError / TimeoutError to IAMDatabaseUnavailableError.
+# 2. [Pattern]: SQLSTATE classes 08/53/57/58/XX & 25006/28000/28P01/3D000/42P01 -> IAMDatabaseUnavailableError; 22/23502 -> IAMValidationError; else IAMError.
 """PostgreSQL IAM repository facade implementing IAMRepositoryPort."""
 from __future__ import annotations
 import logging
@@ -14,6 +14,8 @@ from src.iam.records import TeamMemberRecord, TeamRecord
 from src.iam.schema import ensure_iam_schema
 logger = logging.getLogger("darwin.iam.repository")
 T = TypeVar("T")
+_UNHEALTHY_SQLSTATE_PREFIXES = ("08", "53", "57", "58", "XX")
+_UNHEALTHY_SQLSTATES = frozenset({"25006", "28000", "28P01", "3D000", "42P01"})
 async def _run(pool: IAMDatabasePool, fn: Callable[..., Coroutine[Any, Any, T]], *args: Any, **kwargs: Any) -> T:
     try: res = await fn(pool, *args, **kwargs)
     except IAMError: raise
@@ -31,9 +33,12 @@ async def _run(pool: IAMDatabasePool, fn: Callable[..., Coroutine[Any, Any, T]],
         logger.error("IAM Postgres failure tripped unhealthy (%s): %s", type(exc).__name__, exc)
         raise IAMDatabaseUnavailableError(f"IAM Postgres operation failed: {exc}") from exc
     except asyncpg.PostgresError as exc:
-        pool.mark_unhealthy(type(exc).__name__)
-        logger.error("IAM PostgresError tripped unhealthy (%s): %s", type(exc).__name__, exc)
-        raise IAMDatabaseUnavailableError(f"IAM Postgres operation failed: {exc}") from exc
+        code = getattr(exc, "sqlstate", "") or ""
+        if code.startswith(_UNHEALTHY_SQLSTATE_PREFIXES) or code in _UNHEALTHY_SQLSTATES:
+            pool.mark_unhealthy(type(exc).__name__); logger.error("IAM PostgresError [%s] tripped unhealthy (%s): %s", code, type(exc).__name__, exc)
+            raise IAMDatabaseUnavailableError(f"IAM Postgres operation failed: {exc}") from exc
+        if code.startswith("22") or code == "23502": raise IAMValidationError("Invalid IAM input") from exc
+        logger.warning("IAM PostgresError [%s] (%s): %s", code, type(exc).__name__, exc); raise IAMError(str(exc)) from exc
     if hasattr(pool, "record_success"):
         pool.record_success()
     return res
@@ -41,8 +46,8 @@ async def _ensure_team(pool: IAMDatabasePool, *, slug: str, name: str, idp_group
     async with pool.acquire() as conn:
         async with conn.transaction():
             row = await conn.fetchrow("INSERT INTO teams (slug, name, idp_groups) VALUES ($1, $2, $3) ON CONFLICT (slug) DO NOTHING RETURNING *", slug, name, list(idp_groups))
-            if row is None:
-                row = await conn.fetchrow("SELECT * FROM teams WHERE slug = $1", slug)
+            if row is None: row = await conn.fetchrow("SELECT * FROM teams WHERE slug = $1", slug)
+            if row is None: raise IAMNotFoundError(f"Team not found after ensure: {slug}")
             await conn.execute("INSERT INTO workspaces (id, scope, team_slug, name) VALUES ($1, 'team', $2, $3) ON CONFLICT (id) DO NOTHING", f"team:{slug}", slug, name)
     return repo_teams.row_to_team(row)
 async def _list_teams(pool: IAMDatabasePool) -> list[TeamRecord]:

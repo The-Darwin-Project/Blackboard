@@ -9,7 +9,7 @@ from typing import Sequence
 from src.iam.memory_store import MemoryIAMStore, now_utc, require_email
 from src.iam.memory_teams_repo import MemoryTeamsMixin
 from src.iam.models import ROLE_RANK, AdminGuardrailError, AdminSource, DuplicatePendingRequestError, IAMNotFoundError, ResourceType, TeamRole, normalize_email
-from src.iam.records import AssistanceRequestRecord, IamAuditRecord, JoinRequestRecord, ResourceBindingRecord, TeamMemberRecord, UserRecord, validate_admin_demotion
+from src.iam.records import AssistanceRequestRecord, IamAuditRecord, JoinRequestRecord, ResourceBindingRecord, TeamMemberRecord, UserRecord, validate_admin_demotion, validate_membership_change
 _JOIN_ROLES = frozenset({"viewer", "member", "maintainer"})
 class InMemoryIAMRepository(MemoryTeamsMixin):
     """In-memory adapter implementing IAMRepositoryPort."""
@@ -24,7 +24,9 @@ class InMemoryIAMRepository(MemoryTeamsMixin):
             rec = UserRecord(email=norm, display_name=display_name, full_name=full_name, is_platform_admin=is_platform_admin, is_platform_admin_source=is_platform_admin_source, last_seen_at=now_utc(), created_at=now_utc())
         else:
             src, new_admin, new_src = cur.is_platform_admin_source, cur.is_platform_admin, cur.is_platform_admin_source
-            if src in (None, "idp") and (is_platform_admin_source == "idp" or (src == "idp" and not is_platform_admin)):
+            if src == "idp" and cur.is_platform_admin and not is_platform_admin and sum(1 for u in self._store.users.values() if u.is_platform_admin) <= 1:
+                self._store.append_audit("idp_sync", "idp_admin_revoke_skipped_sole_admin", "user", norm, {"reason": "sole_platform_admin"})
+            elif src in (None, "idp") and (is_platform_admin_source == "idp" or (src == "idp" and not is_platform_admin)):
                 new_admin, new_src = is_platform_admin, (is_platform_admin_source if is_platform_admin else None)
             if new_admin != cur.is_platform_admin:
                 self._store.append_audit("idp_sync", "idp_admin_change", "user", norm, {"is_platform_admin": new_admin})
@@ -48,7 +50,7 @@ class InMemoryIAMRepository(MemoryTeamsMixin):
         cnt = sum(1 for u in self._store.users.values() if u.is_platform_admin)
         validate_admin_demotion(target_email=target, actor_email=actor, is_admin=is_admin, current_source=cur.is_platform_admin_source, current_is_admin=cur.is_platform_admin, admin_count=cnt, force=force)
         self._store.users[target] = replace(cur, is_platform_admin=is_admin, is_platform_admin_source="manual")
-        self._store.append_audit(actor, "set_platform_admin", "user", target, {"is_platform_admin": is_admin})
+        self._store.append_audit(actor, "set_platform_admin", "user", target, {"is_platform_admin": is_admin, "force": force})
         return replace(self._store.users[target], team_memberships=self._store.claims_for(target))
     async def promote_bootstrap_admins(self, admin_emails: Sequence[str]) -> int:
         count = 0
@@ -82,6 +84,7 @@ class InMemoryIAMRepository(MemoryTeamsMixin):
         if approve:
             ex = self._store.memberships.get((cur.team_slug, cur.requester_email))
             eff_role = ex.role if (ex and ROLE_RANK.get(ex.role, 0) > ROLE_RANK.get(final_role, 0)) else final_role
+            validate_membership_change(action="upsert", role=eff_role, current_role=ex.role if ex else None, current_source=ex.source if ex else None, team_admin_count=self._team_admin_count(cur.team_slug))
             self._store.memberships[(cur.team_slug, cur.requester_email)] = TeamMemberRecord(cur.team_slug, cur.requester_email, eff_role, "idp" if (ex and ex.source == "idp") else "join_request", actor, ex.created_at if ex else now_utc())
         self._store.append_audit(actor, f"join_request_{st}", "team_join_request", request_id); return upd
     async def create_assistance_request(self, *, requester_email: str, message: str = "") -> AssistanceRequestRecord: return self._store.create_assistance_request(requester_email=requester_email, message=message)

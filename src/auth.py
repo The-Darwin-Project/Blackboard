@@ -101,6 +101,7 @@ class UserContext:
     roles: list[str] = field(default_factory=list)
     full_name: Optional[str] = None  # JWT "name" claim (profile scope) -- prompt display only
     jwt_exp: float | None = field(default=None, repr=False, compare=False)
+    groups_claim_present: bool = field(default=False, repr=False, compare=False)
 
     @property
     def label(self) -> str:
@@ -144,7 +145,7 @@ def _validate_jwt(token: str) -> dict:
         algorithms=["RS256", "ES256"],
         issuer=DEX_ISSUER_URL,
         audience=DEX_CLIENT_ID,
-        options={"verify_exp": True},
+        options={"verify_exp": True, "require": ["exp"]},
     )
 
 
@@ -154,14 +155,17 @@ def _claims_to_user(claims: dict) -> UserContext:
         raise ValueError("OIDC email_verified claim is required")
     email = _validate_raw_email(claims.get("email"))
     exp = claims.get("exp")
+    raw_groups = claims.get("groups")
+    groups_present = "groups" in claims and isinstance(raw_groups, list)
     return UserContext(
         user_id=claims.get("sub", "unknown"),
         display_name=claims.get("preferred_username") or claims.get("name") or email or "unknown",
         email=email,
         source="dashboard",
-        roles=claims.get("groups", []),
+        roles=list(raw_groups) if groups_present else [],
         full_name=claims.get("name"),
         jwt_exp=float(exp) if exp is not None else None,
+        groups_claim_present=groups_present,
     )
 
 

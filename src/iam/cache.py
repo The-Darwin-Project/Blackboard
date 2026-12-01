@@ -42,7 +42,12 @@ class RedisAuthzCache:
         if (hit := self._micro.get(norm)) is not None:
             if time.monotonic() < hit[0]:
                 self._micro.move_to_end(norm)
-                return replace(hit[1], resolution="l1", break_glass_eligible=is_break_glass(user), email=getattr(user, "email", norm), roles=list(getattr(user, "roles", ()) or ()))
+                return replace(
+                    hit[1], resolution="l1", break_glass_eligible=is_break_glass(user),
+                    email=getattr(user, "email", norm), roles=list(getattr(user, "roles", ()) or ()),
+                    jwt_exp=getattr(user, "jwt_exp", None),
+                    groups_claim_present=bool(getattr(user, "groups_claim_present", False)),
+                )
             self._micro.pop(norm, None)
         lg, ug = self._local_gen, self._user_local_gen.get(norm, 0)
         g, u, l1_ok, cached = await self._read_l1(user, norm)

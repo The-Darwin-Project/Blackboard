@@ -39,7 +39,7 @@ async def set_platform_admin(pool: IAMDatabasePool, *, target_email: str, is_adm
                 admin_count=cnt, force=force,
             )
             await conn.execute("UPDATE users SET is_platform_admin = $2, is_platform_admin_source = 'manual' WHERE email = $1", target, is_admin)
-            await append_audit_log(conn, actor_email=actor, action="set_platform_admin", target_type="user", target_id=target, detail={"is_platform_admin": is_admin})
+            await append_audit_log(conn, actor_email=actor, action="set_platform_admin", target_type="user", target_id=target, detail={"is_platform_admin": is_admin, "force": force})
     user = await fetch_principal(pool, target)
     assert user is not None
     return user

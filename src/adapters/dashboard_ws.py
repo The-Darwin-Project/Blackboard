@@ -46,7 +46,7 @@ def _is_jwt_expired(user) -> bool:
     if user is None:
         return False
     jwt_exp = getattr(user, "jwt_exp", None)
-    return isinstance(jwt_exp, (int, float)) and not isinstance(jwt_exp, bool) and time.time() > float(jwt_exp)
+    return isinstance(jwt_exp, (int, float)) and not isinstance(jwt_exp, bool) and time.time() >= float(jwt_exp)
 
 
 def _expired_principal(user) -> PrincipalContext:
@@ -183,18 +183,24 @@ class DashboardWSAdapter:
             self._clients.discard(websocket)
             logger.info("UI WebSocket disconnected (%d clients)", len(self._clients))
 
+    async def _require_live_ws_email(
+        self, ws: WebSocket, user, *, event_id: str = "", auth_msg: str = "Authentication expired or unavailable",
+    ):
+        """Verify live WS caller still holds a valid, unexpired email; send structured error and return None if not."""
+        if not self._auth_enabled:
+            return user
+        live_user = await self._resolve_live_user(user)
+        if not getattr(live_user, "email", None):
+            kind = "iam_unavailable" if getattr(live_user, "iam_degraded", False) is True else "auth_rejected"
+            await ws.send_json({"type": "error", "kind": kind, "event_id": event_id, "message": auth_msg})
+            return None
+        return live_user
+
     async def _handle_chat(self, ws: WebSocket, data: dict, user) -> None:
         if self._auth_enabled:
-            live_user = await self._resolve_live_user(user)
-            if not getattr(live_user, "email", None):
-                await ws.send_json({
-                    "type": "error",
-                    "kind": "iam_unavailable" if getattr(live_user, "iam_degraded", False) is True else "auth_rejected",
-                    "event_id": "",
-                    "message": "Authentication expired or unavailable",
-                })
+            user = await self._require_live_ws_email(ws, user)
+            if user is None:
                 return
-            user = live_user
         raw_msg = data.get("message")
         message = raw_msg if isinstance(raw_msg, str) else str(raw_msg or "")
         service = data.get("service", "general")
@@ -254,16 +260,9 @@ class DashboardWSAdapter:
     async def _handle_user_message(self, ws: WebSocket, data: dict, user) -> None:
         event_id = data.get("event_id", "")
         if self._auth_enabled:
-            live_user = await self._resolve_live_user(user)
-            if not getattr(live_user, "email", None):
-                await ws.send_json({
-                    "type": "error",
-                    "kind": "iam_unavailable" if getattr(live_user, "iam_degraded", False) is True else "auth_rejected",
-                    "event_id": event_id,
-                    "message": "Authentication expired or unavailable",
-                })
+            user = await self._require_live_ws_email(ws, user, event_id=event_id)
+            if user is None:
                 return
-            user = live_user
         message = data.get("message", "")
         image = data.get("image")
         if image and len(image) > 1_400_000:
@@ -557,11 +556,8 @@ class DashboardWSAdapter:
         logger.critical("WS emergency stop: %d tasks cancelled", cancelled)
 
     async def _handle_create_kargo_event(self, ws: WebSocket, data: dict, user=None) -> None:
-        if self._auth_enabled:
-            live_user = await self._resolve_live_user(user)
-            if not getattr(live_user, "email", None):
-                await ws.send_json({"type": "error", "kind": "auth_rejected", "event_id": "", "message": "Authentication required"})
-                return
+        if self._auth_enabled and await self._require_live_ws_email(ws, user, auth_msg="Authentication required") is None:
+            return
         project = data.get("project", "")
         stage = data.get("stage", "")
         directive = data.get("directive", "")

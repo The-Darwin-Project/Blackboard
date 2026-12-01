@@ -230,9 +230,9 @@ spec:
             - name: IAM_BOOTSTRAP_ADMINS
               value: {{ .Values.iam.bootstrapAdmins | default list | toJson | quote }}
             - name: OIDC_REQUIRE_EMAIL_VERIFIED
-              value: {{ .Values.iam.requireVerifiedEmail | default false | quote }}
-            {{- if and .Values.dex.enabled (gt (len (.Values.dex.connectors | default list)) 1) (not ((.Values.iam | default dict).requireVerifiedEmail | default false)) }}
-            {{- fail "iam.requireVerifiedEmail=true is required when multiple dex.connectors are configured" }}
+              value: {{ include "darwin.iamRequireVerifiedEmail" . | quote }}
+            {{- if and (.Values.iam.enabled | default false) (eq (include "darwin.iamRequireVerifiedEmail" .) "false") (eq (include "darwin.iamIsSingleOpenshiftDex" .) "false") (not ((.Values.iam | default dict).allowUnverifiedEmail | default false)) }}
+            {{- fail "iam.requireVerifiedEmail=true is required unless using single-connector OpenShift Dex (or explicit iam.allowUnverifiedEmail=true)" }}
             {{- end }}
             {{- if and .Values.iam.enabled (not .Values.postgres.enabled) (not .Values.knowledgeGraph.enabled) (not .Values.postgres.host) }}
             {{- fail "iam.enabled=true requires postgres.enabled=true, knowledgeGraph.enabled=true, or an explicit postgres.host" }}

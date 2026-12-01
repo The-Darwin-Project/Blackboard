@@ -74,7 +74,8 @@ postgres:
 iam:
   enabled: true
   enforceOnboarding: false
-  requireVerifiedEmail: false # Single-connector OpenShift Dex omits EmailVerified; set true for multi-connector Dex
+  requireVerifiedEmail: null # null = auto: false ONLY for single-connector OpenShift Dex; true for all other/multi/external connectors
+  allowUnverifiedEmail: false
   ocpGroupSync:
     enabled: true
   bootstrapTeams: []

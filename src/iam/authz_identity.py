@@ -1,7 +1,7 @@
 # BlackBoard/src/iam/authz_identity.py
 # @ai-rules:
 # 1. [Constraint]: <= 100L; NEVER import src.dependencies, src.agents, or src.adapters.
-# 2. [Pattern]: Implements 6-column Matrix identity resolution + require_authenticated_if_enabled (Depends-only).
+# 2. [Pattern]: Implements 6-column Matrix identity resolution + stateless authN-only require_authenticated_if_enabled (zero Redis/PG calls; is_platform_admin reflects OBS_ADMIN_GROUPS / auth-off only).
 """IAM principal identity resolution and auth-aware authentication dependencies."""
 from __future__ import annotations
 
@@ -69,7 +69,9 @@ async def resolve_principal(request: Request) -> PrincipalContext:
 
 
 async def require_authenticated_if_enabled(request: Request) -> PrincipalContext:
-    """Enforce named identity (401) only when auth is enabled; pass statelessly without DB/Redis hits."""
+    """Stateless authN-only gate (zero Redis/PG calls); enforces 401 when auth is enabled.
+    is_platform_admin reflects stateless OBS_ADMIN_GROUPS / auth-off only (not DB grants).
+    """
     user = auth.get_user_from_request(request)
     if auth.is_auth_enabled() and not getattr(user, "email", None):
         raise HTTPException(status_code=401, detail="Authentication required")

@@ -32,7 +32,12 @@ class JITIdentityReconciler:
 
         jwt_roles = _lower_set(getattr(user, "roles", None))
         obs_admins = _lower_set(auth.OBS_ADMIN_GROUPS)
-        jwt_auth = self._group_provider is None and getattr(user, "jwt_exp", None) is not None and getattr(user, "source", "dashboard") == "dashboard"
+        jwt_auth = (
+            self._group_provider is None
+            and getattr(user, "jwt_exp", None) is not None
+            and getattr(user, "groups_claim_present", False) is True
+            and getattr(user, "source", "dashboard") == "dashboard"
+        )
         p_groups, fetched_raw, provider_healthy = (
             self._group_provider.get_user_group_snapshot(norm) if self._group_provider is not None else (frozenset(), frozenset(), False)
         )

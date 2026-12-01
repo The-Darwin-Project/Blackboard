@@ -74,6 +74,7 @@ class AuthzCacheSubscriber:
                     import redis.asyncio as aioredis
                     client, owned = aioredis.Redis(**{**kwargs, "socket_timeout": None, "socket_keepalive": True}), True
                 pubsub = client.pubsub(); await pubsub.subscribe(IAM_INVALIDATE_CHANNEL)
+                backoff = 1.0
                 while not self._stopped:
                     msg = await pubsub.get_message(ignore_subscribe_messages=True, timeout=5.0)
                     if msg and msg.get("data"):

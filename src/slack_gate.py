@@ -50,7 +50,7 @@ class SlackAccessGate:
     ):
         self._group_names = group_names
         self._maintainer_emails = {e.lower() for e in maintainer_emails}
-        self._email_domain = email_domain.lower()
+        self._email_domain = (email_domain or "").strip().lstrip("@").lower()
         self._sync_interval = sync_interval
         self._slack_access_enabled = slack_access_enabled
         self._allowed_emails: frozenset[str] = frozenset()

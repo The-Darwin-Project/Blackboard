@@ -5,7 +5,7 @@
 """PostgreSQL IAM repository helpers for users, workspaces, and principal hydration."""
 from __future__ import annotations
 from typing import Any
-from src.iam.models import AdminSource, TeamMembershipClaim, normalize_email
+from src.iam.models import AdminSource, IAMValidationError, TeamMembershipClaim, normalize_email
 from src.iam.pool import IAMDatabasePool
 from src.iam.records import UserRecord
 def require_email(email: str | None) -> str:
@@ -14,7 +14,6 @@ def require_email(email: str | None) -> str:
     if not norm:
         raise ValueError("Email must be a non-empty string")
     if "@" not in norm and norm not in ("system", "idp_sync", "admin"):
-        from src.iam.models import IAMValidationError
         raise IAMValidationError(f"Invalid email format: {email}")
     return norm
 def _row_to_user(row: Any, memberships: tuple[TeamMembershipClaim, ...] = ()) -> UserRecord:
@@ -26,10 +25,7 @@ def _row_to_user(row: Any, memberships: tuple[TeamMembershipClaim, ...] = ()) ->
         default_view=row["default_view"], default_scope=row["default_scope"],
         team_memberships=memberships, last_seen_at=row["last_seen_at"], created_at=row["created_at"],
     )
-async def upsert_jit_user(
-    pool: IAMDatabasePool, *, email: str, display_name: str = "", full_name: str = "",
-    is_platform_admin: bool = False, is_platform_admin_source: AdminSource | None = None, touch_last_seen: bool = True,
-) -> UserRecord:
+async def upsert_jit_user(pool: IAMDatabasePool, *, email: str, display_name: str = "", full_name: str = "", is_platform_admin: bool = False, is_platform_admin_source: AdminSource | None = None, touch_last_seen: bool = True) -> UserRecord:
     """Insert or selectively update user row on profile or IdP-admin delta."""
     norm = require_email(email)
     display_name, full_name = _clean(display_name), _clean(full_name)
@@ -46,11 +42,21 @@ async def upsert_jit_user(
                 if is_platform_admin and is_platform_admin_source == "idp":
                     await conn.execute("INSERT INTO iam_audit_log (actor_email, action, target_type, target_id, detail) VALUES ('idp_sync', 'idp_admin_change', 'user', $1, $2)", norm, {"is_platform_admin": True})
             else:
-                src = row["is_platform_admin_source"]
-                new_admin, new_src = bool(row["is_platform_admin"]), src
-                if src in (None, "idp") and (is_platform_admin_source == "idp" or (src == "idp" and not is_platform_admin)):
+                src, old_admin = row["is_platform_admin_source"], bool(row["is_platform_admin"])
+                new_admin, new_src = old_admin, src
+                if src == "idp" and old_admin and not is_platform_admin:
+                    await conn.execute("SELECT pg_advisory_xact_lock(hashtext('darwin_iam_admin'))")
+                    row = await conn.fetchrow("SELECT * FROM users WHERE email = $1", norm)
+                    src, old_admin = row["is_platform_admin_source"], bool(row["is_platform_admin"])
+                    new_admin, new_src = old_admin, src
+                    if src in (None, "idp") and old_admin:
+                        cnt = int(await conn.fetchval("SELECT COUNT(*) FROM users WHERE is_platform_admin = TRUE"))
+                        if cnt <= 1:
+                            await conn.execute("INSERT INTO iam_audit_log (actor_email, action, target_type, target_id, detail) VALUES ('idp_sync', 'idp_admin_revoke_skipped_sole_admin', 'user', $1, $2)", norm, {"reason": "sole_platform_admin"})
+                        else:
+                            new_admin, new_src = False, None
+                elif src in (None, "idp") and (is_platform_admin_source == "idp" or (src == "idp" and not is_platform_admin)):
                     new_admin, new_src = is_platform_admin, (is_platform_admin_source if is_platform_admin else None)
-                old_admin = bool(row["is_platform_admin"])
                 if display_name != row["display_name"] or full_name != row["full_name"] or new_admin != old_admin or new_src != src or touch_last_seen:
                     row = await conn.fetchrow(
                         "UPDATE users SET display_name = $2, full_name = $3, is_platform_admin = $4, "
@@ -71,7 +77,8 @@ async def ensure_private_workspace(pool: IAMDatabasePool, email: str) -> str:
     return ws_id
 async def fetch_principal(pool: IAMDatabasePool, email: str) -> UserRecord | None:
     norm = normalize_email(email)
-    if not norm: return None
+    if not norm:
+        return None
     async with pool.acquire() as conn:
         row = await conn.fetchrow("SELECT * FROM users WHERE email = $1", norm)
         if row is None:

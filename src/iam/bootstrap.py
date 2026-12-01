@@ -14,9 +14,11 @@ logger = logging.getLogger("darwin.iam.bootstrap")
 def _parse_json_list(text: str, env_name: str) -> list[Any] | None:
     try: parsed = json.loads(text)
     except (json.JSONDecodeError, TypeError, ValueError) as exc:
-        logger.error("Invalid %s JSON: %s", env_name, exc); return None
+        logger.error("Invalid %s JSON: %s", env_name, exc)
+        return None
     if not isinstance(parsed, list):
-        logger.error("Invalid %s JSON: expected array, got %s", env_name, type(parsed).__name__); return None
+        logger.error("Invalid %s JSON: expected array, got %s", env_name, type(parsed).__name__)
+        return None
     return parsed
 def parse_bootstrap_teams(raw: str) -> list[tuple[str, str, tuple[str, ...]]]:
     """Parse IAM_BOOTSTRAP_TEAMS from JSON array or comma-separated 'slug:name:grp1|grp2'."""
@@ -25,14 +27,21 @@ def parse_bootstrap_teams(raw: str) -> list[tuple[str, str, tuple[str, ...]]]:
     if text.startswith("["):
         data = _parse_json_list(text, "IAM_BOOTSTRAP_TEAMS")
         if data is None: return []
-        try:
-            return [
-                (str(it["slug"]).strip(), str(it.get("name") or it["slug"]).strip(),
-                 tuple(str(g).strip() for g in (it.get("idp_groups") or ()) if str(g).strip()))
-                for it in data if isinstance(it, dict) and str(it.get("slug", "")).strip()
-            ]
-        except (TypeError, ValueError, KeyError) as exc:
-            logger.error("Invalid IAM_BOOTSTRAP_TEAMS entry: %s", exc); return []
+        out_json: list[tuple[str, str, tuple[str, ...]]] = []
+        for it in data:
+            try:
+                if not isinstance(it, dict) or not str(it.get("slug", "")).strip():
+                    continue
+                slug = str(it["slug"]).strip()
+                name = str(it.get("name") or slug).strip()
+                raw_groups = it.get("idp_groups")
+                if raw_groups is not None and not isinstance(raw_groups, (list, tuple)):
+                    raise TypeError(f"idp_groups must be list, got {type(raw_groups).__name__}")
+                groups = tuple(str(g).strip() for g in (raw_groups or ()) if str(g).strip())
+                out_json.append((slug, name, groups))
+            except (TypeError, ValueError, KeyError) as exc:
+                logger.error("Invalid IAM_BOOTSTRAP_TEAMS entry: %s", exc)
+        return out_json
     out: list[tuple[str, str, tuple[str, ...]]] = []
     for item in (p.strip() for p in text.split(",") if p.strip()):
         parts = [p.strip() for p in item.split(":", 2)]
@@ -74,6 +83,10 @@ async def on_iam_healthy(pool: Any, repo: Any, cache: Any = None, ocp_group_gate
     """C6-L9 idempotent PG recovery hook: DDL -> bootstrap -> mark_healthy -> gate sync -> invalidate_global."""
     await repo.ensure_schema()
     extra_groups = await run_iam_bootstrap(repo, pool=pool)
-    if pool is not None and hasattr(pool, "mark_healthy"): pool.mark_healthy()
-    if ocp_group_gate is not None: ocp_group_gate.set_extra_lookup_groups(extra_groups); ocp_group_gate.request_refresh()
-    if cache is not None: await cache.invalidate_global()
+    if pool is not None and hasattr(pool, "mark_healthy"):
+        pool.mark_healthy()
+    if ocp_group_gate is not None:
+        ocp_group_gate.set_extra_lookup_groups(extra_groups)
+        ocp_group_gate.request_refresh()
+    if cache is not None:
+        await cache.invalidate_global()

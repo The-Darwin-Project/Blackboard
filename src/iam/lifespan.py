@@ -45,7 +45,8 @@ async def init_iam_lifespan(redis: Any, access_gate: Any = None) -> asyncio.Task
     ocp_gate = access_gate if is_ocp_group_sync_enabled() else None
     if ocp_gate is None and is_ocp_group_sync_enabled():
         from src.slack_gate import SlackAccessGate
-        ocp_gate = SlackAccessGate([], set(), os.getenv("SLACK_ACCESS_EMAIL_DOMAIN", ""), 300, slack_access_enabled=False)
+        email_domain = os.getenv("SLACK_ACCESS_EMAIL_DOMAIN", "").strip().lstrip("@").lower()
+        ocp_gate = SlackAccessGate([], set(), email_domain, 300, slack_access_enabled=False)
         ocp_gate.set_extra_lookup_groups(collect_extra_lookup_groups([]))
         await ocp_gate.start()
 
@@ -74,21 +75,20 @@ async def init_iam_lifespan(redis: Any, access_gate: Any = None) -> asyncio.Task
     set_iam_runtime(pool=pool, repo=repo, cache=cache, ocp_group_gate=ocp_gate, reconnect_task=task)
     return task
 
+async def _stop_step(label: str, fn: Any) -> None:
+    try: await fn()
+    except Exception as exc: logger.warning("IAM shutdown %s failed: %s", label, exc)
+
 async def shutdown_iam_lifespan(slack_access_gate: Any = None) -> None:
     """Stop IAM background tasks, Pub/Sub subscriber, pool, and IAM-only group gate."""
-    task = get_iam_reconnect_task()
-    if task is not None and not task.done():
-        task.cancel()
-        await asyncio.gather(task, return_exceptions=True)
-    cache = get_iam_cache()
-    if cache is not None:
-        await cache.stop()
-    pool = get_iam_pool()
-    if pool is not None:
-        await pool.close()
-    gate = get_ocp_group_gate()
-    if gate is not None and hasattr(gate, "set_on_groups_changed"):
-        gate.set_on_groups_changed(None)
-    if gate is not None and gate is not slack_access_gate:
-        await gate.stop()
-    reset_iam_runtime()
+    try:
+        task = get_iam_reconnect_task()
+        if task is not None and not task.done():
+            task.cancel(); await asyncio.gather(task, return_exceptions=True)
+        if (cache := get_iam_cache()) is not None: await _stop_step("cache", cache.stop)
+        if (pool := get_iam_pool()) is not None: await _stop_step("pool", pool.close)
+        gate = get_ocp_group_gate()
+        if gate is not None and hasattr(gate, "set_on_groups_changed"): gate.set_on_groups_changed(None)
+        if gate is not None and gate is not slack_access_gate: await _stop_step("gate", gate.stop)
+    finally:
+        reset_iam_runtime()
