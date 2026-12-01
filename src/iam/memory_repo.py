@@ -80,12 +80,12 @@ class InMemoryIAMRepository(MemoryTeamsMixin):
         if final_role not in _JOIN_ROLES: raise AdminGuardrailError("Join request decision cannot grant team_admin")
         st = "approved" if approve else "rejected"
         upd = replace(cur, status=st, decided_by=actor, decided_at=now_utc())
-        self._store.join_requests[request_id] = upd
         if approve:
             ex = self._store.memberships.get((cur.team_slug, cur.requester_email))
             eff_role = ex.role if (ex and ROLE_RANK.get(ex.role, 0) > ROLE_RANK.get(final_role, 0)) else final_role
             validate_membership_change(action="upsert", role=eff_role, current_role=ex.role if ex else None, current_source=ex.source if ex else None, team_admin_count=self._team_admin_count(cur.team_slug))
             self._store.memberships[(cur.team_slug, cur.requester_email)] = TeamMemberRecord(cur.team_slug, cur.requester_email, eff_role, "idp" if (ex and ex.source == "idp") else "join_request", actor, ex.created_at if ex else now_utc())
+        self._store.join_requests[request_id] = upd
         self._store.append_audit(actor, f"join_request_{st}", "team_join_request", request_id); return upd
     async def create_assistance_request(self, *, requester_email: str, message: str = "") -> AssistanceRequestRecord: return self._store.create_assistance_request(requester_email=requester_email, message=message)
     async def list_assistance_requests(self, *, status: str = "pending") -> list[AssistanceRequestRecord]: return [r for r in self._store.assistance_requests.values() if r.status == status]

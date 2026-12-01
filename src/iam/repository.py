@@ -1,30 +1,30 @@
 # BlackBoard/src/iam/repository.py
 # @ai-rules:
 # 1. [Constraint]: <= 100L; facade implementing IAMRepositoryPort over PostgresIAMRepository.
-# 2. [Pattern]: SQLSTATE classes 08/53/57/58/XX & 25006/28000/28P01/3D000/42P01 -> IAMDatabaseUnavailableError; 22/23502 -> IAMValidationError; else IAMError.
+# 2. [Pattern]: SQLSTATE classes 08/53/57/58/XX & 25006/28000/28P01/3D000/3F000/42P01/42703/42883 -> IAMDatabaseUnavailableError; 22/23502 -> IAMValidationError; else IAMInternalError.
 """PostgreSQL IAM repository facade implementing IAMRepositoryPort."""
 from __future__ import annotations
 import logging
 from typing import Any, Callable, Coroutine, Sequence, TypeVar
 import asyncpg
 from src.iam import repo_admin, repo_bindings, repo_requests, repo_teams, repo_team_reconcile, repo_users
-from src.iam.models import IAMDatabaseUnavailableError, IAMError, IAMValidationError, IAMNotFoundError
+from src.iam.models import IAMDatabaseUnavailableError, IAMError, IAMInternalError, IAMNotFoundError, IAMValidationError
 from src.iam.pool import IAMDatabasePool
 from src.iam.records import TeamMemberRecord, TeamRecord
 from src.iam.schema import ensure_iam_schema
 logger = logging.getLogger("darwin.iam.repository")
 T = TypeVar("T")
 _UNHEALTHY_SQLSTATE_PREFIXES = ("08", "53", "57", "58", "XX")
-_UNHEALTHY_SQLSTATES = frozenset({"25006", "28000", "28P01", "3D000", "42P01"})
+_UNHEALTHY_SQLSTATES = frozenset({"25006", "28000", "28P01", "3D000", "3F000", "42P01", "42703", "42883"})
 async def _run(pool: IAMDatabasePool, fn: Callable[..., Coroutine[Any, Any, T]], *args: Any, **kwargs: Any) -> T:
     try: res = await fn(pool, *args, **kwargs)
     except IAMError: raise
     except ValueError as exc: raise IAMValidationError(str(exc))
     except asyncpg.ForeignKeyViolationError as exc: raise IAMNotFoundError(str(exc))
-    except asyncpg.UniqueViolationError as exc: raise IAMError(str(exc))
+    except asyncpg.UniqueViolationError as exc: raise IAMError("IAM record conflict") from exc
     except (asyncpg.DataError, asyncpg.CheckViolationError, asyncpg.ProgramLimitExceededError): raise IAMValidationError("Invalid IAM input")
-    except (asyncpg.DeadlockDetectedError, asyncpg.SerializationError, TimeoutError) as exc:
-        if isinstance(exc, TimeoutError) and hasattr(pool, "record_timeout"):
+    except (asyncpg.DeadlockDetectedError, asyncpg.SerializationError, asyncpg.QueryCanceledError, TimeoutError) as exc:
+        if isinstance(exc, (TimeoutError, asyncpg.QueryCanceledError)) and hasattr(pool, "record_timeout"):
             pool.record_timeout()
         logger.warning("IAM transient error (%s): %s", type(exc).__name__, exc)
         raise IAMDatabaseUnavailableError(str(exc))
@@ -38,9 +38,9 @@ async def _run(pool: IAMDatabasePool, fn: Callable[..., Coroutine[Any, Any, T]],
             pool.mark_unhealthy(type(exc).__name__); logger.error("IAM PostgresError [%s] tripped unhealthy (%s): %s", code, type(exc).__name__, exc)
             raise IAMDatabaseUnavailableError(f"IAM Postgres operation failed: {exc}") from exc
         if code.startswith("22") or code == "23502": raise IAMValidationError("Invalid IAM input") from exc
-        logger.warning("IAM PostgresError [%s] (%s): %s", code, type(exc).__name__, exc); raise IAMError(str(exc)) from exc
-    if hasattr(pool, "record_success"):
-        pool.record_success()
+        logger.error("IAM unexpected PostgresError [%s] (%s): %s", code, type(exc).__name__, exc)
+        raise IAMInternalError("Internal IAM storage error") from exc
+    if hasattr(pool, "record_success"): pool.record_success()
     return res
 async def _ensure_team(pool: IAMDatabasePool, *, slug: str, name: str, idp_groups: Sequence[str] = ()) -> TeamRecord:
     async with pool.acquire() as conn:
@@ -63,8 +63,7 @@ async def _list_team_members(pool: IAMDatabasePool, team_slug: str) -> list[Team
     return [TeamMemberRecord(r["team_slug"], r["user_email"], r["role"], r["source"], r["granted_by"], r["created_at"]) for r in rows]
 class PostgresIAMRepository:
     """Hexagonal PostgreSQL adapter implementing IAMRepositoryPort."""
-    def __init__(self, pool: IAMDatabasePool) -> None:
-        self._pool = pool
+    def __init__(self, pool: IAMDatabasePool) -> None: self._pool = pool
     async def ensure_schema(self) -> None:
         async def _ddl(pool: IAMDatabasePool) -> None:
             async with pool.acquire() as conn:

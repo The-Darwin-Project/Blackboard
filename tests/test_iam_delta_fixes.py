@@ -22,19 +22,21 @@ from cryptography.hazmat.primitives.asymmetric import rsa
 
 import src.auth as auth
 import src.iam.runtime as runtime
+from fastapi import HTTPException
 from src.adapters.dashboard_ws import _is_jwt_expired
 from src.auth import UserContext, _claims_to_user, _validate_jwt
-from src.iam.bootstrap import parse_bootstrap_teams
+from src.iam.bootstrap import parse_bootstrap_teams, run_iam_bootstrap
 from src.iam.cache import RedisAuthzCache
 from src.iam.cache_pubsub import AuthzCacheSubscriber
 from src.iam.lifespan import shutdown_iam_lifespan
 from src.iam.memory_repo import InMemoryIAMRepository
 from src.iam.models import (
-    IAMDatabaseUnavailableError, IAMError, IAMValidationError, IdpManagedError,
+    IAMDatabaseUnavailableError, IAMError, IAMInternalError, IAMNotFoundError, IAMValidationError, IdpManagedError,
 )
 from src.iam.pool import IAMDatabasePool
 from src.iam.reconciler import JITIdentityReconciler
 from src.iam.repository import PostgresIAMRepository
+from src.routes.iam_schemas import raise_iam_http
 from src.slack_gate import SlackAccessGate
 
 pytestmark = pytest.mark.filterwarnings("error::RuntimeWarning")
@@ -131,12 +133,15 @@ async def test_f2_repository_sqlstate_classification():
             super().__init__(msg)
             self.sqlstate = sqlstate
 
-    # Unhealthy SQLSTATEs -> trips mark_unhealthy + IAMDatabaseUnavailableError
+    # Unhealthy SQLSTATEs (including schema-drift 3F000, 42703, 42883) -> trips mark_unhealthy + IAMDatabaseUnavailableError
     for exc in (
         _FakeSqlstateError("conn lost", "08006"),
         asyncpg.TooManyConnectionsError("53300"),
         asyncpg.InvalidPasswordError("28P01"),
         asyncpg.UndefinedTableError("42P01"),
+        _FakeSqlstateError("invalid schema", "3F000"),
+        _FakeSqlstateError("undefined column", "42703"),
+        _FakeSqlstateError("undefined function", "42883"),
     ):
         repo, pool = _repo_raising(exc)
         with pytest.raises(IAMDatabaseUnavailableError):
@@ -149,12 +154,56 @@ async def test_f2_repository_sqlstate_classification():
         await repo_nn.count_pending_inbox(is_platform_admin=True, managed_team_slugs=())
     pool_nn.mark_unhealthy.assert_not_called()
 
-    # 42501 InsufficientPrivilegeError -> IAMError WITHOUT tripping pool
-    repo_priv, pool_priv = _repo_raising(asyncpg.InsufficientPrivilegeError("denied"))
-    with pytest.raises(IAMError) as exc_info:
-        await repo_priv.count_pending_inbox(is_platform_admin=True, managed_team_slugs=())
-    assert not isinstance(exc_info.value, IAMDatabaseUnavailableError)
-    pool_priv.mark_unhealthy.assert_not_called()
+    # Unlisted PostgresError (42501, 55P03) -> IAMInternalError -> HTTP 500 without leaking raw asyncpg text
+    for raw_exc in (
+        asyncpg.InsufficientPrivilegeError("SELECT secret_table denied"),
+        _FakeSqlstateError("lock_not_available on internal_table", "55P03"),
+    ):
+        repo_priv, pool_priv = _repo_raising(raw_exc)
+        with pytest.raises(IAMInternalError) as exc_info:
+            await repo_priv.count_pending_inbox(is_platform_admin=True, managed_team_slugs=())
+        pool_priv.mark_unhealthy.assert_not_called()
+        assert "secret_table" not in str(exc_info.value) and "internal_table" not in str(exc_info.value)
+        with pytest.raises(HTTPException) as http_exc:
+            raise_iam_http(exc_info.value)
+        assert http_exc.value.status_code == 500
+        assert http_exc.value.detail == "iam_internal_error"
+
+    # UniqueViolationError -> generic IAMError without leaking raw asyncpg text
+    repo_uv, _ = _repo_raising(asyncpg.UniqueViolationError("Key (slug)=(secret-slug) already exists"))
+    with pytest.raises(IAMError) as uv_exc:
+        await repo_uv.count_pending_inbox(is_platform_admin=True, managed_team_slugs=())
+    assert "secret-slug" not in str(uv_exc.value)
+    with pytest.raises(HTTPException) as uv_http:
+        raise_iam_http(uv_exc.value)
+    assert uv_http.value.status_code == 409
+    assert "secret-slug" not in uv_http.value.detail
+
+    # QueryCanceledError (57014) -> record_timeout() without immediate mark_unhealthy; 2 consecutive trip TimeoutError
+    repo_qc, pool_qc = _repo_raising(asyncpg.QueryCanceledError("canceling statement due to statement timeout"))
+    with pytest.raises(IAMDatabaseUnavailableError):
+        await repo_qc.count_pending_inbox(is_platform_admin=True, managed_team_slugs=())
+    pool_qc.record_timeout.assert_called_once()
+    pool_qc.mark_unhealthy.assert_not_called()
+
+    real_pool = IAMDatabasePool(dsn="postgresql://u:p@localhost/db")
+    fake_pg = MagicMock()
+    conn = AsyncMock()
+    conn.fetchval = AsyncMock(side_effect=asyncpg.QueryCanceledError("statement timeout"))
+    fake_pg.acquire = AsyncMock(return_value=conn)
+    fake_pg.release = AsyncMock()
+    real_pool._pool = fake_pg
+    real_pool.mark_healthy()
+    real_repo = PostgresIAMRepository(real_pool)
+
+    with pytest.raises(IAMDatabaseUnavailableError):
+        await real_repo.count_pending_inbox(is_platform_admin=True, managed_team_slugs=())
+    assert real_pool.is_healthy is True
+
+    with pytest.raises(IAMDatabaseUnavailableError):
+        await real_repo.count_pending_inbox(is_platform_admin=True, managed_team_slugs=())
+    assert real_pool.is_healthy is False
+    assert real_pool.last_error == "TimeoutError"
 
 
 @pytest.mark.asyncio
@@ -306,25 +355,36 @@ async def test_f5_pubsub_resets_backoff_on_subscribe_and_delivers_callbacks():
     global_events: list[int] = []
     sub = AuthzCacheSubscriber(fake_redis, user_events.append, lambda: global_events.append(1))
 
-    real_pubsub = fake_redis.pubsub()
-    calls = 0
+    attempt = 0
+    attempt3_subscribed = asyncio.Event()
+    orig_pubsub = fake_redis.pubsub
 
     class _WrappedPubSub:
-        def __init__(self, inner):
-            self._inner = inner
+        def __init__(self, attempt_num: int):
+            self._attempt = attempt_num
+            self._inner = orig_pubsub()
+            self._get_calls = 0
 
         async def subscribe(self, channel):
-            nonlocal calls
-            calls += 1
-            if calls == 1:
+            if self._attempt == 1:
                 raise OSError("transient subscribe failure")
             await self._inner.subscribe(channel)
+            if self._attempt == 3:
+                attempt3_subscribed.set()
 
         async def get_message(self, **kw):
+            self._get_calls += 1
+            if self._attempt == 2 and self._get_calls == 1:
+                raise OSError("transient get_message failure after subscribe")
             return await self._inner.get_message(**kw)
 
         async def aclose(self):
             await self._inner.aclose()
+
+    def _new_pubsub():
+        nonlocal attempt
+        attempt += 1
+        return _WrappedPubSub(attempt)
 
     sleep_delays: list[float] = []
     orig_sleep = asyncio.sleep
@@ -333,13 +393,10 @@ async def test_f5_pubsub_resets_backoff_on_subscribe_and_delivers_callbacks():
         sleep_delays.append(d)
         await orig_sleep(0)
 
-    with patch.object(fake_redis, "pubsub", side_effect=lambda: _WrappedPubSub(real_pubsub)), \
+    with patch.object(fake_redis, "pubsub", side_effect=_new_pubsub), \
          patch("src.iam.cache_pubsub.asyncio.sleep", side_effect=_fast_sleep):
         await sub.start()
-        for _ in range(40):
-            if calls >= 2:
-                break
-            await orig_sleep(0.01)
+        await asyncio.wait_for(attempt3_subscribed.wait(), timeout=2.0)
         await fake_redis.publish("darwin:iam:v1:invalidate", json.dumps({"type": "user", "email": "alice@redhat.com"}))
         await fake_redis.publish("darwin:iam:v1:invalidate", json.dumps({"type": "global"}))
         for _ in range(40):
@@ -348,7 +405,7 @@ async def test_f5_pubsub_resets_backoff_on_subscribe_and_delivers_callbacks():
             await orig_sleep(0.01)
         await sub.stop()
 
-    assert sleep_delays == [1.0]
+    assert sleep_delays == [1.0, 1.0]
     assert user_events == ["alice@redhat.com"]
     assert global_events == [1]
 
@@ -424,6 +481,78 @@ async def test_f11_memory_decide_join_request_validates_membership_guardrails():
     await repo.upsert_membership(team_slug="t1", user_email="u1@redhat.com", role="viewer", source="idp", actor_email="system")
     with pytest.raises(IdpManagedError):
         await repo.decide_join_request(request_id=jr.id, approve=True, actor_email="admin@redhat.com")
+    pending = await repo.list_join_requests(status="pending")
+    assert [r.id for r in pending] == [jr.id]
+    assert repo._store.join_requests[jr.id].status == "pending"
+
+
+@pytest.mark.asyncio
+async def test_bootstrap_skips_invalid_team_and_seeds_siblings_and_admins(caplog):
+    repo = InMemoryIAMRepository()
+    orig_ensure_team = repo.ensure_team
+
+    async def _ensure_team_guarded(*, slug: str, name: str, idp_groups=()):
+        if slug == "bad-team":
+            raise IAMValidationError("invalid team slug")
+        if slug == "missing-team":
+            raise IAMNotFoundError("team not found")
+        return await orig_ensure_team(slug=slug, name=name, idp_groups=idp_groups)
+
+    repo.ensure_team = _ensure_team_guarded  # type: ignore[method-assign]
+    teams_json = json.dumps([
+        {"slug": "bad-team", "name": "Bad", "idp_groups": ["g-bad"]},
+        {"slug": "missing-team", "name": "Missing", "idp_groups": ["g-missing"]},
+        {"slug": "good-team", "name": "Good", "idp_groups": ["g-good"]},
+    ])
+    with caplog.at_level("ERROR", logger="darwin.iam.bootstrap"):
+        extra = await run_iam_bootstrap(repo, bootstrap_teams_env=teams_json, bootstrap_admins_env="admin@redhat.com")
+
+    assert "Skipping invalid bootstrap team bad-team" in caplog.text
+    assert "Skipping invalid bootstrap team missing-team" in caplog.text
+    assert await repo.get_team("bad-team") is None
+    assert await repo.get_team("missing-team") is None
+    assert await repo.get_team("good-team") is not None
+    admin = await repo.fetch_principal("admin@redhat.com")
+    assert admin is not None and admin.is_platform_admin is True
+    assert "g-good" in extra
+
+    # IAMDatabaseUnavailableError still propagates
+    async def _ensure_team_db_down(*, slug: str, name: str, idp_groups=()):
+        raise IAMDatabaseUnavailableError("pg down")
+
+    repo.ensure_team = _ensure_team_db_down  # type: ignore[method-assign]
+    with pytest.raises(IAMDatabaseUnavailableError):
+        await run_iam_bootstrap(repo, bootstrap_teams_env=teams_json, bootstrap_admins_env="")
+
+
+@pytest.mark.asyncio
+async def test_oidc_treat_missing_groups_as_empty_revokes_idp_grants(monkeypatch):
+    monkeypatch.setattr(auth, "OBS_ADMIN_GROUPS", frozenset({"obs-admins"}))
+    monkeypatch.setattr(auth, "OIDC_TREAT_MISSING_GROUPS_AS_EMPTY", True)
+
+    omitted_claims = {"sub": "u1", "email": "dev@redhat.com", "exp": time.time() + 300}
+    user = _claims_to_user(omitted_claims)
+    assert user.groups_claim_present is True
+    assert user.roles == []
+
+    # Non-list groups claim remains groups_claim_present=False even when flag is True
+    bad_claims = {"sub": "u1", "email": "dev@redhat.com", "groups": "obs-admins", "exp": time.time() + 300}
+    assert _claims_to_user(bad_claims).groups_claim_present is False
+
+    repo = InMemoryIAMRepository()
+    await repo.upsert_jit_user(email="other@redhat.com", is_platform_admin=True, is_platform_admin_source="manual")
+    await repo.create_team(slug="t1", name="Team 1", idp_groups=["grp-1"], actor_email="other@redhat.com")
+    reconciler = JITIdentityReconciler(repo, group_provider=None)
+
+    granted = await reconciler.reconcile_user(
+        UserContext(user_id="u1", email="dev@redhat.com", roles=["obs-admins", "grp-1"], jwt_exp=time.time() + 300, groups_claim_present=True)
+    )
+    assert granted.is_platform_admin is True
+    assert any(m.team_slug == "t1" for m in granted.team_memberships)
+
+    revoked = await reconciler.reconcile_user(user)
+    assert revoked.is_platform_admin is False
+    assert not any(m.team_slug == "t1" for m in revoked.team_memberships)
 
 
 @pytest.mark.skipif(not IAM_TEST_DB_URL, reason="IAM_TEST_DATABASE_URL / IAM_TEST_DB_URL not set")

@@ -42,6 +42,7 @@ class AdminGuardrailError(IAMError): """Raised when violating self-demote, last-
 class DuplicatePendingRequestError(IAMError): """Raised when a pending join or assistance request already exists (409)."""
 class ResourceAlreadyBoundError(IAMError): """Raised when binding an already-bound resource (409)."""
 class IAMNotFoundError(IAMError): """Raised when an IAM record does not exist."""
+class IAMInternalError(IAMError): """Raised on unexpected internal IAM storage errors (500)."""
 
 
 @dataclass(frozen=True)

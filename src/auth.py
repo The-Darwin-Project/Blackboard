@@ -42,7 +42,9 @@ logger = logging.getLogger(__name__)
 DEX_ENABLED = os.getenv("DEX_ENABLED", "false").lower() == "true"
 DEX_ISSUER_URL = os.getenv("DEX_ISSUER_URL", "")
 DEX_CLIENT_ID = os.getenv("DEX_CLIENT_ID", "darwin-dashboard")
+# Default false for single-connector OpenShift OAuth Dex (T-7); Helm defaults fail-closed true for non-OpenShift setups.
 OIDC_REQUIRE_EMAIL_VERIFIED = os.getenv("OIDC_REQUIRE_EMAIL_VERIFIED", "false").lower() == "true"
+OIDC_TREAT_MISSING_GROUPS_AS_EMPTY = os.getenv("OIDC_TREAT_MISSING_GROUPS_AS_EMPTY", "false").lower() == "true"
 
 TRUSTED_PROXY_ENABLED = os.getenv("TRUSTED_PROXY_ENABLED", "false").lower() == "true"
 TRUSTED_PROXY_SECRET = os.getenv("TRUSTED_PROXY_SECRET", "")
@@ -156,13 +158,15 @@ def _claims_to_user(claims: dict) -> UserContext:
     email = _validate_raw_email(claims.get("email"))
     exp = claims.get("exp")
     raw_groups = claims.get("groups")
-    groups_present = "groups" in claims and isinstance(raw_groups, list)
+    groups_present = ("groups" in claims and isinstance(raw_groups, list)) or (
+        OIDC_TREAT_MISSING_GROUPS_AS_EMPTY and "groups" not in claims
+    )
     return UserContext(
         user_id=claims.get("sub", "unknown"),
         display_name=claims.get("preferred_username") or claims.get("name") or email or "unknown",
         email=email,
         source="dashboard",
-        roles=list(raw_groups) if groups_present else [],
+        roles=list(raw_groups) if isinstance(raw_groups, list) else [],
         full_name=claims.get("name"),
         jwt_exp=float(exp) if exp is not None else None,
         groups_claim_present=groups_present,

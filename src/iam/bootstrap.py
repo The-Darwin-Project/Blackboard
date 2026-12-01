@@ -8,7 +8,7 @@ from __future__ import annotations
 import json, logging, os
 from typing import Any, Sequence
 from src import auth
-from src.iam.models import normalize_email
+from src.iam.models import IAMNotFoundError, IAMValidationError, normalize_email
 from src.iam.records import TeamRecord
 logger = logging.getLogger("darwin.iam.bootstrap")
 def _parse_json_list(text: str, env_name: str) -> list[Any] | None:
@@ -75,7 +75,9 @@ async def run_iam_bootstrap(
             async with conn.transaction():
                 await conn.execute("SELECT pg_advisory_xact_lock(hashtext('darwin_iam_bootstrap'))")
                 await conn.execute("INSERT INTO workspaces (id, scope, name) VALUES ('global', 'global', 'Global') ON CONFLICT (id) DO NOTHING")
-    for slug, name, groups in parse_bootstrap_teams(teams_raw): await repo.ensure_team(slug=slug, name=name, idp_groups=groups)
+    for slug, name, groups in parse_bootstrap_teams(teams_raw):
+        try: await repo.ensure_team(slug=slug, name=name, idp_groups=groups)
+        except (IAMValidationError, IAMNotFoundError) as exc: logger.error("Skipping invalid bootstrap team %s: %s", slug, exc)
     admins = parse_bootstrap_admins(admins_raw)
     if admins: await repo.promote_bootstrap_admins(admins)
     return collect_extra_lookup_groups(await repo.list_teams())

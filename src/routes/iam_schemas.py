@@ -11,7 +11,7 @@ from pydantic import BaseModel, Field, model_validator, ConfigDict
 from src.iam.authz_privilege import is_effective_iam_active
 from src.iam.models import (
     AdminGuardrailError, DuplicatePendingRequestError, IAMDatabaseUnavailableError,
-    IAMError, IAMNotFoundError, IdpManagedError, MembershipSource,
+    IAMError, IAMInternalError, IAMNotFoundError, IdpManagedError,
     ResourceAlreadyBoundError, ResourceType, TeamRole, IAMValidationError,
 )
 from src.iam.runtime import get_iam_pool, get_iam_repo
@@ -64,4 +64,5 @@ def raise_iam_http(exc: IAMError) -> None:
     if isinstance(exc, (IdpManagedError, DuplicatePendingRequestError, ResourceAlreadyBoundError)): raise HTTPException(status_code=409, detail=str(exc)) from exc
     if isinstance(exc, IAMNotFoundError): raise HTTPException(status_code=404, detail=str(exc)) from exc
     if isinstance(exc, (AdminGuardrailError, IAMValidationError)): raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if isinstance(exc, IAMInternalError): raise HTTPException(status_code=500, detail="iam_internal_error") from exc
     raise HTTPException(status_code=409, detail=str(exc)) from exc
