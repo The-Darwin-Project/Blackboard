@@ -131,12 +131,12 @@ class SlackChannel:
 
     def __init__(
         self,
-        bot_token: str,
-        app_token: str,
-        infra_channel: str,
-        mr_fallback_channel: str,
-        blackboard: "BlackboardState",
-        brain: "Brain",
+        bot_token: str = "",
+        app_token: str = "",
+        infra_channel: str = "",
+        mr_fallback_channel: str = "",
+        blackboard: "BlackboardState | None" = None,
+        brain: "Brain | None" = None,
         access_gate: "SlackAccessGate | None" = None,
     ) -> None:
         self._app_token = app_token
@@ -160,8 +160,11 @@ class SlackChannel:
         self._progress_locks: dict[str, asyncio.Lock] = {}  # event_id -> serializes post/update/cleanup
         self._progress_enabled = os.getenv("SLACK_PROGRESS_ENABLED", "false").lower() == "true"
 
-        self._app = AsyncApp(token=bot_token)
-        self._register_handlers()
+        if bot_token:
+            self._app = AsyncApp(token=bot_token)
+            self._register_handlers()
+        else:
+            self._app = None
 
     async def _resolve_display_name(self, client: Any, user_id: str) -> str:
         """Resolve Slack user_id to display name with TTL cache.

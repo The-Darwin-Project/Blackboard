@@ -176,3 +176,38 @@ Usage: {{ include "darwin.storageEnv" (dict "root" $ "mount" "/data/gitops-devel
 {{- end }}
 {{- end }}
 {{- end -}}
+
+{{/*
+Shared PostgreSQL Secret name containing 'password' key.
+Precedence: postgres.existingSecret -> knowledgeGraph.secretName -> {release}-kg-postgres.
+*/}}
+{{- define "darwin.postgresSecretName" -}}
+{{- (.Values.postgres | default dict).existingSecret | default ((.Values.knowledgeGraph | default dict).secretName | default (printf "%s-kg-postgres" .Release.Name)) -}}
+{{- end -}}
+
+{{/*
+True when Dex is enabled with exactly one connector of type "openshift".
+Single-connector OpenShift Dex omits the email_verified claim, so OIDC_REQUIRE_EMAIL_VERIFIED auto-resolves to "false".
+*/}}
+{{- define "darwin.iamIsSingleOpenshiftDex" -}}
+{{- $dex := .Values.dex | default dict -}}
+{{- $conns := $dex.connectors | default list -}}
+{{- if and ($dex.enabled | default false) (eq (len $conns) 1) -}}
+{{- $first := index $conns 0 | default dict -}}
+{{- if eq (toString ($first.type | default "")) "openshift" -}}true{{- else -}}false{{- end -}}
+{{- else -}}false{{- end -}}
+{{- end -}}
+
+{{/*
+Resolve OIDC_REQUIRE_EMAIL_VERIFIED: explicit iam.requireVerifiedEmail if non-nil, else auto ("false" only for single-connector OpenShift Dex, "true" otherwise).
+*/}}
+{{- define "darwin.iamRequireVerifiedEmail" -}}
+{{- $iam := .Values.iam | default dict -}}
+{{- $explicit := get $iam "requireVerifiedEmail" -}}
+{{- if or (kindIs "invalid" $explicit) (eq (toString $explicit) "<nil>") (eq (toString $explicit) "") -}}
+{{- if eq (include "darwin.iamIsSingleOpenshiftDex" .) "true" -}}false{{- else -}}true{{- end -}}
+{{- else -}}
+{{- $reqVerified := eq ($explicit | toString | lower) "true" -}}
+{{- if $reqVerified -}}true{{- else -}}false{{- end -}}
+{{- end -}}
+{{- end -}}

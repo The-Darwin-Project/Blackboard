@@ -1,7 +1,7 @@
 # BlackBoard/src/routes/timekeeper.py
 # @ai-rules:
 # 1. [Pattern]: Thin route -- delegates to BlackboardState for persistence.
-# 2. [Constraint]: Mutation endpoints require Depends(require_auth). Reads are open (route gated on DEX_ENABLED).
+# 2. [Constraint]: Mutation endpoints require Depends(require_auth); read endpoints require Depends(require_authenticated_if_enabled) (router mounted on is_auth_enabled()).
 # 3. [Pattern]: Owner-only mutations compare sched.created_by == user.email.
 # 4. [Pattern]: Refine endpoint throttled with module-level Semaphore(1), returns 429 when busy.
 """TimeKeeper CRUD + LLM refine endpoint for scheduled task management."""
@@ -13,7 +13,7 @@ import os
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 
-from ..auth import UserContext, require_auth
+from ..auth import UserContext, require_auth, require_authenticated_if_enabled
 from ..dependencies import get_blackboard
 from ..models import (
     RefineRequest,
@@ -105,6 +105,7 @@ async def create_schedule(
 @router.get("")
 async def list_schedules(
     blackboard: BlackboardState = Depends(get_blackboard),
+    _user=Depends(require_authenticated_if_enabled),
 ) -> list[dict]:
     """List all schedules."""
     schedules = await blackboard.list_schedules()
@@ -115,6 +116,7 @@ async def list_schedules(
 async def get_schedule(
     sched_id: str,
     blackboard: BlackboardState = Depends(get_blackboard),
+    _user=Depends(require_authenticated_if_enabled),
 ) -> dict:
     """Get a single schedule."""
     sched = await blackboard.get_schedule(sched_id)

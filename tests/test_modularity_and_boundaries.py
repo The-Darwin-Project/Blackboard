@@ -21,6 +21,51 @@ LINE_BUDGET_FILES = [
     "gemini-sidecar/usage-tracker.js",
     "src/agents/event_namer.py",
     "src/agents/llm/__init__.py",
+    # VMER-2506 PR 1: 43 new <=100L modules
+    "src/oidc_prewarm.py",
+    "src/iam/__init__.py",
+    "src/iam/models.py",
+    "src/iam/records.py",
+    "src/iam/ports.py",
+    "src/iam/schema.py",
+    "src/iam/schema_requests.py",
+    "src/iam/pool.py",
+    "src/iam/repo_users.py",
+    "src/iam/repo_admin.py",
+    "src/iam/repo_teams.py",
+    "src/iam/repo_team_reconcile.py",
+    "src/iam/repo_requests.py",
+    "src/iam/repo_bindings.py",
+    "src/iam/repository.py",
+    "src/iam/memory_store.py",
+    "src/iam/memory_repo.py",
+    "src/iam/memory_teams_repo.py",
+    "src/iam/cache_pubsub.py",
+    "src/iam/cache.py",
+    "src/iam/bootstrap.py",
+    "src/iam/reconciler.py",
+    "src/iam/runtime.py",
+    "src/iam/authz_identity.py",
+    "src/iam/authz_privilege.py",
+    "src/iam/lifespan.py",
+    "src/routes/iam_schemas.py",
+    "src/routes/iam_me.py",
+    "src/routes/iam_inbox.py",
+    "src/routes/iam_teams.py",
+    "src/routes/iam_team_members.py",
+    "src/routes/iam_bindings.py",
+    "src/routes/iam_users.py",
+    "ui/src/api/iam.ts",
+    "ui/src/hooks/useIam.ts",
+    "ui/src/components/admin/AdminPrimitives.tsx",
+    "ui/src/components/admin/AdminPage.tsx",
+    "ui/src/components/admin/AdminInboxTab.tsx",
+    "ui/src/components/admin/AdminTeamsTab.tsx",
+    "ui/src/components/admin/AdminTeamMembersPanel.tsx",
+    "ui/src/components/admin/AdminBindingsTab.tsx",
+    "ui/src/components/admin/AdminUsersTab.tsx",
+    "ui/src/components/admin/AdminUserRow.tsx",
+    "ui/src/components/admin/AdminHealthTab.tsx",
 ]
 
 
@@ -119,3 +164,65 @@ class TestHexagonalBoundaries:
             assert resolved != "src.agents.brain" and not resolved.startswith("src.agents.brain."), (
                 f"Circular import hazard: sidecar_usage.py imports {resolved!r} ({raw!r})"
             )
+
+    def test_iam_domain_and_ports_are_pure(self):
+        forbidden = ("fastapi", "asyncpg", "redis")
+        for rel in ("src/iam/models.py", "src/iam/records.py", "src/iam/ports.py"):
+            py_file = REPO_ROOT / rel
+            assert py_file.exists(), f"Missing {rel}"
+            for raw in _imported_modules(py_file, top_level_only=False):
+                resolved = _resolve_relative_import(py_file, raw)
+                for bad in forbidden:
+                    assert resolved != bad and not resolved.startswith(f"{bad}."), (
+                        f"Purity violation in {rel}: imports {resolved!r} ({raw!r})"
+                    )
+
+    def test_iam_imports_no_dependencies_agents_or_adapters(self):
+        iam_dir = REPO_ROOT / "src" / "iam"
+        assert iam_dir.is_dir(), "Missing src/iam package directory"
+        py_files = sorted(iam_dir.glob("*.py"))
+        assert py_files, "No Python files found in src/iam/"
+        forbidden = ("src.dependencies", "src.agents", "src.adapters")
+        for py_file in py_files:
+            for raw in _imported_modules(py_file, top_level_only=False):
+                resolved = _resolve_relative_import(py_file, raw)
+                for bad in forbidden:
+                    assert resolved != bad and not resolved.startswith(f"{bad}."), (
+                        f"Hexagonal boundary violation in {py_file.name}: imports {resolved!r} ({raw!r})"
+                    )
+
+    def test_iam_init_is_docstring_only(self):
+        init_file = REPO_ROOT / "src" / "iam" / "__init__.py"
+        assert init_file.exists(), "Missing src/iam/__init__.py"
+        tree = ast.parse(init_file.read_text(), filename=str(init_file))
+        assert not _imported_modules(init_file, top_level_only=False), (
+            "src/iam/__init__.py must have zero imports"
+        )
+        non_docstring = [
+            node for node in tree.body
+            if not (isinstance(node, ast.Expr) and isinstance(node.value, ast.Constant) and isinstance(node.value.value, str))
+        ]
+        assert non_docstring == [], (
+            f"src/iam/__init__.py must be docstring-only, found statements: {[ast.dump(n) for n in non_docstring]}"
+        )
+
+    def test_iam_pool_does_not_wrap_acquire_in_wait_for(self):
+        """C6-L1: pool.py must use acquire(timeout=...) natively without asyncio.wait_for(pool.acquire())."""
+        pool_file = REPO_ROOT / "src" / "iam" / "pool.py"
+        assert pool_file.exists(), "Missing src/iam/pool.py"
+        source = pool_file.read_text()
+        tree = ast.parse(source, filename=str(pool_file))
+        has_native_acquire_timeout = False
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Call):
+                func_src = ast.unparse(node.func)
+                if func_src.endswith(".acquire") and any(kw.arg == "timeout" for kw in node.keywords):
+                    has_native_acquire_timeout = True
+                if func_src in ("wait_for", "asyncio.wait_for") and node.args:
+                    arg_src = ast.unparse(node.args[0])
+                    assert "acquire" not in arg_src, (
+                        f"C6-L1 violation: wait_for wraps acquire() in pool.py: {ast.unparse(node)}"
+                    )
+        assert has_native_acquire_timeout, (
+            "src/iam/pool.py must call pool.acquire(timeout=...) natively"
+        )

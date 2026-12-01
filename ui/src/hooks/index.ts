@@ -1,4 +1,6 @@
 // BlackBoard/ui/src/hooks/index.ts
+// @ai-rules:
+// 1. [Constraint]: Exports hook modules.
 /**
  * Re-export all hooks for convenience.
  */
@@ -12,3 +14,7 @@ export { useActiveEvents, useClosedEvents, useEventDocument, useQueueInvalidatio
 export { useResizablePanel } from './useResizablePanel';
 export { useService, useTopology } from './useTopology';
 export { useWebSocket } from './useWebSocket';
+export {
+  useIamMe, useInboxCount, useIamInbox, useIamTeams, useTeamMembers,
+  useIamBindings, useIamUsers, useIamHealth, useIamAudit, useIamInvalidation,
+} from './useIam';

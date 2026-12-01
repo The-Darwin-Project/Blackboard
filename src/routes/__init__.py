@@ -1,4 +1,6 @@
 # BlackBoard/src/routes/__init__.py
+# @ai-rules:
+# 1. [Constraint]: Expose core route configurations.
 """API routes for Darwin Blackboard."""
 from .chat import router as chat_router
 from .events import router as events_router
@@ -13,6 +15,8 @@ from .telemetry import router as telemetry_router
 from .topology import router as topology_router
 from .dex_proxy import router as dex_proxy_router
 from .incidents import router as incidents_router
+from .iam_me import auth_me_router
+from .iam_users import iam_router
 from .timekeeper import router as timekeeper_router
 from .cognitive_graph import router as cognitive_graph_router
 from .jira import router as jira_router
@@ -28,6 +32,8 @@ __all__ = [
     "events_router",
     "feedback_router",
     "flow_router",
+    "iam_router",
+    "auth_me_router",
     "incidents_router",
     "journal_router",
     "kargo_router",

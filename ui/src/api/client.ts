@@ -101,7 +101,7 @@ export class ApiError extends Error {
 /**
  * Generic fetch wrapper with error handling.
  */
-async function fetchApi<T>(
+export async function fetchApi<T>(
   endpoint: string,
   options: RequestInit = {}
 ): Promise<T> {
@@ -1031,6 +1031,17 @@ export async function deleteNote(noteId: string): Promise<void> {
   await fetchApi<{ status: string }>(`/api/notebook/${encodeURIComponent(noteId)}`, {
     method: 'DELETE',
   });
+}
+
+export function dispatchOpsError(err: unknown, eventId?: string): void {
+  if (typeof window === 'undefined') return;
+  const status = err instanceof ApiError ? err.status : undefined;
+  const kind: import('./types').ApprovalErrorKind =
+    status === 503 ? 'iam_unavailable' : (status === 409 ? 'closed' : 'auth_rejected');
+  const message = err instanceof ApiError
+    ? (err.detail || err.message)
+    : (err instanceof Error ? err.message : 'Operation failed');
+  window.dispatchEvent(new CustomEvent('darwin:opsError', { detail: { eventId, kind, message } }));
 }
 
 export async function submitApprovalDecision(eventId: string, payload: DecisionPayload): Promise<unknown> {

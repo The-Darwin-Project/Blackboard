@@ -323,7 +323,7 @@ export interface TokenUsageDict {
   calls: number;
 }
 
-export type ApprovalErrorKind = 'sha_drift' | 'sha_unresolvable' | 'closed' | 'stale_approval' | 'not_waiting' | 'invalid_option' | 'invalid_image' | 'image_too_large' | 'ambiguous_options';
+export type ApprovalErrorKind = 'sha_drift' | 'sha_unresolvable' | 'closed' | 'stale_approval' | 'not_waiting' | 'invalid_option' | 'invalid_image' | 'image_too_large' | 'ambiguous_options' | 'auth_rejected' | 'iam_unavailable';
 
 export type ApprovalEffect = 'approve' | 'steer' | 'reject';
 
@@ -595,7 +595,138 @@ export interface AppConfig {
   feedbackFormUrl: string;
   appVersion: string;
   auth?: AuthConfig;
+  trustedProxyEnabled?: boolean;
+  iam?: { enabled: boolean; enforceOnboarding: boolean };
   nightwatcher?: { enabled: boolean };
+}
+
+// =============================================================================
+// IAM & Admin Console
+// =============================================================================
+
+export type TeamRole = 'viewer' | 'member' | 'maintainer' | 'team_admin';
+export type MembershipSource = 'idp' | 'manual' | 'join_request' | 'bootstrap';
+export type AdminSource = 'manual' | 'idp' | 'bootstrap';
+export type ResolutionMode = 'l1' | 'db' | 'degraded' | 'stateless';
+export type ResourceType =
+  | 'service'
+  | 'gitlab_repo'
+  | 'github_repo'
+  | 'kargo_project'
+  | 'argocd_app'
+  | 'ci_job'
+  | 'jira_project';
+
+export interface TeamMembershipClaim {
+  team_slug: string;
+  role: TeamRole;
+  source: MembershipSource;
+}
+
+export interface IamMeResponse {
+  user_id?: string;
+  email: string | null;
+  display_name?: string | null;
+  full_name?: string | null;
+  iam_enabled: boolean;
+  resolution: ResolutionMode;
+  iam_degraded: boolean;
+  break_glass_eligible: boolean;
+  is_platform_admin: boolean;
+  is_platform_admin_source?: AdminSource | null;
+  enforce_onboarding: boolean;
+  contact_email?: string;
+  onboarding_completed_at?: string | null;
+  team_memberships: TeamMembershipClaim[];
+  managed_team_slugs: string[];
+}
+
+export interface IamTeam {
+  slug: string;
+  name: string;
+  description: string;
+  idp_groups: string[];
+  created_at?: string | null;
+}
+
+export interface IamTeamMember {
+  team_slug: string;
+  user_email: string;
+  role: TeamRole;
+  source: MembershipSource;
+  granted_by?: string | null;
+  created_at?: string | null;
+}
+
+export interface IamJoinRequest {
+  id: string;
+  team_slug: string;
+  requester_email: string;
+  requested_role: TeamRole;
+  message: string;
+  status: string;
+  decided_by?: string | null;
+  decided_at?: string | null;
+  created_at?: string | null;
+}
+
+export interface IamAssistanceRequest {
+  id: string;
+  requester_email: string;
+  message: string;
+  status: string;
+  resolved_by?: string | null;
+  assigned_team_slug?: string | null;
+  resolved_at?: string | null;
+  created_at?: string | null;
+}
+
+export interface IamInboxResponse {
+  join_requests: IamJoinRequest[];
+  assistance_requests: IamAssistanceRequest[];
+}
+
+export interface IamInboxCountResponse {
+  count: number;
+}
+
+export interface IamResourceBinding {
+  id: string;
+  team_slug: string;
+  resource_type: ResourceType;
+  resource_key: string;
+  created_by?: string | null;
+  created_at?: string | null;
+}
+
+export interface IamUser {
+  email: string;
+  display_name: string;
+  full_name: string;
+  is_platform_admin: boolean;
+  is_platform_admin_source?: AdminSource | null;
+  team_memberships: TeamMembershipClaim[];
+  last_seen_at?: string | null;
+  created_at?: string | null;
+}
+
+export interface IamHealthResponse {
+  healthy: boolean;
+  iam_enabled?: boolean;
+  degraded?: boolean;
+  pool?: { healthy: boolean; connected?: boolean; size?: number; last_error?: string | null };
+  redis?: { healthy: boolean };
+  ocp_group_gate?: Record<string, unknown>;
+}
+
+export interface IamAuditEntry {
+  id?: number | string | null;
+  actor_email: string;
+  action: string;
+  target_type: string;
+  target_id: string;
+  detail?: Record<string, unknown>;
+  created_at?: string | null;
 }
 
 // =============================================================================

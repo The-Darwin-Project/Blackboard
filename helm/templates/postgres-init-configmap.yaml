@@ -1,0 +1,17 @@
+# BlackBoard/helm/templates/postgres-init-configmap.yaml
+# @ai-rules:
+# 1. [Constraint]: Keep <= 100 lines; single source of truth via .Files.Get "files/10-ensure-databases.sh".
+# 2. [Pattern]: Mounted at /opt/app-root/src/postgresql-start so SCLOrg creates darwin_iam + knowledge_graph.
+{{- if or .Values.postgres.enabled .Values.knowledgeGraph.enabled }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ .Release.Name }}-postgres-start
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "darwin.labels" . | nindent 4 }}
+    app.kubernetes.io/component: kg-postgres
+data:
+  10-ensure-databases.sh: |
+{{ .Files.Get "files/10-ensure-databases.sh" | indent 4 }}
+{{- end }}

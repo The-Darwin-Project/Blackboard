@@ -22,7 +22,7 @@ Method:
   5. Roll back all ingested facts
 
 Usage:
-  DARWIN_URL=http://localhost:8000 python scripts/probe_knowledge_embeddings.py
+  DARWIN_BEARER_TOKEN=mytoken DARWIN_URL=http://localhost:8000 python scripts/probe_knowledge_embeddings.py
 """
 import asyncio
 import os
@@ -32,6 +32,19 @@ import httpx
 
 DARWIN_URL = os.getenv("DARWIN_URL", "http://localhost:8000")
 BASE = f"{DARWIN_URL}/queue"
+
+def _build_auth_headers() -> dict[str, str]:
+    headers = {}
+    token = os.environ.get("DARWIN_BEARER_TOKEN", "").strip()
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    
+    email = os.environ.get("DARWIN_USER_EMAIL", "").strip()
+    bff = os.environ.get("DARWIN_BFF_TOKEN", "").strip()
+    if email and bff:
+        headers["X-Forwarded-Email"] = email
+        headers["X-BFF-Token"] = bff
+    return headers
 
 SAMPLE_FACTS = [
     {"topic": "cnv-fbc-konflux namespace", "fact": "All CNV release automation services deploy to the cnv-fbc-konflux namespace on the CNV2 cluster.", "scope": "convention", "source": "gitops-repo"},
@@ -70,7 +83,7 @@ async def run_probe():
     results_per_run: list[dict] = []
     ingested_ids: list[str] = []
 
-    async with httpx.AsyncClient(base_url=BASE, timeout=30.0) as client:
+    async with httpx.AsyncClient(base_url=BASE, headers=_build_auth_headers(), timeout=30.0) as client:
         # Ingest
         print("=== Ingesting sample facts ===")
         for i, fact in enumerate(SAMPLE_FACTS):

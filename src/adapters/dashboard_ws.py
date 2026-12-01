@@ -13,13 +13,14 @@
 #    ASGI close() before accept() is treated as a rejected handshake -> browser gets HTTP 403 / code 1006, never 4001.
 # 10. [Pattern]: _handle_user_message uses auth.can_append_message for ownership checks. Structured [Audit]
 #     logs emitted at call site, not inside auth.py.
-# 11. [Pattern]: WS error envelope schema: {"type": "error", "kind": "auth_rejected"|"rate_limited"|"invalid_payload"|"invalid_option"|"invalid_image"|"image_too_large"|"stale_approval"|"not_waiting"|"sha_drift"|"sha_unresolvable"|"closed"|"error", "event_id": str, "message": str}.
+# 11. [Pattern]: WS error envelope schema: {"type": "error", "kind": "auth_rejected"|"iam_unavailable"|"rate_limited"|"invalid_payload"|"invalid_option"|"invalid_image"|"image_too_large"|"stale_approval"|"not_waiting"|"sha_drift"|"sha_unresolvable"|"closed"|"error", "event_id": str, "message": str}.
 """Dashboard WebSocket adapter -- manages UI client connections and broadcast."""
 from __future__ import annotations
 
 import inspect
 import json
 import logging
+import time
 from typing import TYPE_CHECKING
 
 from fastapi import WebSocket, WebSocketDisconnect
@@ -28,6 +29,8 @@ from ..auth import (
     can_append_message, can_approve_event, get_user_from_websocket, prompt_display_name,
     resolve_approval_identity,
 )
+from ..iam.authz_identity import has_stateless_admin
+from ..iam.models import PrincipalContext
 from ..agents.event_namer import spawn_event_namer_task
 from ..models import ConversationTurn, EventEvidence
 from ..utils.prompt_sanitize import fallback_title
@@ -38,6 +41,31 @@ if TYPE_CHECKING:
     from ..state.blackboard import BlackboardState
 
 logger = logging.getLogger(__name__)
+
+def _is_jwt_expired(user) -> bool:
+    if user is None:
+        return False
+    jwt_exp = getattr(user, "jwt_exp", None)
+    return isinstance(jwt_exp, (int, float)) and not isinstance(jwt_exp, bool) and time.time() >= float(jwt_exp)
+
+
+def _expired_principal(user) -> PrincipalContext:
+    return PrincipalContext(
+        user_id="anonymous",
+        display_name=None,
+        email=None,
+        source=getattr(user, "source", "dashboard"),
+        roles=[],
+        jwt_exp=getattr(user, "jwt_exp", None),
+        resolution="stateless",
+        is_platform_admin=False,
+    )
+
+
+def _strip_expired_roles(user):
+    if _is_jwt_expired(user):
+        return _expired_principal(user)
+    return user
 
 
 class DashboardWSAdapter:
@@ -54,6 +82,26 @@ class DashboardWSAdapter:
         self._clients: set[WebSocket] = set()
         self._kargo_observer = None
         self._argocd_observer = None
+        self._iam_resolver = None
+
+    def set_iam_resolver(self, resolver) -> None:
+        """Inject async IAM principal resolver post-init."""
+        self._iam_resolver = resolver
+
+    async def _resolve_live_user(self, user):
+        """Re-resolve principal for live WS mutations; degrades safely without dropping socket."""
+        if not self._auth_enabled:
+            return user
+        if _is_jwt_expired(user):
+            logger.warning("WS JWT expired during session; rejecting privileged action")
+            return _expired_principal(user)
+        if self._iam_resolver is None:
+            return user
+        try:
+            return await self._iam_resolver(user)
+        except Exception as exc:
+            logger.warning("WS IAM re-resolution degraded: %s", exc)
+            return PrincipalContext.from_user(user, resolution="degraded", iam_degraded=True)
 
     def set_kargo_observer(self, observer) -> None:
         """Inject KargoObserver after initialization (observer starts after adapter)."""
@@ -123,9 +171,9 @@ class DashboardWSAdapter:
                 elif msg_type == "approval_decision":
                     await self._handle_approval_decision(websocket, data, user)
                 elif msg_type == "emergency_stop":
-                    await self._handle_emergency_stop(websocket)
+                    await self._handle_emergency_stop(websocket, user)
                 elif msg_type == "create_kargo_event":
-                    await self._handle_create_kargo_event(websocket, data)
+                    await self._handle_create_kargo_event(websocket, data, user)
 
         except WebSocketDisconnect:
             pass
@@ -135,7 +183,24 @@ class DashboardWSAdapter:
             self._clients.discard(websocket)
             logger.info("UI WebSocket disconnected (%d clients)", len(self._clients))
 
+    async def _require_live_ws_email(
+        self, ws: WebSocket, user, *, event_id: str = "", auth_msg: str = "Authentication expired or unavailable",
+    ):
+        """Verify live WS caller still holds a valid, unexpired email; send structured error and return None if not."""
+        if not self._auth_enabled:
+            return user
+        live_user = await self._resolve_live_user(user)
+        if not getattr(live_user, "email", None):
+            kind = "iam_unavailable" if getattr(live_user, "iam_degraded", False) is True else "auth_rejected"
+            await ws.send_json({"type": "error", "kind": kind, "event_id": event_id, "message": auth_msg})
+            return None
+        return live_user
+
     async def _handle_chat(self, ws: WebSocket, data: dict, user) -> None:
+        if self._auth_enabled:
+            user = await self._require_live_ws_email(ws, user)
+            if user is None:
+                return
         raw_msg = data.get("message")
         message = raw_msg if isinstance(raw_msg, str) else str(raw_msg or "")
         service = data.get("service", "general")
@@ -194,6 +259,10 @@ class DashboardWSAdapter:
 
     async def _handle_user_message(self, ws: WebSocket, data: dict, user) -> None:
         event_id = data.get("event_id", "")
+        if self._auth_enabled:
+            user = await self._require_live_ws_email(ws, user, event_id=event_id)
+            if user is None:
+                return
         message = data.get("message", "")
         image = data.get("image")
         if image and len(image) > 1_400_000:
@@ -254,6 +323,7 @@ class DashboardWSAdapter:
 
         raw_expected = data.get("expected_sha")
         expected_sha = raw_expected if isinstance(raw_expected, str) else None
+        live_user = await self._resolve_live_user(user)
         if getattr(event, "pending_approval", None) is not None:
             from ..routes.approval_decision import execute_approval_decision
             from ..routes.approval_decision_helpers import DecisionRequest
@@ -262,7 +332,7 @@ class DashboardWSAdapter:
                 blackboard=self._blackboard,
                 brain=self._brain,
                 event_id=event_id,
-                user=user,
+                user=live_user,
                 auth_enabled=self._auth_enabled,
                 req=DecisionRequest(expected_sha=expected_sha),
                 legacy_mode="approve",
@@ -270,7 +340,12 @@ class DashboardWSAdapter:
                 head_sha_resolver=resolve_live_head_sha,
             )
             if outcome.kind != "ok":
-                kind = "auth_rejected" if outcome.kind in ("unauthenticated", "forbidden") else outcome.kind
+                if outcome.kind in ("unauthenticated", "forbidden"):
+                    kind = "iam_unavailable" if getattr(live_user, "iam_degraded", False) is True else "auth_rejected"
+                elif outcome.kind == "auth_rejected" and getattr(live_user, "iam_degraded", False) is True:
+                    kind = "iam_unavailable"
+                else:
+                    kind = outcome.kind
                 payload: dict = {
                     "type": "error",
                     "kind": kind,
@@ -291,16 +366,17 @@ class DashboardWSAdapter:
                 })
             return
 
-        if not can_approve_event(user, event, auth_enabled=self._auth_enabled):
+        if not can_approve_event(live_user, event, auth_enabled=self._auth_enabled):
+            err_kind = "iam_unavailable" if getattr(live_user, "iam_degraded", False) is True else "auth_rejected"
             logger.warning(
-                "WS approval rejected for event %s by user %s (roles=%s)",
-                event_id, getattr(user, "email", user.label), getattr(user, "roles", []),
+                "WS approval rejected for event %s by user %s (roles=%s, kind=%s)",
+                event_id, getattr(live_user, "email", live_user.label), getattr(live_user, "roles", []), err_kind,
             )
             await ws.send_json({
                 "type": "error",
-                "kind": "auth_rejected",
+                "kind": err_kind,
                 "event_id": event_id,
-                "message": "Forbidden: User not authorized to approve this event",
+                "message": "IAM service temporarily unavailable" if err_kind == "iam_unavailable" else "Forbidden: User not authorized to approve this event",
             })
             return
 
@@ -395,11 +471,12 @@ class DashboardWSAdapter:
                 reject_reason=data.get("reject_reason"),
                 expected_sha=data.get("expected_sha"),
             )
+            live_user = await self._resolve_live_user(user)
             outcome = await execute_approval_decision(
                 blackboard=self._blackboard,
                 brain=self._brain,
                 event_id=event_id,
-                user=user,
+                user=live_user,
                 auth_enabled=self._auth_enabled,
                 req=req,
                 source="dashboard",
@@ -407,8 +484,8 @@ class DashboardWSAdapter:
             )
             if outcome.kind != "ok":
                 kind = outcome.kind
-                if kind in ("unauthenticated", "forbidden"):
-                    kind = "auth_rejected"
+                if kind in ("unauthenticated", "forbidden", "auth_rejected"):
+                    kind = "iam_unavailable" if getattr(live_user, "iam_degraded", False) is True else "auth_rejected"
                 payload = {
                     "type": "error",
                     "kind": kind,
@@ -449,7 +526,28 @@ class DashboardWSAdapter:
                 "message": "Internal error processing approval decision",
             })
 
-    async def _handle_emergency_stop(self, ws: WebSocket) -> None:
+    async def _handle_emergency_stop(self, ws: WebSocket, user=None) -> None:
+        if self._auth_enabled:
+            if _is_jwt_expired(user):
+                logger.warning("WS JWT expired during session; rejecting emergency_stop")
+                await ws.send_json({
+                    "type": "error",
+                    "kind": "auth_rejected",
+                    "event_id": "",
+                    "message": "Forbidden: Admin privileges required for emergency stop",
+                })
+                return
+            if not has_stateless_admin(user):
+                live_user = await self._resolve_live_user(user)
+                if getattr(live_user, "is_platform_admin", False) is not True and not has_stateless_admin(live_user):
+                    kind = "iam_unavailable" if getattr(live_user, "iam_degraded", False) is True else "auth_rejected"
+                    await ws.send_json({
+                        "type": "error",
+                        "kind": kind,
+                        "event_id": "",
+                        "message": "IAM service temporarily unavailable" if kind == "iam_unavailable" else "Forbidden: Admin privileges required for emergency stop",
+                    })
+                    return
         cancelled = await self._brain.emergency_stop()
         await ws.send_json({
             "type": "emergency_stop_ack",
@@ -457,7 +555,9 @@ class DashboardWSAdapter:
         })
         logger.critical("WS emergency stop: %d tasks cancelled", cancelled)
 
-    async def _handle_create_kargo_event(self, ws: WebSocket, data: dict) -> None:
+    async def _handle_create_kargo_event(self, ws: WebSocket, data: dict, user=None) -> None:
+        if self._auth_enabled and await self._require_live_ws_email(ws, user, auth_msg="Authentication required") is None:
+            return
         project = data.get("project", "")
         stage = data.get("stage", "")
         directive = data.get("directive", "")

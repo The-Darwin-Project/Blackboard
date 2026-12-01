@@ -10,8 +10,8 @@
  * - Incremental updates from WebSocket push
  * - Polling safety net (10s) to catch missed WS messages
  */
-import { useCallback, useEffect, useRef } from 'react';
-import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
+import { useCallback, useContext, useEffect, useRef } from 'react';
+import { QueryClientContext, useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   getActiveEvents,
   getWaitingApprovalEvents,
@@ -65,7 +65,7 @@ export function useEventDocument(eventId: string | null) {
     refetchInterval: 5_000,
     refetchOnWindowFocus: true,
     retry: (failureCount, error) => {
-      if (error && 'status' in error && (error as any).status === 404) return false;
+      if (error && 'status' in error && (error as { status?: number }).status === 404) return false;
       return failureCount < 2;
     },
   });
@@ -153,9 +153,9 @@ const HH_INVALIDATE_COOLDOWN_MS = 1500;
  * Hook to invalidate queue queries (called by WebSocket message handler).
  */
 export function useQueueInvalidation() {
-  const queryClient = useQueryClient();
+  const queryClient = useContext(QueryClientContext);
   const optimisticPatchTurn = (eventId: string, turn: ConversationTurn) => {
-    queryClient.setQueryData<EventDocument>(['eventDocument', eventId], (old) => old ? { ...old, conversation: old.conversation.map((t: ConversationTurn) => t.turn === turn.turn ? turn : t) } : old);
+    queryClient?.setQueryData<EventDocument>(['eventDocument', eventId], (old) => old ? { ...old, conversation: old.conversation.map((t: ConversationTurn) => t.turn === turn.turn ? turn : t) } : old);
   };
   const hhCooldownTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const hhPendingTrailingRef = useRef(false);
@@ -172,8 +172,8 @@ export function useQueueInvalidation() {
 
   const invalidateHeadhunter = useCallback(() => {
     const runInvalidation = () => {
-      queryClient.invalidateQueries({ queryKey: ['headhunterPending'] });
-      queryClient.invalidateQueries({ queryKey: ['headhunterStatus'] });
+      queryClient?.invalidateQueries({ queryKey: ['headhunterPending'] });
+      queryClient?.invalidateQueries({ queryKey: ['headhunterStatus'] });
     };
 
     if (hhCooldownTimerRef.current !== null) {
@@ -192,20 +192,20 @@ export function useQueueInvalidation() {
   }, [queryClient]);
 
   return {
-    invalidateActive: () => queryClient.invalidateQueries({ queryKey: ['activeEvents'] }),
-    invalidateEvent: (eventId: string) => queryClient.invalidateQueries({ queryKey: ['eventDocument', eventId] }),
+    invalidateActive: () => queryClient?.invalidateQueries({ queryKey: ['activeEvents'] }),
+    invalidateEvent: (eventId: string) => queryClient?.invalidateQueries({ queryKey: ['eventDocument', eventId] }),
     invalidateAll: () => {
-      queryClient.invalidateQueries({ queryKey: ['activeEvents'] });
-      queryClient.invalidateQueries({ queryKey: ['eventDocument'] });
+      queryClient?.invalidateQueries({ queryKey: ['activeEvents'] });
+      queryClient?.invalidateQueries({ queryKey: ['eventDocument'] });
     },
-    invalidateClosed: () => queryClient.invalidateQueries({ queryKey: ['closedEvents'] }),
-    invalidateWaitingApproval: () => queryClient.invalidateQueries({ queryKey: ['waitingApprovalEvents'] }),
+    invalidateClosed: () => queryClient?.invalidateQueries({ queryKey: ['closedEvents'] }),
+    invalidateWaitingApproval: () => queryClient?.invalidateQueries({ queryKey: ['waitingApprovalEvents'] }),
     optimisticPatchTurn,
     invalidateHeadhunter,
-    invalidateAligner: () => queryClient.invalidateQueries({ queryKey: ['alignerPending'] }),
-    invalidateJenkins: () => queryClient.invalidateQueries({ queryKey: ['jenkinsPending'] }),
+    invalidateAligner: () => queryClient?.invalidateQueries({ queryKey: ['alignerPending'] }),
+    invalidateJenkins: () => queryClient?.invalidateQueries({ queryKey: ['jenkinsPending'] }),
     optimisticRemoveEvent: (eventId: string) => {
-      queryClient.setQueryData<ActiveEvent[]>(['activeEvents'], (old) =>
+      queryClient?.setQueryData<ActiveEvent[]>(['activeEvents'], (old) =>
         old ? old.filter((e) => e.id !== eventId) : old,
       );
     },
@@ -216,7 +216,7 @@ export function useQueueInvalidation() {
       eventId: string,
       patch: Omit<Partial<ActiveEvent>, 'evidence'> & { evidence?: Partial<EventEvidence> },
     ) => {
-      queryClient.setQueryData<ActiveEvent[]>(['activeEvents'], (old) => {
+      queryClient?.setQueryData<ActiveEvent[]>(['activeEvents'], (old) => {
         if (!old) return old;
         return old.map((e) => {
           if (e.id !== eventId) return e;
@@ -229,7 +229,7 @@ export function useQueueInvalidation() {
           };
         });
       });
-      queryClient.setQueryData<EventDocument>(['eventDocument', eventId], (old) => {
+      queryClient?.setQueryData<EventDocument>(['eventDocument', eventId], (old) => {
         if (!old) return old;
         return {
           ...old,
@@ -242,7 +242,7 @@ export function useQueueInvalidation() {
       });
     },
     optimisticUpdateTurnStatus: (eventId: string, status: MessageStatus, turns: number[] | 'all') => {
-      queryClient.setQueryData(['eventDocument', eventId], (old: EventDocument | undefined) => {
+      queryClient?.setQueryData(['eventDocument', eventId], (old: EventDocument | undefined) => {
         if (!old?.conversation) return old;
         return {
           ...old,

@@ -9,7 +9,7 @@
 import { useState, useEffect, useRef, useCallback } from 'react';
 import { useEventDocument, useQueueInvalidation } from '../hooks/useQueue';
 import { useWSMessage } from '../contexts/WebSocketContext';
-import { closeEvent, enforceCasualDomain, getEventReport } from '../api/client';
+import { closeEvent, dispatchOpsError, enforceCasualDomain, getEventReport } from '../api/client';
 import type { ConversationTurn } from '../api/types';
 import TurnBubble, { StatusBadge } from './TurnBubble';
 import MarkdownViewer from './MarkdownViewer';
@@ -201,7 +201,9 @@ export function ConversationFeed({ eventId, onInvalidateActive, onClose, onOpenC
             <button
               onClick={() => {
                 if (window.confirm(`Force-close event ${selectedEvent.id}?\nThis will stop all Brain processing.`)) {
-                  closeEvent(selectedEvent.id).then(() => handleStatusChange());
+                  closeEvent(selectedEvent.id)
+                    .then(() => handleStatusChange())
+                    .catch((err: unknown) => dispatchOpsError(err, selectedEvent.id));
                 }
               }}
               style={{ background: '#7f1d1d', border: '1px solid #dc262644', borderRadius: 4, color: '#fca5a5', fontSize: 12, padding: '3px 10px', cursor: 'pointer', fontWeight: 600 }}

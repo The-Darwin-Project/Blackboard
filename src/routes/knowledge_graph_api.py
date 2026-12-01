@@ -1,12 +1,8 @@
 # BlackBoard/src/routes/knowledge_graph_api.py
 # @ai-rules:
-# 1. [Constraint]: Router is only mounted in main.py when DEX_ENABLED (same as
-#    timekeeper.py / shifts.py). Properties exposed here are an unbounded JSONB
-#    blob from LLM extraction over internal agent output -- do not reuse the
-#    /topology/graph "no auth" precedent, that endpoint only exposes bounded
-#    structured fields. Do not add Depends(require_auth) here instead: with
-#    DEX_ENABLED=false, require_auth always 401s (anonymous has no email), which
-#    would make these reads unreachable in the common (non-Dex) deployment.
+# 1. [Constraint]: Router is mounted in main.py when is_auth_enabled() (same as
+#    timekeeper.py / shifts.py), AND read endpoints enforce Depends(require_authenticated_if_enabled)
+#    for defense-in-depth (401 when unauthenticated, reachable when auth off).
 # 2. [Pattern]: Fail-open — returns [] or {} when KG store is unavailable, never 503.
 # 3. [Pattern]: Uses get_kg_store() dependency from dependencies.py.
 # 4. [Constraint]: list_services + get_service_detail delegate to KGStore methods (no raw SQL here).
@@ -20,8 +16,9 @@ from __future__ import annotations
 
 import logging
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, Depends, HTTPException
 
+from ..auth import require_authenticated_if_enabled
 from ..dependencies import get_kg_store
 
 logger = logging.getLogger(__name__)
@@ -30,7 +27,7 @@ router = APIRouter(prefix="/api/knowledge-graph", tags=["knowledge-graph"])
 
 
 @router.get("/services")
-async def list_services():
+async def list_services(_user=Depends(require_authenticated_if_enabled)):
     """List Service entities from the Knowledge Graph (last 7 days)."""
     store = await get_kg_store()
     if not store:
@@ -48,7 +45,7 @@ async def list_services():
 
 
 @router.get("/services/{entity_id}")
-async def get_service_detail(entity_id: str):
+async def get_service_detail(entity_id: str, _user=Depends(require_authenticated_if_enabled)):
     """Get a single service with all its relationships."""
     store = await get_kg_store()
     if not store:
@@ -74,7 +71,7 @@ async def get_service_detail(entity_id: str):
 
 
 @router.get("/stats")
-async def get_stats():
+async def get_stats(_user=Depends(require_authenticated_if_enabled)):
     """Aggregate counts by entity type and relationship type."""
     store = await get_kg_store()
     if not store:

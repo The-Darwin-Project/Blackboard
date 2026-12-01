@@ -1,7 +1,10 @@
 // BlackBoard/ui/src/__tests__/sidebarMenus.test.ts
+// @ai-rules:
+// 1. [Constraint]: Pure testing utilities
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import fs from 'node:fs';
 import path from 'node:path';
+import * as apiClient from '../api/client';
 import {
   agentMenuItems,
   eventMenuItems,
@@ -12,7 +15,7 @@ import {
   isGitHubTodo,
   isGitHubIssue,
 } from '../components/ops/sidebarMenus';
-import type { ActiveEvent, AgentRegistryEntry, KargoStageStatus } from '../api/types';
+import type { AgentRegistryEntry, KargoStageStatus } from '../api/types';
 import type { HeadhunterTodo } from '../api/client';
 
 const originalClipboard = Object.getOwnPropertyDescriptor(navigator, 'clipboard');
@@ -50,14 +53,20 @@ describe('agentMenuItems', () => {
 });
 
 describe('eventMenuItems', () => {
+  const buildEventMenu = eventMenuItems as unknown as (
+    evt: { id: string; status: string; source: string; evidence?: unknown; approval_requested_sha?: string | null },
+    selectEvent: (id: string) => void,
+    onClosed?: () => void,
+    onError?: (err: unknown) => void,
+  ) => ReturnType<typeof eventMenuItems>;
+
   it('includes MR link when source is headhunter with gitlab_context', () => {
     const selectEvent = vi.fn();
-    const send = vi.fn();
     const evt = {
       id: 'evt-1', status: 'active', source: 'headhunter',
       evidence: { gitlab_context: { target_url: 'https://gitlab.com/mr/1' } },
     };
-    const items = eventMenuItems(evt, selectEvent, send, true);
+    const items = buildEventMenu(evt, selectEvent);
     const mrItem = items.find(i => i.id === 'open-mr');
     expect(mrItem).toBeDefined();
     expect(mrItem?.label).toBe('Open MR in GitLab');
@@ -65,7 +74,7 @@ describe('eventMenuItems', () => {
 
   it('excludes MR link for non-headhunter events', () => {
     const evt = { id: 'evt-2', status: 'active', source: 'chat' };
-    const items = eventMenuItems(evt, vi.fn(), vi.fn(), true);
+    const items = buildEventMenu(evt, vi.fn());
     const mrItem = items.find(i => i.id === 'open-mr');
     expect(mrItem).toBeUndefined();
   });
@@ -78,7 +87,7 @@ describe('eventMenuItems', () => {
       source: 'headhunter',
       evidence: { github_context: { pr_url: 'https://github.com/o/r/pull/1' } },
     };
-    const items = eventMenuItems(evt, vi.fn(), vi.fn(), true);
+    const items = buildEventMenu(evt, vi.fn());
     const prItem = items.find(i => i.id === 'open-mr');
     expect(prItem).toBeDefined();
     expect(prItem?.label).toBe('Open PR in GitHub');
@@ -92,7 +101,7 @@ describe('eventMenuItems', () => {
       source: 'headhunter',
       evidence: { github_issue_context: { html_url: 'https://github.com/o/r/issues/2' } },
     };
-    const items = eventMenuItems(evt, vi.fn(), vi.fn(), true);
+    const items = buildEventMenu(evt, vi.fn());
     const issueItem = items.find(i => i.id === 'open-mr');
     expect(issueItem).toBeDefined();
     expect(issueItem?.label).toBe('Open Issue in GitHub');
@@ -105,7 +114,7 @@ describe('eventMenuItems', () => {
       source: 'headhunter',
       evidence: { target_url: 'https://github.com/o/r/issues/42' },
     };
-    const items = eventMenuItems(evt, vi.fn(), vi.fn(), true);
+    const items = buildEventMenu(evt, vi.fn());
     const issueItem = items.find(i => i.id === 'open-mr');
     expect(issueItem).toBeDefined();
     expect(issueItem?.label).toBe('Open Issue in GitHub');
@@ -113,17 +122,58 @@ describe('eventMenuItems', () => {
 
   it('removes Approve Plan and Reject Plan from eventMenuItems for multi-option UI', () => {
     const evt = { id: 'evt-wait', status: 'waiting_approval', source: 'chat' };
-    const items = eventMenuItems(evt, vi.fn(), vi.fn(), true);
+    const items = buildEventMenu(evt, vi.fn());
     expect(items.find(i => i.id === 'approve')).toBeUndefined();
     expect(items.find(i => i.id === 'reject')).toBeUndefined();
     expect(items.find(i => i.label === 'Approve Plan')).toBeUndefined();
     expect(items.find(i => i.label === 'Reject Plan')).toBeUndefined();
   });
+
+  it('Force Close calls closeEvent(evt.id) and invokes onClosed without disabling when WS disconnected', async () => {
+    vi.stubGlobal('confirm', vi.fn(() => true));
+    const closeSpy = vi.spyOn(apiClient, 'closeEvent').mockResolvedValue({ status: 'closed', event_id: 'evt-fc-1' } as never);
+    const onClosed = vi.fn();
+    const evt = { id: 'evt-fc-1', status: 'active', source: 'chat' };
+    const items = buildEventMenu(evt, vi.fn(), onClosed);
+    const stopItem = items.find(i => i.id === 'stop');
+    expect(stopItem).toBeDefined();
+    expect(stopItem?.disabled).toBeFalsy();
+    stopItem?.onClick();
+    await Promise.resolve();
+    await new Promise(r => setTimeout(r, 0));
+    expect(closeSpy).toHaveBeenCalledWith('evt-fc-1');
+    expect(onClosed).toHaveBeenCalledTimes(1);
+  });
+
+  it('Force Close surfaces 403/503 rejection via onError or darwin:opsError CustomEvent', async () => {
+    vi.stubGlobal('confirm', vi.fn(() => true));
+    const err = new apiClient.ApiError(403, 'Forbidden', '/queue/evt-fc-2/close', 'Not authorized');
+    vi.spyOn(apiClient, 'closeEvent').mockRejectedValue(err);
+    const onError = vi.fn();
+    const opsEvents: CustomEvent[] = [];
+    const listener = (e: Event) => opsEvents.push(e as CustomEvent);
+    window.addEventListener('darwin:opsError', listener);
+    try {
+      const evt = { id: 'evt-fc-2', status: 'active', source: 'chat' };
+      const items = buildEventMenu(evt, vi.fn(), vi.fn(), onError);
+      const stopItem = items.find(i => i.id === 'stop');
+      stopItem?.onClick();
+      await Promise.resolve();
+      await new Promise(r => setTimeout(r, 0));
+      expect(onError.mock.calls.length > 0 || opsEvents.length > 0).toBe(true);
+    } finally {
+      window.removeEventListener('darwin:opsError', listener);
+    }
+  });
 });
 
 describe('eventMenuItems label precedence and URL validation', () => {
+  const buildEventMenu = eventMenuItems as unknown as (
+    evt: { id: string; status: string; source: string; evidence?: unknown },
+    selectEvent: (id: string) => void,
+  ) => ReturnType<typeof eventMenuItems>;
   const labelFor = (evidence: Record<string, unknown>, source = 'headhunter') => {
-    const items = eventMenuItems({ id: 'e', status: 'active', source, evidence }, vi.fn(), vi.fn(), true);
+    const items = buildEventMenu({ id: 'e', status: 'active', source, evidence }, vi.fn());
     return items.find(i => i.id === 'open-mr')?.label;
   };
 
@@ -735,5 +785,17 @@ describe('HeadhunterQueuePanel removal guard (T-16)', () => {
     };
     walk(uiSrcDir);
     expect(matches).toEqual([]);
+  });
+});
+
+describe('dispatchOpsError 409 mapping', () => {
+  it('dispatches darwin:opsError with kind === closed for 409 status', () => {
+    const dispatchSpy = vi.spyOn(window, 'dispatchEvent');
+    const err = new apiClient.ApiError(409, 'Conflict', '/queue/evt-1/close', 'Already closed');
+    apiClient.dispatchOpsError(err, 'evt-1');
+    expect(dispatchSpy).toHaveBeenCalledTimes(1);
+    const ev = dispatchSpy.mock.calls[0][0] as CustomEvent;
+    expect(ev.type).toBe('darwin:opsError');
+    expect(ev.detail).toEqual({ eventId: 'evt-1', kind: 'closed', message: 'Already closed' });
   });
 });

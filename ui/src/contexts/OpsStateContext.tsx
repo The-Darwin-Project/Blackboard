@@ -30,6 +30,11 @@ const isEvidenceSeverity = (v: unknown): v is EventEvidence['brain_severity'] =>
   typeof v === 'string' && EVIDENCE_SEVERITIES.includes(v);
 
 const SELECTED_EVENT_STORAGE_KEY = 'darwin:selectedEventId';
+const VALID_ERROR_KINDS: readonly ApprovalErrorKind[] = [
+  'sha_drift', 'sha_unresolvable', 'closed', 'stale_approval', 'not_waiting',
+  'invalid_option', 'invalid_image', 'image_too_large', 'ambiguous_options',
+  'auth_rejected', 'iam_unavailable',
+];
 
 export const AGENTS = ['architect', 'sysadmin', 'developer', 'qe'] as const;
 
@@ -112,7 +117,7 @@ export function OpsControlProvider({ children }: { children: ReactNode }) {
     const fetchAgents = async () => {
       try {
         const agents = await getAgents();
-        setRegisteredAgents(agents);
+        if (Array.isArray(agents)) setRegisteredAgents(agents);
       } catch { /* fire-and-forget */ }
     };
     fetchAgents();
@@ -177,8 +182,9 @@ export function OpsControlProvider({ children }: { children: ReactNode }) {
   const { data: activeEvents } = useActiveEvents();
 
   const ephemeralAgents = useMemo(() => {
-    const ephemeral = registeredAgents.filter((a: AgentRegistryEntry) => a.ephemeral);
-    const activeIds = activeEvents?.map(e => e.id);
+    const list = Array.isArray(registeredAgents) ? registeredAgents : [];
+    const ephemeral = list.filter((a: AgentRegistryEntry) => a.ephemeral);
+    const activeIds = Array.isArray(activeEvents) ? activeEvents.map(e => e.id) : undefined;
     if (!activeIds) return ephemeral;
     return ephemeral.filter(a =>
       !a.bound_event_id
@@ -188,6 +194,17 @@ export function OpsControlProvider({ children }: { children: ReactNode }) {
   }, [registeredAgents, activeEvents]);
 
   selectedEventIdRef.current = selectedEventId;
+
+  useEffect(() => {
+    const onOpsError = (e: Event) => {
+      const detail = (e as CustomEvent<{ kind?: ApprovalErrorKind; message?: string; eventId?: string }>).detail;
+      if (!detail?.message) return;
+      const kind: ApprovalErrorKind = detail.kind && VALID_ERROR_KINDS.includes(detail.kind) ? detail.kind : 'auth_rejected';
+      setApprovalError({ eventId: detail.eventId, kind, message: detail.message });
+    };
+    window.addEventListener('darwin:opsError', onOpsError);
+    return () => window.removeEventListener('darwin:opsError', onOpsError);
+  }, []);
 
   useWSReconnect(() => { invalidateAll(); invalidateKargoStages(); invalidateHeadhunter(); invalidateAligner(); invalidateJenkins(); });
 
@@ -283,11 +300,7 @@ export function OpsControlProvider({ children }: { children: ReactNode }) {
       setKargoEventResult({ status: msg.status as KargoEventResult['status'], detail: msg.detail as string });
     } else if (msg.type === 'error') {
       const kind = msg.kind as string;
-      const validKinds: ApprovalErrorKind[] = [
-        'sha_drift', 'sha_unresolvable', 'closed', 'stale_approval', 'not_waiting',
-        'invalid_option', 'invalid_image', 'image_too_large', 'ambiguous_options'
-      ];
-      if (validKinds.includes(kind as ApprovalErrorKind)) {
+      if (VALID_ERROR_KINDS.includes(kind as ApprovalErrorKind)) {
         const str = (v: unknown): string | undefined => (typeof v === 'string' && v ? v : undefined);
         setApprovalError({
           eventId: str(msg.event_id),

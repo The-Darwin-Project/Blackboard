@@ -105,6 +105,78 @@ class TestRequireObsAdminRealPath:
         user = await auth.require_obs_admin(_mock_request({"authorization": "Bearer tok"}))
         assert user.email == "u1@test.com"
 
+    @pytest.mark.asyncio
+    async def test_allows_iam_platform_admin_without_obs_admin_groups(self, monkeypatch):
+        """C6-L3: require_obs_admin honors principal.is_platform_admin is True even when OBS_ADMIN_GROUPS is empty."""
+        from types import SimpleNamespace
+        from src.iam.memory_repo import InMemoryIAMRepository
+        from src.iam.reconciler import JITIdentityReconciler
+        from src.iam.runtime import reset_iam_runtime, set_iam_runtime
+
+        monkeypatch.setenv("IAM_ENABLED", "true")
+        monkeypatch.setattr(auth, "DEX_ENABLED", True)
+        monkeypatch.setattr(auth, "OBS_ADMIN_GROUPS", frozenset())
+        monkeypatch.setattr(
+            auth, "_validate_jwt",
+            lambda token: {"sub": "u1", "email": "bootadmin@test.com", "groups": []},
+        )
+        repo = InMemoryIAMRepository()
+        await repo.upsert_jit_user(
+            email="bootadmin@test.com", display_name="Boot", full_name="Boot",
+            is_platform_admin=True, is_platform_admin_source="bootstrap",
+        )
+        reconciler = JITIdentityReconciler(repo)
+
+        class _DirectCache:
+            async def resolve(self, user):
+                return await reconciler.reconcile_user(user)
+
+        set_iam_runtime(
+            pool=SimpleNamespace(is_healthy=True),
+            repo=repo,
+            cache=_DirectCache(),
+        )
+        try:
+            user = await auth.require_obs_admin(_mock_request({"authorization": "Bearer tok"}))
+            assert user.email == "bootadmin@test.com"
+            assert getattr(user, "is_platform_admin", False) is True
+        finally:
+            reset_iam_runtime()
+
+    @pytest.mark.asyncio
+    async def test_pg_outage_stateless_first_allows_obs_admin_and_503_for_others(self, monkeypatch):
+        """6-col Matrix: on PG outage, OBS_ADMIN_GROUPS succeeds statelessly; non-group user gets 503 iam_unavailable."""
+        from types import SimpleNamespace
+        from src.iam.models import PrincipalContext
+        from src.iam.runtime import reset_iam_runtime, set_iam_runtime
+
+        monkeypatch.setenv("IAM_ENABLED", "true")
+        monkeypatch.setattr(auth, "DEX_ENABLED", True)
+        monkeypatch.setattr(auth, "OBS_ADMIN_GROUPS", frozenset({"obs-admins"}))
+
+        class _DegradedCache:
+            async def resolve(self, user):
+                return PrincipalContext.from_user(user, resolution="degraded", iam_degraded=True)
+
+        set_iam_runtime(pool=SimpleNamespace(is_healthy=False), repo=None, cache=_DegradedCache())
+        try:
+            monkeypatch.setattr(
+                auth, "_validate_jwt",
+                lambda token: {"sub": "u1", "email": "stateless@test.com", "groups": ["obs-admins"]},
+            )
+            ok_user = await auth.require_obs_admin(_mock_request({"authorization": "Bearer tok"}))
+            assert ok_user.email == "stateless@test.com"
+
+            monkeypatch.setattr(
+                auth, "_validate_jwt",
+                lambda token: {"sub": "u2", "email": "other@test.com", "groups": []},
+            )
+            with pytest.raises(HTTPException) as exc_info:
+                await auth.require_obs_admin(_mock_request({"authorization": "Bearer tok"}))
+            assert exc_info.value.status_code == 503
+        finally:
+            reset_iam_runtime()
+
 
 # =========================================================================
 # End-to-end wiring: routes must actually declare Depends(require_auth) /

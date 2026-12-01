@@ -20,8 +20,8 @@ import {
 } from 'lucide-react';
 import { ACTOR_COLORS } from '../../constants/colors';
 import { safeOpen } from '../../utils/safeOpen';
+import { closeEvent, dispatchOpsError, type HeadhunterTodo } from '../../api/client';
 import type { AgentRegistryEntry, KargoStageStatus, JiraMission, JenkinsPendingItem } from '../../api/types';
-import type { HeadhunterTodo } from '../../api/client';
 import type { ContextMenuItem } from './ContextMenu';
 
 const GITHUB_HOSTS = new Set(['github.com', 'www.github.com']);
@@ -83,8 +83,8 @@ export function agentMenuItems(
 export function eventMenuItems(
   evt: { id: string; status: string; source: string; evidence?: unknown; approval_requested_sha?: string | null },
   selectEvent: (id: string) => void,
-  send: (data: Record<string, unknown>) => void,
-  connected: boolean,
+  onClosed?: () => void,
+  onError?: (err: unknown) => void,
 ): ContextMenuItem[] {
   const ev = evt.evidence as Record<string, unknown> | undefined;
   const gc = ev?.gitlab_context as Record<string, unknown> | undefined;
@@ -122,8 +122,15 @@ export function eventMenuItems(
       { id: 'sep-mr', label: '', icon: null, separator: true, onClick: () => {} },
     ] : []),
     { id: 'stop', label: 'Force Close', icon: <Square size={18} />, danger: true,
-      onClick: () => { if (window.confirm(`Force close ${evt.id}?`)) send({ type: 'emergency_stop' }); },
-      disabled: !connected },
+      onClick: () => {
+        if (!window.confirm(`Force close ${evt.id}?`)) return;
+        closeEvent(evt.id)
+          .then(() => onClosed?.())
+          .catch((err: unknown) => {
+            dispatchOpsError(err, evt.id);
+            onError?.(err);
+          });
+      }},
     { id: 'sep2', label: '', icon: null, separator: true, onClick: () => {} },
     { id: 'copy', label: 'Copy Event ID', icon: <Copy size={18} />, color: '#64748b', onClick: () => navigator.clipboard.writeText(evt.id) },
   ];

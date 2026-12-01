@@ -81,3 +81,8 @@ ui/vitest.config.ts
 ui/tsconfig.json
 ui/tsconfig.app.json
 ui/tsconfig.node.json
+
+# Sidecar prompt rules, reviewer templates & agent skills (markdown-only, unused by --code-only)
+gemini-sidecar/skills/**
+gemini-sidecar/rules/**
+gemini-sidecar/agents/**

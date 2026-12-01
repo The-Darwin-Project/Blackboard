@@ -11,6 +11,7 @@ import ActivityStream from '../ActivityStream';
 import FlowHealthWidget from './FlowHealthWidget';
 import WaitingBell from '../WaitingBell';
 import { useConfig } from '../../hooks/useConfig';
+import { useIamMe } from '../../hooks/useIam';
 import { useTopology } from '../../hooks';
 import { useOpsControl } from '../../contexts/OpsStateContext';
 import { useAuth } from '../../contexts/AuthContext';
@@ -23,7 +24,10 @@ export default function ActivityPanel() {
   const { data: config } = useConfig();
   const { isError, isFetching } = useTopology();
   const { connected, send, autoHotspot, toggleAutoHotspot } = useOpsControl();
-  const { user, isAuthenticated, logout } = useAuth();
+  const { user, isAuthenticated, authConfig, logout } = useAuth();
+  const authActive = Boolean(config?.auth?.enabled || config?.trustedProxyEnabled || authConfig?.enabled);
+  const { data: iamMe, isError: iamMeError } = useIamMe(authActive);
+  const showStop = !authActive || Boolean(iamMe?.is_platform_admin || iamMe?.break_glass_eligible || iamMe?.iam_degraded || iamMeError);
   const userName = user?.profile?.preferred_username || user?.profile?.name || user?.profile?.email || '';
 
   const [expanded, setExpanded] = useState(
@@ -91,21 +95,23 @@ export default function ActivityPanel() {
           Auto
         </button>
 
-        <button type="button"
-          onClick={() => {
-            if (!window.confirm('Emergency stop will cancel all active tasks. Continue?')) return;
-            send({ type: 'emergency_stop' });
-          }}
-          disabled={!connected}
-          title={!connected ? 'Not connected' : 'Cancel all active tasks'}
-          className={`flex items-center gap-1 px-2 py-0.5 rounded text-[11px] font-semibold transition-colors ${
-            connected
-              ? 'bg-red-600 text-white hover:bg-red-700 cursor-pointer'
-              : 'bg-red-600/50 text-white/70 opacity-50 cursor-not-allowed'
-          }`}>
-          <Square className="w-3 h-3 fill-current" />
-          STOP
-        </button>
+        {showStop && (
+          <button type="button"
+            onClick={() => {
+              if (!window.confirm('Emergency stop will cancel all active tasks. Continue?')) return;
+              send({ type: 'emergency_stop' });
+            }}
+            disabled={!connected}
+            title={!connected ? 'Not connected' : 'Cancel all active tasks'}
+            className={`flex items-center gap-1 px-2 py-0.5 rounded text-[11px] font-semibold transition-colors ${
+              connected
+                ? 'bg-red-600 text-white hover:bg-red-700 cursor-pointer'
+                : 'bg-red-600/50 text-white/70 opacity-50 cursor-not-allowed'
+            }`}>
+            <Square className="w-3 h-3 fill-current" />
+            STOP
+          </button>
+        )}
 
         {/* Spacer */}
         <div className="flex-1" />
