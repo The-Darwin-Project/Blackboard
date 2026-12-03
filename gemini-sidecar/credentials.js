@@ -11,8 +11,9 @@
 // 5. [Gotcha]: findPrivateKeyPath/createAppJWT are internal — not exported; only public API exposed.
 // 6. [Gotcha]: _lastCLILoginTime is module-scoped dedup — setupCLILogins skips ArgoCD/Kargo login if already done within 5 min.
 // 7. [Gotcha]: setupArgoCDMCP sets NODE_TLS_REJECT_UNAUTHORIZED=0 globally when ARGOCD_INSECURE=true.
-// 8. [Pattern]: Remote K8s clusters: setupRemoteK8sMCPs scans /secrets/remote-clusters/<name>/kubeconfig
-//    and registers kubernetes-mcp-server (--read-only --toolsets core,config,tekton).
+// 8. [Pattern]: Remote K8s clusters: setupRemoteK8sMCPs scans /secrets/remote-clusters/<name>/kubeconfig,
+//    writes a 0o600 TOML config under /tmp/k8s-mcp (read_only=true, toolsets=["core","config","tekton"]) via O_EXCL|O_NOFOLLOW,
+//    registers kubernetes-mcp-server --config, and clears stale registrations fail-closed if TOML write fails.
 // 9. [Pattern]: Jenkins uses static user/api-token auth (GitLab PAT pattern). hasJenkinsCredentials()/
 //    setupJenkinsMCP() are role-gated at the CALL SITE (server.js/ws-server.js/ws-client.js), not here --
 //    the Secret is mounted for every ephemeral role, only sysadmin/developer register the MCP.
@@ -21,9 +22,16 @@
 const fs = require('fs');
 const path = require('path');
 const os = require('os');
+const crypto = require('crypto');
 const { spawn, execSync, execFileSync } = require('child_process');
 const jwt = require('jsonwebtoken');
-const { resolveCommand, writeClaudeMcpServer, writeAgyMcpServer } = require('./cli-setup');
+const {
+  resolveCommand,
+  writeClaudeMcpServer,
+  writeAgyMcpServer,
+  removeClaudeMcpServer,
+  removeAgyMcpServer,
+} = require('./cli-setup');
 const { isReadOnlyRoleName } = require('./roles');
 
 // --- GitHub App ---
@@ -650,50 +658,153 @@ async function setupCLILogins() {
 
 // --- Remote K8s Clusters ---
 const REMOTE_CLUSTERS_PATH = '/secrets/remote-clusters';
+const REMOTE_CLUSTERS_META_PATH = '/config/remote-clusters';
+const REMOTE_K8S_MCP_CONFIG_DIR = path.join(os.tmpdir(), 'k8s-mcp');
+
+function isValidClusterName(name) {
+  return (
+    typeof name === 'string' &&
+    name.length > 0 &&
+    !name.includes('/') &&
+    !name.includes('\\') &&
+    name !== '.' &&
+    name !== '..'
+  );
+}
+
+/**
+ * Render a TOML configuration string for kubernetes-mcp-server (v0.1.3+ removed
+ * --kubeconfig, --read-only, and --toolsets CLI flags in favor of --config <file.toml>).
+ * Validates kubeconfigPath and escapes DEL (\x7f) for valid TOML basic strings.
+ */
+function buildRemoteK8sMcpToml({ kubeconfigPath }) {
+  if (typeof kubeconfigPath !== 'string' || kubeconfigPath.length === 0) {
+    throw new Error('Invalid kubeconfigPath: must be a non-empty string');
+  }
+  if (/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/.test(kubeconfigPath)) {
+    throw new Error('Invalid kubeconfigPath: unpaired UTF-16 surrogate');
+  }
+  const escapedPath = JSON.stringify(kubeconfigPath).replace(/\x7f/g, '\\u007f');
+  return [
+    'read_only = true',
+    `kubeconfig = ${escapedPath}`,
+    'toolsets = ["core", "config", "tekton"]',
+    '',
+  ].join('\n');
+}
+
+/**
+ * Atomically write a 0o600 TOML config file for kubernetes-mcp-server using a
+ * collision-free stem and O_EXCL | O_NOFOLLOW temp file, and return the MCP
+ * server descriptor.
+ */
+function writeRemoteK8sMcpConfig({ name, kubeconfigPath, configDir = REMOTE_K8S_MCP_CONFIG_DIR }) {
+  if (!isValidClusterName(name)) {
+    throw new Error(`Invalid cluster name: ${JSON.stringify(name)}`);
+  }
+  const tomlContent = buildRemoteK8sMcpToml({ kubeconfigPath });
+
+  const safeBase = name.replace(/[^a-zA-Z0-9_-]/g, '_');
+  const fileStem = safeBase === name
+    ? safeBase
+    : `${safeBase}-${crypto.createHash('sha256').update(name).digest('hex').slice(0, 8)}`;
+  const configPath = path.join(configDir, `k8s-mcp-${fileStem}.toml`);
+
+  fs.mkdirSync(configDir, { recursive: true, mode: 0o700 });
+  try { fs.chmodSync(configDir, 0o700); } catch { /* ignore */ }
+
+  const tmpPath = `${configPath}.tmp.${crypto.randomBytes(8).toString('hex')}`;
+  let fd;
+  try {
+    fd = fs.openSync(
+      tmpPath,
+      fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | fs.constants.O_NOFOLLOW,
+      0o600
+    );
+    try {
+      fs.writeFileSync(fd, tomlContent, 'utf8');
+    } finally {
+      fs.closeSync(fd);
+    }
+    fs.renameSync(tmpPath, configPath);
+  } catch (err) {
+    try { fs.unlinkSync(tmpPath); } catch { /* ignore */ }
+    throw err;
+  }
+
+  return {
+    command: resolveCommand('kubernetes-mcp-server'),
+    args: ['--config', configPath],
+  };
+}
 
 /**
  * Scan mounted remote cluster kubeconfigs and register a kubernetes-mcp-server
  * instance for each one. Each cluster appears as K8s_<name> in the CLI's MCP
- * tool list. All instances run in --read-only --toolsets core,config,tekton mode.
+ * tool list. All instances run in read_only=true, toolsets=["core","config","tekton"] mode.
+ * If TOML config generation fails for a cluster, stale K8s_<name> registrations are
+ * removed fail-closed while sibling KubeArchive_<name> registration still proceeds.
  */
-function setupRemoteK8sMCPs() {
-  if (!fs.existsSync(REMOTE_CLUSTERS_PATH)) return;
+function setupRemoteK8sMCPs({
+  clustersDir = REMOTE_CLUSTERS_PATH,
+  metaDir = REMOTE_CLUSTERS_META_PATH,
+  configDir = REMOTE_K8S_MCP_CONFIG_DIR,
+} = {}) {
+  if (!fs.existsSync(clustersDir)) return;
 
   let clusterDirs;
-  try { clusterDirs = fs.readdirSync(REMOTE_CLUSTERS_PATH, { withFileTypes: true }); }
+  try { clusterDirs = fs.readdirSync(clustersDir, { withFileTypes: true }); }
   catch { return; }
-
-  const mcpBin = resolveCommand('kubernetes-mcp-server');
 
   for (const entry of clusterDirs) {
     if (!entry.isDirectory()) continue;
     const name = entry.name;
-    const kubeconfigPath = `${REMOTE_CLUSTERS_PATH}/${name}/kubeconfig`;
+    if (!isValidClusterName(name)) {
+      console.warn(`[${new Date().toISOString()}] Skipping invalid remote cluster directory name: ${JSON.stringify(name)}`);
+      continue;
+    }
+    const kubeconfigPath = path.join(clustersDir, name, 'kubeconfig');
     if (!fs.existsSync(kubeconfigPath)) continue;
 
-    const mcpName = `K8s_${name}`;
-    const mcpConfig = {
-      command: mcpBin,
-      args: ['--kubeconfig', kubeconfigPath, '--read-only', '--toolsets', 'core,config,tekton'],
-    };
-
-    try {
-      writeClaudeMcpServer(mcpName, mcpConfig);
-    } catch (err) {
-      console.error(`[${new Date().toISOString()}] ${mcpName} MCP config (Claude) failed: ${err.message}`);
-    }
-
-    try {
-      writeAgyMcpServer(mcpName, mcpConfig);
-    } catch (err) {
-      console.error(`[${new Date().toISOString()}] ${mcpName} MCP config (agy) failed: ${err.message}`);
-    }
-
-    const metaPath = `/config/remote-clusters/${name}.json`;
+    const metaPath = path.join(metaDir, `${name}.json`);
     let meta = {};
     try { meta = JSON.parse(fs.readFileSync(metaPath, 'utf8')); } catch { }
 
-    console.log(`[${new Date().toISOString()}] ${mcpName} MCP configured (read-only, kubeconfig=${kubeconfigPath}, namespaces=${(meta.namespaces || []).length})`);
+    const mcpName = `K8s_${name}`;
+    let mcpConfig = null;
+    try {
+      mcpConfig = writeRemoteK8sMcpConfig({ name, kubeconfigPath, configDir });
+    } catch (err) {
+      console.error(`[${new Date().toISOString()}] ${mcpName} TOML config write failed: ${err.message}`);
+      // Fail-closed: clear any stale registration from an earlier run
+      try { if (typeof removeClaudeMcpServer === 'function') removeClaudeMcpServer(mcpName); } catch { /* ignore */ }
+      try { if (typeof removeAgyMcpServer === 'function') removeAgyMcpServer(mcpName); } catch { /* ignore */ }
+    }
+
+    if (mcpConfig) {
+      let claudeOk = false;
+      let agyOk = false;
+
+      try {
+        writeClaudeMcpServer(mcpName, mcpConfig);
+        claudeOk = true;
+        console.log(`[${new Date().toISOString()}] ${mcpName} MCP configured for Claude Code`);
+      } catch (err) {
+        console.error(`[${new Date().toISOString()}] ${mcpName} MCP config (Claude) failed: ${err.message}`);
+      }
+
+      try {
+        writeAgyMcpServer(mcpName, mcpConfig);
+        agyOk = true;
+        console.log(`[${new Date().toISOString()}] ${mcpName} MCP configured for agy`);
+      } catch (err) {
+        console.error(`[${new Date().toISOString()}] ${mcpName} MCP config (agy) failed: ${err.message}`);
+      }
+
+      if (claudeOk || agyOk) {
+        console.log(`[${new Date().toISOString()}] ${mcpName} MCP configured (read-only, kubeconfig=${kubeconfigPath}, namespaces=${(meta.namespaces || []).length})`);
+      }
+    }
 
     if (meta.kubearchiveUrl) {
       let token = '';
@@ -740,14 +851,13 @@ function setupRemoteK8sMCPs() {
  * Read cluster metadata from ConfigMap mount. Returns array of
  * { name, displayName, namespacePattern, namespaces } objects.
  */
-function getRemoteClustersMeta() {
-  const metaDir = '/config/remote-clusters';
+function getRemoteClustersMeta(metaDir = REMOTE_CLUSTERS_META_PATH) {
   if (!fs.existsSync(metaDir)) return [];
   const result = [];
   try {
     for (const f of fs.readdirSync(metaDir)) {
       if (!f.endsWith('.json')) continue;
-      try { result.push(JSON.parse(fs.readFileSync(`${metaDir}/${f}`, 'utf8'))); } catch { }
+      try { result.push(JSON.parse(fs.readFileSync(path.join(metaDir, f), 'utf8'))); } catch { }
     }
   } catch { }
   return result;
@@ -1007,6 +1117,8 @@ async function setupGoogleAuthForAgy(options = {}) {
 
 module.exports = {
   buildArgoCDMcpConfig,
+  buildRemoteK8sMcpToml,
+  writeRemoteK8sMcpConfig,
   hasGitHubCredentials,
   generateInstallationToken,
   discoverAndGenerateTokens,

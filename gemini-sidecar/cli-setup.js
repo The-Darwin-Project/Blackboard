@@ -71,6 +71,26 @@ function writeClaudeMcpServer(name, config) {
 }
 
 /**
+ * Remove an MCP server entry from ~/.claude.json if present.
+ * Read-modify-write with atomic rename and 0o600 permissions.
+ * @param {string} name - Server name (e.g. 'K8s_konflux')
+ */
+function removeClaudeMcpServer(name) {
+    if (!name || name === '__proto__' || name === 'constructor' || name === 'prototype') return;
+    if (!fs.existsSync(CLAUDE_JSON_PATH)) return;
+
+    let data = {};
+    try { data = JSON.parse(fs.readFileSync(CLAUDE_JSON_PATH, 'utf8')); } catch { return; }
+    if (!data || !data.mcpServers || !Object.prototype.hasOwnProperty.call(data.mcpServers, name)) return;
+
+    delete data.mcpServers[name];
+    const tmpPath = `${CLAUDE_JSON_PATH}.tmp.${process.pid}`;
+    fs.writeFileSync(tmpPath, JSON.stringify(data, null, 2), { mode: 0o600 });
+    fs.renameSync(tmpPath, CLAUDE_JSON_PATH);
+    try { fs.chmodSync(CLAUDE_JSON_PATH, 0o600); } catch { /* ignore */ }
+}
+
+/**
  * Write an MCP server config into ~/.gemini/config/mcp_config.json (the file agy reads).
  * Read-modify-write: preserves existing keys.
  * Uses 0o600 mode permissions and atomic write via temporary file.
@@ -122,6 +142,28 @@ function writeAgyMcpServer(name, config) {
             }
         }
     } catch { /* ignore */ }
+}
+
+/**
+ * Remove an MCP server entry from ~/.gemini/config/mcp_config.json if present.
+ * No-op unless AGENT_CLI === 'agy' (matches writeAgyMcpServer gate).
+ * @param {string} name - Server name (e.g. 'K8s_konflux')
+ */
+function removeAgyMcpServer(name) {
+    if (!name || name === '__proto__' || name === 'constructor' || name === 'prototype') return;
+    if (AGENT_CLI !== 'agy') return;
+    const agyMcpPath = AGY_MCP_PATH;
+    if (!fs.existsSync(agyMcpPath)) return;
+
+    let data = {};
+    try { data = JSON.parse(fs.readFileSync(agyMcpPath, 'utf8')); } catch { return; }
+    if (!data || !data.mcpServers || !Object.prototype.hasOwnProperty.call(data.mcpServers, name)) return;
+
+    delete data.mcpServers[name];
+    const tmpPath = `${agyMcpPath}.tmp.${process.pid}`;
+    fs.writeFileSync(tmpPath, JSON.stringify(data, null, 2), { mode: 0o600 });
+    fs.renameSync(tmpPath, agyMcpPath);
+    try { fs.chmodSync(agyMcpPath, 0o600); } catch { /* ignore */ }
 }
 
 /**
@@ -470,4 +512,4 @@ function restoreAllSkills() {
     }
 }
 
-module.exports = { initializeCLISettings, resolveCommand, writeClaudeMcpServer, writeAgyMcpServer, writeAgyHooks, registerMCPsAndHooks, filterSkillsByRole, filterSkillsByMode, swapActiveRules, restoreAllSkills, AGY_SKILLS_DIR };
+module.exports = { initializeCLISettings, resolveCommand, writeClaudeMcpServer, removeClaudeMcpServer, writeAgyMcpServer, removeAgyMcpServer, writeAgyHooks, registerMCPsAndHooks, filterSkillsByRole, filterSkillsByMode, swapActiveRules, restoreAllSkills, AGY_SKILLS_DIR };

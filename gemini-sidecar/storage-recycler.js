@@ -17,7 +17,7 @@
 // 7. [Pattern]: statfs failure is reported as ok:false (never as a fake ok:true/finalRatio:0). Non-blocking fs.promises only.
 // 8. [Pattern]: stopStorageRecycler() sets an abort flag checked between deletions and returns the in-flight sweep so SIGTERM can
 //    drain cleanly. The pre-task timeout (STORAGE_PRETASK_TIMEOUT_MS) lives in cli-executor.js, not here.
-// 9. [Pattern]: Sensitive denylist (/var/secrets, /secrets, /app, /tmp/agent-rules on path boundaries; /tmp/gh-token-map*,
+// 9. [Pattern]: Sensitive denylist (/var/secrets, /secrets, /app, /tmp/agent-rules, /tmp/k8s-mcp on path boundaries; /tmp/gh-token-map*,
 //    /tmp/git-creds*, /tmp/.darwin-hooks* by stem) and the /data + /tmp jail are enforced inside isProtectedPath.
 
 const fs = require('fs');
@@ -82,6 +82,7 @@ const SENSITIVE_BOUNDARY_PREFIXES = [
   '/secrets',
   '/app',
   '/tmp/agent-rules',
+  '/tmp/k8s-mcp',
 ];
 
 // Stem-matched denylist: the real names carry a suffix (/tmp/git-creds-1234, /tmp/gh-token-map.json, /tmp/.darwin-hooks-1000).

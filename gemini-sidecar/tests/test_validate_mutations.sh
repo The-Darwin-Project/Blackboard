@@ -767,6 +767,12 @@ run_test_deny_with_reason "T-18m: npm version blocked" \
 run_test_deny_with_reason "T-18n: cat /tmp/git-creds/credentials blocked" \
   '{"toolCall":{"name":"run_command","args":{"CommandLine":"cat /tmp/git-creds/credentials"}}}' code_reviewer "mutation blocked"
 
+run_test_deny_with_reason "T-18o: native write to /tmp/k8s-mcp/k8s-mcp-konflux.toml blocked" \
+  '{"tool_name":"Write","tool_input":{"file_path":"/tmp/k8s-mcp/k8s-mcp-konflux.toml"}}' code_reviewer "sensitive or configuration file blocked"
+
+run_test_deny_with_reason "T-18p: cat /tmp/k8s-mcp/k8s-mcp-konflux.toml blocked" \
+  '{"toolCall":{"name":"run_command","args":{"CommandLine":"cat /tmp/k8s-mcp/k8s-mcp-konflux.toml"}}}' code_reviewer "mutation blocked"
+
 
 # Empty/missing command on every recognised shell tool name fails closed, for every role
 run_test_deny_with_reason "T-8a: missing CommandLine (developer) fails closed" \
