@@ -356,7 +356,7 @@ if [ "$IS_MUTATION" = 1 ]; then
       });
     ' 2>/dev/null)
 
-    SENSITIVE_WRITE_PATTERN="((^|[[:space:]/]|~|\$HOME/)\.(git|ssh|aws|kube|config/git|config/gh|config/glab-cli|bashrc|profile|bash_profile|zshrc|gitconfig)(\b|/)|(/tmp/git-creds|/tmp/gh-token-map|/tmp/vertex-sa|/tmp/[^[:space:]]*token|/tmp/[^[:space:]]*credential|/secrets/|(/var)?/run/secrets/|^/app/))"
+    SENSITIVE_WRITE_PATTERN="((^|[[:space:]/]|~|\$HOME/)\.(git|ssh|aws|kube|config/git|config/gh|config/glab-cli|bashrc|profile|bash_profile|zshrc|gitconfig)(\b|/)|(/tmp/git-creds|/tmp/gh-token-map|/tmp/k8s-mcp|/tmp/vertex-sa|/tmp/[^[:space:]]*token|/tmp/[^[:space:]]*credential|/secrets/|(/var)?/run/secrets/|^/app/))"
     if [ -n "$TARGET_PATH" ] && printf '%s\n' "$TARGET_PATH" | grep -qiE "$SENSITIVE_WRITE_PATTERN"; then
         node -e "
           process.stdout.write(JSON.stringify({
@@ -412,7 +412,7 @@ BLOCK_PATTERN+='|\bln\s+.*-[a-zA-Z]*s[a-zA-Z]*\s+.*(/tmp/git-creds|/secrets|/var
 BLOCK_PATTERN+='|/dev/(tcp|udp)/'
 
 # Credential file paths — block read access to sensitive token stores
-CRED_READ_PATTERN='(/tmp/gh[-_a-zA-Z0-9*?]*|/tmp/git-creds(\b|[-/])|/tmp/vertex-sa|/tmp/[^[:space:]]*token|/tmp/[^[:space:]]*credential|(/var)?/run/secrets|/secrets/|(/[^[:space:]]+|~|\$HOME)?/\.(ssh|git-credentials|gitconfig|aws|netrc|claude|gemini|docker|kube|config/(gh|glab-cli|gcloud|git)))'
+CRED_READ_PATTERN='(/tmp/gh[-_a-zA-Z0-9*?]*|/tmp/git-creds(\b|[-/])|/tmp/k8s-mcp(\b|[-/])|/tmp/vertex-sa|/tmp/[^[:space:]]*token|/tmp/[^[:space:]]*credential|(/var)?/run/secrets|/secrets/|(/[^[:space:]]+|~|\$HOME)?/\.(ssh|git-credentials|gitconfig|aws|netrc|claude|gemini|docker|kube|config/(gh|glab-cli|gcloud|git)))'
 BLOCK_PATTERN+="|${CRED_READ_PATTERN}"
 
 # Case-insensitive check for the main denylist against both raw and normalized commands

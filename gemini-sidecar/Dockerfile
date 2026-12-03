@@ -121,9 +121,12 @@ RUN npm install -g argocd-mcp@latest && \
 
 # K8s MCP server (read-only remote cluster inspection: PipelineRuns, pod logs, events)
 # Native Go binary via npm wrapper -- direct K8s API interaction, no kubectl dependency
-RUN npm install -g kubernetes-mcp-server@latest && \
+# Pinned to 0.1.3: v0.1.3 removed --kubeconfig/--read-only/--toolsets CLI flags in favor of --config <file.toml>
+# (explicit exception to :latest policy; re-run build-time TOML MCP handshake check below before bumping).
+ARG KUBERNETES_MCP_SERVER_VERSION=0.1.3
+RUN npm install -g "kubernetes-mcp-server@${KUBERNETES_MCP_SERVER_VERSION}" && \
     ln -sf "$(npm prefix -g)/bin/kubernetes-mcp-server" /usr/local/bin/kubernetes-mcp-server && \
-    kubernetes-mcp-server --help 2>&1 | head -1 || echo "kubernetes-mcp-server installed"
+    kubernetes-mcp-server --version
 
 # Playwright MCP server (headless browser automation via accessibility snapshots)
 # Agents can navigate, click, fill forms, take screenshots, monitor network -- no vision model needed
@@ -199,6 +202,105 @@ RUN node -e " \
         process.exit(1); \
       } \
       console.log('jenkins-mcp.js tool contract verified'); \
+    "
+
+# Verify kubernetes-mcp-server TOML config parsing and read_only enforcement at build time.
+# Spawns the real binary against a dummy offline kubeconfig using writeRemoteK8sMcpConfig/buildRemoteK8sMcpToml,
+# verifies read-only tools (tekton_pipelinerun_diagnose, resources_list) all carry readOnlyHint === true,
+# confirms read_only = false exposes mutating tools (resources_delete, pods_exec), and cleans up /tmp.
+RUN node -e " \
+      const fs = require('fs'); \
+      const os = require('os'); \
+      const path = require('path'); \
+      const { spawn } = require('child_process'); \
+      const { writeRemoteK8sMcpConfig, buildRemoteK8sMcpToml } = require('./credentials.js'); \
+      function listTools(tomlPath) { \
+        return new Promise((resolve, reject) => { \
+          const child = spawn('kubernetes-mcp-server', ['--config', tomlPath], { stdio: ['pipe', 'pipe', 'pipe'] }); \
+          let buf = ''; \
+          let stderr = ''; \
+          let settled = false; \
+          const finish = (err, res) => { \
+            if (settled) return; \
+            settled = true; \
+            clearTimeout(timer); \
+            try { child.kill('SIGKILL'); } catch {} \
+            if (err) reject(err); else resolve(res); \
+          }; \
+          const timer = setTimeout(() => finish(new Error('MCP handshake timed out; stderr=' + stderr)), 15000); \
+          child.stderr.on('data', (c) => { stderr += c.toString(); }); \
+          child.on('error', (err) => finish(err)); \
+          child.on('exit', (code) => { \
+            if (!settled) finish(new Error('MCP server exited early (' + code + '); stderr=' + stderr)); \
+          }); \
+          child.stdout.on('data', (chunk) => { \
+            buf += chunk.toString(); \
+            const lines = buf.split('\\n'); \
+            buf = lines.pop(); \
+            for (const line of lines) { \
+              if (!line.trim()) continue; \
+              let msg; \
+              try { msg = JSON.parse(line); } catch { continue; } \
+              if (msg.id === 1) { \
+                child.stdin.write(JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' }) + '\\n'); \
+                child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} }) + '\\n'); \
+              } else if (msg.id === 2) { \
+                if (msg.error) return finish(new Error('tools/list error: ' + JSON.stringify(msg.error))); \
+                return finish(null, (msg.result && msg.result.tools) || []); \
+              } \
+            } \
+          }); \
+          child.stdin.write(JSON.stringify({ \
+            jsonrpc: '2.0', id: 1, method: 'initialize', \
+            params: { protocolVersion: '2024-11-05', capabilities: {}, clientInfo: { name: 'build-check', version: '1.0.0' } }, \
+          }) + '\\n'); \
+        }); \
+      } \
+      (async () => { \
+        const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'k8s-mcp-build-check-')); \
+        try { \
+          const kcPath = path.join(tmpDir, 'kubeconfig'); \
+          fs.writeFileSync(kcPath, [ \
+            'apiVersion: v1', \
+            'kind: Config', \
+            'clusters:', \
+            '- name: test', \
+            '  cluster:', \
+            '    server: https://127.0.0.1:6443', \
+            'contexts:', \
+            '- name: test', \
+            '  context:', \
+            '    cluster: test', \
+            '    user: test', \
+            'current-context: test', \
+            'users:', \
+            '- name: test', \
+            '  user:', \
+            '    token: dummy-token', \
+            '', \
+          ].join('\\n')); \
+          const cfgDir = path.join(tmpDir, 'cfg'); \
+          const roDesc = writeRemoteK8sMcpConfig({ name: 'buildcheck', kubeconfigPath: kcPath, configDir: cfgDir }); \
+          const roTools = await listTools(roDesc.args[1]); \
+          if (!Array.isArray(roTools) || roTools.length === 0) throw new Error('read_only tools/list returned empty'); \
+          const roNames = roTools.map((t) => t.name); \
+          for (const req of ['tekton_pipelinerun_diagnose', 'resources_list']) { \
+            if (!roNames.includes(req)) throw new Error('Missing expected read-only tool: ' + req); \
+          } \
+          const nonRo = roTools.filter((t) => !(t.annotations && t.annotations.readOnlyHint === true)); \
+          if (nonRo.length > 0) throw new Error('Non-readOnly tool(s) exposed under read_only=true: ' + nonRo.map((t) => t.name).join(', ')); \
+          const rwTomlPath = path.join(tmpDir, 'rw.toml'); \
+          fs.writeFileSync(rwTomlPath, buildRemoteK8sMcpToml({ kubeconfigPath: kcPath }).replace('read_only = true', 'read_only = false')); \
+          const rwTools = await listTools(rwTomlPath); \
+          const rwNames = rwTools.map((t) => t.name); \
+          for (const mut of ['resources_delete', 'pods_exec']) { \
+            if (!rwNames.includes(mut)) throw new Error('Expected mutating tool missing under read_only=false: ' + mut); \
+          } \
+          console.log('kubernetes-mcp-server TOML + read_only contract verified (' + roTools.length + ' read-only tools, ' + rwTools.length + ' rw tools)'); \
+        } finally { \
+          fs.rmSync(tmpDir, { recursive: true, force: true }); \
+        } \
+      })().catch((err) => { console.error('FATAL:', err.message); process.exit(1); }); \
     "
 
 # Install agent-to-FRIDAY callback scripts (sendResults + sendMessage symlink)
