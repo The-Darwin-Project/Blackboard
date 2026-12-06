@@ -37,7 +37,7 @@ class RedisAuthzCache:
         self._micro[norm] = (time.monotonic() + self._micro_ttl_s, p); self._micro.move_to_end(norm)
     async def resolve(self, user: Any) -> PrincipalContext:
         norm = normalize_email(getattr(user, "email", None))
-        if not norm: return PrincipalContext.from_user(user, resolution="stateless", is_platform_admin=False)
+        if not norm or "@" not in norm: return PrincipalContext.from_user(user, email=None, resolution="stateless", is_platform_admin=False)
         if self._pool is not None and not self._pool.is_healthy:
             return PrincipalContext.from_user(user, resolution="degraded", iam_degraded=True, break_glass_eligible=is_break_glass(user))
         if (hit := self._micro.get(norm)) is not None:
@@ -56,6 +56,8 @@ class RedisAuthzCache:
             self._inflight[norm] = task
             task.add_done_callback(lambda t, k=norm: (None if t.cancelled() else t.exception(), self._inflight.pop(k, None) if self._inflight.get(k) is t else None))
         out = await asyncio.shield(task)
+        if not leader and _needs_idp_upgrade(out, user):
+            return await self._resolve_miss(user, norm, self._local_gen, self._user_local_gen.get(norm, 0), g, u, l1_ok)
         return out if leader else rebind_principal(out, user, norm)
     async def _read_l1(self, user: Any, norm: str) -> tuple[int, int, bool, PrincipalContext | None]:
         try:

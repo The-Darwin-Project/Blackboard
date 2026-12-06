@@ -90,7 +90,7 @@ function WorkspaceRoute() {
 }
 
 function AuthGate() {
-  const { isAuthenticated, isLoading, authConfig, trustedProxyEnabled, getAccessToken } = useAuth();
+  const { isAuthenticated, isLoading, authConfig, trustedProxyEnabled, getAccessToken, login } = useAuth();
   const qc = useQueryClient();
   const navigate = useNavigate();
   const location = useLocation();
@@ -117,9 +117,15 @@ function AuthGate() {
     iamMe?.email &&
     (!iamMe?.onboarding_completed_at || !iamMe?.ai_governance_ack_at),
   );
+  const showProxyAuthGate = Boolean(
+    trustedProxyEnabled && !authConfig?.enabled && (isIamError || (iamMe && !iamMe.email && !iamMe.iam_degraded)),
+  );
+  const showDexMissingEmail = Boolean(
+    authConfig?.enabled && isAuthenticated && iamMe && !iamMe.iam_degraded && !iamMe.email,
+  );
 
   useEffect(() => {
-    if (landingHandledRef.current || !shouldFetchIam || isIamLoading || !iamMe || showOnboardingWizard) {
+    if (landingHandledRef.current || !shouldFetchIam || isIamLoading || !iamMe || iamMe.iam_degraded || showProxyAuthGate || showDexMissingEmail || showOnboardingWizard) {
       return;
     }
     landingHandledRef.current = true;
@@ -135,7 +141,7 @@ function AuthGate() {
     if (canRedirect) {
       navigate('/workspace', { replace: true });
     }
-  }, [shouldFetchIam, isIamLoading, iamMe, showOnboardingWizard, location.pathname, navigate]);
+  }, [shouldFetchIam, isIamLoading, iamMe, showProxyAuthGate, showDexMissingEmail, showOnboardingWizard, location.pathname, navigate]);
 
   if (isLoading || (shouldFetchIam && isIamLoading)) {
     return (
@@ -152,10 +158,10 @@ function AuthGate() {
     return <LoginPage />;
   }
 
-  if (trustedProxyEnabled && !authConfig?.enabled && (isIamError || (iamMe && !iamMe.email && !iamMe.iam_degraded))) {
+  if (showProxyAuthGate) {
     return (
       <div className="h-screen bg-bg-primary flex flex-col items-center justify-center gap-3 text-sm text-text-secondary p-6">
-        <p>Authentication required via proxy. Please verify your session and retry.</p>
+        <p>{isIamError ? 'Unable to verify session via proxy (service error). Please retry.' : 'Authentication required via proxy. Please verify your session and retry.'}</p>
         <button
           type="button"
           onClick={() => void qc.invalidateQueries({ queryKey: ['iam', 'me'] })}
@@ -163,6 +169,30 @@ function AuthGate() {
         >
           Retry
         </button>
+      </div>
+    );
+  }
+
+  if (showDexMissingEmail) {
+    return (
+      <div className="h-screen bg-bg-primary flex flex-col items-center justify-center gap-3 text-sm text-text-secondary p-6">
+        <p>Your OIDC session is missing an email claim. Please retry or sign in again.</p>
+        <div className="flex items-center gap-2">
+          <button
+            type="button"
+            onClick={() => void qc.invalidateQueries({ queryKey: ['iam', 'me'] })}
+            className="rounded border border-border bg-bg-secondary px-3 py-1.5 text-xs text-text-primary hover:border-accent"
+          >
+            Retry
+          </button>
+          <button
+            type="button"
+            onClick={() => login()}
+            className="rounded border border-border bg-bg-secondary px-3 py-1.5 text-xs text-text-primary hover:border-accent"
+          >
+            Sign in again
+          </button>
+        </div>
       </div>
     );
   }

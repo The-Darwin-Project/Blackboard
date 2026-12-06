@@ -3,7 +3,7 @@
 # 1. [Constraint]: Pure helper functions for Slack approvals, <= 100 lines.
 from __future__ import annotations
 
-import re
+import asyncio, re
 from typing import Any
 
 from ..auth import UserContext
@@ -71,11 +71,9 @@ async def get_slack_user_context(client: Any, user_id: str, auth_enabled: bool) 
 
 async def post_slack_ephemeral_error(client: Any, channel: str, user: str, thread_ts: str, text: str) -> None:
     try:
-        await client.chat_postEphemeral(
-            channel=channel,
-            user=user,
-            thread_ts=thread_ts,
-            text=text
+        await asyncio.wait_for(
+            client.chat_postEphemeral(channel=channel, user=user, thread_ts=thread_ts, text=text),
+            timeout=5.0,
         )
     except Exception:
         pass

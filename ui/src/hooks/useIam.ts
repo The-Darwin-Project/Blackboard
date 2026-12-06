@@ -19,6 +19,7 @@ export function useIamMe(enabled = true) {
     enabled,
     retry: false,
     staleTime: 30_000,
+    refetchInterval: (q) => (q.state.data?.iam_degraded ? 10_000 : false),
   });
 }
 
@@ -70,8 +71,10 @@ export function useIamInvalidation() {
     (scope?: 'me' | 'inbox' | 'teams' | 'members' | 'bindings' | 'users' | 'health' | 'audit') => {
       if (!scope) return qc.invalidateQueries({ queryKey: ['iam'] });
       if (scope === 'inbox') {
-        void qc.invalidateQueries({ queryKey: ['iam', 'inbox'] });
-        return qc.invalidateQueries({ queryKey: ['iam', 'inboxCount'] });
+        return Promise.all([
+          qc.invalidateQueries({ queryKey: ['iam', 'inbox'] }),
+          qc.invalidateQueries({ queryKey: ['iam', 'inboxCount'] }),
+        ]);
       }
       if (scope === 'members') return qc.invalidateQueries({ queryKey: ['iam', 'teamMembers'] });
       return qc.invalidateQueries({ queryKey: ['iam', scope] });

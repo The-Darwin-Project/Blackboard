@@ -32,15 +32,23 @@ def _sign_token(payload: dict[str, Any], *, key: bytes, ttl_sec: int) -> str:
 
 
 def _verify_token(
-    token: str, *, key: bytes, required_keys: frozenset[str], expected_user_id: str | None = None, now: float | None = None,
+    token: str, *, key: bytes, required_keys: frozenset[str], expected_user_id: str | None = None,
+    now: float | None = None, max_ttl: int = 30 * 86400,
 ) -> dict[str, Any]:
     if not isinstance(token, str) or "." not in token:
         raise ValueError("Invalid token format")
     b64, sig = token.split(".", 1)
+    if not (b64.isascii() and sig.isascii()):
+        raise ValueError("Invalid token format")
     if not hmac.compare_digest(sig, hmac.new(key, b64.encode("ascii"), hashlib.sha256).hexdigest()):
         raise ValueError("Signature mismatch")
     data = json.loads(base64.b64decode(b64).decode("utf-8"))
-    if (time.time() if now is None else float(now)) > data["t"] + data["ttl"]:
+    if not isinstance(data, dict) or not isinstance(data.get("t"), (int, float)) or not isinstance(data.get("ttl"), (int, float)):
+        raise ValueError("Invalid token payload")
+    cur_now = time.time() if now is None else float(now)
+    if data["ttl"] > max_ttl or data["t"] > cur_now + 300:
+        raise ValueError("Invalid token timestamp")
+    if data["ttl"] <= 0 or cur_now > data["t"] + data["ttl"]:
         raise ValueError("Token expired")
     payload = data.get("p")
     if not isinstance(payload, dict) or not required_keys.issubset(payload.keys()):
@@ -58,7 +66,7 @@ def sign_onboarding_token(payload: dict[str, Any], ttl_sec: int = 86400) -> str:
 def verify_onboarding_token(token: str, *, expected_user_id: str | None = None, now: float | None = None) -> dict[str, Any]:
     """Verify a 24h onboarding token and optional user binding."""
     key = derive_slack_hmac_key(_ONBOARDING_TAG, _ONBOARDING_ENVS)
-    return _verify_token(token, key=key, required_keys=frozenset({"u", "n"}), expected_user_id=expected_user_id, now=now)
+    return _verify_token(token, key=key, required_keys=frozenset({"u", "n"}), expected_user_id=expected_user_id, now=now, max_ttl=86400)
 
 
 def sign_card_token(payload: dict[str, Any], ttl_sec: int = 30 * 86400) -> str:
@@ -69,4 +77,4 @@ def sign_card_token(payload: dict[str, Any], ttl_sec: int = 30 * 86400) -> str:
 def verify_card_token(token: str, *, expected_user_id: str | None = None, now: float | None = None) -> dict[str, Any]:
     """Verify a 30d IAM admin card action token and optional user binding."""
     key = derive_slack_hmac_key(_CARD_TAG, _ONBOARDING_ENVS)
-    return _verify_token(token, key=key, required_keys=frozenset({"k", "id", "act", "u"}), expected_user_id=expected_user_id, now=now)
+    return _verify_token(token, key=key, required_keys=frozenset({"k", "id", "act", "u"}), expected_user_id=expected_user_id, now=now, max_ttl=30 * 86400)

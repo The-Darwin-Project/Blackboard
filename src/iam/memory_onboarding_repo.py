@@ -60,7 +60,7 @@ class MemoryOnboardingMixin:
         now, cur = now_utc(), self._store.users.get(norm)
         eff_scope = "private" if (data.default_scope == "global" and not (cur and cur.is_platform_admin)) else data.default_scope
         if cur is None: rec = UserRecord(email=norm, display_name=dn, full_name=dn, onboarding_completed_at=now, ai_governance_ack_at=now, github_username=gh, gitlab_username=gl, default_view=data.default_view, default_scope=eff_scope, last_seen_at=now, created_at=now)
-        else: rec = replace(cur, display_name=dn, onboarding_completed_at=cur.onboarding_completed_at or now, ai_governance_ack_at=cur.ai_governance_ack_at or now, github_username=gh, gitlab_username=gl, default_view=data.default_view, default_scope=eff_scope, last_seen_at=now)
+        else: rec = replace(cur, display_name=dn, onboarding_completed_at=cur.onboarding_completed_at or now, ai_governance_ack_at=cur.ai_governance_ack_at or now, github_username=(gh or cur.github_username) if cur.onboarding_completed_at is not None else gh, gitlab_username=(gl or cur.gitlab_username) if cur.onboarding_completed_at is not None else gl, default_view=data.default_view, default_scope=eff_scope, last_seen_at=now)
         self._store.users[norm] = rec
         self._store.workspaces.setdefault(f"private:{norm}", {"id": f"private:{norm}", "scope": "private", "owner_email": norm, "name": norm})
         joins: list[JoinRequestRecord] = []

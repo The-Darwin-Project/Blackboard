@@ -5,15 +5,15 @@
 """Redis-backed 1-per-user Slack prompt stash for replay after onboarding."""
 from __future__ import annotations
 
-import json, secrets
+import asyncio, json, secrets
 from typing import Any, Literal
 
 StashKind = Literal["slash", "mention", "dm", "modal"]
-MAX_STASH_TEXT_LEN = 40000
+MAX_STASH_TEXT_LEN, _STASH_TIMEOUT = 40000, 0.6
 _VALID_KINDS = frozenset({"slash", "mention", "dm", "modal"})
-_STASH_PREFIX = "darwin:iam:stash:"
-_USER_PTR_PREFIX = "darwin:iam:stash_user:"
-_CLAIM_PREFIX = "darwin:iam:stash_claim:"
+_STASH_PREFIX, _USER_PTR_PREFIX, _CLAIM_PREFIX = "darwin:iam:stash:", "darwin:iam:stash_user:", "darwin:iam:stash_claim:"
+_DEL_PTR_LUA = "if redis.call('GET', KEYS[1]) == ARGV[1] then return redis.call('DEL', KEYS[1]) end return 0"
+_w = lambda coro: asyncio.wait_for(coro, timeout=_STASH_TIMEOUT)
 
 
 def _decode(val: Any) -> str | None:
@@ -36,17 +36,15 @@ async def stash_pending_prompt(redis: Any, *, user_id: str, payload: dict[str, A
     if len(text) > MAX_STASH_TEXT_LEN:
         raise ValueError(f"Prompt exceeds {MAX_STASH_TEXT_LEN} character Slack limit")
     clean = {
-        "kind": kind, "text": text, "channel_id": channel_id,
-        "channel_type": str(payload.get("channel_type") or ""),
+        "kind": kind, "text": text, "channel_id": channel_id, "channel_type": str(payload.get("channel_type") or ""),
         "thread_ts": str(payload.get("thread_ts") or ""), "event_ts": str(payload.get("event_ts") or ""),
         "user_id": user_id, "team_id": str(payload.get("team_id") or ""),
     }
-    prev_nonce = _decode(await redis.get(f"{_USER_PTR_PREFIX}{user_id}"))
-    if prev_nonce:
-        await redis.delete(f"{_STASH_PREFIX}{prev_nonce}")
     nonce = secrets.token_urlsafe(18)
-    await redis.set(f"{_STASH_PREFIX}{nonce}", json.dumps(clean), ex=ttl_sec)
-    await redis.set(f"{_USER_PTR_PREFIX}{user_id}", nonce, ex=ttl_sec)
+    await _w(redis.set(f"{_STASH_PREFIX}{nonce}", json.dumps(clean), ex=ttl_sec))
+    prev_nonce = _decode(await _w(redis.set(f"{_USER_PTR_PREFIX}{user_id}", nonce, ex=ttl_sec, get=True)))
+    if prev_nonce and prev_nonce != nonce:
+        await _w(redis.delete(f"{_STASH_PREFIX}{prev_nonce}"))
     return nonce
 
 
@@ -54,8 +52,11 @@ async def get_user_stash_nonce(redis: Any, user_id: str) -> str:
     """Return the active stash nonce for user_id if still present in Redis."""
     if redis is None or not user_id:
         return ""
-    nonce = _decode(await redis.get(f"{_USER_PTR_PREFIX}{user_id}"))
-    return nonce if (nonce and await redis.exists(f"{_STASH_PREFIX}{nonce}")) else ""
+    try:
+        nonce = _decode(await _w(redis.get(f"{_USER_PTR_PREFIX}{user_id}")))
+        return nonce if (nonce and await _w(redis.exists(f"{_STASH_PREFIX}{nonce}"))) else ""
+    except (OSError, asyncio.TimeoutError, Exception):
+        return ""
 
 
 async def claim_stash(redis: Any, nonce: str, *, user_id: str) -> tuple[str, dict[str, Any] | None]:
@@ -63,15 +64,15 @@ async def claim_stash(redis: Any, nonce: str, *, user_id: str) -> tuple[str, dic
     if not nonce:
         return "empty", None
     ckey = f"{_CLAIM_PREFIX}{nonce}"
-    if not await redis.set(ckey, "inflight", nx=True, ex=120):
+    if not await _w(redis.set(ckey, "inflight", nx=True, ex=120)):
         return "already_claimed", None
-    raw = _decode(await redis.get(f"{_STASH_PREFIX}{nonce}"))
+    raw = _decode(await _w(redis.get(f"{_STASH_PREFIX}{nonce}")))
     if raw is None:
-        await redis.set(ckey, "done", ex=86400)
+        await _w(redis.set(ckey, "done", ex=86400))
         return "missing", None
     data = json.loads(raw)
     if data.get("user_id") != user_id:
-        await redis.delete(ckey)
+        await _w(redis.delete(ckey))
         return "forbidden", None
     return "claimed", data
 
@@ -80,7 +81,11 @@ async def mark_stash_done(redis: Any, nonce: str, *, user_id: str) -> None:
     """Seal stash claim tombstone for 86400s and remove consumed stash/pointer keys."""
     if not nonce:
         return
-    await redis.set(f"{_CLAIM_PREFIX}{nonce}", "done", ex=86400)
-    await redis.delete(f"{_STASH_PREFIX}{nonce}")
-    if _decode(await redis.get(f"{_USER_PTR_PREFIX}{user_id}")) == nonce:
-        await redis.delete(f"{_USER_PTR_PREFIX}{user_id}")
+    await _w(redis.set(f"{_CLAIM_PREFIX}{nonce}", "done", ex=86400))
+    await _w(redis.delete(f"{_STASH_PREFIX}{nonce}"))
+    ptr_key = f"{_USER_PTR_PREFIX}{user_id}"
+    try:
+        await _w(redis.eval(_DEL_PTR_LUA, 1, ptr_key, nonce))
+    except (AttributeError, NotImplementedError, TypeError):
+        if _decode(await _w(redis.get(ptr_key))) == nonce:
+            await _w(redis.delete(ptr_key))

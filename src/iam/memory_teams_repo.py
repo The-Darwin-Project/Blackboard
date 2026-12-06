@@ -27,6 +27,8 @@ class MemoryTeamsMixin:
         self._store.workspaces.pop(f"team:{slug}", None)
         for k in [k for k in self._store.bindings if self._store.bindings[k].team_slug == slug]: self._store.bindings.pop(k, None)
         for k in [k for k in self._store.join_requests if self._store.join_requests[k].team_slug == slug]: self._store.join_requests.pop(k, None)
+        for k, r in list(self._store.assistance_requests.items()):
+            if r.assigned_team_slug == slug: self._store.assistance_requests[k] = replace(r, assigned_team_slug=None)
         self._store.append_audit(actor_email, "delete_team", "team", slug)
     async def create_team(self, *, slug: str, name: str, description: str = "", idp_groups: Sequence[str] = (), actor_email: str = "system") -> TeamRecord:
         if slug in self._store.teams:

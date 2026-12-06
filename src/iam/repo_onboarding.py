@@ -22,14 +22,16 @@ async def complete_onboarding(pool: IAMDatabasePool, *, email: str, data: Onboar
     async with pool.acquire() as conn:
         async with conn.transaction():
             await conn.execute("SELECT pg_advisory_xact_lock(hashtext('user:' || $1))", norm)
-            cur = await conn.fetchrow("SELECT is_platform_admin FROM users WHERE email = $1", norm)
-            eff_scope = "private" if (data.default_scope == "global" and not (cur and cur["is_platform_admin"])) else data.default_scope
+            init_scope = "private" if data.default_scope == "global" else data.default_scope
             u_row = await conn.fetchrow(
                 "INSERT INTO users (email, display_name, full_name, onboarding_completed_at, ai_governance_ack_at, github_username, gitlab_username, default_view, default_scope, last_seen_at) "
                 "VALUES ($1, $2, $2, NOW(), NOW(), $3, $4, $5, $6, NOW()) ON CONFLICT (email) DO UPDATE SET display_name = EXCLUDED.display_name, "
                 "onboarding_completed_at = COALESCE(users.onboarding_completed_at, NOW()), ai_governance_ack_at = COALESCE(users.ai_governance_ack_at, NOW()), "
-                "github_username = EXCLUDED.github_username, gitlab_username = EXCLUDED.gitlab_username, default_view = EXCLUDED.default_view, default_scope = EXCLUDED.default_scope, last_seen_at = NOW() RETURNING *",
-                norm, dn, gh, gl, data.default_view, eff_scope,
+                "github_username = CASE WHEN users.onboarding_completed_at IS NOT NULL THEN COALESCE(EXCLUDED.github_username, users.github_username) ELSE EXCLUDED.github_username END, "
+                "gitlab_username = CASE WHEN users.onboarding_completed_at IS NOT NULL THEN COALESCE(EXCLUDED.gitlab_username, users.gitlab_username) ELSE EXCLUDED.gitlab_username END, "
+                "default_view = EXCLUDED.default_view, "
+                "default_scope = CASE WHEN $7::text = 'global' AND NOT users.is_platform_admin THEN 'private' ELSE $7::text END, last_seen_at = NOW() RETURNING *",
+                norm, dn, gh, gl, data.default_view, init_scope, data.default_scope,
             )
             await conn.execute("INSERT INTO workspaces (id, scope, owner_email, name) VALUES ($1, 'private', $2, $2) ON CONFLICT (id) DO NOTHING", f"private:{norm}", norm)
             joins: list[JoinRequestRecord] = []

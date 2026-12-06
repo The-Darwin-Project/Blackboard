@@ -69,20 +69,24 @@ Darwin uses **Dex OIDC** for Dashboard user authentication, bundled in the Helm 
 
 - All user-facing actions (chat, approve, reject, feedback) must pass `UserContext` to `ConversationTurn(user_name=...)`.
 - When `DEX_ENABLED=true` or `TRUSTED_PROXY_ENABLED=true`, anonymous WS connections are accepted and immediately closed (4001) so ASGI transmits a clean WebSocket Close Frame to the client.
-- `UserContext.roles` is populated from JWT `groups` claim but NOT enforced in v1. RBAC is scaffolded for v2.
-- `get_user_from_request` and `get_user_from_slack` are forward-looking scaffolding (RBAC v2, Slack identity wiring).
-- The `/config` endpoint exposes `auth.enabled`, `auth.issuerUrl`, `auth.clientId` for Dashboard discovery. No secrets.
+- `UserContext.roles` is populated from JWT `groups` claim and evaluated alongside PostgreSQL `darwin_iam` (`OBS_ADMIN_GROUPS` / `APPROVER_GROUPS` / team memberships) via `src/iam/authz_*.py`.
+- `get_user_from_request` and `get_user_from_slack` extract active `UserContext` across JWT, TrustedProxy (`X-Forwarded-Email` + `X-BFF-Token`), and Slack identity wiring.
+- The `/config` endpoint exposes `auth.enabled`, `auth.issuerUrl`, `auth.clientId`, `iamEnabled`, `trustedProxyEnabled`, `enforceOnboarding`, and `loginDisclaimer` for Dashboard discovery. No secrets.
 - Connector configuration is user-provided via `values.yaml` `dex.connectors`. OpenShift OAuth is the default example.
 
 ## Key Files
 
-- `src/auth.py` -- Pure JWT validation, UserContext, set_oidc_adapter()
+- `src/auth.py` -- Pure JWT/TrustedProxy validation, UserContext, function-local `src.iam.*` delegation
+- `src/iam/` -- Pure IAM domain models, onboarding/decision use-cases, acyclic authz (`authz_onboarding.py`, `authz_identity.py`, `authz_privilege.py`), PG16/InMemory repos, and Redis L1 cache (`cache.py`, `cache_pubsub.py`)
+- `src/routes/iam_*.py` -- `/api/iam/*`, `/auth/me`, onboarding, preferences, inbox, teams, and bindings endpoints
+- `src/channels/slack_onboarding.py` & `slack_iam_*.py` -- Slack onboarding modal, stash replay, and interactive admin cards
 - `src/ports.py` -- BroadcastPort Protocol definition
 - `src/adapters/oidc_adapter.py` -- JWKS fetch, SSL, key cache, background refresh
 - `src/adapters/dashboard_ws.py` -- Dashboard WS adapter (BroadcastPort)
 - `src/routes/dex_proxy.py` -- Reverse proxy adapter (`/dex/*` -> Dex Service)
 - `src/main.py` -- Pure wiring: create adapters, register ports, start services
-- `ui/src/contexts/AuthContext.tsx` -- PKCE flow, token management
+- `ui/src/contexts/AuthContext.tsx` -- PKCE flow, token management, IAM/TrustedProxy config flags
+- `ui/src/components/onboarding/` -- `<OnboardingWizard />`, `<OnboardingTeamSection />`, `<ProfilePreferencesModal />`
 - `ui/src/components/LoginPage.tsx` -- Login page with projectDarwin.png background
 - `helm/templates/dex-deployment.yaml` -- Dex Deployment, Service, Config, SA
 - `helm/templates/cert-manager.yaml` -- Issuer + Certificate

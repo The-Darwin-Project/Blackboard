@@ -2,8 +2,9 @@
 // @ai-rules:
 // 1. [Constraint]: <= 100L; rendered by AuthGate before WebSocketProvider when onboarding enforcement is active.
 // 2. [Pattern]: Uses nullable drafts (0 useEffect setState), omits 'global' scope for non-admins, and submits exact 5.3.1 keys.
-import { useState, type FormEvent } from 'react';
+import { useRef, useState, type FormEvent } from 'react';
 import { extractIamError } from '../../api/iam';
+import { DEFAULT_LOGIN_DISCLAIMER } from '../../api/iamOnboarding';
 import type { IamMeResponse, WorkspaceScope, WorkspaceView } from '../../api/types';
 import { useAuth } from '../../contexts/AuthContext';
 import { useIamTeams } from '../../hooks/useIam';
@@ -11,12 +12,11 @@ import { useSubmitOnboarding } from '../../hooks/useOnboarding';
 import { AdminBtn, AdminInput, AdminSelect, ErrorBanner } from '../admin/AdminPrimitives';
 import OnboardingTeamSection from './OnboardingTeamSection';
 
-const DEFAULT_DISCLAIMER = 'This system uses AI to autonomously manage infrastructure. AI-generated actions should be reviewed before acting on them.';
-
 export default function OnboardingWizard({ iamMe }: { iamMe: IamMeResponse }) {
   const auth = useAuth();
   const { data: teams = [], isLoading: teamsLoading, isError: teamsError } = useIamTeams(true);
   const submitMut = useSubmitOnboarding();
+  const submittingRef = useRef(false);
   const [displayDraft, setDisplayDraft] = useState<string | null>(null);
   const [ghDraft, setGhDraft] = useState<string | null>(null);
   const [glDraft, setGlDraft] = useState<string | null>(null);
@@ -39,8 +39,10 @@ export default function OnboardingWizard({ iamMe }: { iamMe: IamMeResponse }) {
 
   const onSubmit = async (e: FormEvent) => {
     e.preventDefault();
+    if (submittingRef.current) return;
     setErr(null);
     if (!govAck) { setErr('Policy acknowledgment is required.'); return; }
+    submittingRef.current = true;
     try {
       await submitMut.mutateAsync({
         display_name: displayName.trim(), github_username: githubUsername.trim() || null,
@@ -48,6 +50,7 @@ export default function OnboardingWizard({ iamMe }: { iamMe: IamMeResponse }) {
         join_team_slugs: joinSlugs, request_assistance: requestAssist, assistance_message: assistMsg.trim(), ai_governance_ack: govAck,
       });
     } catch (ex) { setErr(extractIamError(ex)); }
+    finally { submittingRef.current = false; }
   };
 
   return (
@@ -77,7 +80,7 @@ export default function OnboardingWizard({ iamMe }: { iamMe: IamMeResponse }) {
         <OnboardingTeamSection teams={teams} selectedSlugs={joinSlugs} onToggleSlug={toggleSlug} requestAssistance={requestAssist}
           onToggleAssistance={setRequestAssist} assistanceMessage={assistMsg} onAssistanceMessage={setAssistMsg} teamsLoading={teamsLoading} teamsError={teamsError} />
         <div className="rounded border border-border bg-bg-primary p-3 space-y-2 text-xs text-text-secondary">
-          <p>{auth?.loginDisclaimer || DEFAULT_DISCLAIMER}</p>
+          <p>{auth?.loginDisclaimer || DEFAULT_LOGIN_DISCLAIMER}</p>
           <label className="flex items-center gap-2 font-medium text-text-primary cursor-pointer">
             <input type="checkbox" checked={govAck} onChange={(e) => setGovAck(e.target.checked)} />
             <span>I acknowledge and accept this policy</span>

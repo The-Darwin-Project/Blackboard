@@ -31,8 +31,11 @@ class InMemoryIAMRepository(MemoryTeamsMixin, MemoryOnboardingMixin):
             if new_admin != cur.is_platform_admin:
                 self._store.append_audit("idp_sync", "idp_admin_change", "user", norm, {"is_platform_admin": new_admin})
             eff_display = cur.display_name if (cur.onboarding_completed_at is not None and cur.display_name) else (display_name or cur.display_name)
-            rec = replace(cur, display_name=eff_display, full_name=full_name, is_platform_admin=new_admin, is_platform_admin_source=new_src, last_seen_at=now_utc() if touch_last_seen else cur.last_seen_at)
+            eff_view = "ops" if (not cur.is_platform_admin and new_admin and cur.onboarding_completed_at is None) else cur.default_view
+            eff_scope = "private" if (not new_admin and cur.default_scope == "global") else cur.default_scope
+            rec = replace(cur, display_name=eff_display, full_name=full_name, is_platform_admin=new_admin, is_platform_admin_source=new_src, default_view=eff_view, default_scope=eff_scope, last_seen_at=now_utc() if touch_last_seen else cur.last_seen_at)
         self._store.users[norm] = rec
+        await self.ensure_private_workspace(norm)
         return replace(rec, team_memberships=self._store.claims_for(norm))
     async def ensure_private_workspace(self, email: str) -> str:
         norm = require_email(email)
@@ -50,7 +53,8 @@ class InMemoryIAMRepository(MemoryTeamsMixin, MemoryOnboardingMixin):
         if cur is None: raise IAMNotFoundError(f"User not found: {target}")
         cnt = sum(1 for u in self._store.users.values() if u.is_platform_admin)
         validate_admin_demotion(target_email=target, actor_email=actor, is_admin=is_admin, current_source=cur.is_platform_admin_source, current_is_admin=cur.is_platform_admin, admin_count=cnt, force=force)
-        self._store.users[target] = replace(cur, is_platform_admin=is_admin, is_platform_admin_source="manual")
+        eff_scope = "private" if (not is_admin and cur.default_scope == "global") else cur.default_scope
+        self._store.users[target] = replace(cur, is_platform_admin=is_admin, is_platform_admin_source="manual", default_scope=eff_scope)
         self._store.append_audit(actor, "set_platform_admin", "user", target, {"is_platform_admin": is_admin, "force": force})
         return replace(self._store.users[target], team_memberships=self._store.claims_for(target))
     async def promote_bootstrap_admins(self, admin_emails: Sequence[str]) -> int:

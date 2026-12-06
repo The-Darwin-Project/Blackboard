@@ -8,6 +8,7 @@ import {
   patchMyPreferences,
   submitOnboarding,
 } from '../api/iamOnboarding';
+import { useAuth } from '../contexts/AuthContext';
 import type {
   IamMeResponse,
   OnboardingSubmitPayload,
@@ -15,8 +16,10 @@ import type {
 } from '../api/types';
 
 export function useMyPendingRequests(enabled = true) {
+  const auth = useAuth();
+  const identityKey = auth?.user?.profile?.email ?? (auth?.trustedProxyEnabled ? 'trusted-proxy' : 'anon');
   return useQuery({
-    queryKey: ['iam', 'myRequests'],
+    queryKey: ['iam', 'myRequests', identityKey],
     queryFn: fetchMyPendingRequests,
     enabled,
     retry: false,

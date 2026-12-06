@@ -58,11 +58,13 @@ async def upsert_jit_user(pool: IAMDatabasePool, *, email: str, display_name: st
                     new_admin, new_src = is_platform_admin, (is_platform_admin_source if is_platform_admin else None)
                 cur_display = row["display_name"]
                 eff_display = cur_display if (row["onboarding_completed_at"] is not None and cur_display) else (display_name or cur_display)
-                if eff_display != cur_display or full_name != row["full_name"] or new_admin != old_admin or new_src != src or touch_last_seen:
+                if eff_display != cur_display or full_name != row["full_name"] or new_admin != old_admin or new_src != src or touch_last_seen or (not new_admin and row["default_scope"] == "global"):
                     row = await conn.fetchrow(
-                        "UPDATE users SET display_name = $2, full_name = $3, is_platform_admin = $4, "
-                        "is_platform_admin_source = $5, last_seen_at = CASE WHEN $6 THEN NOW() ELSE last_seen_at END WHERE email = $1 RETURNING *",
-                        norm, eff_display, full_name, new_admin, new_src, touch_last_seen,
+                        "UPDATE users SET display_name = $2, full_name = $3, is_platform_admin = $4, is_platform_admin_source = $5, "
+                        "default_view = CASE WHEN $7 AND onboarding_completed_at IS NULL THEN 'ops' ELSE default_view END, "
+                        "default_scope = CASE WHEN NOT $4 AND default_scope = 'global' THEN 'private' ELSE default_scope END, "
+                        "last_seen_at = CASE WHEN $6 THEN NOW() ELSE last_seen_at END WHERE email = $1 RETURNING *",
+                        norm, eff_display, full_name, new_admin, new_src, touch_last_seen, (not old_admin and new_admin),
                     )
                     if new_admin != old_admin:
                         await conn.execute("INSERT INTO iam_audit_log (actor_email, action, target_type, target_id, detail) VALUES ('idp_sync', 'idp_admin_change', 'user', $1, $2)", norm, {"is_platform_admin": new_admin})

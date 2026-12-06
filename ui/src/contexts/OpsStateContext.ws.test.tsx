@@ -1,3 +1,6 @@
+// BlackBoard/ui/src/contexts/OpsStateContext.ws.test.tsx
+// @ai-rules:
+// 1. [Constraint]: Vitest suite for OpsControlProvider WS message handling, selection lifecycle, and approval error / onboarding_required delegation.
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { renderHook, act, render, screen, fireEvent, cleanup } from '@testing-library/react';
 import { createElement, type ReactNode } from 'react';

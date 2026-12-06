@@ -4,8 +4,8 @@
 # 2. [Pattern]: UserContext is the single identity abstraction -- all consumers use .label for display.
 # 3. [Gotcha]: Slack users always have named identity regardless of DEX_ENABLED setting.
 # 4. [Pattern]: _validate_jwt() is pure crypto -- zero network calls. Keys provided by OIDCKeyAdapter.
-# 5. [Pattern]: get_user_from_request/get_user_from_slack are forward-looking scaffolding (RBAC v2).
-# 6. [Pattern]: require_auth enforces named identity (401) and onboarding when enforced; require_authenticated_if_enabled delegates authN-only gate to src/iam/authz_identity.py.
+# 5. [Pattern]: get_user_from_request/get_user_from_slack extract authenticated UserContext across JWT, TrustedProxy, and Slack.
+# 6. [Pattern]: require_auth enforces named identity (401) + onboarding when enforced; require_authenticated_if_enabled delegates authN + onboarding read gate to src/iam/authz_identity.py.
 # 7. [Pattern]: Trusted-proxy path (TRUSTED_PROXY_ENABLED) is checked BEFORE JWT. Uses hmac.compare_digest for timing-safe secret comparison.
 # 8. [Gotcha]: TRUSTED_PROXY_ENABLED and TRUSTED_PROXY_SECRET are read at import time. Tests must patch module constants directly, not env vars.
 # 9. [Pattern]: require_obs_admin enforces Privilege-First OBS_ADMIN_GROUPS / IAM platform_admin (with break-glass onboarding check when enforced) directly over get_user_from_request.
@@ -111,12 +111,18 @@ class UserContext:
 
 
 def prompt_display_name(user) -> Optional[str]:
-    """Human name for prompts/turn labels: full_name > label (never 'anonymous').
+    """Human name for prompts/turn labels: onboarded display_name > full_name > label (never 'anonymous').
 
     isinstance checks keep duck-typed test doubles (MagicMock) from leaking
     non-string values into pydantic-validated fields. label/display_name are NOT
     changed -- approval stamping and audit use them.
     """
+    if getattr(user, "onboarding_completed_at", None) is not None:
+        dn = getattr(user, "display_name", None)
+        if isinstance(dn, str):
+            cleaned_dn = sanitize_prompt_text(dn, max_len=PROMPT_NAME_MAX_LEN).strip()
+            if cleaned_dn:
+                return cleaned_dn
     full = getattr(user, "full_name", None)
     if isinstance(full, str):
         cleaned = sanitize_prompt_text(full, max_len=PROMPT_NAME_MAX_LEN).strip()
@@ -297,7 +303,7 @@ async def require_auth(request: Request) -> UserContext:
 
 
 async def require_authenticated_if_enabled(request: Request) -> UserContext:
-    """FastAPI Depends() -- enforces 401 when auth is enabled; returns stateless principal when auth is off."""
+    """FastAPI Depends() -- enforces 401 and onboarding read gate when enabled; stateless principal when off."""
     from .iam.authz_identity import require_authenticated_if_enabled as _impl
 
     return await _impl(request)
@@ -317,23 +323,17 @@ async def require_obs_admin(request: Request) -> UserContext:
     if not user.email:
         raise HTTPException(status_code=401, detail="Authentication required")
 
-    bg = has_stateless_admin(user)
-    if is_onboarding_enforced():
+    bg, enforced = has_stateless_admin(user), is_onboarding_enforced()
+    if not enforced and bg:
+        return user
+    if enforced or (is_iam_enabled() and is_auth_enabled()):
         principal = await resolve_principal_from_user(user)
-        if getattr(principal, "is_platform_admin", False) is True or bg:
-            assert_onboarded(principal, stateless_break_glass=bg)
+        if getattr(principal, "is_platform_admin", False) is True or (enforced and bg):
+            if enforced:
+                assert_onboarded(principal, stateless_break_glass=bg)
             return principal
         if getattr(principal, "iam_degraded", False) is True:
             raise HTTPException(status_code=503, detail="iam_unavailable")
-    else:
-        if bg:
-            return user
-        if is_iam_enabled() and is_auth_enabled():
-            principal = await resolve_principal_from_user(user)
-            if getattr(principal, "is_platform_admin", False) is True:
-                return principal
-            if getattr(principal, "iam_degraded", False) is True:
-                raise HTTPException(status_code=503, detail="iam_unavailable")
 
     logger.warning(
         "Denied observation-admin action for %s: roles=%s do not intersect configured "

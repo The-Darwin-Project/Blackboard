@@ -61,18 +61,12 @@ async def require_platform_admin_if_enabled(request: Request) -> PrincipalContex
         return PrincipalContext.from_user(user, resolution="stateless", is_platform_admin=True, iam_degraded=False, break_glass_eligible=True)
     if not getattr(user, "email", None):
         raise HTTPException(status_code=401, detail="Authentication required")
-    bg = has_stateless_admin(user)
-    if is_onboarding_enforced():
-        principal = await resolve_principal_from_user(user)
-        if getattr(principal, "is_platform_admin", False) is True or bg:
-            assert_onboarded(principal, stateless_break_glass=bg)
-            return principal
-        if principal.iam_degraded: raise HTTPException(status_code=503, detail="iam_unavailable")
-        raise HTTPException(status_code=403, detail="Platform admin privileges required")
-    if bg:
+    bg, enforced = has_stateless_admin(user), is_onboarding_enforced()
+    if not enforced and bg:
         return PrincipalContext.from_user(user, resolution="stateless", is_platform_admin=True, break_glass_eligible=True)
     principal = await resolve_principal_from_user(user)
-    if getattr(principal, "is_platform_admin", False) is True:
+    if getattr(principal, "is_platform_admin", False) is True or (enforced and bg):
+        if enforced: assert_onboarded(principal, stateless_break_glass=bg)
         return principal
     if principal.iam_degraded: raise HTTPException(status_code=503, detail="iam_unavailable")
     raise HTTPException(status_code=403, detail="Platform admin privileges required")

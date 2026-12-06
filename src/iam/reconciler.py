@@ -27,8 +27,8 @@ class JITIdentityReconciler:
 
     async def reconcile_user(self, user: Any) -> PrincipalContext:
         norm = normalize_email(getattr(user, "email", None))
-        if not norm:
-            return PrincipalContext.from_user(user, resolution="stateless", is_platform_admin=False)
+        if not norm or "@" not in norm:
+            return PrincipalContext.from_user(user, email=None, resolution="stateless", is_platform_admin=False)
 
         jwt_roles = _lower_set(getattr(user, "roles", None)) if getattr(user, "source", "dashboard") == "dashboard" else frozenset()
         obs_admins = _lower_set(auth.OBS_ADMIN_GROUPS)
@@ -91,5 +91,7 @@ class JITIdentityReconciler:
             is_platform_admin=user_rec.is_platform_admin, is_platform_admin_source=user_rec.is_platform_admin_source,
             onboarding_completed_at=user_rec.onboarding_completed_at, ai_governance_ack_at=user_rec.ai_governance_ack_at,
             github_username=user_rec.github_username, gitlab_username=user_rec.gitlab_username,
-            default_view=user_rec.default_view, default_scope=user_rec.default_scope, team_memberships=user_rec.team_memberships,
+            default_view=user_rec.default_view,
+            default_scope="private" if (user_rec.default_scope == "global" and not user_rec.is_platform_admin) else user_rec.default_scope,
+            team_memberships=user_rec.team_memberships,
         )

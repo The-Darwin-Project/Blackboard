@@ -6,7 +6,9 @@
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import time
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
@@ -14,7 +16,10 @@ import fakeredis.aioredis
 import pytest
 from redis.exceptions import RedisError
 
+from src import auth
+
 pytestmark = pytest.mark.filterwarnings("error::RuntimeWarning")
+REPO_ROOT = Path(__file__).resolve().parent.parent
 
 
 class BarrierReconcilerDriver:
@@ -336,5 +341,125 @@ class TestRedisAuthzCacheStampedeAndResilience:
             assert res_up.resolution == "db"
             assert res_up.is_platform_admin is True
             assert res_up.is_platform_admin_source == "bootstrap"
+        finally:
+            await redis.aclose()
+
+
+class TestT7MultiSurfaceR1AndCacheCoalescing:
+    """Layer 1: T-7 — 4-case R-1 isolation, healthy/degraded/upgrade _inflight rebind, C6-8 kube:admin & G-3/G-4."""
+
+    @pytest.mark.asyncio
+    async def test_t7_r1_micro_inflight_and_slack_first_idp_admin_upgrade(self, monkeypatch):
+        from src.iam.cache import RedisAuthzCache
+        from src.iam.cache_pubsub import rebind_principal
+        from src.iam.memory_repo import InMemoryIAMRepository
+        from src.iam.models import IAMDatabaseUnavailableError
+        from src.iam.reconciler import JITIdentityReconciler
+
+        monkeypatch.setattr(auth, "OBS_ADMIN_GROUPS", frozenset({"obs-admins"}))
+        repo = InMemoryIAMRepository()
+        redis = fakeredis.aioredis.FakeRedis(decode_responses=True)
+        pool = FakePool(healthy=True)
+        reconciler = JITIdentityReconciler(repo)
+        cache = RedisAuthzCache(redis, reconciler, pool=pool, ttl_s=60, micro_ttl_s=5.0)
+
+        try:
+            # C6-8: non-@ identity (kube:admin) resolves stateless email=None even when pool unhealthy
+            kube_u = auth.UserContext(user_id="kube:admin", display_name="kube:admin", email="kube:admin", source="dashboard", roles=[])
+            for p_kube in (await reconciler.reconcile_user(kube_u), await cache.resolve(kube_u)):
+                assert p_kube.resolution == "stateless" and p_kube.email is None and p_kube.iam_degraded is False
+            pool.mark_unhealthy()
+            p_kube_down = await cache.resolve(kube_u)
+            assert p_kube_down.resolution == "stateless" and p_kube_down.email is None and p_kube_down.iam_degraded is False
+            pool.mark_healthy()
+
+            # Case (a): non-admin Web -> Slack with obs-admins role must NOT grant admin or break-glass
+            p_a_web = await cache.resolve(auth.UserContext(user_id="w1", display_name="User A", email="a@redhat.com", source="dashboard", roles=[]))
+            p_a_slack = await cache.resolve(auth.UserContext(user_id="S1", display_name="User A", email="a@redhat.com", source="slack", roles=["obs-admins"]))
+            assert p_a_web.is_platform_admin is False
+            assert p_a_slack.is_platform_admin is False and p_a_slack.break_glass_eligible is False and p_a_slack.source == "slack"
+
+            # Case (b1): Web IdP admin -> Slack within 5s (_micro) -> Web within 5s (_micro)
+            web_admin = auth.UserContext(user_id="wa1", display_name="Admin B", email="b@redhat.com", source="dashboard", roles=["obs-admins"], full_name="Admin B", jwt_exp=time.time() + 3600, groups_claim_present=True)
+            slack_admin = auth.UserContext(user_id="SA1", display_name="Slack B", email="b@redhat.com", source="slack", roles=["obs-admins"], full_name="Slack B")
+            p_b_web = await cache.resolve(web_admin)
+            assert p_b_web.is_platform_admin is True and p_b_web.break_glass_eligible is True
+            p_b_slack = await cache.resolve(slack_admin)
+            assert p_b_slack.is_platform_admin is True and p_b_slack.source == "slack" and p_b_slack.user_id == "SA1" and p_b_slack.break_glass_eligible is False
+            p_b_web2 = await cache.resolve(web_admin)
+            assert p_b_web2.source == "dashboard" and p_b_web2.break_glass_eligible is True
+
+            # Case (b2): Concurrent cold-miss _inflight follower rebind (healthy + mid-flight degraded + C6-6 IdP upgrade)
+            cache._micro.clear()
+            await redis.flushdb()
+            driver = BarrierReconcilerDriver(repo)
+            driver.enter_event, driver.release_event = asyncio.Event(), asyncio.Event()
+            slow_cache = RedisAuthzCache(redis, driver, pool=pool, ttl_s=60, micro_ttl_s=5.0)
+            t_leader = asyncio.create_task(slow_cache.resolve(web_admin))
+            await driver.enter_event.wait()
+            t_follower = asyncio.create_task(slow_cache.resolve(slack_admin))
+            await asyncio.sleep(0)
+            driver.release_event.set()
+            r_leader, r_follower = await asyncio.gather(t_leader, t_follower)
+            assert r_leader.source == "dashboard" and r_leader.break_glass_eligible is True
+            assert r_follower.source == "slack" and r_follower.user_id == "SA1" and r_follower.break_glass_eligible is False
+
+            # C6-6: _inflight follower running _needs_idp_upgrade (Slack leader + Web IdP admin follower)
+            await redis.flushdb()
+            driver.enter_event, driver.release_event = asyncio.Event(), asyncio.Event()
+            upg_slack = auth.UserContext(user_id="SU1", display_name="Upg", email="upg@redhat.com", source="slack", roles=["obs-admins"])
+            upg_web = auth.UserContext(user_id="wu1", display_name="Upg", email="upg@redhat.com", source="dashboard", roles=["obs-admins"], jwt_exp=time.time() + 3600, groups_claim_present=True)
+            tu_leader = asyncio.create_task(slow_cache.resolve(upg_slack))
+            await driver.enter_event.wait()
+            tu_follower = asyncio.create_task(slow_cache.resolve(upg_web))
+            await asyncio.sleep(0)
+            driver.release_event.set()
+            ru_leader, ru_follower = await asyncio.gather(tu_leader, tu_follower)
+            assert ru_leader.is_platform_admin is False
+            assert ru_follower.is_platform_admin is True and ru_follower.default_view == "ops"
+
+            # Mid-flight degraded follower rebind [SEC-R10-01] / A-L1
+            await redis.flushdb()
+            fail_drv = BarrierReconcilerDriver(repo)
+            fail_drv.enter_event, fail_drv.release_event, fail_drv.fail_exc = asyncio.Event(), asyncio.Event(), IAMDatabaseUnavailableError("PG timeout")
+            fail_cache = RedisAuthzCache(redis, fail_drv, pool=pool, ttl_s=60, micro_ttl_s=5.0)
+            tf_leader = asyncio.create_task(fail_cache.resolve(web_admin))
+            await fail_drv.enter_event.wait()
+            tf_follower = asyncio.create_task(fail_cache.resolve(slack_admin))
+            await asyncio.sleep(0)
+            fail_drv.release_event.set()
+            deg_leader, deg_follower = await asyncio.gather(tf_leader, tf_follower)
+            assert deg_leader.iam_degraded is True and deg_leader.break_glass_eligible is True
+            assert deg_follower.iam_degraded is True and deg_follower.source == "slack" and deg_follower.user_id == "SA1" and deg_follower.break_glass_eligible is False
+
+            # Case (c): Fresh Slack-only maintainer on cold DB miss -> NOT platform admin
+            p_c = await cache.resolve(auth.UserContext(user_id="SC1", display_name="Slack C", email="c@redhat.com", source="slack", roles=["obs-admins"]))
+            assert p_c.is_platform_admin is False and p_c.break_glass_eligible is False
+
+            # Case (d): Slack-first new IdP admin promotes immediately on Web; manually demoted stays cached
+            p_d_slack = await cache.resolve(auth.UserContext(user_id="SD1", display_name="D", email="d@redhat.com", source="slack", roles=["obs-admins"]))
+            assert p_d_slack.is_platform_admin is False and p_d_slack.is_platform_admin_source is None
+            p_d_web = await cache.resolve(auth.UserContext(user_id="wd1", display_name="D", email="d@redhat.com", source="dashboard", roles=["obs-admins"], jwt_exp=time.time() + 3600, groups_claim_present=True))
+            assert p_d_web.is_platform_admin is True
+
+            await repo.upsert_jit_user(email="demoted@redhat.com", display_name="Dem", full_name="Dem", is_platform_admin=False, is_platform_admin_source="manual")
+            repo._store.users["demoted@redhat.com"] = dataclasses.replace(repo._store.users["demoted@redhat.com"], is_platform_admin=False, is_platform_admin_source="manual")
+            p_dem_1 = await cache.resolve(auth.UserContext(user_id="SD2", display_name="Dem", email="demoted@redhat.com", source="slack", roles=[]))
+            assert p_dem_1.is_platform_admin is False and p_dem_1.is_platform_admin_source == "manual"
+            p_dem_2 = await cache.resolve(auth.UserContext(user_id="wd2", display_name="Dem", email="demoted@redhat.com", source="dashboard", roles=["obs-admins"], jwt_exp=time.time() + 3600, groups_claim_present=True))
+            assert p_dem_2.is_platform_admin is False
+
+            # G-3 & G-4: cache_pubsub.py <= 97L and distinct follower UserContext across all dataclasses.fields
+            assert len((REPO_ROOT / "src" / "iam" / "cache_pubsub.py").read_text().splitlines()) <= 97
+            follower = auth.UserContext(
+                user_id="SA1", display_name="Slack B", email="B@redhat.com",
+                source="slack", roles=["obs-admins", "extra"], full_name="Slack B Full",
+                jwt_exp=9999999999.0, groups_claim_present=False,
+            )
+            assert all(getattr(follower, f.name) != getattr(p_b_web, f.name) for f in dataclasses.fields(auth.UserContext))
+            rebound = rebind_principal(p_b_web, follower, "b@redhat.com", res="l1")
+            for f in dataclasses.fields(auth.UserContext):
+                expected = p_b_web.display_name if f.name == "display_name" else getattr(follower, f.name)
+                assert getattr(rebound, f.name) == expected
         finally:
             await redis.aclose()

@@ -120,14 +120,14 @@ Darwin broadcasts to ALL connected WebSocket clients. The BFF must filter by `ev
 The BFF maintains a local set of `event_id`s belonging to the current user:
 1. On `event_created` response: add `event_id` to set
 2. On reconnect: call `GET /queue/active`, filter by `created_by_email == user.email`
-3. For all broadcast messages: relay to browser only if `event_id` is in the user's set
+3. For all broadcast messages: relay to browser only if `event_id` is in the user's set — **always relay `type === "error"` frames even when `event_id === ""`** (e.g., `onboarding_required` or `iam_unavailable` on `chat` / `create_kargo_event`)
 4. Drop all broadcasts for unknown `event_id`s (aligner, headhunter, other users)
 
 ---
 
 ## 5. REST Endpoints
 
-All REST endpoints are unauthenticated (internal cluster access).
+Read-only Ops GET endpoints (such as `GET /queue/active`) remain unauthenticated in PR 2 (internal cluster access; multi-tenant scoping lands in PR 3), whereas user/admin mutations (`POST /chat/`, `/queue/{id}/*`, `/queue/admin/*`, `/feedback`, etc.) and `/api/iam/*` + `GET /auth/me` routes authenticate via `X-Forwarded-Email` + `X-BFF-Token` when `TRUSTED_PROXY_ENABLED=true`.
 
 ### `GET /queue/active` -- List active events
 
@@ -259,6 +259,6 @@ Key `action` values: `triage`, `investigate`, `plan`, `execute`, `approve`, `rej
 - **`GET /auth/me` (`/api/iam/me`) enrichment**: Includes `enforce_onboarding` (effective `is_onboarding_enforced() = is_iam_enabled() and auth.is_auth_enabled() and is_enforce_onboarding()`) plus 6 user profile fields: `onboarding_completed_at`, `ai_governance_ack_at`, `github_username`, `gitlab_username`, `default_view` (`"workspace"` | `"ops"`), and `default_scope` (`"private"` | `"team"` | `"global"`, clamped to `"private"` when `default_scope == "global"` and `!is_platform_admin`).
 - **Surface labels**: REST requests authenticated via `X-Forwarded-Email` + `X-BFF-Token` resolve with `source="trusted_proxy"`, whereas WebSocket `/ws` upgrades via the same headers resolve with `source="release-console"`.
 - **REST `403 onboarding_required`**: When `is_onboarding_enforced()` is `True`, un-onboarded users (missing `onboarding_completed_at` or `ai_governance_ack_at`) receive HTTP `403` with `{"detail": "onboarding_required"}` on gated endpoints (including `POST /chat/` and `POST /queue/{event_id}/{approve,reject,decision,close}` after `404` checks). `PATCH /api/iam/me/preferences` enforces dual-timestamp onboarding (`403 onboarding_required`) unconditionally even when `IAM_ENFORCE_ONBOARDING=false`.
-- **WebSocket `onboarding_required` & `_unonboarded_clients`**: Un-onboarded sockets may still connect, are tracked in `_unonboarded_clients` (suppressing cluster broadcasts with zero I/O in the broadcast loop), receive `{"type": "error", "kind": "onboarding_required", ...}` on work frames (`chat`, `user_message`, `approve`, `approval_decision`, `create_kargo_event`) without dropping the socket, and promote automatically on the next inbound frame once `POST /api/iam/onboarding` completes (`emergency_stop` remains exempt).
+- **WebSocket `onboarding_required` & `_unonboarded_clients`**: Un-onboarded sockets may still connect, are tracked in `_unonboarded_clients` (suppressing cluster broadcasts with zero I/O in the broadcast loop), receive `{"type": "error", "kind": "onboarding_required", ...}` on work frames (`chat`, `user_message`, `approve`, `approval_decision`, `create_kargo_event`) without dropping the socket, and promote automatically on the next inbound work frame (or `/ws` reconnect) once `POST /api/iam/onboarding` completes (`emergency_stop` remains exempt).
 - **BFF Exemptions**: `GET /queue/active`, `GET /auth/me`, `GET /api/iam/me`, `GET /api/iam/teams`, `GET /api/iam/me/requests`, and `POST /api/iam/onboarding` are strictly exempt from `onboarding_required`.
-- **Pre-Flip Release Console BFF Verification**: Before enabling `IAM_ENFORCE_ONBOARDING=true` in production, verify the Release Console BFF: (1) forwards `X-Forwarded-Email` + `X-BFF-Token` on `GET /auth/me` / `POST /api/iam/onboarding` / `PATCH /api/iam/me/preferences`, (2) handles HTTP `403 {"detail": "onboarding_required"}` and WS `kind="onboarding_required"` by directing the user to complete onboarding rather than retrying in a tight loop, and (3) keeps `GET /queue/active` polling functional for active session sync.
+- **Pre-Flip Release Console BFF Verification**: Before enabling `IAM_ENFORCE_ONBOARDING=true` in production, verify the Release Console BFF: (1) forwards `X-Forwarded-Email` + `X-BFF-Token` on `GET /auth/me` / `POST /api/iam/onboarding` / `PATCH /api/iam/me/preferences` with exact schema keys (`SafeBaseModel` `extra="forbid"` returns `422` on unknown keys), (2) relays WS `type === "error"` frames (even with `event_id === ""`) and handles HTTP `403 {"detail": "onboarding_required"}` + WS `kind="onboarding_required"` by directing the user to complete onboarding rather than retrying in a tight loop, and (3) keeps `GET /queue/active` polling functional for active session sync.

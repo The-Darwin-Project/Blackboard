@@ -3,18 +3,14 @@
 # 1. [Constraint]: Pure Slack UI block generation for approval decisions.
 # 2. [Constraint]: <= 100 lines.
 from __future__ import annotations
-import base64, hashlib, hmac, json, os, time
+import time
 from typing import Any
 from ..models import ConversationTurn, WRITE_IN_OPTION_ID
 
-from .slack_signing import derive_slack_hmac_key
+from .slack_signing import _sign_token, _verify_token, derive_slack_hmac_key
 
 def _derive_writein_hmac_key() -> bytes:
-    return derive_slack_hmac_key(
-        b"darwin-slack-writein-v1",
-        ("DARWIN_WRITEIN_HMAC_SECRET", "SLACK_BOT_TOKEN", "SLACK_APP_TOKEN", "SLACK_SIGNING_SECRET"),
-        allow_ephemeral_fallback=True,
-    )
+    return derive_slack_hmac_key(b"darwin-slack-writein-v1", ("DARWIN_WRITEIN_HMAC_SECRET", "SLACK_BOT_TOKEN", "SLACK_APP_TOKEN", "SLACK_SIGNING_SECRET"), allow_ephemeral_fallback=True)
 
 _WRITEIN_HMAC_KEY: bytes = _derive_writein_hmac_key()
 
@@ -26,23 +22,10 @@ def _escape_mrkdwn(text: str) -> str:
     return text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
 
 def sign_writein_metadata(payload: dict[str, Any], ttl_sec: int = 900) -> str:
-    ts = int(time.time())
-    data = json.dumps({"p": payload, "t": ts, "ttl": ttl_sec})
-    b64_data = base64.b64encode(data.encode()).decode()
-    sig = hmac.new(_WRITEIN_HMAC_KEY, b64_data.encode(), hashlib.sha256).hexdigest()
-    return f"{b64_data}.{sig}"
+    return _sign_token(payload, key=_WRITEIN_HMAC_KEY, ttl_sec=ttl_sec)
 
 def verify_writein_metadata(token: str) -> dict[str, Any]:
-    if "." not in token:
-        raise ValueError("Invalid token format")
-    b64_data, sig = token.split(".", 1)
-    expected_sig = hmac.new(_WRITEIN_HMAC_KEY, b64_data.encode(), hashlib.sha256).hexdigest()
-    if not hmac.compare_digest(sig, expected_sig):
-        raise ValueError("Signature mismatch")
-    data = json.loads(base64.b64decode(b64_data).decode())
-    if int(time.time()) > data["t"] + data["ttl"]:
-        raise ValueError("Token expired")
-    return data["p"]
+    return _verify_token(token, key=_WRITEIN_HMAC_KEY, required_keys=frozenset(), max_ttl=86400)
 
 def format_frozen_approval_blocks(plan_text: str, options: list, resolution: Any, md_to_mrkdwn=None, truncate=None) -> list[dict[str, Any]]:
     md_to_mrkdwn = md_to_mrkdwn or (lambda x: x)

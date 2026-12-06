@@ -27,26 +27,26 @@ def _inp(block_id: str, label: str, element: dict[str, Any], *, optional: bool =
 
 def build_onboarding_modal(
     *, teams: Sequence[Any] = (), private_metadata: str = "", display_name: str = "",
-    is_platform_admin: bool = False, default_view: str = "workspace",
+    github_username: str = "", gitlab_username: str = "",
+    is_platform_admin: bool = False, default_view: str = "workspace", default_scope: str = "private",
 ) -> dict[str, Any]:
     """Build the Block Kit darwin_onboarding_modal payload."""
-    dn_el: dict[str, Any] = {"type": "plain_text_input", "action_id": "inp_display_name", "max_length": 120}
-    if display_name:
-        dn_el["initial_value"] = display_name[:120]
+    txt_el = lambda aid, val, cap: {"type": "plain_text_input", "action_id": aid, "max_length": cap, **({"initial_value": val[:cap]} if val else {})}
     view_opts = [_opt("Workspace", "workspace"), _opt("Ops Console", "ops")]
     init_view = view_opts[1] if default_view == "ops" else view_opts[0]
     scope_opts = [_opt("Private", "private"), _opt("Team", "team")] + ([_opt("Global", "global")] if is_platform_admin else [])
+    init_scope = next((o for o in scope_opts if o["value"] == default_scope), scope_opts[0])
     blocks: list[dict[str, Any]] = [
-        _inp("blk_display_name", "Display name", dn_el),
-        _inp("blk_github", "GitHub username", {"type": "plain_text_input", "action_id": "inp_github", "max_length": 64}, optional=True),
-        _inp("blk_gitlab", "GitLab username", {"type": "plain_text_input", "action_id": "inp_gitlab", "max_length": 64}, optional=True),
+        _inp("blk_display_name", "Display name", txt_el("inp_display_name", display_name, 120)),
+        _inp("blk_github", "GitHub username", txt_el("inp_github", github_username, 64), optional=True),
+        _inp("blk_gitlab", "GitLab username", txt_el("inp_gitlab", gitlab_username, 64), optional=True),
     ]
     if teams:
         t_opts = [_opt(f"{getattr(t, 'name', t.slug)} ({t.slug})", t.slug) for t in list(teams)[:100]]
         blocks.append(_inp("blk_teams", "Request team access", {"type": "multi_static_select", "action_id": "inp_teams", "options": t_opts}, optional=True))
     blocks.extend([
         _inp("blk_view", "Default landing view", {"type": "static_select", "action_id": "inp_view", "options": view_opts, "initial_option": init_view}),
-        _inp("blk_scope", "Default scope (when workspace scoping is active)", {"type": "static_select", "action_id": "inp_scope", "options": scope_opts, "initial_option": scope_opts[0]}),
+        _inp("blk_scope", "Default scope (when workspace scoping is active)", {"type": "static_select", "action_id": "inp_scope", "options": scope_opts, "initial_option": init_scope}),
         _inp("blk_assist", "Assistance", {"type": "checkboxes", "action_id": "inp_assist", "options": [_opt("Request platform admin assistance", "yes")]}, optional=True),
         _inp("blk_assist_msg", "Assistance note", {"type": "plain_text_input", "action_id": "inp_assist_msg", "multiline": True, "max_length": 1000}, optional=True),
         _inp("blk_gov_ack", "AI Governance", {"type": "checkboxes", "action_id": "inp_gov_ack", "options": [_opt("I acknowledge AI responses require human review", "ack")]}),
@@ -69,7 +69,7 @@ def parse_onboarding_view_state(view: dict[str, Any]) -> OnboardingInput:
         gitlab_username=g("blk_gitlab", "inp_gitlab").get("value"),
         default_view="ops" if view_val == "ops" else "workspace",
         default_scope=scope_val if scope_val in ("private", "team", "global") else "private",
-        join_team_slugs=tuple(str(o.get("value") or "") for o in (g("blk_teams", "inp_teams").get("selected_options") or []) if o.get("value")),
+        join_team_slugs=tuple(str(o.get("value") or "")[:64] for o in (g("blk_teams", "inp_teams").get("selected_options") or []) if o.get("value")),
         request_assistance=bool(g("blk_assist", "inp_assist").get("selected_options")),
         assistance_message=str(g("blk_assist_msg", "inp_assist_msg").get("value") or "").strip(),
         ai_governance_ack=any(o.get("value") == "ack" for o in (g("blk_gov_ack", "inp_gov_ack").get("selected_options") or [])),

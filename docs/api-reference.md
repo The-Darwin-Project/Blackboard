@@ -164,7 +164,7 @@ PATCH /api/iam/me/preferences
   "default_view": "ops"
 }
 
-// Response (200 OK; github_username cleared to null; 403 {"detail": "onboarding_required"} if not onboarded & acked):
+// Response (200 OK; "" clears VCS handles to null whereas omitted/null leaves them unchanged; 403 {"detail": "onboarding_required"} if not onboarded & acked):
 {
   "user": { "email": "ada@redhat.com", "display_name": "Ada L.", "github_username": null, "default_view": "ops" }
 }

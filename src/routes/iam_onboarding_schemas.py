@@ -5,7 +5,7 @@
 """Pydantic schemas for user onboarding and profile preference endpoints."""
 from __future__ import annotations
 
-from typing import Optional
+from typing import Annotated, Optional
 
 from pydantic import Field
 
@@ -22,7 +22,7 @@ class OnboardingSubmitRequest(SafeBaseModel):
     gitlab_username: Optional[str] = Field(default=None, max_length=64)
     default_view: WorkspaceView = "workspace"
     default_scope: WorkspaceScope = "private"
-    join_team_slugs: list[str] = Field(default_factory=list, max_length=10)
+    join_team_slugs: list[Annotated[str, Field(min_length=1, max_length=64)]] = Field(default_factory=list, max_length=10)
     request_assistance: bool = False
     assistance_message: str = Field(default="", max_length=1000)
     ai_governance_ack: bool

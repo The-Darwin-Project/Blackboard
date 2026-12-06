@@ -9,7 +9,7 @@ from datetime import datetime, timezone
 from typing import Any
 from src.iam.models import (
     ROLE_RANK, VALID_RESOURCE_TYPES, AdminGuardrailError, DuplicatePendingRequestError,
-    IAMNotFoundError, ResourceAlreadyBoundError, ResourceType, TeamMembershipClaim,
+    IAMNotFoundError, IAMValidationError, ResourceAlreadyBoundError, ResourceType, TeamMembershipClaim,
     TeamRole, normalize_email,
 )
 from src.iam.onboarding_models import JOIN_ROLES
@@ -21,6 +21,7 @@ def now_utc() -> datetime: return datetime.now(timezone.utc)
 def require_email(email: str | None) -> str:
     norm = normalize_email(email)
     if not norm: raise ValueError("Email must be a non-empty string")
+    if "@" not in norm and norm not in ("system", "idp_sync", "admin"): raise IAMValidationError(f"Invalid email format: {email}")
     return norm
 @dataclass
 class MemoryIAMStore:

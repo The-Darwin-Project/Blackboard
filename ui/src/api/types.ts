@@ -744,8 +744,8 @@ export interface OnboardingSubmitResponse {
 
 export interface PreferencesPatchPayload {
   display_name?: string;
-  github_username?: string | null;
-  gitlab_username?: string | null;
+  github_username?: string;
+  gitlab_username?: string;
   default_view?: WorkspaceView;
   default_scope?: WorkspaceScope;
 }

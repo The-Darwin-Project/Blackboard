@@ -21,6 +21,7 @@ _GH_RE = re.compile(r"^[a-zA-Z0-9](?:[a-zA-Z0-9]|-(?=[a-zA-Z0-9])){0,38}$")
 _GL_RE = re.compile(r"^[a-zA-Z0-9_](?:[a-zA-Z0-9._-]{0,62}[a-zA-Z0-9_])?$")
 _BANNED_DISPLAY_CHARS = frozenset("<>[]")
 _BANNED_CATEGORIES = frozenset({"Cc", "Cf", "Zl", "Zp"})
+_RESERVED_DISPLAY_NAMES = frozenset({"friday", "jarvis", "darwin", "system", "brain", "dispatcher", "anonymous"})
 
 
 def normalize_vcs_username(raw: str | None, kind: Literal["github", "gitlab"]) -> str | None:
@@ -52,6 +53,8 @@ def validate_display_name(raw: str) -> str:
     cleaned = raw.strip()
     if not cleaned or len(cleaned) > 120:
         raise IAMValidationError("Display name must be between 1 and 120 characters", field="display_name")
+    if cleaned.lower() in _RESERVED_DISPLAY_NAMES:
+        raise IAMValidationError("Display name is reserved", field="display_name")
     return cleaned
 
 

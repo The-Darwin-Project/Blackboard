@@ -27,7 +27,7 @@ CREATE TABLE IF NOT EXISTS users (
     ai_governance_ack_at TIMESTAMPTZ,
     github_username TEXT,
     gitlab_username TEXT,
-    default_view TEXT NOT NULL DEFAULT 'workspace',
+    default_view TEXT NOT NULL DEFAULT 'workspace' CONSTRAINT chk_users_default_view CHECK (default_view IN ('workspace', 'ops')),
     default_scope TEXT NOT NULL DEFAULT 'private' CHECK (default_scope IN ('private', 'team', 'global')),
     last_seen_at TIMESTAMPTZ,
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()

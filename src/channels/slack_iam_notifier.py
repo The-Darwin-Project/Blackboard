@@ -1,15 +1,15 @@
 # BlackBoard/src/channels/slack_iam_notifier.py
 # @ai-rules:
 # 1. [Constraint]: <= 100L; async Slack DM fan-out & sibling card freeze implementing IamNotifierPort.
-# 2. [Pattern]: Pre-loop 60s NX cooldown, Semaphore(5), 5.0s API timeout, requester_display_name in 14d card hash.
+# 2. [Pattern]: Pre-loop 60s NX cooldown, Semaphore(5), 5.0s API timeout, requester_display_name in 30d card hash.
 """Async Slack DM notifier for IAM join and assistance requests."""
 from __future__ import annotations
-import asyncio, inspect, json, logging, time
+import asyncio, dataclasses, inspect, json, logging, time
 from typing import Any, Sequence
 from .slack_iam_blocks import build_assistance_card_blocks, build_join_request_card_blocks, format_frozen_assistance_card_blocks, format_frozen_join_card_blocks
 from .slack_signing import sign_card_token
 logger = logging.getLogger("darwin.slack.iam_notifier")
-_CARD_TTL, _SLACK_TIMEOUT = 14 * 86400, 5.0
+_CARD_TTL, _SLACK_TIMEOUT = 30 * 86400, 5.0
 _dec = lambda v: v.decode("utf-8") if isinstance(v, (bytes, bytearray)) else str(v)
 _sget = lambda obj, k: obj.get(k) if (isinstance(obj, dict) or (hasattr(obj, "get") and not inspect.iscoroutinefunction(obj.get))) else None
 
@@ -20,7 +20,8 @@ class SlackIamNotifier:
         self._sem, self._tasks, self._uid_cache = asyncio.Semaphore(5), set(), {}
 
     def _spawn(self, coro: Any) -> None:
-        t = asyncio.create_task(coro); self._tasks.add(t); t.add_done_callback(self._tasks.discard)
+        t = asyncio.create_task(coro); self._tasks.add(t)
+        t.add_done_callback(lambda t: (None if t.cancelled() else t.exception(), self._tasks.discard(t)))
 
     async def _cooldown_ok(self, kind: str, req_email: str, target: str) -> bool:
         if self._redis is None: return True
@@ -48,25 +49,35 @@ class SlackIamNotifier:
             except Exception as exc:
                 logger.warning("IAM card DM failed for %s (%s): %s", email, kind, exc); return None
 
-    async def _fanout(self, kind: str, record: Any, emails: Sequence[str], dn: str) -> None:
+    async def _fanout(self, kind: str, record: Any, emails: Sequence[str], dn: str, target: str) -> None:
         if (client := getattr(getattr(self._slack, "_app", None), "client", None)) is None: return
+        if not await self._cooldown_ok(kind, record.requester_email, target): return
         dedup = list({e.strip().lower(): e for e in emails if e and e.strip()}.values())
         cards = [c for c in await asyncio.gather(*(self._send_one(client, kind, record, e, dn) for e in dedup)) if c and c["ts"]]
         if cards and self._redis is not None:
+            key = f"darwin:iam:cards:{kind}:{record.id}"
             try:
-                key = f"darwin:iam:cards:{kind}:{record.id}"
-                await self._redis.hset(key, mapping={"cards": json.dumps(cards), "requester_display_name": dn})
-                await self._redis.expire(key, _CARD_TTL)
+                await asyncio.wait_for(self._redis.hset(key, mapping={"cards": json.dumps(cards), "requester_display_name": dn}), timeout=1.0)
+                await asyncio.wait_for(self._redis.expire(key, _CARD_TTL), timeout=1.0)
+                if raw_f := await asyncio.wait_for(self._redis.hget(key, "frozen"), timeout=1.0):
+                    f = json.loads(_dec(raw_f))
+                    kw = {"status": f["status"], ("decided_by" if kind == "join" else "resolved_by"): f["by"]}
+                    await self._freeze(kind, dataclasses.replace(record, **kw))
             except Exception as exc: logger.warning("Failed to save card hash %s:%s: %s", kind, record.id, exc)
 
     async def _freeze(self, kind: str, record: Any) -> None:
         if (client := getattr(getattr(self._slack, "_app", None), "client", None)) is None or self._redis is None: return
-        try: raw = await self._redis.hgetall(f"darwin:iam:cards:{kind}:{record.id}")
+        key, by = f"darwin:iam:cards:{kind}:{record.id}", (getattr(record, "decided_by", None) or getattr(record, "resolved_by", None) or "")
+        try:
+            await asyncio.wait_for(self._redis.hset(key, mapping={"frozen": json.dumps({"status": record.status, "by": by})}), timeout=1.0)
+            await asyncio.wait_for(self._redis.expire(key, _CARD_TTL), timeout=1.0)
+            raw = await asyncio.wait_for(self._redis.hgetall(key), timeout=1.0)
         except Exception: return
         if not raw: return
         decoded = {_dec(k): _dec(v) for k, v in raw.items()}
-        cards, dn = json.loads(decoded.get("cards") or "[]"), decoded.get("requester_display_name", "")
-        blocks = format_frozen_join_card_blocks(record, requester_display_name=dn) if kind == "join" else format_frozen_assistance_card_blocks(record, requester_display_name=dn)
+        try: cards = json.loads(decoded.get("cards") or "[]")
+        except Exception: return
+        blocks = (format_frozen_join_card_blocks if kind == "join" else format_frozen_assistance_card_blocks)(record, requester_display_name=decoded.get("requester_display_name", ""))
         async def _upd(c: dict[str, str]) -> None:
             async with self._sem:
                 try: await asyncio.wait_for(client.chat_update(channel=c["c"], ts=c["ts"], text="Request resolved", blocks=blocks), timeout=_SLACK_TIMEOUT)
@@ -74,19 +85,11 @@ class SlackIamNotifier:
         await asyncio.gather(*(_upd(c) for c in cards if c.get("c") and c.get("ts")))
 
     async def notify_join_request_created(self, record: Any, recipient_emails: Sequence[str], *, requester_display_name: str = "") -> None:
-        if recipient_emails and await self._cooldown_ok("join", record.requester_email, record.team_slug):
-            self._spawn(self._fanout("join", record, recipient_emails, requester_display_name))
-
-    async def notify_join_request_decided(self, record: Any) -> None:
-        self._spawn(self._freeze("join", record))
-
+        if recipient_emails: self._spawn(self._fanout("join", record, recipient_emails, requester_display_name, record.team_slug))
+    async def notify_join_request_decided(self, record: Any) -> None: self._spawn(self._freeze("join", record))
     async def notify_assistance_created(self, record: Any, recipient_emails: Sequence[str], *, requester_display_name: str = "") -> None:
-        if recipient_emails and await self._cooldown_ok("assist", record.requester_email, "platform"):
-            self._spawn(self._fanout("assist", record, recipient_emails, requester_display_name))
-
-    async def notify_assistance_resolved(self, record: Any) -> None:
-        self._spawn(self._freeze("assist", record))
-
+        if recipient_emails: self._spawn(self._fanout("assist", record, recipient_emails, requester_display_name, "platform"))
+    async def notify_assistance_resolved(self, record: Any) -> None: self._spawn(self._freeze("assist", record))
     async def close(self) -> None:
         if (tasks := list(self._tasks)):
             _, pending = await asyncio.wait(tasks, timeout=5.0)

@@ -46,11 +46,15 @@ describe('OnboardingWizard & AuthGate T-15', () => {
   beforeEach(() => {
     sessionStorage.clear();
     localStorage.clear();
+    window.history.pushState({}, '', '/');
     vi.restoreAllMocks();
   });
 
-  afterEach(() => {
+  afterEach(async () => {
     cleanup();
+    sessionStorage.clear();
+    localStorage.clear();
+    window.history.pushState({}, '', '/');
     vi.unstubAllGlobals();
     vi.doUnmock('../contexts/AuthContext');
     vi.doUnmock('../contexts/OpsStateContext');
@@ -266,11 +270,108 @@ describe('OnboardingWizard & AuthGate T-15', () => {
     await waitFor(() => expect(screen.getByTestId('ws-layout')).toBeInTheDocument());
     void createElement(MemoryRouter);
   }, 15_000);
+
+  it('M-5/S-2 non-redirect at /, TrustedProxy null-email Retry -> /workspace, and AuthGate notifyOnboardingRequired unmounts ws-provider', async () => {
+    const stubAppShell = () => {
+      vi.doMock('../components/Layout', () => ({ default: () => createElement('div', { 'data-testid': 'ops-layout' }) }));
+      vi.doMock('../components/workspace/WorkspaceLayout', () => ({ default: () => createElement('div', { 'data-testid': 'ws-layout' }) }));
+      vi.doMock('../components/cortex/CortexPage', () => ({ default: () => createElement('div', { 'data-testid': 'cortex-page' }) }));
+      vi.doMock('../contexts/WebSocketContext', () => ({
+        WebSocketProvider: ({ children }: { children: ReactNode }) => createElement('div', { 'data-testid': 'ws-provider' }, children),
+        useWSMessage: () => {},
+        useWSReconnect: () => {},
+        useWSConnection: () => ({ connected: true, reconnecting: false, connectionDegraded: false, send: vi.fn(), reconnect: vi.fn() }),
+      }));
+      vi.doMock('../contexts/OpsStateContext', () => ({ OpsControlProvider: ({ children }: { children: ReactNode }) => createElement('div', null, children) }));
+      vi.doMock('../contexts/ActiveStreamsContext', () => ({ ActiveStreamsProvider: ({ children }: { children: ReactNode }) => createElement('div', null, children) }));
+    };
+
+    // 1. M-5 & S-2: non-redirect at '/' for un-onboarded enforce=false, iam_degraded=true, and resolution='stateless'
+    const authBase = {
+      user: { access_token: 'tok', profile: { email: 'ada@redhat.com', name: 'Ada' } },
+      isAuthenticated: true, isLoading: false, isRenewing: false,
+      authConfig: { enabled: true }, iamEnabled: true, trustedProxyEnabled: false,
+      loginDisclaimer: '', postLoginRedirect: '/', login: vi.fn(), logout: vi.fn(), getAccessToken: () => 'tok', renewToken: vi.fn(),
+    };
+    for (const ov of [
+      { enforce_onboarding: false, onboarding_completed_at: null, resolution: 'l1' as const },
+      { iam_degraded: true, resolution: 'degraded' as const, onboarding_completed_at: '2026-12-06T00:00:00Z', ai_governance_ack_at: '2026-12-06T00:00:00Z' },
+      { resolution: 'stateless' as const, onboarding_completed_at: '2026-12-06T00:00:00Z', ai_governance_ack_at: '2026-12-06T00:00:00Z' },
+    ]) {
+      cleanup();
+      vi.resetModules();
+      window.history.pushState({}, '', '/');
+      stubAppShell();
+      vi.doMock('../contexts/AuthContext', () => ({ AuthProvider: ({ children }: { children: ReactNode }) => createElement('div', null, children), useAuth: () => authBase }));
+      vi.stubGlobal('fetch', vi.fn(async (u: string) => (u.startsWith('/api/iam/me') ? jsonResp(makeMe({ default_view: 'workspace', ...ov })) : jsonResp({}))));
+      const { default: AppNoRedir } = await import('../App');
+      render(createElement(AppNoRedir));
+      await waitFor(() => expect(screen.getByTestId('ops-layout')).toBeInTheDocument());
+      expect(window.location.pathname).toBe('/');
+    }
+
+    // 2. TrustedProxy email: null Retry -> /workspace redirect
+    cleanup();
+    vi.resetModules();
+    window.history.pushState({}, '', '/');
+    stubAppShell();
+    vi.doMock('../contexts/AuthContext', () => ({
+      AuthProvider: ({ children }: { children: ReactNode }) => createElement('div', null, children),
+      useAuth: () => ({ ...authBase, user: null, isAuthenticated: false, authConfig: { enabled: false }, trustedProxyEnabled: true, getAccessToken: () => null }),
+    }));
+    let tpRetry = false;
+    vi.stubGlobal('fetch', vi.fn(async (u: string) => {
+      if (u.startsWith('/api/iam/me')) {
+        return jsonResp(tpRetry ? makeMe({ default_view: 'workspace', onboarding_completed_at: '2026-12-06T00:00:00Z', ai_governance_ack_at: '2026-12-06T00:00:00Z' }) : makeMe({ email: null }));
+      }
+      return jsonResp({});
+    }));
+    const { default: AppTp } = await import('../App');
+    render(createElement(AppTp));
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Retry' })).toBeInTheDocument());
+    tpRetry = true;
+    fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
+    await waitFor(() => expect(screen.getByTestId('ws-layout')).toBeInTheDocument());
+    expect(window.location.pathname).toBe('/workspace');
+
+    // 3. AuthGate notifyOnboardingRequired() -> mounts OnboardingWizard & unmounts ws-provider
+    cleanup();
+    vi.resetModules();
+    window.history.pushState({}, '', '/workspace');
+    stubAppShell();
+    vi.doMock('../contexts/AuthContext', () => ({ AuthProvider: ({ children }: { children: ReactNode }) => createElement('div', null, children), useAuth: () => authBase }));
+    let expired = false;
+    vi.stubGlobal('fetch', vi.fn(async (u: string) => {
+      if (u.startsWith('/api/iam/teams')) return jsonResp([]);
+      if (u.startsWith('/api/iam/me')) {
+        return jsonResp(makeMe({ enforce_onboarding: true, onboarding_completed_at: expired ? null : '2026-12-06T00:00:00Z', ai_governance_ack_at: '2026-12-06T00:00:00Z' }));
+      }
+      return jsonResp({});
+    }));
+    const clientMod = await import('../api/client');
+    const { default: AppNotify } = await import('../App');
+    render(createElement(AppNotify));
+    await waitFor(() => expect(screen.getByTestId('ws-provider')).toBeInTheDocument());
+    expired = true;
+    act(() => { clientMod.notifyOnboardingRequired(); });
+    await waitFor(() => expect(screen.getByRole('button', { name: /complete|continue|submit/i })).toBeInTheDocument());
+    expect(screen.queryByTestId('ws-provider')).not.toBeInTheDocument();
+  }, 15_000);
 });
 
 describe('403 & WS onboarding_required Handling T-17', () => {
-  afterEach(() => {
+  beforeEach(() => {
+    sessionStorage.clear();
+    localStorage.clear();
+    window.history.pushState({}, '', '/');
+    vi.restoreAllMocks();
+  });
+
+  afterEach(async () => {
     cleanup();
+    sessionStorage.clear();
+    localStorage.clear();
+    window.history.pushState({}, '', '/');
     vi.unstubAllGlobals();
     vi.doUnmock('../contexts/AuthContext');
     vi.doUnmock('../contexts/OpsStateContext');
@@ -283,6 +384,7 @@ describe('403 & WS onboarding_required Handling T-17', () => {
     vi.doUnmock('../hooks/useQueue');
     vi.doUnmock('../api/client');
     vi.resetModules();
+    (await import('../api/client')).setOnOnboardingRequired(null);
   });
 
   it('fetchApi, dispatchOpsError, and generateObservationsReport invoke notifyOnboardingRequired on 403 onboarding_required', async () => {
@@ -292,25 +394,26 @@ describe('403 & WS onboarding_required Handling T-17', () => {
 
     const opsErrSpy = vi.fn();
     window.addEventListener('darwin:opsError', opsErrSpy);
+    try {
+      // 1. fetchApi 403 onboarding_required
+      vi.stubGlobal('fetch', vi.fn().mockResolvedValueOnce(jsonResp({ detail: 'onboarding_required' }, 403)));
+      await expect(clientMod.fetchApi('/chat/', { method: 'POST', body: '{}' })).rejects.toThrow();
+      expect(onRequired).toHaveBeenCalledTimes(1);
 
-    // 1. fetchApi 403 onboarding_required
-    vi.stubGlobal('fetch', vi.fn().mockResolvedValueOnce(jsonResp({ detail: 'onboarding_required' }, 403)));
-    await expect(clientMod.fetchApi('/chat/', { method: 'POST', body: '{}' })).rejects.toThrow();
-    expect(onRequired).toHaveBeenCalledTimes(1);
+      // 2. dispatchOpsError 403 onboarding_required -> invokes notifyOnboardingRequired without darwin:opsError
+      const err403 = new clientMod.ApiError(403, 'Forbidden', '/queue/e1/approve', 'onboarding_required');
+      clientMod.dispatchOpsError(err403, 'e1');
+      expect(onRequired).toHaveBeenCalledTimes(2);
+      expect(opsErrSpy).not.toHaveBeenCalled();
 
-    // 2. dispatchOpsError 403 onboarding_required -> invokes notifyOnboardingRequired without darwin:opsError
-    const err403 = new clientMod.ApiError(403, 'Forbidden', '/queue/e1/approve', 'onboarding_required');
-    clientMod.dispatchOpsError(err403, 'e1');
-    expect(onRequired).toHaveBeenCalledTimes(2);
-    expect(opsErrSpy).not.toHaveBeenCalled();
-
-    // 3. generateObservationsReport 403 onboarding_required (G-7)
-    vi.stubGlobal('fetch', vi.fn().mockResolvedValueOnce(jsonResp({ detail: 'onboarding_required' }, 403)));
-    await expect(clientMod.generateObservationsReport(['obs-1'])).rejects.toThrow();
-    expect(onRequired).toHaveBeenCalledTimes(3);
-
-    window.removeEventListener('darwin:opsError', opsErrSpy);
-    clientMod.setOnOnboardingRequired(null);
+      // 3. generateObservationsReport 403 onboarding_required (G-7)
+      vi.stubGlobal('fetch', vi.fn().mockResolvedValueOnce(jsonResp({ detail: 'onboarding_required' }, 403)));
+      await expect(clientMod.generateObservationsReport(['obs-1'])).rejects.toThrow();
+      expect(onRequired).toHaveBeenCalledTimes(3);
+    } finally {
+      window.removeEventListener('darwin:opsError', opsErrSpy);
+      clientMod.setOnOnboardingRequired(null);
+    }
   });
 
   it('OpsStateContext handles WS kind === onboarding_required via notifyOnboardingRequired without setting approvalError', async () => {

@@ -19,6 +19,9 @@ export type {
   PreferencesPatchResponse,
 };
 
+export const DEFAULT_LOGIN_DISCLAIMER =
+  'This system uses AI to autonomously manage infrastructure. AI-generated actions should be reviewed before acting on them.';
+
 export const fetchMyPendingRequests = (): Promise<MyPendingRequestsResponse> =>
   fetchApi('/api/iam/me/requests');
 

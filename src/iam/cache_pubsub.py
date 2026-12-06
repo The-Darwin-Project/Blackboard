@@ -51,7 +51,7 @@ def deserialize_principal(user: Any, raw: str, *, g: int | None = None, u: int |
             is_platform_admin=bool(d.get("is_platform_admin", False)), is_platform_admin_source=d.get("is_platform_admin_source"),
             onboarding_completed_at=datetime.fromisoformat(onb) if onb else None, ai_governance_ack_at=datetime.fromisoformat(ack) if ack else None,
             github_username=d.get("github_username"), gitlab_username=d.get("gitlab_username"),
-            default_view=d.get("default_view", "workspace"), default_scope=d.get("default_scope", "private"), team_memberships=claims,
+            default_view=d.get("default_view", "workspace"), default_scope="private" if (d.get("default_scope") == "global" and not bool(d.get("is_platform_admin", False))) else d.get("default_scope", "private"), team_memberships=claims,
         )
     except (json.JSONDecodeError, ValueError, KeyError, TypeError): return None
 async def publish_invalidation(redis_client: Any, norm: str | None = None) -> int | None:

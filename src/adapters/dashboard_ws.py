@@ -172,16 +172,16 @@ class DashboardWSAdapter:
         if is_onboarding_enforced():
             live_user = await self._resolve_live_user(user)
             is_unonboarded = classify_onboarding(live_user, allow_degraded_read=True) != "allow"
-            if is_unonboarded:
-                self._unonboarded_clients.add(websocket)
-
-        self._clients.add(websocket)
-        logger.info("UI WebSocket connected (%d clients) user=%s", len(self._clients), user.label)
-
-        if not is_unonboarded:
-            await self._send_initial_kargo_state(websocket)
 
         try:
+            if is_unonboarded:
+                self._unonboarded_clients.add(websocket)
+            self._clients.add(websocket)
+            logger.info("UI WebSocket connected (%d clients) user=%s", len(self._clients), user.label)
+
+            if not is_unonboarded:
+                await self._send_initial_kargo_state(websocket)
+
             while True:
                 data = await websocket.receive_json()
                 msg_type = data.get("type")
@@ -420,7 +420,7 @@ class DashboardWSAdapter:
                     payload["live_sha"] = outcome.actual_sha
                 await ws.send_json(payload)
                 return
-            if ws not in self._clients and outcome.turn is not None:
+            if (ws not in self._clients or ws in self._unonboarded_clients) and outcome.turn is not None:
                 await ws.send_json({
                     "type": "turn",
                     "event_id": event_id,
@@ -569,7 +569,7 @@ class DashboardWSAdapter:
                         payload["approval_id"] = req.approval_id
                 await ws.send_json(payload)
                 return
-            if ws not in self._clients and outcome.turn is not None:
+            if (ws not in self._clients or ws in self._unonboarded_clients) and outcome.turn is not None:
                 await ws.send_json({
                     "type": "turn",
                     "event_id": event_id,

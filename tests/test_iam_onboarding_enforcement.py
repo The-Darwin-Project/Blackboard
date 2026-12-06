@@ -6,6 +6,7 @@
 """ATDD specs for IAM_ENFORCE_ONBOARDING REST/WS/Slack enforcement perimeter (T-9..T-12)."""
 from __future__ import annotations
 
+import logging
 import time
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
@@ -28,172 +29,67 @@ pytestmark = pytest.mark.filterwarnings("error::RuntimeWarning")
 # =============================================================================
 
 EXEMPT_ROUTES: frozenset[tuple[str, str]] = frozenset({
-    # Probes, Config, Auth Proxy, Docs & SPA
-    ("GET", "/health"),
-    ("GET", "/info"),
-    ("GET", "/config"),
-    ("GET", "/skills/version"),
-    ("GET", "/dex/{path:path}"),
-    ("POST", "/dex/{path:path}"),
-    ("OPTIONS", "/dex/{path:path}"),
-    ("WS", "/ws"),
-    ("GET", "/{path:path}"),
-    # include_in_schema=False routes
-    ("GET", "/docs"),
-    ("GET", "/docs/oauth2-redirect"),
-    ("GET", "/openapi.json"),
-    ("GET", "/redoc"),
-    ("GET", "/reports"),
-    ("GET", "/reports/"),
+    ("GET", "/health"), ("GET", "/info"), ("GET", "/config"), ("GET", "/skills/version"),
+    ("GET", "/dex/{path:path}"), ("POST", "/dex/{path:path}"), ("OPTIONS", "/dex/{path:path}"),
+    ("WS", "/ws"), ("GET", "/{path:path}"),
+    ("GET", "/docs"), ("GET", "/docs/oauth2-redirect"), ("GET", "/openapi.json"), ("GET", "/redoc"), ("GET", "/reports"), ("GET", "/reports/"),
     # 12 M2M Sidecar / Automated / BFF Routes
-    ("GET", "/events/{event_id}/document"),
-    ("POST", "/events/{event_id}/tamper"),
-    ("GET", "/queue/{event_id}/turns"),
-    ("GET", "/queue/{event_id}/approval"),
-    ("POST", "/queue/{event_id}/plan-step"),
-    ("GET", "/queue/active"),
-    ("GET", "/api/journal/"),
-    ("GET", "/api/journal/{service_name}"),
-    ("GET", "/topology/service/{service_name}"),
-    ("GET", "/topology/mermaid"),
-    ("WS", "/agent/ws"),
-    ("POST", "/telemetry/"),
+    ("GET", "/events/{event_id}/document"), ("POST", "/events/{event_id}/tamper"),
+    ("GET", "/queue/{event_id}/turns"), ("GET", "/queue/{event_id}/approval"), ("POST", "/queue/{event_id}/plan-step"), ("GET", "/queue/active"),
+    ("GET", "/api/journal/"), ("GET", "/api/journal/{service_name}"),
+    ("GET", "/topology/service/{service_name}"), ("GET", "/topology/mermaid"), ("WS", "/agent/ws"), ("POST", "/telemetry/"),
     # 7 IAM Bootstrap, Wizard & Admin-Probe Routes
-    ("GET", "/auth/me"),
-    ("GET", "/api/iam/me"),
-    ("GET", "/api/iam/teams"),
-    ("GET", "/api/iam/me/requests"),
-    ("POST", "/api/iam/onboarding"),
-    ("GET", "/api/iam/inbox/count"),
-    ("GET", "/api/iam/health"),
+    ("GET", "/auth/me"), ("GET", "/api/iam/me"), ("GET", "/api/iam/teams"), ("GET", "/api/iam/me/requests"),
+    ("POST", "/api/iam/onboarding"), ("GET", "/api/iam/inbox/count"), ("GET", "/api/iam/health"),
     # PR 3-Deferred Unauthenticated Ops GETs
-    ("GET", "/api/agents"),
-    ("GET", "/api/cognitive-graph"),
-    ("GET", "/api/pulses"),
-    ("GET", "/api/cortex/activity"),
-    ("GET", "/api/cortex/status"),
-    ("GET", "/api/cortex/shadow"),
-    ("GET", "/api/cortex/shadow/{event_id}"),
-    ("GET", "/api/cortex/handoff-reports"),
-    ("GET", "/api/cortex/proposals"),
-    ("GET", "/api/kargo/stages"),
-    ("GET", "/api/notebook"),
-    ("GET", "/api/observations"),
-    ("GET", "/api/observations/manage/export"),
-    ("GET", "/api/queue/{event_id}/observations"),
-    ("GET", "/events/"),
-    ("GET", "/flow"),
-    ("GET", "/flow/history"),
-    ("GET", "/flow/{event_id}"),
-    ("GET", "/incidents/list"),
-    ("GET", "/jira/missions"),
-    ("GET", "/queue/waiting_approval"),
-    ("GET", "/queue/closed/list"),
-    ("GET", "/queue/aligner/pending"),
-    ("GET", "/queue/jenkins/pending"),
-    ("GET", "/queue/headhunter/pending"),
-    ("GET", "/queue/headhunter/status"),
-    ("GET", "/queue/{event_id}"),
-    ("GET", "/queue/{event_id}/report"),
-    ("GET", "/reports/list"),
-    ("GET", "/reports/search"),
-    ("GET", "/reports/{event_id}"),
-    ("GET", "/telemetry/llm"),
-    ("GET", "/topology/"),
-    ("GET", "/topology/services"),
-    ("GET", "/topology/graph"),
+    ("GET", "/api/agents"), ("GET", "/api/cognitive-graph"), ("GET", "/api/pulses"),
+    ("GET", "/api/cortex/activity"), ("GET", "/api/cortex/status"), ("GET", "/api/cortex/shadow"),
+    ("GET", "/api/cortex/shadow/{event_id}"), ("GET", "/api/cortex/handoff-reports"), ("GET", "/api/cortex/proposals"),
+    ("GET", "/api/kargo/stages"), ("GET", "/api/notebook"), ("GET", "/api/observations"),
+    ("GET", "/api/observations/manage/export"), ("GET", "/api/queue/{event_id}/observations"),
+    ("GET", "/events/"), ("GET", "/flow"), ("GET", "/flow/history"), ("GET", "/flow/{event_id}"),
+    ("GET", "/incidents/list"), ("GET", "/jira/missions"), ("GET", "/queue/waiting_approval"),
+    ("GET", "/queue/closed/list"), ("GET", "/queue/aligner/pending"), ("GET", "/queue/jenkins/pending"),
+    ("GET", "/queue/headhunter/pending"), ("GET", "/queue/headhunter/status"), ("GET", "/queue/{event_id}"),
+    ("GET", "/queue/{event_id}/report"), ("GET", "/reports/list"), ("GET", "/reports/search"),
+    ("GET", "/reports/{event_id}"), ("GET", "/telemetry/llm"), ("GET", "/topology/"),
+    ("GET", "/topology/services"), ("GET", "/topology/graph"),
 })
 
-ALWAYS_ONBOARDED_ROUTES: frozenset[tuple[str, str]] = frozenset({
-    ("PATCH", "/api/iam/me/preferences"),
-})
+ALWAYS_ONBOARDED_ROUTES: frozenset[tuple[str, str]] = frozenset({("PATCH", "/api/iam/me/preferences")})
 
-# Privilege-first gated routes (tested with un-onboarded admin/operator)
 PRIVILEGE_GATED_ROUTES: frozenset[tuple[str, str]] = frozenset({
-    # 10 Platform Admin IAM routes
-    ("GET", "/api/iam/audit"),
-    ("POST", "/api/iam/teams"),
-    ("PATCH", "/api/iam/teams/{slug}"),
-    ("DELETE", "/api/iam/teams/{slug}"),
-    ("POST", "/api/iam/bindings"),
-    ("PATCH", "/api/iam/bindings/{binding_id}"),
-    ("DELETE", "/api/iam/bindings/{binding_id}"),
-    ("GET", "/api/iam/users"),
-    ("PATCH", "/api/iam/users/{email}/platform-admin"),
-    ("POST", "/api/iam/assistance-requests/{request_id}/resolve"),
-    # 5 Team/Platform Admin IAM routes (require_onboarded_any_admin)
-    ("GET", "/api/iam/inbox"),
-    ("POST", "/api/iam/join-requests/{request_id}/decision"),
-    ("GET", "/api/iam/teams/{slug}/members"),
-    ("PUT", "/api/iam/teams/{slug}/members/{email}"),
-    ("DELETE", "/api/iam/teams/{slug}/members/{email}"),
-    # require_platform_admin_if_enabled (bust-cache + 11 /queue/admin/* mutations)
+    ("GET", "/api/iam/audit"), ("POST", "/api/iam/teams"), ("PATCH", "/api/iam/teams/{slug}"), ("DELETE", "/api/iam/teams/{slug}"),
+    ("POST", "/api/iam/bindings"), ("PATCH", "/api/iam/bindings/{binding_id}"), ("DELETE", "/api/iam/bindings/{binding_id}"),
+    ("GET", "/api/iam/users"), ("PATCH", "/api/iam/users/{email}/platform-admin"), ("POST", "/api/iam/assistance-requests/{request_id}/resolve"),
+    ("GET", "/api/iam/inbox"), ("POST", "/api/iam/join-requests/{request_id}/decision"),
+    ("GET", "/api/iam/teams/{slug}/members"), ("PUT", "/api/iam/teams/{slug}/members/{email}"), ("DELETE", "/api/iam/teams/{slug}/members/{email}"),
     ("POST", "/api/iam/users/{email}/bust-cache"),
-    ("POST", "/queue/admin/rebuild-deep-memory"),
-    ("POST", "/queue/admin/correct-memory"),
-    ("POST", "/queue/admin/lessons"),
-    ("PATCH", "/queue/admin/lessons/{lesson_id}/demote"),
-    ("PATCH", "/queue/admin/lessons/{lesson_id}/verify"),
-    ("DELETE", "/queue/admin/lessons/{lesson_id}"),
-    ("POST", "/queue/admin/lessons/extract"),
-    ("POST", "/queue/admin/lessons/apply"),
-    ("POST", "/queue/admin/knowledge"),
-    ("DELETE", "/queue/admin/knowledge/{knowledge_id}"),
-    ("PATCH", "/queue/admin/knowledge/{knowledge_id}"),
-    # Decoupled require_obs_admin
-    ("DELETE", "/api/observations/manage/{name}"),
-    ("PATCH", "/api/observations/manage/{name}"),
-    ("POST", "/api/observations/manage/bulk-delete"),
-    # _require_headhunter_operator
-    ("POST", "/queue/headhunter/poll"),
-    ("POST", "/queue/headhunter/breaker/{platform}/reset"),
-    ("POST", "/queue/headhunter/items/{action}"),
+    ("POST", "/queue/admin/rebuild-deep-memory"), ("POST", "/queue/admin/correct-memory"), ("POST", "/queue/admin/lessons"),
+    ("PATCH", "/queue/admin/lessons/{lesson_id}/demote"), ("PATCH", "/queue/admin/lessons/{lesson_id}/verify"), ("DELETE", "/queue/admin/lessons/{lesson_id}"),
+    ("POST", "/queue/admin/lessons/extract"), ("POST", "/queue/admin/lessons/apply"), ("POST", "/queue/admin/knowledge"),
+    ("DELETE", "/queue/admin/knowledge/{knowledge_id}"), ("PATCH", "/queue/admin/knowledge/{knowledge_id}"),
+    ("DELETE", "/api/observations/manage/{name}"), ("PATCH", "/api/observations/manage/{name}"), ("POST", "/api/observations/manage/bulk-delete"),
+    ("POST", "/queue/headhunter/poll"), ("POST", "/queue/headhunter/breaker/{platform}/reset"), ("POST", "/queue/headhunter/items/{action}"),
 })
 
-# User-scoped gated routes (tested with un-onboarded regular member)
 USER_GATED_ROUTES: frozenset[tuple[str, str]] = frozenset({
-    # 9 require_auth mutations
-    ("POST", "/api/timekeeper"),
-    ("PUT", "/api/timekeeper/{sched_id}"),
-    ("DELETE", "/api/timekeeper/{sched_id}"),
-    ("PATCH", "/api/timekeeper/{sched_id}/toggle"),
-    ("POST", "/api/timekeeper/refine"),
-    ("PATCH", "/api/notebook/{note_id}"),
-    ("DELETE", "/api/notebook/{note_id}"),
-    ("POST", "/api/cortex/proposals/dismiss"),
-    ("POST", "/queue/{event_id}/enforce-casual"),
-    # 14 require_authenticated_if_enabled reads
-    ("GET", "/shifts/current"),
-    ("GET", "/shifts/list"),
-    ("GET", "/shifts/{date}/{window}"),
-    ("GET", "/api/timekeeper"),
-    ("GET", "/api/timekeeper/{sched_id}"),
-    ("GET", "/api/knowledge-graph/services"),
-    ("GET", "/api/knowledge-graph/services/{entity_id}"),
-    ("GET", "/api/knowledge-graph/stats"),
-    ("GET", "/queue/admin/memories"),
-    ("GET", "/queue/admin/memories/{event_id}"),
-    ("GET", "/queue/admin/lessons"),
-    ("GET", "/queue/admin/lessons/{lesson_id}"),
-    ("GET", "/queue/admin/knowledge"),
-    ("GET", "/queue/admin/knowledge/{knowledge_id}"),
-    # require_onboarded_mutation
-    ("POST", "/api/observations/manage/report"),
-    ("POST", "/feedback"),
-    # _require_jira_mutation_auth
-    ("POST", "/jira/missions/{key}/approve"),
-    ("POST", "/jira/missions/{key}/reanalyze"),
-    ("POST", "/jira/missions/{key}/dismiss"),
-    ("POST", "/jira/missions/{key}/retry"),
-    # IAM user routes & queue/chat routes
-    ("POST", "/api/iam/join-requests"),
-    ("POST", "/api/iam/assistance-request"),
-    ("GET", "/api/iam/bindings"),
-    ("PATCH", "/queue/{event_id}/title"),
-    ("POST", "/queue/{event_id}/approve"),
-    ("POST", "/queue/{event_id}/reject"),
-    ("POST", "/queue/{event_id}/decision"),
-    ("POST", "/queue/{event_id}/close"),
+    ("POST", "/api/timekeeper"), ("PUT", "/api/timekeeper/{sched_id}"), ("DELETE", "/api/timekeeper/{sched_id}"),
+    ("PATCH", "/api/timekeeper/{sched_id}/toggle"), ("POST", "/api/timekeeper/refine"),
+    ("PATCH", "/api/notebook/{note_id}"), ("DELETE", "/api/notebook/{note_id}"),
+    ("POST", "/api/cortex/proposals/dismiss"), ("POST", "/queue/{event_id}/enforce-casual"),
+    ("GET", "/shifts/current"), ("GET", "/shifts/list"), ("GET", "/shifts/{date}/{window}"),
+    ("GET", "/api/timekeeper"), ("GET", "/api/timekeeper/{sched_id}"),
+    ("GET", "/api/knowledge-graph/services"), ("GET", "/api/knowledge-graph/services/{entity_id}"), ("GET", "/api/knowledge-graph/stats"),
+    ("GET", "/queue/admin/memories"), ("GET", "/queue/admin/memories/{event_id}"),
+    ("GET", "/queue/admin/lessons"), ("GET", "/queue/admin/lessons/{lesson_id}"),
+    ("GET", "/queue/admin/knowledge"), ("GET", "/queue/admin/knowledge/{knowledge_id}"),
+    ("POST", "/api/observations/manage/report"), ("POST", "/feedback"),
+    ("POST", "/jira/missions/{key}/approve"), ("POST", "/jira/missions/{key}/reanalyze"),
+    ("POST", "/jira/missions/{key}/dismiss"), ("POST", "/jira/missions/{key}/retry"),
+    ("POST", "/api/iam/join-requests"), ("POST", "/api/iam/assistance-request"), ("GET", "/api/iam/bindings"),
+    ("PATCH", "/queue/{event_id}/title"), ("POST", "/queue/{event_id}/approve"),
+    ("POST", "/queue/{event_id}/reject"), ("POST", "/queue/{event_id}/decision"), ("POST", "/queue/{event_id}/close"),
     ("POST", "/chat/"),
 })
 
@@ -275,148 +171,98 @@ def _build_seeded_mocks(owner_email: str = "member@redhat.com"):
 
     mock_bb = AsyncMock()
     mock_bb.get_event = AsyncMock(side_effect=lambda eid: owned_event if eid == "evt-owned" else None)
-    mock_bb.append_turn = AsyncMock()
     mock_bb.resolve_approval_decision = AsyncMock(return_value=SimpleNamespace(code="ok", request_turn=owned_event.conversation[0], user_turn=owned_event.conversation[0]))
     mock_bb.create_event = AsyncMock(return_value="evt-new")
-    mock_bb.stamp_event = AsyncMock()
-    mock_bb.close_event = AsyncMock()
     mock_bb.update_note = AsyncMock(return_value=True)
     mock_bb.delete_note = AsyncMock(return_value=True)
     mock_bb.dismiss_proposals = AsyncMock(return_value=1)
     mock_bb.count_user_schedules = AsyncMock(return_value=0)
-    mock_bb.list_schedules = AsyncMock(return_value=[])
-    mock_bb.get_schedule = AsyncMock(return_value=None)
-    mock_bb.create_schedule = AsyncMock(return_value="sched-1")
     mock_bb.delete_observation = AsyncMock(return_value=True)
-    mock_bb.rename_observation = AsyncMock()
     mock_bb.list_observations = AsyncMock(return_value={"observations": []})
+    for m, val in (("list_schedules", []), ("get_active_events", []), ("get_waiting_approval", []), ("get_closed_events", []), ("get_all_closed_event_ids", []), ("get_recent_journal_entries", []), ("get_journal", [])):
+        setattr(mock_bb, m, AsyncMock(return_value=val))
+    for m, val in (("get_schedule", None), ("get_service", None)):
+        setattr(mock_bb, m, AsyncMock(return_value=val))
     mock_bb.get_active_events_with_status = AsyncMock(return_value={})
-    mock_bb.get_active_events = AsyncMock(return_value=[])
-    mock_bb.get_waiting_approval = AsyncMock(return_value=[])
-    mock_bb.get_closed_events = AsyncMock(return_value=[])
+    mock_bb.generate_mermaid = AsyncMock(return_value="graph TD")
 
     mock_brain = MagicMock()
-    mock_brain.broadcast = AsyncMock()
-    mock_brain.cancel_active_task = AsyncMock()
-    mock_brain.resume_if_parked = AsyncMock()
-    mock_brain.complete_approval_resume = AsyncMock()
+    for m in ("broadcast", "cancel_active_task", "resume_if_parked", "complete_approval_resume", "append_and_broadcast"):
+        setattr(mock_brain, m, AsyncMock())
     mock_brain.enforce_domain_override = AsyncMock(return_value="casual")
     mock_brain.emergency_stop = AsyncMock(return_value=0)
-    mock_brain.clear_waiting = MagicMock()
-    mock_brain.enqueue_for_processing = MagicMock()
+    mock_brain.next_turn_number = AsyncMock(return_value=2)
     mock_brain.create_kargo_event = AsyncMock(return_value={"status": "created", "event_id": "evt-kargo"})
     mock_brain.agents = {}
 
     mock_arch = AsyncMock()
-    mock_arch.scroll_memories = AsyncMock(return_value={"items": [], "next_cursor": None})
-    mock_arch.get_memory = AsyncMock(return_value=None)
-    mock_arch.correct_memory = AsyncMock(return_value=True)
-    mock_arch.scroll_lessons = AsyncMock(return_value={"items": [], "next_cursor": None})
-    mock_arch.get_lesson = AsyncMock(return_value=None)
+    for m in ("scroll_memories", "scroll_lessons", "scroll_knowledge"):
+        setattr(mock_arch, m, AsyncMock(return_value={"items": [], "next_cursor": None}))
+    for m in ("get_memory", "get_lesson", "get_knowledge"):
+        setattr(mock_arch, m, AsyncMock(return_value=None))
+    for m in ("correct_memory", "delete_lesson", "delete_knowledge", "update_knowledge", "store_feedback", "_ensure_initialized"):
+        setattr(mock_arch, m, AsyncMock(return_value=True))
     mock_arch.store_lesson = AsyncMock(return_value="l-1")
-    mock_arch.delete_lesson = AsyncMock(return_value=True)
     mock_arch.verify_lesson = AsyncMock(return_value={"verified": True})
     mock_arch.demote_lesson = AsyncMock(return_value={"demoted": True})
     mock_arch.extract_lessons = AsyncMock(return_value={"lessons": []})
     mock_arch.store_knowledge = AsyncMock(return_value="k-1")
-    mock_arch.scroll_knowledge = AsyncMock(return_value={"items": [], "next_cursor": None})
-    mock_arch.get_knowledge = AsyncMock(return_value=None)
-    mock_arch.delete_knowledge = AsyncMock(return_value=True)
-    mock_arch.update_knowledge = AsyncMock(return_value=True)
-    mock_arch.store_feedback = AsyncMock(return_value=True)
+    mock_arch._vector_store = MagicMock(get_points=AsyncMock(return_value=[]))
 
     return mock_bb, mock_brain, mock_arch
 
 
 def _request_kwargs(method: str, path: str) -> dict:
-    if path == "/chat/":
-        return {"json": {"message": "hello", "service": "general"}}
-    if path == "/feedback":
-        return {"json": {"event_id": "evt-owned", "turn_number": 1, "rating": "positive"}}
-    if path == "/api/observations/manage/report":
-        return {"json": {"series_names": ["obs-1"], "context": ""}}
-    if path == "/api/observations/manage/bulk-delete":
-        return {"json": {"names": ["obs-1"]}}
-    if path == "/api/observations/manage/{name}" and method == "PATCH":
-        return {"json": {"new_name": "obs-2"}}
-    if path == "/api/cortex/proposals/dismiss":
-        return {"json": {"timestamps": [1700000000.0]}}
-    if path == "/api/notebook/{note_id}" and method == "PATCH":
-        return {"json": {"content": "updated"}}
-    if path == "/api/timekeeper" and method == "POST":
-        return {"json": {"name": "Daily Check", "schedule_type": "one_shot", "fire_at": time.time() + 3600, "instructions": "check"}}
-    if path == "/api/timekeeper/{sched_id}" and method == "PUT":
-        return {"json": {"name": "Daily Check", "schedule_type": "one_shot", "fire_at": time.time() + 3600, "instructions": "check"}}
-    if path == "/api/timekeeper/refine":
-        return {"json": {"raw_intent": "check pipelines"}}
-    if path == "/queue/{event_id}/title":
-        return {"json": {"title": "Renamed Event"}}
-    if path == "/queue/{event_id}/decision":
-        return {"json": {"option_id": "approve"}}
-    if path == "/queue/{event_id}/approve":
-        return {"json": {}}
-    if path == "/queue/{event_id}/reject":
-        return {"json": {"reason": "no"}}
-    if path == "/queue/{event_id}/close":
-        return {"json": {"reason": "done"}}
-    if path == "/queue/{event_id}/enforce-casual":
-        return {"json": {}}
-    if path == "/queue/admin/correct-memory":
-        return {"json": {"event_id": "evt-owned", "corrected_root_cause": "rc", "corrected_fix_action": "fix"}}
-    if path == "/queue/admin/lessons" and method == "POST":
-        return {"json": {"title": "t", "pattern": "p"}}
-    if path == "/queue/admin/lessons/extract":
-        return {"json": {"document": "doc text"}}
-    if path == "/queue/admin/lessons/apply":
-        return {"json": {"lessons": [], "corrections": []}}
-    if path == "/queue/admin/knowledge" and method == "POST":
-        return {"json": {"topic": "top", "fact": "fact", "scope": "convention", "source": "s"}}
-    if path == "/queue/admin/knowledge/{knowledge_id}" and method == "PATCH":
-        return {"json": {"fact": "updated"}}
-    if path == "/queue/headhunter/items/{action}":
-        return {"json": {"platform": "gitlab", "item_number": 1}}
-    if path == "/api/iam/teams" and method == "POST":
-        return {"json": {"slug": "new-team", "name": "New Team", "description": "", "idp_groups": []}}
-    if path == "/api/iam/teams/{slug}" and method == "PATCH":
-        return {"json": {"name": "Updated Team"}}
-    if path == "/api/iam/teams/{slug}/members/{email}" and method == "PUT":
-        return {"json": {"role": "member"}}
-    if path == "/api/iam/bindings" and method == "POST":
-        return {"json": {"team_slug": "t1", "resource_type": "gitlab_repo", "resource_key": "org/repo"}}
-    if path == "/api/iam/bindings/{binding_id}" and method == "PATCH":
-        return {"json": {"team_slug": "t1"}}
-    if path == "/api/iam/users/{email}/platform-admin":
-        return {"json": {"is_platform_admin": True}}
-    if path == "/api/iam/join-requests" and method == "POST":
-        return {"json": {"team_slug": "t1", "requested_role": "member"}}
-    if path == "/api/iam/join-requests/{request_id}/decision":
-        return {"json": {"approve": True, "role": "member"}}
-    if path == "/api/iam/assistance-request" and method == "POST":
-        return {"json": {"message": "help"}}
-    if path == "/api/iam/assistance-requests/{request_id}/resolve":
-        return {"json": {"assigned_team_slug": "t1", "role": "member"}}
-    return {}
+    _tk = {"name": "Daily Check", "schedule_type": "one_shot", "fire_at": time.time() + 3600, "instructions": "Check pipeline status across all monitored namespaces"}
+    bodies: dict[tuple[str, str], dict] = {
+        ("POST", "/queue/{event_id}/plan-step"): {"step_id": "s1", "status": "in_progress"},
+        ("POST", "/chat/"): {"message": "hello", "service": "general"},
+        ("POST", "/feedback"): {"event_id": "evt-owned", "turn_number": 1, "rating": "positive"},
+        ("POST", "/api/observations/manage/report"): {"series_names": ["obs-1"], "context": ""},
+        ("POST", "/api/observations/manage/bulk-delete"): {"names": ["obs-1"]},
+        ("PATCH", "/api/observations/manage/{name}"): {"new_name": "obs_2"},
+        ("POST", "/api/cortex/proposals/dismiss"): {"timestamps": [1700000000.0]},
+        ("PATCH", "/api/notebook/{note_id}"): {"content": "updated"},
+        ("POST", "/api/timekeeper"): _tk,
+        ("PUT", "/api/timekeeper/{sched_id}"): _tk,
+        ("POST", "/api/timekeeper/refine"): {"raw_intent": "check pipelines"},
+        ("PATCH", "/queue/{event_id}/title"): {"title": "Renamed Event"},
+        ("POST", "/queue/{event_id}/decision"): {"option_id": "approve"},
+        ("POST", "/queue/{event_id}/approve"): {},
+        ("POST", "/queue/{event_id}/reject"): {"reason": "no"},
+        ("POST", "/queue/{event_id}/close"): {"reason": "done"},
+        ("POST", "/queue/{event_id}/enforce-casual"): {},
+        ("POST", "/queue/admin/correct-memory"): {"event_id": "evt-owned", "corrected_root_cause": "rc", "corrected_fix_action": "fix"},
+        ("POST", "/queue/admin/lessons"): {"title": "t", "pattern": "p"},
+        ("POST", "/queue/admin/lessons/extract"): {"document": "doc text"},
+        ("POST", "/queue/admin/lessons/apply"): {"lessons": [], "corrections": []},
+        ("POST", "/queue/admin/knowledge"): {"topic": "top", "fact": "fact", "scope": "convention", "source": "s"},
+        ("PATCH", "/queue/admin/knowledge/{knowledge_id}"): {"fact": "updated"},
+        ("POST", "/queue/headhunter/items/{action}"): {"platform": "gitlab", "item_number": 1, "project_id": "123"},
+        ("POST", "/api/iam/teams"): {"slug": "new-team", "name": "New Team", "description": "", "idp_groups": []},
+        ("PATCH", "/api/iam/teams/{slug}"): {"name": "Updated Team"},
+        ("PUT", "/api/iam/teams/{slug}/members/{email}"): {"role": "member"},
+        ("POST", "/api/iam/bindings"): {"team_slug": "t1", "resource_type": "gitlab_repo", "resource_key": "org/repo"},
+        ("PATCH", "/api/iam/bindings/{binding_id}"): {"team_slug": "t1"},
+        ("PATCH", "/api/iam/users/{email}/platform-admin"): {"is_platform_admin": True},
+        ("POST", "/api/iam/join-requests"): {"team_slug": "t1", "requested_role": "member"},
+        ("POST", "/api/iam/join-requests/{request_id}/decision"): {"approve": True, "role": "member"},
+        ("POST", "/api/iam/assistance-request"): {"message": "help"},
+        ("POST", "/api/iam/assistance-requests/{request_id}/resolve"): {"assigned_team_slug": "t1", "role": "member"},
+    }
+    b = bodies.get((method, path))
+    return {"json": b} if b is not None else {}
 
 
 def _concrete_path(path: str, *, event_id: str = "evt-owned") -> str:
-    return (
-        path.replace("{event_id}", event_id)
-        .replace("{sched_id}", "sched-1")
-        .replace("{note_id}", "note-1")
-        .replace("{name}", "obs-1")
-        .replace("{date}", "2026-12-01")
-        .replace("{window}", "day")
-        .replace("{entity_id}", "ent-1")
-        .replace("{lesson_id}", "l-1")
-        .replace("{knowledge_id}", "k-1")
-        .replace("{platform}", "gitlab")
-        .replace("{action}", "dismiss")
-        .replace("{key}", "VMER-1")
-        .replace("{slug}", "t1")
-        .replace("{email}", "member@redhat.com")
-        .replace("{binding_id}", "b-1")
-        .replace("{request_id}", "jr-1")
-    )
+    for k, v in (
+        ("{event_id}", event_id), ("{sched_id}", "sched-1"), ("{note_id}", "note-1"), ("{name}", "obs-1"),
+        ("{date}", "2026-12-01"), ("{window}", "day"), ("{entity_id}", "ent-1"), ("{lesson_id}", "l-1"),
+        ("{knowledge_id}", "k-1"), ("{platform}", "gitlab"), ("{action}", "dismiss"), ("{key}", "VMER-1"),
+        ("{slug}", "t1"), ("{email}", "member@redhat.com"), ("{binding_id}", "b-1"), ("{request_id}", "jr-1"), ("{service_name}", "general"),
+    ):
+        path = path.replace(k, v)
+    return path
 
 
 # =============================================================================
@@ -478,6 +324,7 @@ class TestT9RouteInventoryAndEnforcementPerimeter:
         from src.iam.runtime import reset_iam_runtime, set_iam_runtime
         from src.main import app
         from src.routes import chat as chat_routes, dex_proxy_router, knowledge_graph_router, shifts_router, timekeeper_router
+        from src.state import redis_client
 
         # Build test app carrying main routes + conditional routers
         test_app = FastAPI()
@@ -494,12 +341,14 @@ class TestT9RouteInventoryAndEnforcementPerimeter:
         await repo.create_team(slug="t1", name="Team 1", actor_email="admin@redhat.com")
 
         redis = fakeredis.aioredis.FakeRedis(decode_responses=True)
+        monkeypatch.setattr(redis_client, "_redis_client", redis)
         pool = SimpleNamespace(is_healthy=True, health_snapshot=lambda: {"healthy": True})
         reconciler = JITIdentityReconciler(repo)
         cache = RedisAuthzCache(redis, reconciler, pool=pool, ttl_s=60, micro_ttl_s=5.0)
         set_iam_runtime(pool=pool, repo=repo, cache=cache)
 
         mock_bb, mock_brain, mock_arch = _build_seeded_mocks("member@redhat.com")
+        mock_bb.redis = redis
         orig_bb, orig_brain, orig_arch = deps._blackboard, deps._brain, deps._archivist
         deps.set_blackboard(mock_bb)
         deps.set_brain(mock_brain)
@@ -507,6 +356,7 @@ class TestT9RouteInventoryAndEnforcementPerimeter:
         test_app.dependency_overrides[deps.get_blackboard] = lambda: mock_bb
         test_app.dependency_overrides[deps.get_brain] = lambda: mock_brain
         test_app.dependency_overrides[deps.get_archivist] = lambda: mock_arch
+        test_app.dependency_overrides[deps.get_redis] = lambda: redis
         test_app.dependency_overrides[deps.get_report_client] = lambda: MagicMock()
         monkeypatch.setattr(chat_routes, "spawn_event_namer_task", lambda *a, **kw: None)
         monkeypatch.setattr(dashboard_ws, "spawn_event_namer_task", lambda *a, **kw: None)
@@ -519,41 +369,40 @@ class TestT9RouteInventoryAndEnforcementPerimeter:
             monkeypatch.setattr(auth, "TRUSTED_PROXY_ENABLED", False)
             assert authz_onboarding.is_onboarding_enforced() is False
 
-            spy_resolve = AsyncMock(side_effect=AssertionError("Off-mode must perform 0 added gate I/O"))
-            monkeypatch.setattr("src.iam.authz_identity.resolve_principal_from_user", spy_resolve)
+            with monkeypatch.context() as mp:
+                spy_resolve = AsyncMock(side_effect=AssertionError("Off-mode must perform 0 added gate I/O"))
+                mp.setattr("src.iam.authz_identity.resolve_principal_from_user", spy_resolve)
+
+                async with AsyncClient(transport=ASGITransport(app=test_app), base_url="http://test") as client:
+                    # Anonymous POST /api/observations/manage/report -> 401
+                    anon_rep = await client.post("/api/observations/manage/report", json={"series_names": ["s1"]})
+                    assert anon_rep.status_code == 401
+
+                    hdr_member = _jwt_auth(monkeypatch, "member@redhat.com", name="Member")
+                    # Scoped 0-I/O checks on require_auth, require_authenticated_if_enabled, require_onboarded_mutation
+                    assert (await client.post("/api/observations/manage/report", headers=hdr_member, json={"series_names": ["s1"]})).status_code == 200
+                    assert (await client.get("/shifts/current", headers=hdr_member)).status_code == 200
+                    assert (await client.post("/api/cortex/proposals/dismiss", headers=hdr_member, json={"timestamps": [1.0]})).status_code == 200
+                    assert spy_resolve.await_count == 0
+
+                    # Scoped 0-I/O check on admit_slack_user
+                    sc = SlackChannel.__new__(SlackChannel)
+                    sc._app = MagicMock()
+                    sc._access_gate = None
+                    sc._blackboard = mock_bb
+                    sc._brain = mock_brain
+                    sc._user_email_cache = {"U1": "member@redhat.com"}
+                    sc._maintainer_roles = lambda _e: []
+                    mock_client = AsyncMock()
+                    assert await slack_onboarding.admit_slack_user(sc, mock_client, "U1", "D1") is True
+                    assert spy_resolve.await_count == 0
 
             async with AsyncClient(transport=ASGITransport(app=test_app), base_url="http://test") as client:
-                # Anonymous POST /api/observations/manage/report -> 401
-                anon_rep = await client.post("/api/observations/manage/report", json={"series_names": ["s1"]})
-                assert anon_rep.status_code == 401
-
-                hdr_member = _jwt_auth(monkeypatch, "member@redhat.com", name="Member")
-                # Scoped 0-I/O checks on require_auth, require_authenticated_if_enabled, require_onboarded_mutation
-                assert (await client.post("/api/observations/manage/report", headers=hdr_member, json={"series_names": ["s1"]})).status_code != 403
-                assert (await client.get("/shifts/current", headers=hdr_member)).status_code == 200
-                assert (await client.post("/api/cortex/proposals/dismiss", headers=hdr_member, json={"timestamps": [1.0]})).status_code == 200
-                assert spy_resolve.await_count == 0
-
                 # ALWAYS_ONBOARDED_ROUTES PATCH /api/iam/me/preferences -> 403 even when off
-                monkeypatch.undo()
-                monkeypatch.setenv("IAM_ENABLED", "true")
-                monkeypatch.setenv("IAM_ENFORCE_ONBOARDING", "false")
                 hdr_member = _jwt_auth(monkeypatch, "member@redhat.com", name="Member")
                 r_pref = await client.patch("/api/iam/me/preferences", headers=hdr_member, json={"default_view": "ops"})
                 assert r_pref.status_code == 403
                 assert r_pref.json()["detail"] == "onboarding_required"
-
-                # Scoped 0-I/O check on admit_slack_user & _authorize_plan_decision
-                sc = SlackChannel.__new__(SlackChannel)
-                sc._app = MagicMock()
-                sc._access_gate = None
-                sc._blackboard = mock_bb
-                sc._brain = mock_brain
-                sc._user_email_cache = {"U1": "member@redhat.com"}
-                sc._maintainer_roles = lambda _e: []
-                mock_client = AsyncMock()
-                assert await slack_onboarding.admit_slack_user(sc, mock_client, "U1", "D1") is True
-                assert spy_resolve.await_count == 0
 
             # --- (b) IAM_ENABLED=false + IAM_ENFORCE_ONBOARDING=true + DEX_ENABLED=true ---
             monkeypatch.setenv("IAM_ENABLED", "false")
@@ -575,15 +424,27 @@ class TestT9RouteInventoryAndEnforcementPerimeter:
                 hdr_member = _jwt_auth(monkeypatch, "member@redhat.com", name="Member")
                 hdr_admin = _jwt_auth(monkeypatch, "admin@redhat.com", roles=["obs-admins", "approvers"], name="Admin")
 
-                # Exempt IAM bootstrap/admin-probe routes never return 403 onboarding_required
-                assert (await client.get("/api/iam/me", headers=hdr_member)).status_code == 200
+                # Exempt HTTP M2M/BFF & IAM bootstrap/admin-probe routes never return 422/500 or 403 onboarding_required
+                for method, path in (
+                    ("GET", "/info"), ("GET", "/config"), ("GET", "/skills/version"),
+                    ("GET", "/events/{event_id}/document"), ("POST", "/events/{event_id}/tamper"),
+                    ("GET", "/queue/{event_id}/turns"), ("GET", "/queue/{event_id}/approval"),
+                    ("POST", "/queue/{event_id}/plan-step"), ("GET", "/queue/active"),
+                    ("GET", "/api/journal/"), ("GET", "/api/journal/{service_name}"),
+                    ("GET", "/topology/service/{service_name}"), ("GET", "/topology/mermaid"), ("POST", "/telemetry/"),
+                    ("GET", "/auth/me"), ("GET", "/api/iam/me"), ("GET", "/api/iam/teams"),
+                    ("GET", "/api/iam/me/requests"), ("GET", "/api/iam/inbox/count"), ("GET", "/api/iam/health"),
+                ):
+                    hdr_ex = hdr_admin if path in ("/api/iam/inbox/count", "/api/iam/health") else hdr_member
+                    r = await client.request(method, _concrete_path(path), headers=hdr_ex, **_request_kwargs(method, path))
+                    payload = r.json() if r.headers.get("content-type", "").startswith("application/json") else {}
+                    detail = payload.get("detail", "") if isinstance(payload, dict) else ""
+                    assert r.status_code not in (422, 500), f"Unexpected {r.status_code} on exempt {method} {path}: {r.text}"
+                    assert not (r.status_code == 403 and detail == "onboarding_required"), f"Exempt {method} {path} returned onboarding_required"
                 teams_resp = await client.get("/api/iam/teams", headers=hdr_member)
                 assert teams_resp.status_code == 200
-                # Non-admin idp_groups redaction
                 for t in teams_resp.json():
                     assert t["idp_groups"] == []
-                assert (await client.get("/api/iam/inbox/count", headers=hdr_admin)).status_code == 200
-                assert (await client.get("/api/iam/health", headers=hdr_admin)).status_code == 200
 
                 # Exact 5 handler-gated {event_id} routes return 404 BEFORE 403 onboarding_required
                 for method, path in (
@@ -612,12 +473,14 @@ class TestT9RouteInventoryAndEnforcementPerimeter:
                         f"Expected 403-first on Depends route {method} {path}, got {resp_403.status_code} {resp_403.text}"
                     )
 
-                # Every USER_GATED_ROUTE returns 403 onboarding_required before onboarding
+                # Every USER_GATED_ROUTE returns 403 onboarding_required before onboarding (and exact code/detail on /decision)
                 for method, path in sorted(USER_GATED_ROUTES):
                     r = await client.request(method, _concrete_path(path), headers=hdr_member, **_request_kwargs(method, path))
                     assert r.status_code == 403 and r.json()["detail"] == "onboarding_required", (
                         f"Expected 403 onboarding_required on {method} {path}, got {r.status_code} {r.text}"
                     )
+                    if path == "/queue/{event_id}/decision":
+                        assert r.json() == {"code": "onboarding_required", "detail": "onboarding_required"}
 
                 # Every PRIVILEGE_GATED_ROUTE returns 403 onboarding_required for un-onboarded admin
                 for method, path in sorted(PRIVILEGE_GATED_ROUTES):
@@ -633,20 +496,22 @@ class TestT9RouteInventoryAndEnforcementPerimeter:
                     })
                     assert r_onb.status_code == 200
 
-                # Post-onboarding: named 200 endpoints & zero 403 onboarding_required across all GATED_ROUTES
+                # Post-onboarding: named 200 endpoints & zero 422/500/403-onboarding_required across BOTH USER & PRIVILEGE gated routes
                 assert (await client.get("/api/iam/me", headers=hdr_member)).status_code == 200
                 assert (await client.patch("/api/iam/me/preferences", headers=hdr_member, json={"default_view": "workspace"})).status_code == 200
                 assert (await client.post("/chat/", headers=hdr_member, json={"message": "hello"})).status_code == 200
                 assert (await client.patch("/queue/evt-owned/title", headers=hdr_member, json={"title": "Renamed"})).status_code == 200
                 assert (await client.post("/queue/evt-owned/close", headers=hdr_member, json={"reason": "done"})).status_code == 200
 
-                for method, path in sorted(USER_GATED_ROUTES):
-                    r = await client.request(method, _concrete_path(path), headers=hdr_member, **_request_kwargs(method, path))
-                    payload = r.json() if r.headers.get("content-type", "").startswith("application/json") else {}
-                    detail = payload.get("detail", "") if isinstance(payload, dict) else ""
-                    assert not (r.status_code == 403 and detail == "onboarding_required"), (
-                        f"Still got 403 onboarding_required after onboarding on {method} {path}"
-                    )
+                for routes_set, hdr_u in ((USER_GATED_ROUTES, hdr_member), (PRIVILEGE_GATED_ROUTES, hdr_admin)):
+                    for method, path in sorted(routes_set):
+                        r = await client.request(method, _concrete_path(path), headers=hdr_u, **_request_kwargs(method, path))
+                        payload = r.json() if r.headers.get("content-type", "").startswith("application/json") else {}
+                        detail = payload.get("detail", "") if isinstance(payload, dict) else ""
+                        assert r.status_code not in (422, 500), f"Unexpected {r.status_code} after onboarding on {method} {path}: {r.text}"
+                        assert not (r.status_code == 403 and detail == "onboarding_required"), (
+                            f"Still got 403 onboarding_required after onboarding on {method} {path}"
+                        )
         finally:
             test_app.dependency_overrides.clear()
             deps._blackboard, deps._brain, deps._archivist = orig_bb, orig_brain, orig_arch
@@ -698,7 +563,7 @@ class TestT11Pg16OutageBreakGlassVsFailClosedIntake:
     """Layer 1: T-11 — 0 spurious 403 onboarding_required, 503 on intake/non-break-glass, 200 on Web/WS/Slack break-glass."""
 
     @pytest.mark.asyncio
-    async def test_t11_outage_fail_closed_intake_vs_break_glass(self, monkeypatch):
+    async def test_t11_outage_fail_closed_intake_vs_break_glass(self, monkeypatch, caplog):
         from src import dependencies as deps
         from src.adapters.dashboard_ws import DashboardWSAdapter
         from src.channels import slack_onboarding
@@ -737,6 +602,7 @@ class TestT11Pg16OutageBreakGlassVsFailClosedIntake:
         test_app.dependency_overrides[deps.get_blackboard] = lambda: mock_bb
         test_app.dependency_overrides[deps.get_brain] = lambda: mock_brain
         test_app.dependency_overrides[deps.get_archivist] = lambda: mock_arch
+        test_app.dependency_overrides[deps.get_redis] = lambda: redis
         test_app.dependency_overrides[deps.get_report_client] = lambda: MagicMock()
         monkeypatch.setattr(chat_routes, "spawn_event_namer_task", lambda *a, **kw: None)
 
@@ -746,6 +612,8 @@ class TestT11Pg16OutageBreakGlassVsFailClosedIntake:
                 # Non-break-glass gets 503 iam_unavailable (never 403 onboarding_required)
                 r_rep_reg = await client.post("/api/observations/manage/report", headers=hdr_reg, json={"series_names": ["s1"]})
                 assert r_rep_reg.status_code == 503 and r_rep_reg.json()["detail"] == "iam_unavailable"
+                r_dec_reg = await client.post("/queue/evt-owned/decision", headers=hdr_reg, json={"option_id": "approve"})
+                assert r_dec_reg.status_code == 503 and r_dec_reg.json() == {"code": "iam_unavailable", "detail": "iam_unavailable"}
                 r_chat_reg = await client.post("/chat/", headers=hdr_reg, json={"message": "hi"})
                 assert r_chat_reg.status_code == 503 and r_chat_reg.json()["detail"] == "iam_unavailable"
                 r_tk_reg = await client.post("/api/timekeeper", headers=hdr_reg, json=_request_kwargs("POST", "/api/timekeeper")["json"])
@@ -757,8 +625,7 @@ class TestT11Pg16OutageBreakGlassVsFailClosedIntake:
                 # OBS_ADMIN_GROUPS / APPROVER_GROUPS break-glass: intake /chat/ stays 503, operational endpoints succeed
                 hdr_ops = _jwt_auth(monkeypatch, "ops@redhat.com", roles=["obs-admins", "approvers"], name="Ops")
                 assert (await client.post("/chat/", headers=hdr_ops, json={"message": "hi"})).status_code == 503
-                r_rep_ops = await client.post("/api/observations/manage/report", headers=hdr_ops, json={"series_names": ["s1"]})
-                assert r_rep_ops.status_code != 403 and r_rep_ops.status_code != 503
+                assert (await client.post("/api/observations/manage/report", headers=hdr_ops, json={"series_names": ["s1"]})).status_code == 200
                 assert (await client.post("/feedback", headers=hdr_ops, json=_request_kwargs("POST", "/feedback")["json"])).status_code == 200
                 assert (await client.delete("/api/observations/manage/obs-1", headers=hdr_ops)).status_code == 200
                 assert (await client.post("/queue/admin/rebuild-deep-memory", headers=hdr_ops)).status_code == 200
@@ -767,6 +634,9 @@ class TestT11Pg16OutageBreakGlassVsFailClosedIntake:
                 assert (await client.post("/queue/evt-owned/approve", headers=hdr_ops, json={})).status_code == 200
                 assert (await client.post("/queue/evt-owned/decision", headers=hdr_ops, json={"option_id": "approve"})).status_code == 200
                 assert (await client.post("/queue/evt-owned/close", headers=hdr_ops, json={"reason": "done"})).status_code == 200
+                with caplog.at_level(logging.INFO):
+                    await client.post("/queue/headhunter/poll", headers=hdr_ops)
+                assert "[Audit] Allowed Headhunter operator" in caplog.text
 
             # WS emergency_stop & WS break-glass approve succeed during outage
             ws_adapter = DashboardWSAdapter(brain=mock_brain, blackboard=mock_bb, auth_enabled=True)
@@ -888,9 +758,10 @@ class TestT12DashboardWSAdapterOnboarding:
                 assert mock_bb.get_event.await_count == 0
 
                 # emergency_stop stays exempt (with stateless admin or platform admin)
-                _jwt_auth(monkeypatch, "wsuser@redhat.com", roles=["obs-admins"], name="WS")
+                _jwt_auth(monkeypatch, "wsuser@redhat.com", roles=["obs-admins", "approvers"], name="WS")
                 monkeypatch.setattr(auth, "OBS_ADMIN_GROUPS", frozenset({"obs-admins"}))
-                # Connect a second socket as un-onboarded stateless obs-admin to verify emergency_stop exempt + A11-L1 no-promote
+                monkeypatch.setattr(auth, "APPROVER_GROUPS", frozenset({"approvers"}))
+                # Connect a second socket as un-onboarded stateless obs-admin/approver to verify emergency_stop exempt + A11-L1 no-promote
                 with TestClient(ws_app).websocket_connect("/ws?token=test-jwt") as ws_admin:
                     assert len(adapter._unonboarded_clients) == 2
                     ws_admin.send_json({"type": "emergency_stop"})
@@ -906,6 +777,12 @@ class TestT12DashboardWSAdapterOnboarding:
                     types = {m["type"] for m in msgs}
                     assert "kargo_stages_update" in types
                     assert "event_created" in types or "turn" in types
+                    assert len(adapter._unonboarded_clients) == 1
+
+                    # A11-L1: WS break-glass approval_decision on _unonboarded_clients socket during PG16 outage delivers turn without socket promotion
+                    pool.is_healthy = False
+                    ws_admin.send_json({"type": "approval_decision", "event_id": "evt-owned", "option_id": "approve"})
+                    assert ws_admin.receive_json()["type"] == "turn"
                     assert len(adapter._unonboarded_clients) == 1
 
             # finally cleanup discards all disconnected sockets

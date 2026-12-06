@@ -20,4 +20,7 @@ async def apply_schema_v2(conn: Any) -> bool:
         "UPDATE users SET default_view = 'workspace' "
         "WHERE onboarding_completed_at IS NULL AND is_platform_admin = FALSE AND default_view = 'ops'"
     )
+    await conn.execute("UPDATE users SET default_view = 'workspace' WHERE default_view NOT IN ('workspace', 'ops')")
+    await conn.execute("ALTER TABLE users DROP CONSTRAINT IF EXISTS chk_users_default_view")
+    await conn.execute("ALTER TABLE users ADD CONSTRAINT chk_users_default_view CHECK (default_view IN ('workspace', 'ops'))")
     return True

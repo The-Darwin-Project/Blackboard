@@ -50,6 +50,8 @@ describe('ProfilePreferencesModal, Headers, AdminInboxTab & ActivityPanel T-16',
 
   afterEach(() => {
     cleanup();
+    sessionStorage.clear();
+    localStorage.clear();
     vi.unstubAllGlobals();
     vi.doUnmock('../contexts/AuthContext');
     vi.doUnmock('../contexts/OpsStateContext');
@@ -216,13 +218,105 @@ describe('ProfilePreferencesModal, Headers, AdminInboxTab & ActivityPanel T-16',
     await waitFor(() => expect(patchBody).not.toBeNull());
     expect(patchBody!.github_username).toBe('');
 
-    // 3. Capture-phase Escape calls stopImmediatePropagation & onClose
+    // 3. IME composing & SELECT Escape do not close; regular capture Escape calls stopImmediatePropagation & onClose
+    onClose.mockClear();
+    fireEvent.keyDown(window, { key: 'Escape', isComposing: true });
+    fireEvent.keyDown(scopeSel, { key: 'Escape' });
+    expect(onClose).not.toHaveBeenCalled();
     const bubbleEscape = vi.fn();
     window.addEventListener('keydown', bubbleEscape);
-    fireEvent.keyDown(window, { key: 'Escape' });
-    expect(onClose).toHaveBeenCalled();
-    expect(bubbleEscape).not.toHaveBeenCalled();
-    window.removeEventListener('keydown', bubbleEscape);
+    try {
+      fireEvent.keyDown(window, { key: 'Escape' });
+      expect(onClose).toHaveBeenCalledTimes(1);
+      expect(bubbleEscape).not.toHaveBeenCalled();
+    } finally {
+      window.removeEventListener('keydown', bubbleEscape);
+    }
+  });
+
+  it('ProfilePreferencesModal renders !iamMe loading shell, handles iam_degraded, and AdminInboxTab isolates concurrent busyIds rows', async () => {
+    vi.doMock('../contexts/AuthContext', () => ({
+      useAuth: () => ({
+        user: { profile: { email: 'ada@redhat.com', name: 'Ada' } },
+        isAuthenticated: true, isLoading: false, isRenewing: false,
+        authConfig: { enabled: true }, iamEnabled: true, trustedProxyEnabled: false,
+        loginDisclaimer: '', postLoginRedirect: '/', login: vi.fn(), logout: vi.fn(), getAccessToken: () => 'tok', renewToken: vi.fn(),
+      }),
+    }));
+
+    let meReqsCalls = 0;
+    vi.stubGlobal('fetch', vi.fn(async (url: string) => {
+      if (url.startsWith('/api/iam/me/requests')) { meReqsCalls += 1; return jsonResp({ join_requests: [], assistance_requests: [] }); }
+      if (url.startsWith('/api/iam/me')) return new Promise<Response>(() => {});
+      return jsonResp({});
+    }));
+
+    const profileModalMod = '../components/onboarding/' + 'ProfilePreferencesModal';
+    const ProfilePreferencesModal = ((await import(/* @vite-ignore */ profileModalMod)) as {
+      default: ComponentType<{ iamMe?: IamMeResponse; onClose: () => void }>;
+    }).default;
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+
+    // 1. !iamMe renders visible dialog shell
+    const { rerender } = render(
+      createElement(QueryClientProvider, { client: qc }, createElement(ProfilePreferencesModal, { onClose: vi.fn() })),
+    );
+    expect(screen.getByRole('dialog', { name: 'Profile & Preferences' })).toBeInTheDocument();
+    expect(screen.getByText('Loading profile...')).toBeInTheDocument();
+
+    // 2. iam_degraded: true -> 0 /me/requests calls, governance ack hidden, degraded banner shown, Save disabled
+    meReqsCalls = 0;
+    rerender(
+      createElement(
+        QueryClientProvider,
+        { client: qc },
+        createElement(ProfilePreferencesModal, {
+          iamMe: makeMe({ iam_degraded: true, onboarding_completed_at: null, ai_governance_ack_at: null }),
+          onClose: vi.fn(),
+        }),
+      ),
+    );
+    expect(meReqsCalls).toBe(0);
+    expect(screen.queryByRole('checkbox', { name: /governance|acknowledge/i })).not.toBeInTheDocument();
+    expect(screen.getByText(/temporarily unavailable/i)).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Save' })).toBeDisabled();
+
+    // 3. AdminInboxTab concurrent busyIds row isolation (jr-1 + jr-2)
+    cleanup();
+    vi.resetModules();
+    let resolveJr1!: () => void;
+    let resolveJr2!: () => void;
+    vi.stubGlobal('fetch', vi.fn(async (url: string, init?: RequestInit) => {
+      if (url.startsWith('/api/iam/inbox') && (!init?.method || init.method === 'GET')) {
+        return jsonResp({
+          join_requests: [
+            { id: 'jr-1', team_slug: 't1', requester_email: 'u1@redhat.com', requested_role: 'member', message: '', status: 'pending' },
+            { id: 'jr-2', team_slug: 't2', requester_email: 'u2@redhat.com', requested_role: 'member', message: '', status: 'pending' },
+          ],
+          assistance_requests: [],
+        });
+      }
+      if (url.startsWith('/api/iam/teams')) return jsonResp([]);
+      if (url === '/api/iam/join-requests/jr-1/decision') return new Promise<Response>((res) => { resolveJr1 = () => res(jsonResp({ ok: true })); });
+      if (url === '/api/iam/join-requests/jr-2/decision') return new Promise<Response>((res) => { resolveJr2 = () => res(jsonResp({ ok: true })); });
+      return jsonResp({});
+    }));
+    const { default: AdminInboxTab } = await import('../components/admin/AdminInboxTab');
+    const qcInbox = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    render(createElement(QueryClientProvider, { client: qcInbox }, createElement(AdminInboxTab, { isPlatformAdmin: true, enabled: true })));
+    await waitFor(() => expect(screen.getByText('u1@redhat.com')).toBeInTheDocument());
+    const approveBtns = screen.getAllByRole('button', { name: 'Approve' });
+    const rejectBtns = screen.getAllByRole('button', { name: 'Reject' });
+    fireEvent.click(approveBtns[0]);
+    expect(approveBtns[0]).toBeDisabled();
+    expect(rejectBtns[0]).toBeDisabled();
+    expect(approveBtns[1]).not.toBeDisabled();
+    expect(rejectBtns[1]).not.toBeDisabled();
+    fireEvent.click(approveBtns[1]);
+    expect(approveBtns[1]).toBeDisabled();
+    resolveJr1();
+    resolveJr2();
+    await waitFor(() => expect(approveBtns[0]).not.toBeDisabled());
   });
 
   it('AdminInboxTab refreshes inbox in finally on 400 already_decided and ActivityPanel renders display_name + TrustedProxy pill without LogOut', async () => {
