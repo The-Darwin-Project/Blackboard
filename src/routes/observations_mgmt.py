@@ -1,7 +1,7 @@
 # BlackBoard/src/routes/observations_mgmt.py
 # @ai-rules:
 # 1. [Pattern]: Management endpoints for observation CRUD — separate from read-only observations.py.
-# 2. [Constraint]: Export is open; POST /report enforces Depends(require_authenticated_if_enabled);
+# 2. [Constraint]: Export is open; POST /report enforces Depends(require_onboarded_mutation);
 #    destructive endpoints (delete/rename/bulk-delete) require Depends(require_obs_admin) -- see auth.py.
 # 3. [Pattern]: DELETE does NOT validate name regex — allows cleanup of legacy names.
 # 4. [Pattern]: Report endpoint returns JSON {markdown, filename} — frontend creates blob download.
@@ -21,8 +21,9 @@ from datetime import datetime, timezone
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
 
-from ..auth import require_authenticated_if_enabled, require_obs_admin
+from ..auth import require_obs_admin
 from ..dependencies import get_blackboard, get_report_client
+from ..iam.authz_identity import require_onboarded_mutation
 from ..state.blackboard import BlackboardState
 
 logger = logging.getLogger(__name__)
@@ -169,7 +170,7 @@ async def generate_observations_report(
     body: ReportRequest,
     blackboard: BlackboardState = Depends(get_blackboard),
     client=Depends(get_report_client),
-    _user=Depends(require_authenticated_if_enabled),
+    _user=Depends(require_onboarded_mutation),
 ):
     import asyncio
     from ..reports.observations_reporter import generate_report, render_pdf

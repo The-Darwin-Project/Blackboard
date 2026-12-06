@@ -20,6 +20,8 @@ from .. import auth
 from ..agents.headhunter_jira import HeadhunterJira
 from ..auth import UserContext
 from ..dependencies import get_blackboard
+from ..iam.authz_identity import resolve_principal_from_user
+from ..iam.authz_onboarding import assert_onboarded, is_onboarding_enforced
 from ..state.blackboard import BlackboardState
 from ..utils.adf import adf_to_markdown
 from ..utils.jira_context import is_valid_jira_key
@@ -30,12 +32,15 @@ router = APIRouter(prefix="/jira", tags=["jira"])
 _REDIS_PREFIX = HeadhunterJira.REDIS_PREFIX
 
 
-def _require_jira_mutation_auth(request: Request) -> UserContext:
-    """Enforce authenticated identity on Jira mutation routes when auth is enabled."""
+async def _require_jira_mutation_auth(request: Request) -> UserContext:
+    """Enforce authenticated identity (and onboarding when enforced) on Jira mutation routes."""
     user = auth.get_user_from_request(request)
-    auth_enabled = bool(auth.DEX_ENABLED or auth.TRUSTED_PROXY_ENABLED)
-    if auth_enabled and not user.email:
+    if auth.is_auth_enabled() and not user.email:
         raise HTTPException(status_code=401, detail="Authentication required")
+    if is_onboarding_enforced():
+        principal = await resolve_principal_from_user(user)
+        assert_onboarded(principal)
+        return principal
     return user
 
 

@@ -56,9 +56,11 @@ async def promote_bootstrap_admins(pool: IAMDatabasePool, admin_emails: Sequence
             await conn.execute("SELECT pg_advisory_xact_lock(hashtext('darwin_iam_bootstrap'))")
             for email in emails:
                 res = await conn.execute(
-                    "INSERT INTO users (email, display_name, full_name, is_platform_admin, is_platform_admin_source) "
-                    "VALUES ($1, $2, $2, TRUE, 'bootstrap') ON CONFLICT (email) DO UPDATE "
-                    "SET is_platform_admin = TRUE, is_platform_admin_source = 'bootstrap' WHERE users.is_platform_admin_source IS NULL",
+                    "INSERT INTO users (email, display_name, full_name, is_platform_admin, is_platform_admin_source, default_view) "
+                    "VALUES ($1, $2, $2, TRUE, 'bootstrap', 'ops') ON CONFLICT (email) DO UPDATE "
+                    "SET is_platform_admin = TRUE, is_platform_admin_source = 'bootstrap', "
+                    "default_view = CASE WHEN users.onboarding_completed_at IS NULL THEN 'ops' ELSE users.default_view END "
+                    "WHERE users.is_platform_admin_source IS NULL",
                     email, email.split("@", 1)[0],
                 )
                 await conn.execute("INSERT INTO workspaces (id, scope, owner_email, name) VALUES ($1, 'private', $2, $2) ON CONFLICT (id) DO NOTHING", f"private:{email}", email)

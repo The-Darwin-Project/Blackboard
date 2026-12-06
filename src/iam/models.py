@@ -35,7 +35,11 @@ def normalize_email(email: str | None) -> str | None:
     return cleaned
 
 class IAMError(Exception): """Base domain exception for IAM operations."""
-class IAMValidationError(IAMError): """Raised when validation fails."""
+class IAMValidationError(IAMError):
+    """Raised when validation fails."""
+    def __init__(self, message: str, *, field: str | None = None) -> None:
+        super().__init__(message); self.field = field
+class IAMForbiddenError(IAMError): """Raised when caller lacks permission for an IAM action (403)."""
 class IAMDatabaseUnavailableError(IAMError): """Raised when authoritative IAM Postgres pool is unavailable or times out."""
 class IdpManagedError(IAMError): """Raised when mutating an IdP-managed membership or admin grant (409)."""
 class AdminGuardrailError(IAMError): """Raised when violating self-demote, last-admin, or role-ceiling guardrails."""
@@ -65,7 +69,7 @@ class PrincipalContext(UserContext):
     ai_governance_ack_at: Optional[datetime] = None
     github_username: Optional[str] = None
     gitlab_username: Optional[str] = None
-    default_view: str = "ops"
+    default_view: str = "workspace"
     default_scope: WorkspaceScope = "private"
     team_memberships: tuple[TeamMembershipClaim, ...] = ()
 

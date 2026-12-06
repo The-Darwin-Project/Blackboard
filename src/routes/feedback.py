@@ -12,6 +12,7 @@ from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
 
 from ..dependencies import get_blackboard, get_archivist
+from ..iam.authz_identity import require_onboarded_mutation
 from ..state.blackboard import BlackboardState
 
 logger = logging.getLogger(__name__)
@@ -31,6 +32,7 @@ async def submit_feedback(
     req: FeedbackRequest,
     blackboard: BlackboardState = Depends(get_blackboard),
     archivist=Depends(get_archivist),
+    _user=Depends(require_onboarded_mutation),
 ) -> dict:
     """Store user feedback on an AI-generated response."""
     event = await blackboard.get_event(req.event_id)

@@ -9,6 +9,7 @@ from __future__ import annotations
 from typing import Any
 
 from src.iam.schema_requests import REQUESTS_SCHEMA_DDL
+from src.iam.schema_v2 import apply_schema_v2
 
 CORE_SCHEMA_DDL = """
 CREATE TABLE IF NOT EXISTS iam_schema_version (
@@ -26,7 +27,7 @@ CREATE TABLE IF NOT EXISTS users (
     ai_governance_ack_at TIMESTAMPTZ,
     github_username TEXT,
     gitlab_username TEXT,
-    default_view TEXT NOT NULL DEFAULT 'ops',
+    default_view TEXT NOT NULL DEFAULT 'workspace',
     default_scope TEXT NOT NULL DEFAULT 'private' CHECK (default_scope IN ('private', 'team', 'global')),
     last_seen_at TIMESTAMPTZ,
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
@@ -72,3 +73,4 @@ async def ensure_iam_schema(conn: Any) -> None:
         await conn.execute(
             "INSERT INTO iam_schema_version (version) VALUES (1) ON CONFLICT (version) DO NOTHING"
         )
+        await apply_schema_v2(conn)

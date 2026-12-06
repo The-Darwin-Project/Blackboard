@@ -9,6 +9,7 @@ from typing import Any, Optional
 from fastapi import APIRouter, Depends, HTTPException, Query
 
 from src.iam.authz_identity import resolve_principal
+from src.iam.authz_onboarding import assert_onboarded, is_onboarding_enforced
 from src.iam.authz_privilege import require_iam_enabled, require_platform_admin
 from src.iam.models import IAMError, PrincipalContext
 from src.routes.iam_schemas import (
@@ -29,6 +30,8 @@ async def list_bindings(
         raise HTTPException(status_code=401, detail="Authentication required")
     if principal.iam_degraded:
         raise HTTPException(status_code=503, detail="iam_unavailable")
+    if is_onboarding_enforced():
+        assert_onboarded(principal)
     repo = active_repo_or_503()
     try:
         return [serialize_record(b) for b in await repo.list_bindings(team_slug=team_slug)]

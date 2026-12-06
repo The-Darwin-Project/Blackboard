@@ -32,6 +32,7 @@ class _IamRuntime:
         self.cache: Any = None
         self.ocp_group_gate: Any = None
         self.reconnect_task: asyncio.Task | None = None
+        self.notifier: Any = None
 
 
 _RUNTIME = _IamRuntime()
@@ -60,6 +61,7 @@ def reset_iam_runtime() -> None:
     _RUNTIME.cache = None
     _RUNTIME.ocp_group_gate = None
     _RUNTIME.reconnect_task = None
+    _RUNTIME.notifier = None
 
 
 def get_iam_pool() -> Any:
@@ -80,3 +82,11 @@ def get_ocp_group_gate() -> Any:
 
 def get_iam_reconnect_task() -> asyncio.Task | None:
     return _RUNTIME.reconnect_task
+
+
+def get_iam_notifier() -> Any:
+    return _RUNTIME.notifier
+
+
+def set_iam_notifier(notifier: Any) -> None:
+    _RUNTIME.notifier = notifier

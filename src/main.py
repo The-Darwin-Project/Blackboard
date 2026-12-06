@@ -58,8 +58,9 @@ from .routes import (
 from . import auth as _auth
 from .auth import DEX_ENABLED, TRUSTED_PROXY_ENABLED, is_auth_enabled, set_oidc_adapter
 from .iam.authz_identity import resolve_principal_from_user
+from .iam.authz_onboarding import is_onboarding_enforced
 from .iam.lifespan import init_iam_lifespan, shutdown_iam_lifespan
-from .iam.runtime import is_enforce_onboarding, is_iam_enabled
+from .iam.runtime import get_iam_notifier, is_iam_enabled, set_iam_notifier
 from .oidc_prewarm import OIDCKeyPrewarmMiddleware
 from .state.blackboard import BlackboardState
 from .state.redis_client import RedisClient, close_redis
@@ -308,6 +309,9 @@ async def lifespan(app: FastAPI):
                 len(groups), len(maintainers), email_domain or "direct", access_gate._healthy,
             )
 
+        # === IAM POSTGRES + REDIS L1 + OCP GROUP SYNC ===
+        await init_iam_lifespan(redis, access_gate=access_gate)
+
         # === SLACK CHANNEL ===
         # Bidirectional Slack integration via Socket Mode (conditional on env vars)
         slack_bot_token = os.getenv("SLACK_BOT_TOKEN", "")
@@ -329,9 +333,6 @@ async def lifespan(app: FastAPI):
             logger.info("Slack channel started (Socket Mode)")
         else:
             logger.info("Slack channel disabled (SLACK_BOT_TOKEN/SLACK_APP_TOKEN not set)")
-
-        # === IAM POSTGRES + REDIS L1 + OCP GROUP SYNC ===
-        await init_iam_lifespan(redis, access_gate=access_gate)
         
         # === HEADHUNTER (VCS Todo/PR Poller) ===
         headhunter = None
@@ -540,6 +541,11 @@ async def lifespan(app: FastAPI):
         await access_gate.stop()
         logger.info("Slack access gate stopped")
 
+    # Stop IAM notifier before Slack channel
+    if (notifier := get_iam_notifier()) is not None and hasattr(notifier, "close"):
+        await notifier.close()
+    set_iam_notifier(None)
+
     # Stop Slack channel
     if hasattr(app.state, "slack"):
         await app.state.slack.stop()
@@ -659,9 +665,10 @@ async def get_config() -> dict:
         "feedbackFormUrl": os.getenv("DARWIN_FEEDBACK_FORM_URL", ""),
         "appVersion": os.getenv("APP_VERSION", "1.0.0"),
         "trustedProxyEnabled": proxy_on,
+        "loginDisclaimer": os.getenv("DEX_LOGIN_DISCLAIMER", ""),
         "iam": {
             "enabled": bool(is_iam_enabled() and _auth.is_auth_enabled()),
-            "enforceOnboarding": is_enforce_onboarding(),
+            "enforceOnboarding": is_onboarding_enforced(),
         },
     }
     if dex_on:

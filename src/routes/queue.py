@@ -70,6 +70,7 @@ from ..auth import (
     resolve_approval_identity,
 )
 from ..iam.authz_identity import has_stateless_approver, resolve_principal, resolve_principal_from_user
+from ..iam.authz_onboarding import assert_onboarded, is_onboarding_enforced
 from ..iam.authz_privilege import require_platform_admin_if_enabled
 from ..iam.models import PrincipalContext, normalize_email
 from ..iam.runtime import is_iam_enabled
@@ -399,13 +400,29 @@ async def update_event_title(
     if auth_enabled and not user.email:
         raise HTTPException(status_code=401, detail="Authentication required")
 
-    if not can_rename_event(
-        event.created_by_email,
-        user.email,
-        event.source,
-        user.roles,
-        auth_enabled=auth_enabled,
-    ):
+    principal = user
+    enforced = is_onboarding_enforced()
+    if enforced:
+        principal = await resolve_principal_from_user(user)
+        assert_onboarded(principal, stateless_break_glass=has_stateless_approver(user))
+
+    allowed = event.source in ("chat", "slack") and (
+        getattr(principal, "is_platform_admin", False) is True
+        or can_rename_event(
+            event.created_by_email,
+            user.email,
+            event.source,
+            user.roles,
+            auth_enabled=auth_enabled,
+        )
+    )
+    if not enforced and not allowed and event.source in ("chat", "slack") and is_iam_enabled() and auth_enabled:
+        principal = await resolve_principal_from_user(user)
+        allowed = getattr(principal, "is_platform_admin", False) is True
+
+    if not allowed:
+        if event.source in ("chat", "slack") and getattr(principal, "iam_degraded", False) is True:
+            raise HTTPException(status_code=503, detail="iam_unavailable")
         logger.warning(
             "[Audit] Denied title rename: user=%s event=%s source=%s",
             user.email, event_id, event.source,
@@ -524,6 +541,8 @@ async def approve_event(
 
     if auth_enabled and is_iam_enabled():
         user = await resolve_principal_from_user(user)
+        if is_onboarding_enforced():
+            assert_onboarded(user, stateless_break_glass=has_stateless_approver(user))
 
     if not can_approve_event(user, event, auth_enabled=auth_enabled):
         if getattr(user, "iam_degraded", False) is True:
@@ -671,6 +690,8 @@ async def reject_event(
 
     if auth_enabled and is_iam_enabled():
         user = await resolve_principal_from_user(user)
+        if is_onboarding_enforced():
+            assert_onboarded(user, stateless_break_glass=has_stateless_approver(user))
 
     if not can_approve_event(user, event, auth_enabled=auth_enabled):
         if getattr(user, "iam_degraded", False) is True:
@@ -781,6 +802,8 @@ async def close_event_by_user(
     event = await blackboard.get_event(event_id)
     if not event:
         raise HTTPException(status_code=404, detail=f"Event {event_id} not found")
+    if is_onboarding_enforced():
+        assert_onboarded(principal, stateless_break_glass=has_stateless_approver(principal))
     if auth_enabled:
         norm_owner = normalize_email(getattr(event, "created_by_email", None))
         norm_caller = normalize_email(getattr(principal, "email", None))
@@ -1715,16 +1738,25 @@ async def _require_headhunter_operator(request: Request, action: str) -> Princip
     if not user or not getattr(user, "email", None):
         logger.warning("[Audit] Denied Headhunter operator %s: unauthenticated", action)
         raise HTTPException(status_code=401, detail="Authentication required")
-    if has_stateless_approver(user):
-        logger.info("[Audit] Allowed Headhunter operator %s for %s (stateless)", action, user.email)
-        return PrincipalContext.from_user(user, resolution="stateless")
-    if is_iam_enabled():
+    bg = has_stateless_approver(user)
+    if is_onboarding_enforced():
         principal = await resolve_principal_from_user(user)
-        if getattr(principal, "is_platform_admin", False) is True:
-            logger.info("[Audit] Allowed Headhunter operator %s for %s (platform_admin)", action, user.email)
+        if getattr(principal, "is_platform_admin", False) is True or bg:
+            assert_onboarded(principal, stateless_break_glass=bg)
             return principal
         if getattr(principal, "iam_degraded", False) is True:
             raise HTTPException(status_code=503, detail="iam_unavailable")
+    else:
+        if bg:
+            logger.info("[Audit] Allowed Headhunter operator %s for %s (stateless)", action, user.email)
+            return PrincipalContext.from_user(user, resolution="stateless")
+        if is_iam_enabled():
+            principal = await resolve_principal_from_user(user)
+            if getattr(principal, "is_platform_admin", False) is True:
+                logger.info("[Audit] Allowed Headhunter operator %s for %s (platform_admin)", action, user.email)
+                return principal
+            if getattr(principal, "iam_degraded", False) is True:
+                raise HTTPException(status_code=503, detail="iam_unavailable")
     logger.warning(
         "[Audit] Denied Headhunter operator %s for %s (roles=%s)",
         action, user.email, user.roles,
@@ -2167,7 +2199,12 @@ async def post_approval_decision(
     if auth_enabled and not user.email:
         raise HTTPException(status_code=401, detail="Authentication required")
 
-    if auth_enabled and is_iam_enabled():
+    if is_onboarding_enforced():
+        if not await blackboard.get_event(event_id):
+            return JSONResponse(status_code=404, content={"code": "not_found", "detail": f"Event {event_id} not found"})
+        user = await resolve_principal_from_user(user)
+        assert_onboarded(user, stateless_break_glass=has_stateless_approver(user))
+    elif auth_enabled and is_iam_enabled():
         user = await resolve_principal_from_user(user)
 
     outcome = await execute_approval_decision(
