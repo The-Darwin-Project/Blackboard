@@ -660,8 +660,8 @@ async def test_m1_m2_m8_slack_domain_ensure_team_and_memory_parity(monkeypatch):
     actions = [a.action for a in await mem.list_audit_log()]
     assert "idp_membership_grant" in actions and "idp_membership_revoke" in actions
 
-    await mem.upsert_membership(team_slug="t1", user_email="u@redhat.com", role="maintainer", source="manual", actor_email="admin@redhat.com")
     jr = await mem.create_join_request(team_slug="t1", requester_email="u@redhat.com", requested_role="viewer")
+    await mem.upsert_membership(team_slug="t1", user_email="u@redhat.com", role="maintainer", source="manual", actor_email="admin@redhat.com")
     await mem.decide_join_request(request_id=jr.id, approve=True, actor_email="admin@redhat.com")
     members = {m.user_email: m for m in await mem.list_team_members("t1")}
     assert members["u@redhat.com"].role == "maintainer"

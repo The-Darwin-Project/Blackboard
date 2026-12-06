@@ -21,6 +21,7 @@ vi.mock('../api/client', () => ({
   getAgents: vi.fn().mockResolvedValue([]),
   getActiveEvents: vi.fn().mockResolvedValue([]),
   getWSAuthFailureCallback: () => () => {},
+  notifyOnboardingRequired: vi.fn(),
 }));
 // Avoid a live fetch (which would overwrite the seeded cache); keep the real invalidation/patch helpers.
 vi.mock('../hooks/useQueue', async (orig) => {

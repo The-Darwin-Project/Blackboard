@@ -229,6 +229,38 @@ class TestHelmPostgresDecouplingAndSecrets:
         )
         assert HelmDSL(disabled_docs).find("ClusterRole", "darwin-brain-slack-gate-reader") is None
 
+    def test_t2_pr2_onboarding_helm_env_and_secret_rendering(self):
+        """Given iam.treatMissingGroupsAsEmpty=true, dex.enabled=false, headhunter=null, dex.loginDisclaimer='Policy', and iam.onboardingHmacSecretName='my-hmac-secret'
+        When helm template renders (and when dex.loginDisclaimer='')
+        Then OIDC_TREAT_MISSING_GROUPS_AS_EMPTY, a single top-level DEX_LOGIN_DISCLAIMER, and DARWIN_ONBOARDING_HMAC_SECRET secretKeyRef render accurately."""
+        driver = HelmProtocolDriver()
+        docs = driver.render(
+            "iam.treatMissingGroupsAsEmpty=true",
+            "dex.enabled=false",
+            "headhunter=null",
+            "dex.loginDisclaimer=Policy",
+            "iam.onboardingHmacSecretName=my-hmac-secret",
+        )
+        dsl = HelmDSL(docs)
+        dep = dsl.find("Deployment", "darwin-brain-brain")
+        assert dep is not None
+        raw_env = dep["spec"]["template"]["spec"]["containers"][0].get("env", [])
+        disclaimer_entries = [e for e in raw_env if e.get("name") == "DEX_LOGIN_DISCLAIMER"]
+        assert len(disclaimer_entries) == 1, f"Expected single top-level DEX_LOGIN_DISCLAIMER, got {disclaimer_entries}"
+        assert disclaimer_entries[0].get("value") == "Policy"
+
+        env = dsl.deployment_env("darwin-brain-brain")
+        assert env.get("OIDC_TREAT_MISSING_GROUPS_AS_EMPTY", {}).get("value") == "true"
+        assert env.get("DARWIN_ONBOARDING_HMAC_SECRET", {}).get("valueFrom", {}).get("secretKeyRef") == {
+            "name": "my-hmac-secret",
+            "key": "onboarding-hmac-secret",
+        }
+
+        empty_docs = driver.render("dex.loginDisclaimer=", "iam.onboardingHmacSecretName=")
+        empty_env = HelmDSL(empty_docs).deployment_env("darwin-brain-brain")
+        assert "DEX_LOGIN_DISCLAIMER" not in empty_env
+        assert "DARWIN_ONBOARDING_HMAC_SECRET" not in empty_env
+
 
 class TestInitScriptAndCompose:
     """Layer 1: T-3 — 10-ensure-databases.sh safe under bash -eu source and Compose :ro,z mount."""

@@ -6,6 +6,9 @@
 from __future__ import annotations
 
 import ast
+import itertools
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -66,6 +69,32 @@ LINE_BUDGET_FILES = [
     "ui/src/components/admin/AdminUsersTab.tsx",
     "ui/src/components/admin/AdminUserRow.tsx",
     "ui/src/components/admin/AdminHealthTab.tsx",
+    # VMER-2506 PR 2: 22 new <=100L modules + 3 newly registered touched <=100L modules (77 total)
+    "src/iam/schema_v2.py",
+    "src/iam/onboarding_models.py",
+    "src/iam/ports_onboarding.py",
+    "src/iam/repo_onboarding.py",
+    "src/iam/memory_onboarding_repo.py",
+    "src/iam/onboarding.py",
+    "src/iam/request_decisions.py",
+    "src/iam/authz_onboarding.py",
+    "src/routes/iam_onboarding_schemas.py",
+    "src/routes/iam_onboarding.py",
+    "src/channels/slack_signing.py",
+    "src/channels/slack_stash.py",
+    "src/channels/onboarding_blocks.py",
+    "src/channels/slack_iam_blocks.py",
+    "src/channels/slack_onboarding.py",
+    "src/channels/slack_iam_notifier.py",
+    "src/channels/slack_iam_actions.py",
+    "src/channels/slack_approvals.py",
+    "src/channels/approval_blocks.py",
+    "ui/src/api/iamOnboarding.ts",
+    "ui/src/hooks/useOnboarding.ts",
+    "ui/src/components/onboarding/OnboardingWizard.tsx",
+    "ui/src/components/onboarding/OnboardingTeamSection.tsx",
+    "ui/src/components/onboarding/ProfilePreferencesModal.tsx",
+    "ui/src/components/Header.tsx",
 ]
 
 
@@ -114,6 +143,10 @@ class TestModularityAndHeaders:
         assert Path(rel_path).name in head or rel_path in head, (
             f"{rel_path} missing relative path header comment"
         )
+
+    def test_line_budget_registry_has_77_unique_entries(self):
+        assert len(LINE_BUDGET_FILES) == 77
+        assert len(set(LINE_BUDGET_FILES)) == 77
 
     def test_cli_executor_under_1000_lines(self):
         target = REPO_ROOT / "gemini-sidecar" / "cli-executor.js"
@@ -167,7 +200,16 @@ class TestHexagonalBoundaries:
 
     def test_iam_domain_and_ports_are_pure(self):
         forbidden = ("fastapi", "asyncpg", "redis")
-        for rel in ("src/iam/models.py", "src/iam/records.py", "src/iam/ports.py"):
+        pure_modules = (
+            "src/iam/models.py",
+            "src/iam/records.py",
+            "src/iam/ports.py",
+            "src/iam/onboarding_models.py",
+            "src/iam/ports_onboarding.py",
+            "src/iam/onboarding.py",
+            "src/iam/request_decisions.py",
+        )
+        for rel in pure_modules:
             py_file = REPO_ROOT / rel
             assert py_file.exists(), f"Missing {rel}"
             for raw in _imported_modules(py_file, top_level_only=False):
@@ -182,7 +224,7 @@ class TestHexagonalBoundaries:
         assert iam_dir.is_dir(), "Missing src/iam package directory"
         py_files = sorted(iam_dir.glob("*.py"))
         assert py_files, "No Python files found in src/iam/"
-        forbidden = ("src.dependencies", "src.agents", "src.adapters")
+        forbidden = ("src.dependencies", "src.agents", "src.adapters", "src.channels", "src.routes")
         for py_file in py_files:
             for raw in _imported_modules(py_file, top_level_only=False):
                 resolved = _resolve_relative_import(py_file, raw)
@@ -190,6 +232,47 @@ class TestHexagonalBoundaries:
                     assert resolved != bad and not resolved.startswith(f"{bad}."), (
                         f"Hexagonal boundary violation in {py_file.name}: imports {resolved!r} ({raw!r})"
                     )
+
+    @pytest.mark.parametrize(
+        "module_name",
+        [
+            "src.iam.repo_onboarding",
+            "src.iam.memory_repo",
+            "src.iam.memory_onboarding_repo",
+        ],
+    )
+    def test_iam_repo_modules_cold_import_cleanly(self, module_name: str):
+        proc = subprocess.run(
+            [sys.executable, "-c", f"import {module_name}"],
+            cwd=str(REPO_ROOT),
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        assert proc.returncode == 0, f"Cold import failed for {module_name}:\n{proc.stderr}"
+
+    @pytest.mark.parametrize(
+        "order",
+        list(
+            itertools.permutations(
+                ("src.iam.authz_onboarding", "src.iam.authz_identity", "src.iam.authz_privilege")
+            )
+        )
+        + [
+            ("src.auth", "src.iam.authz_onboarding"),
+            ("src.iam.authz_onboarding", "src.auth"),
+        ],
+    )
+    def test_authz_and_auth_cold_import_orders_are_acyclic(self, order: tuple[str, ...]):
+        stmts = "; ".join(f"import {mod}" for mod in order)
+        proc = subprocess.run(
+            [sys.executable, "-c", stmts],
+            cwd=str(REPO_ROOT),
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        assert proc.returncode == 0, f"Cold import order {order} failed:\n{proc.stderr}"
 
     def test_iam_init_is_docstring_only(self):
         init_file = REPO_ROOT / "src" / "iam" / "__init__.py"
