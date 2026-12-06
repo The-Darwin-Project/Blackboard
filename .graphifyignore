@@ -86,3 +86,6 @@ ui/tsconfig.node.json
 gemini-sidecar/skills/**
 gemini-sidecar/rules/**
 gemini-sidecar/agents/**
+
+# Non-code prompt skills (excluded from graphify corpus)
+src/agents/brain_skills/**
