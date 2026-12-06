@@ -6,9 +6,11 @@
  * Header for Operations Center layout.
  * Includes logo, operational navigation tabs, and perspective switcher to Agent Workspace.
  */
+import { useState } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
-import { Shield, Zap } from 'lucide-react';
+import { Shield, User, Zap } from 'lucide-react';
 import { useIamMe, useInboxCount } from '../hooks/useIam';
+import ProfilePreferencesModal from './onboarding/ProfilePreferencesModal';
 
 interface HeaderProps {
   tabs: Array<{ id: string; label: string }>;
@@ -24,6 +26,7 @@ export default function Header({ tabs, activeTab, onSelectTab }: HeaderProps) {
   const showAdminLink = canPollInbox || (iamEnabled && Boolean(iamMe?.break_glass_eligible));
   const { data: inboxCount } = useInboxCount(canPollInbox);
   const pendingCount = inboxCount?.count ?? 0;
+  const [showProfile, setShowProfile] = useState(false);
 
   return (
     <header className="flex-shrink-0 bg-bg-secondary border-b border-border px-4 py-1.5 flex items-center gap-4">
@@ -49,6 +52,17 @@ export default function Header({ tabs, activeTab, onSelectTab }: HeaderProps) {
       </nav>
 
       <div className="ml-auto flex items-center gap-2">
+        {iamEnabled && (
+          <button
+            type="button"
+            onClick={() => setShowProfile(true)}
+            className="flex items-center gap-1.5 px-2.5 py-1 rounded bg-bg-tertiary border border-border hover:border-accent/40 text-text-secondary hover:text-text-primary text-xs font-medium transition-colors"
+            title="Profile & Preferences"
+          >
+            <User size={13} className="text-accent" />
+            <span>Profile</span>
+          </button>
+        )}
         {showAdminLink && (
           <Link
             to="/admin"
@@ -68,6 +82,9 @@ export default function Header({ tabs, activeTab, onSelectTab }: HeaderProps) {
           <span>Agent Workspace</span>
         </button>
       </div>
+      {showProfile && iamMe && (
+        <ProfilePreferencesModal iamMe={iamMe} onClose={() => setShowProfile(false)} />
+      )}
     </header>
   );
 }

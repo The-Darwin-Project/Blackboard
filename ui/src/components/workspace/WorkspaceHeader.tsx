@@ -10,10 +10,12 @@
  */
 import { useState } from 'react';
 import { Link } from 'react-router-dom';
-import { PanelLeft, PanelRight, Radio, Pencil } from 'lucide-react';
+import { PanelLeft, PanelRight, Radio, Pencil, User } from 'lucide-react';
+import { useAuth } from '../../contexts/AuthContext';
 import { useOpsControl } from '../../contexts/OpsStateContext';
 import { useEventDocument } from '../../hooks/useQueue';
 import { updateEventTitle } from '../../api/client';
+import ProfilePreferencesModal from '../onboarding/ProfilePreferencesModal';
 import CopyButton from './CopyButton';
 import type { AgentRegistryEntry } from '../../api/types';
 
@@ -28,6 +30,8 @@ interface WorkspaceHeaderProps {
 export default function WorkspaceHeader({
   selectedEventId, isSessionsOpen, onToggleSessions, isInspectorOpen, onToggleInspector,
 }: WorkspaceHeaderProps) {
+  const auth = useAuth();
+  const iamEnabled = Boolean(auth?.iamEnabled);
   const opsControl = useOpsControl();
   const effectiveEventId = selectedEventId !== undefined ? selectedEventId : opsControl.selectedEventId;
   const { data: eventDoc } = useEventDocument(effectiveEventId || '');
@@ -35,6 +39,7 @@ export default function WorkspaceHeader({
   const [draftTitle, setDraftTitle] = useState('');
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  const [showProfile, setShowProfile] = useState(false);
   const agents: AgentRegistryEntry[] = [...(opsControl.agents || opsControl.registeredAgents || []), ...(opsControl.ephemeralAgents || [])];
   // Dedup by agent_id || role; keyless agents are kept (unique per-index fallback key) rather than dropped.
   const activeAgentCount = effectiveEventId
@@ -157,6 +162,17 @@ export default function WorkspaceHeader({
       </div>
 
       <div className="flex items-center gap-2 flex-shrink-0">
+        {iamEnabled && (
+          <button
+            type="button"
+            onClick={() => setShowProfile(true)}
+            className="flex items-center gap-1.5 px-2.5 py-1 rounded bg-bg-tertiary border border-border hover:bg-bg-primary text-text-secondary text-xs font-medium transition-colors"
+            title="Profile & Preferences"
+          >
+            <User size={13} className="text-accent" />
+            <span>Profile</span>
+          </button>
+        )}
         <Link
           to="/"
           className="flex items-center gap-1.5 px-2.5 py-1 rounded bg-bg-tertiary border border-border hover:bg-bg-primary text-text-secondary text-xs font-medium transition-colors"
@@ -177,6 +193,7 @@ export default function WorkspaceHeader({
           <PanelRight size={16} />
         </button>
       </div>
+      {showProfile && <ProfilePreferencesModal onClose={() => setShowProfile(false)} />}
     </header>
   );
 }

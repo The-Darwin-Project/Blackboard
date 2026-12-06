@@ -23,7 +23,7 @@ export default function AdminInboxTab({ isPlatformAdmin, enabled }: { isPlatform
     setBusyId(id); setErr(null);
     try { await fn(); await Promise.all([invalidate('inbox'), invalidate('members'), invalidate('users')]); }
     catch (e) { setErr(extractIamError(e)); }
-    finally { setBusyId(null); }
+    finally { setBusyId(null); void invalidate('inbox'); }
   };
 
   const joins = inbox?.join_requests ?? [];

@@ -8,10 +8,13 @@ import {
   fetchIamAudit, fetchIamBindings, fetchIamHealth, fetchIamInbox,
   fetchIamMe, fetchIamTeams, fetchIamUsers, fetchInboxCount, fetchTeamMembers,
 } from '../api/iam';
+import { useAuth } from '../contexts/AuthContext';
 
 export function useIamMe(enabled = true) {
+  const auth = useAuth();
+  const identityKey = auth?.user?.profile?.email ?? (auth?.trustedProxyEnabled ? 'trusted-proxy' : 'anon');
   return useQuery({
-    queryKey: ['iam', 'me'],
+    queryKey: ['iam', 'me', identityKey],
     queryFn: fetchIamMe,
     enabled,
     retry: false,
@@ -34,7 +37,7 @@ export function useIamInbox(enabled = true) {
 }
 
 export function useIamTeams(enabled = true) {
-  return useQuery({ queryKey: ['iam', 'teams'], queryFn: fetchIamTeams, enabled });
+  return useQuery({ queryKey: ['iam', 'teams'], queryFn: fetchIamTeams, enabled, retry: false });
 }
 
 export function useTeamMembers(slug: string | null) {

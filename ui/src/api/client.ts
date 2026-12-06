@@ -42,6 +42,7 @@ const BASE_URL = '';
 let _getToken: (() => string | null) | null = null;
 let _onUnauthorized: (() => void) | null = null;
 let _wsAuthFailureCallback: (() => void) | null = null;
+let _onOnboardingRequired: (() => void) | null = null;
 
 /** Set the token getter for authenticated API calls. Called once by AuthProvider. */
 export function setTokenGetter(getter: () => string | null) {
@@ -61,6 +62,16 @@ export function setWSAuthFailureCallback(cb: (() => void) | null) {
 /** Get the WS auth failure handler. Called by WebSocketContext on close code 4001. */
 export function getWSAuthFailureCallback() {
   return _wsAuthFailureCallback;
+}
+
+/** Register handler invoked when an API or WS frame reports onboarding_required. */
+export function setOnOnboardingRequired(cb: (() => void) | null) {
+  _onOnboardingRequired = cb;
+}
+
+/** Notify registered listener that the caller must complete onboarding. */
+export function notifyOnboardingRequired() {
+  _onOnboardingRequired?.();
 }
 
 /**
@@ -136,6 +147,9 @@ export async function fetchApi<T>(
     }
     if (response.status === 401 && _onUnauthorized) {
       _onUnauthorized();
+    }
+    if (response.status === 403 && detail === 'onboarding_required') {
+      notifyOnboardingRequired();
     }
     throw new ApiError(response.status, response.statusText, endpoint, detail, body);
   }
@@ -899,7 +913,19 @@ export async function generateObservationsReport(seriesNames: string[], context 
     headers,
     body: JSON.stringify({ series_names: seriesNames, context }),
   });
-  if (!resp.ok) throw new Error(`Report generation failed: ${resp.status}`);
+  if (!resp.ok) {
+    if (resp.status === 403) {
+      try {
+        const errBody = await resp.json();
+        if (errBody && typeof errBody === 'object' && !Array.isArray(errBody) && errBody.detail === 'onboarding_required') {
+          notifyOnboardingRequired();
+        }
+      } catch {
+        // Response body is not JSON or empty
+      }
+    }
+    throw new Error(`Report generation failed: ${resp.status}`);
+  }
   return resp.blob();
 }
 
@@ -1035,6 +1061,10 @@ export async function deleteNote(noteId: string): Promise<void> {
 
 export function dispatchOpsError(err: unknown, eventId?: string): void {
   if (typeof window === 'undefined') return;
+  if (err instanceof ApiError && err.status === 403 && err.detail === 'onboarding_required') {
+    notifyOnboardingRequired();
+    return;
+  }
   const status = err instanceof ApiError ? err.status : undefined;
   const kind: import('./types').ApprovalErrorKind =
     status === 503 ? 'iam_unavailable' : (status === 409 ? 'closed' : 'auth_rejected');

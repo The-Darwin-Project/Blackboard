@@ -5,9 +5,8 @@
 // 3. [Pattern]: Agent registry 10s poll with cleanup. ephemeralAgents derived via useMemo.
 // 4. [Pattern]: WS: event_created (auto-select), event_closed (deselect + optimistic), event_status_changed, subscription_changed, domain_updated, severity_updated, kargo_*.
 // 5. [Pattern]: useWSReconnect invalidates all queries + kargo + headhunter + aligner.
-// 7. [Pattern]: invalidateHeadhunter + invalidateAligner on event_created + event_closed + event_status_changed + reconnect.
 // 6. [Constraint]: Must be wrapped by WebSocketProvider (uses useWSMessage, useWSConnection, useWSReconnect).
-// 7. [Pattern]: Inline ref assignment for selectedEventIdRef (render phase sync for WS handlers).
+// 7. [Pattern]: invalidateHeadhunter + invalidateAligner on event_created + event_closed + event_status_changed + reconnect.
 // 8. [Gotcha]: waitingApprovalEvents is invalidated on BOTH event_closed (event closed while
 //    parked) AND event_status_changed (park -> waiting_approval, resume -> active) -- all three
 //    transitions that touch EVENT_WAITING_APPROVAL now have a WS broadcast + invalidation path,
@@ -22,7 +21,7 @@ import { createContext, useContext, useState, useEffect, useCallback, useMemo, u
 import { useWSMessage, useWSConnection, useWSReconnect } from './WebSocketContext';
 import { useQueueInvalidation, useActiveEvents } from '../hooks/useQueue';
 import { useKargoStages, useKargoStagesInvalidation } from '../hooks/useKargo';
-import { getAgents } from '../api/client';
+import { getAgents, notifyOnboardingRequired } from '../api/client';
 import type { AgentRegistryEntry, ApprovalErrorKind, EventEvidence, KargoStageStatus, ConversationTurn } from '../api/types';
 
 const EVIDENCE_SEVERITIES: readonly string[] = ['info', 'warning', 'critical'];
@@ -83,12 +82,14 @@ export interface OpsControl {
 
 const OpsControlContext = createContext<OpsControl | null>(null);
 
+// eslint-disable-next-line react-refresh/only-export-components
 export function useOpsControl(): OpsControl {
   const ctx = useContext(OpsControlContext);
   if (!ctx) throw new Error('useOpsControl must be used within OpsControlProvider');
   return ctx;
 }
 
+// eslint-disable-next-line react-refresh/only-export-components
 export function useOpsControlSafe(): OpsControl | null {
   return useContext(OpsControlContext);
 }
@@ -192,8 +193,6 @@ export function OpsControlProvider({ children }: { children: ReactNode }) {
       || a.bound_event_id.startsWith('nw-sweep-')
     );
   }, [registeredAgents, activeEvents]);
-
-  selectedEventIdRef.current = selectedEventId;
 
   useEffect(() => {
     const onOpsError = (e: Event) => {
@@ -300,6 +299,10 @@ export function OpsControlProvider({ children }: { children: ReactNode }) {
       setKargoEventResult({ status: msg.status as KargoEventResult['status'], detail: msg.detail as string });
     } else if (msg.type === 'error') {
       const kind = msg.kind as string;
+      if (kind === 'onboarding_required') {
+        notifyOnboardingRequired();
+        return;
+      }
       if (VALID_ERROR_KINDS.includes(kind as ApprovalErrorKind)) {
         const str = (v: unknown): string | undefined => (typeof v === 'string' && v ? v : undefined);
         setApprovalError({

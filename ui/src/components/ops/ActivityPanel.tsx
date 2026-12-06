@@ -29,6 +29,8 @@ export default function ActivityPanel() {
   const { data: iamMe, isError: iamMeError } = useIamMe(authActive);
   const showStop = !authActive || Boolean(iamMe?.is_platform_admin || iamMe?.break_glass_eligible || iamMe?.iam_degraded || iamMeError);
   const userName = user?.profile?.preferred_username || user?.profile?.name || user?.profile?.email || '';
+  const displayLabel = iamMe?.display_name || userName || iamMe?.email || '';
+  const showUserPill = (isAuthenticated || Boolean(config?.trustedProxyEnabled && iamMe?.email)) && Boolean(displayLabel);
 
   const [expanded, setExpanded] = useState(
     () => localStorage.getItem('darwin:activityExpanded') !== 'false',
@@ -125,16 +127,18 @@ export default function ActivityPanel() {
           <span className={`font-medium ${statusColor}`}>{isOnline ? 'Online' : 'Offline'}</span>
         </div>
 
-        {isAuthenticated && userName && (
+        {showUserPill && (
           <div className="flex items-center gap-1.5 px-2 py-0.5 rounded-full border border-indigo-500/30 bg-indigo-500/10">
             <User className="w-3 h-3 text-indigo-400" />
-            <span className="text-[11px] font-medium text-indigo-300">{userName}</span>
-            <button type="button"
-              onClick={() => { if (window.confirm('Logout?')) logout(); }}
-              title="Logout"
-              className="p-0.5 rounded hover:bg-indigo-500/20 transition-colors cursor-pointer">
-              <LogOut className="w-3 h-3 text-indigo-400" />
-            </button>
+            <span className="text-[11px] font-medium text-indigo-300">{displayLabel}</span>
+            {isAuthenticated && (
+              <button type="button"
+                onClick={() => { if (window.confirm('Logout?')) logout(); }}
+                title="Logout"
+                className="p-0.5 rounded hover:bg-indigo-500/20 transition-colors cursor-pointer">
+                <LogOut className="w-3 h-3 text-indigo-400" />
+              </button>
+            )}
           </div>
         )}
 
