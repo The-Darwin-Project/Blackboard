@@ -481,12 +481,12 @@ class TestT9RouteInventoryAndEnforcementPerimeter:
 
         # Build test app carrying main routes + conditional routers
         test_app = FastAPI()
-        for r in app.routes:
-            test_app.routes.append(r)
         test_app.include_router(dex_proxy_router)
         test_app.include_router(timekeeper_router)
         test_app.include_router(shifts_router)
         test_app.include_router(knowledge_graph_router)
+        for r in app.routes:
+            test_app.routes.append(r)
 
         repo = InMemoryIAMRepository()
         await repo.upsert_jit_user(email="admin@redhat.com", display_name="Admin", full_name="Admin", is_platform_admin=True, is_platform_admin_source="bootstrap")
@@ -711,12 +711,12 @@ class TestT11Pg16OutageBreakGlassVsFailClosedIntake:
         from src.routes import chat as chat_routes, dex_proxy_router, knowledge_graph_router, shifts_router, timekeeper_router
 
         test_app = FastAPI()
-        for r in app.routes:
-            test_app.routes.append(r)
         test_app.include_router(dex_proxy_router)
         test_app.include_router(timekeeper_router)
         test_app.include_router(shifts_router)
         test_app.include_router(knowledge_graph_router)
+        for r in app.routes:
+            test_app.routes.append(r)
 
         monkeypatch.setenv("IAM_ENABLED", "true")
         monkeypatch.setenv("IAM_ENFORCE_ONBOARDING", "true")
