@@ -40,14 +40,22 @@ Darwin uses **Dex OIDC** for Dashboard user authentication, bundled in the Helm 
 
 ## Identity Abstraction
 
-`UserContext` is the **single** identity type across all channels:
+`UserContext` (stateless JWT / TrustedProxy / Slack claim extraction) feeds `PrincipalContext` (PG16 + Redis L1 IAM enrichment in `src/iam/`):
 
 | Source | Identity | Mechanism |
 |--------|----------|-----------|
-| Dashboard (dex.enabled=true) | Named (JWT claims) | `get_user_from_websocket()` / `get_user_from_request()` |
+| Dashboard (dex.enabled=true) | Named (JWT claims) | `get_user_from_websocket()` / `get_user_from_request()` (`source="dashboard"`) |
 | Dashboard (dex.enabled=false) | Anonymous | Returns `UserContext()` default |
-| Slack | Named (Slack profile) | `get_user_from_slack()` |
+| TrustedProxy REST vs WS | Named (BFF headers) | `source="trusted_proxy"` (HTTP) vs `source="release-console"` (WS) |
+| Slack | Named (Slack profile) | `get_user_from_slack()` (`source="slack"`) |
 | Agent WS `/agent/ws` | N/A (unauthenticated) | No auth, internal pod-to-pod |
+
+### Per-User vs Per-Surface `PrincipalContext` & Acyclic Authz Leaf
+- **Per-user fields** (persisted in `darwin_iam.users` & shared across surfaces via L1/`_micro` cache): `is_platform_admin`, `is_platform_admin_source`, `onboarding_completed_at`, `ai_governance_ack_at`, `github_username`, `gitlab_username`, `default_view`, `default_scope`, `team_memberships`, and DB `display_name` (immutable across JIT sync once `onboarding_completed_at IS NOT NULL`, overriding `PrincipalContext.label` for turn attribution).
+- **Per-surface fields** (rebound via `rebind_principal()` on `_micro` & non-leader `_inflight` hits): `source`, `user_id`, `full_name`, `roles`, `jwt_exp`, `groups_claim_present`, and `break_glass_eligible` (`has_stateless_admin` / `has_stateless_approver` strictly require `source == "dashboard"` so Slack `_maintainer_roles` never grant IdP admin or Web break-glass).
+- **Self-asserted VCS handle rule**: `github_username` and `gitlab_username` are user-editable profile metadata ONLY — **NEVER** use them for authorization, ownership, or RBAC decisions.
+- **Acyclic Authz DAG**: `src/iam/authz_onboarding.py` (acyclic leaf exporting canonical `is_onboarding_enforced()`, `classify_onboarding()`, `assert_onboarded()`) `<- src/iam/authz_identity.py <- src/iam/authz_privilege.py`. All `src.iam.*` imports inside `src/auth.py` MUST stay function-local to avoid circular `ImportError` with `src/iam/models.py`.
+- **Dual-Surface Onboarding & Slack Authority**: When `is_onboarding_enforced()` is `True`, Web mounts `<OnboardingWizard />` before `<WebSocketProvider>` (`DashboardWSAdapter` tracks `_unonboarded_clients` with zero broadcast I/O; `AuthGate` listens to `setOnOnboardingRequired` for `403` + notify-only WS `onboarding_required`), while Slack opens `darwin_onboarding_modal` (or posts `darwin_open_onboarding` CTA), stashes 1 prompt/user in Redis (`darwin:iam:stash:{nonce}`, `claim="done" EX 86400`), replays natively via `_ingest_{slash,mention,dm,modal}`, and evaluates Slack plan approvals via `PrincipalContext` (`UserContext` only when enforcement is off). During PG16 outages, new intake & conversation appends fail closed (`503 iam_unavailable`), while active-event operational/triage endpoints retain stateless break-glass.
 
 ## Adapter Boundaries
 

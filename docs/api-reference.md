@@ -104,19 +104,26 @@ Memory/lesson/knowledge list endpoints use cursor-based scroll pagination (see [
 
 ### IAM & Identity Endpoints (`src/routes/iam_*.py`)
 
+All `27` IAM & identity routes use `SafeBaseModel` (`ConfigDict(extra="forbid")` -> `422 Unprocessable Entity` on unknown JSON keys). `github_username` and `gitlab_username` are **self-asserted profile metadata** (never used for authorization or RBAC). `default_scope` applies when workspace scoping is active (`'global'` is reserved for `is_platform_admin`).
+
 ```text
-GET    /api/iam/me                                # Resolved PrincipalContext + iam_enabled (alias: GET /auth/me)
-GET    /api/iam/health                            # PG pool, L1 cache & OCP group sync diagnostics (admin / break-glass)
+GET    /auth/me                                   # BFF/UI alias for GET /api/iam/me (exempt)
+GET    /api/iam/me                                # Resolved PrincipalContext + profile + enforce_onboarding (exempt)
+GET    /api/iam/me/requests                       # Caller's pending join & assistance requests (exempt; 401/503)
+POST   /api/iam/onboarding                        # Complete onboarding + optional team/assistance requests (exempt; 401/503)
+PATCH  /api/iam/me/preferences                    # Update profile preferences (always requires onboarding + ack -> 403 onboarding_required)
+GET    /api/iam/health                            # PG pool, L1 cache & OCP group sync diagnostics (admin / break-glass; exempt)
 GET    /api/iam/audit                             # Recent IAM audit log entries (Platform Admin)
 GET    /api/iam/inbox                             # Pending join & assistance requests (Admin)
-GET    /api/iam/inbox/count                       # Pending inbox badge count (0 when IAM disabled)
-POST   /api/iam/join-requests                     # Submit team join request (409 on pending duplicate)
-POST   /api/iam/join-requests/{id}/decision       # Approve/reject join request (Admin)
+GET    /api/iam/inbox/count                       # Pending inbox badge count (0 when IAM disabled; exempt)
+POST   /api/iam/join-requests                     # Submit team join request (409 on pending duplicate or >=10 cap)
+POST   /api/iam/join-requests/{id}/decision       # Approve/reject join request (Admin; 400 on already_decided or invalid role)
 POST   /api/iam/assistance-request                # Submit onboarding assistance request (409 on pending duplicate)
-POST   /api/iam/assistance-requests/{id}/resolve  # Resolve assistance request (Platform Admin)
-GET    /api/iam/teams                             # List teams
+POST   /api/iam/assistance-requests/{id}/resolve  # Resolve assistance request (Platform Admin; 400 on already_decided or role=team_admin)
+GET    /api/iam/teams                             # List teams (idp_groups redacted for non-admins; exempt)
 POST   /api/iam/teams                             # Create team (Platform Admin)
 PATCH  /api/iam/teams/{slug}                      # Update team metadata / IdP groups (Platform Admin)
+DELETE /api/iam/teams/{slug}                      # Delete team (Platform Admin)
 GET    /api/iam/teams/{slug}/members              # List team memberships (Admin)
 PUT    /api/iam/teams/{slug}/members/{email}      # Upsert member role (409 idp_managed on viewer for IdP rows)
 DELETE /api/iam/teams/{slug}/members/{email}      # Remove manual membership (409 idp_managed on IdP rows)
@@ -128,6 +135,46 @@ GET    /api/iam/users                             # List IAM users (Platform Adm
 PATCH  /api/iam/users/{email}/platform-admin      # Toggle manual platform-admin grant (Platform Admin)
 POST   /api/iam/users/{email}/bust-cache          # Invalidate user L1 authz cache (Platform Admin)
 ```
+
+```json
+POST /api/iam/onboarding
+{
+  "display_name": "Ada Lovelace",
+  "github_username": "@Ada-GH",
+  "gitlab_username": "@_ada.gl_1",
+  "default_view": "workspace",
+  "default_scope": "private",
+  "join_team_slugs": ["cnv-qe"],
+  "request_assistance": false,
+  "assistance_message": "",
+  "ai_governance_ack": true
+}
+
+// Response (200 OK):
+{
+  "user": { "email": "ada@redhat.com", "display_name": "Ada Lovelace", "default_view": "workspace", "default_scope": "private" },
+  "created_join_requests": [{ "id": "jr-1", "team_slug": "cnv-qe", "requested_role": "member", "status": "pending" }],
+  "created_assistance_request": null
+}
+
+PATCH /api/iam/me/preferences
+{
+  "display_name": "Ada L.",
+  "github_username": "",
+  "default_view": "ops"
+}
+
+// Response (200 OK; github_username cleared to null; 403 {"detail": "onboarding_required"} if not onboarded & acked):
+{
+  "user": { "email": "ada@redhat.com", "display_name": "Ada L.", "github_username": null, "default_view": "ops" }
+}
+```
+
+* **Onboarding Enforcement & Error Semantics (`IAM_ENFORCE_ONBOARDING=true`)**:
+  * `EXEMPT_ROUTES`: probes/config/proxy/SPA (`/health`, `/info`, `/config`, `/skills/version`, `/dex/*`, `WS /ws`, `GET /{path:path}`), `12` M2M sidecar/automated routes (incl. `GET /queue/active`, `/events/{id}/document`, `/queue/{id}/turns`, `/queue/{id}/approval`, `POST /queue/{id}/plan-step`, `WS /agent/ws`), `7` IAM wizard/admin-probe routes (`/auth/me`, `/api/iam/me`, `/api/iam/teams`, `/api/iam/me/requests`, `POST /api/iam/onboarding`, `/api/iam/inbox/count`, `/api/iam/health`), and PR 3-deferred Ops GETs.
+  * `ALWAYS_ONBOARDED_ROUTES`: `PATCH /api/iam/me/preferences` requires both `onboarding_completed_at` and `ai_governance_ack_at` (`403 onboarding_required`) even when `IAM_ENFORCE_ONBOARDING=false`.
+  * `GATED_ROUTES`: all user/admin mutations (`POST /chat/`, `POST /feedback` which returns `401` for anonymous callers when auth is enabled, `POST /jira/missions/{key}/*`, `POST /api/observations/manage/report`, `/api/timekeeper*`, `/api/notebook/*`, `/queue/{id}/{title,approve,reject,decision,close,enforce-casual}`, `/queue/admin/*`, `/queue/headhunter/*`, and authenticated `/shifts/*`, `/api/knowledge-graph/*`, `GET /queue/admin/*`) return `403 {"detail": "onboarding_required"}` until onboarded (or `503 iam_unavailable` when PG16 is down without stateless break-glass).
+  * REST `POST /api/iam/join-requests/{id}/decision` and `POST /api/iam/assistance-requests/{id}/resolve` restrict roles to `JOIN_ROLES` (`viewer` | `member` | `maintainer`, rejecting `team_admin` with `400`) and return `400 Bad Request` on `already_decided`.
 
 ```text
 POST /queue/admin/rebuild-deep-memory # Re-index deep memory from closed events
