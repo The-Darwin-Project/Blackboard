@@ -44,7 +44,7 @@ let _onUnauthorized: (() => void) | null = null;
 let _wsAuthFailureCallback: (() => void) | null = null;
 let _onOnboardingRequired: (() => void) | null = null;
 
-/** Set the token getter for authenticated API calls. Called once by AuthProvider. */
+/** Set the token getter for authenticated API calls. Synced by AuthProvider and AuthGate. */
 export function setTokenGetter(getter: () => string | null) {
   _getToken = getter;
 }

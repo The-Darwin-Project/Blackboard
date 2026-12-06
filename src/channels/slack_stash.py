@@ -5,7 +5,7 @@
 """Redis-backed 1-per-user Slack prompt stash for replay after onboarding."""
 from __future__ import annotations
 
-import asyncio, json, secrets
+import asyncio, contextlib, json, secrets
 from typing import Any, Literal
 
 StashKind = Literal["slash", "mention", "dm", "modal"]
@@ -22,7 +22,9 @@ def _decode(val: Any) -> str | None:
     return val.decode("utf-8") if isinstance(val, (bytes, bytearray)) else str(val)
 
 
-async def stash_pending_prompt(redis: Any, *, user_id: str, payload: dict[str, Any], ttl_sec: int = 900) -> str:
+async def stash_pending_prompt(
+    redis: Any, *, user_id: str, payload: dict[str, Any], ttl_sec: int = 900, replaced_out: list[bool] | None = None,
+) -> str:
     """Persist a 1-per-user Slack prompt payload in Redis for post-onboarding replay."""
     if not user_id:
         raise ValueError("user_id is required")
@@ -45,6 +47,8 @@ async def stash_pending_prompt(redis: Any, *, user_id: str, payload: dict[str, A
     prev_nonce = _decode(await _w(redis.set(f"{_USER_PTR_PREFIX}{user_id}", nonce, ex=ttl_sec, get=True)))
     if prev_nonce and prev_nonce != nonce:
         await _w(redis.delete(f"{_STASH_PREFIX}{prev_nonce}"))
+        if replaced_out is not None:
+            replaced_out.append(True)
     return nonce
 
 
@@ -66,15 +70,20 @@ async def claim_stash(redis: Any, nonce: str, *, user_id: str) -> tuple[str, dic
     ckey = f"{_CLAIM_PREFIX}{nonce}"
     if not await _w(redis.set(ckey, "inflight", nx=True, ex=120)):
         return "already_claimed", None
-    raw = _decode(await _w(redis.get(f"{_STASH_PREFIX}{nonce}")))
-    if raw is None:
-        await _w(redis.set(ckey, "done", ex=86400))
-        return "missing", None
-    data = json.loads(raw)
-    if data.get("user_id") != user_id:
-        await _w(redis.delete(ckey))
-        return "forbidden", None
-    return "claimed", data
+    try:
+        raw = _decode(await _w(redis.get(f"{_STASH_PREFIX}{nonce}")))
+        if raw is None:
+            await _w(redis.set(ckey, "done", ex=86400))
+            return "missing", None
+        data = json.loads(raw)
+        if data.get("user_id") != user_id:
+            await _w(redis.delete(ckey))
+            return "forbidden", None
+        return "claimed", data
+    except Exception:
+        with contextlib.suppress(Exception):
+            await _w(redis.delete(ckey))
+        raise
 
 
 async def mark_stash_done(redis: Any, nonce: str, *, user_id: str) -> None:

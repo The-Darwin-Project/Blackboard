@@ -28,22 +28,26 @@ async def admit_slack_user(
     if not is_onboarding_enforced(): return True
     t0, redis = (time.monotonic() if started_at is None else started_at), getattr(getattr(channel, "_blackboard", None), "redis", None)
     note = lambda msg, blocks=None: channel._post_onboarding_notice(client, user_id, msg, blocks=blocks, channel_id=channel_id, thread_ts=thread_ts, respond=respond)
+    stash_failed, replaced = False, []
     async def _safe_stash() -> str | None:
-        if not (text and redis is not None): return ""
-        try: return await stash_pending_prompt(redis, user_id=user_id, payload={"kind": kind, "text": text, "channel_id": channel_id, "channel_type": channel_type, "thread_ts": thread_ts or "", "event_ts": event_ts or "", "team_id": team_id or ""})
+        nonlocal stash_failed
+        if not text or redis is None: stash_failed = bool(text); return ""
+        try: return await stash_pending_prompt(redis, user_id=user_id, payload={"kind": kind, "text": text, "channel_id": channel_id, "channel_type": channel_type, "thread_ts": thread_ts or "", "event_ts": event_ts or "", "team_id": team_id or ""}, replaced_out=replaced)
         except ValueError as exc: await note(f":warning: {exc}"); return None
-        except Exception as exc: logger.warning("Slack stash failed for %s: %s", user_id, exc); return ""
+        except Exception as exc: logger.warning("Slack stash failed for %s: %s", user_id, exc); stash_failed = True; return ""
+    _tok = lambda n: sign_onboarding_token({"u": user_id, "n": n, **({"f": 1} if stash_failed else {})})
+    _cta = lambda: ("Complete onboarding to continue (your prompt could not be saved — please re-send it afterward):" if stash_failed else ("Complete onboarding to continue (replaced your earlier pending prompt with this latest message):" if replaced else "Complete onboarding to continue:"))
     try: p = await asyncio.wait_for(channel._resolve_slack_principal(client, user_id), timeout=_budget(t0) if trigger_id else 5.0)
     except IAMDatabaseUnavailableError: await note(_DB_ERR); return False
     except asyncio.TimeoutError:
         if (nonce := await _safe_stash()) is None: return False
-        await note("Complete onboarding to continue:", blocks=build_onboarding_cta_blocks(nonce=sign_onboarding_token({"u": user_id, "n": nonce}))); return False
+        await note(_cta(), blocks=build_onboarding_cta_blocks(nonce=_tok(nonce), text=_cta())); return False
     outcome = classify_onboarding(p, stateless_break_glass=False)
     if outcome == "allow": return True
     if outcome in ("unauthenticated", "iam_unavailable"): await note(_NO_EMAIL if outcome == "unauthenticated" else _DB_ERR); return False
     if (nonce := await _safe_stash()) is None: return False
-    if trigger_id and kind in ("slash", "home"): await channel._open_onboarding_modal(client, user_id, channel_id, nonce, trigger_id, p, lambda: _budget(t0), respond=respond, thread_ts=thread_ts)
-    else: await note("Complete onboarding to continue:", blocks=build_onboarding_cta_blocks(nonce=sign_onboarding_token({"u": user_id, "n": nonce})))
+    if trigger_id and kind in ("slash", "home"): await channel._open_onboarding_modal(client, user_id, channel_id, nonce, trigger_id, p, lambda: _budget(t0), respond=respond, thread_ts=thread_ts, stash_failed=stash_failed)
+    else: await note(_cta(), blocks=build_onboarding_cta_blocks(nonce=_tok(nonce), text=_cta()))
     return False
 
 def register_onboarding_handlers(app: Any, channel: Any) -> None:
@@ -54,17 +58,18 @@ def register_onboarding_handlers(app: Any, channel: Any) -> None:
         uid, chan = (body.get("user") or {}).get("id", ""), (body.get("channel") or {}).get("id", "") or ""
         if not await channel._gate_check(client, uid): return
         note = lambda msg: channel._post_onboarding_notice(client, uid, msg, channel_id=chan or uid, respond=respond)
-        try: nonce = verify_onboarding_token(((body.get("actions") or [{}])[0] or {}).get("value", ""), expected_user_id=uid)["n"]
+        stash_failed = False
+        try: meta = verify_onboarding_token(((body.get("actions") or [{}])[0] or {}).get("value", ""), expected_user_id=uid); nonce, stash_failed = meta["n"], bool(meta.get("f"))
         except Exception: nonce = await get_user_stash_nonce(getattr(getattr(channel, "_blackboard", None), "redis", None), uid)
         try: p = await asyncio.wait_for(channel._resolve_slack_principal(client, uid), timeout=_budget(t0))
         except IAMDatabaseUnavailableError: await note(_DB_ERR); return
         except asyncio.TimeoutError: p = None
         if p is not None and classify_onboarding(p) == "allow":
             await note(":white_check_mark: You're already onboarded!")
-            if nonce: channel._spawn_bg_task(channel.replay_stashed_prompt(nonce, uid, client=client))
+            if nonce or stash_failed: channel._spawn_bg_task(channel.replay_stashed_prompt(nonce, uid, client=client, stash_failed=stash_failed))
             return
         if p is not None and (not getattr(p, "email", None) or getattr(p, "iam_degraded", False)): await note(_NO_EMAIL if not getattr(p, "email", None) else _DB_ERR); return
-        await channel._open_onboarding_modal(client, uid, chan or uid, nonce, body.get("trigger_id", ""), p, lambda: _budget(t0), respond=respond, skip_teams=(p is None))
+        await channel._open_onboarding_modal(client, uid, chan or uid, nonce, body.get("trigger_id", ""), p, lambda: _budget(t0), respond=respond, skip_teams=(p is None), stash_failed=stash_failed)
 
     @app.view("darwin_onboarding_modal")
     async def _handle_view(ack: Any, body: dict, client: Any, view: dict | None = None) -> None:
@@ -72,7 +77,7 @@ def register_onboarding_handlers(app: Any, channel: Any) -> None:
         try:
             if not await asyncio.wait_for(channel._gate_check(client, uid), timeout=0.8): return await ack()
         except asyncio.TimeoutError: return await ack()
-        try: nonce = verify_onboarding_token(v.get("private_metadata", ""), expected_user_id=uid)["n"]
+        try: meta = verify_onboarding_token(v.get("private_metadata", ""), expected_user_id=uid); nonce, stash_failed = meta["n"], bool(meta.get("f"))
         except Exception: return await ack(response_action="errors", errors={"blk_display_name": "Session expired. Please re-open onboarding."})
         data = parse_onboarding_view_state(v)
         try:
@@ -86,10 +91,9 @@ def register_onboarding_handlers(app: Any, channel: Any) -> None:
             return await submit_user_onboarding(repo=get_iam_repo(), cache=get_iam_cache(), notifier=get_iam_notifier(), principal=p, data=data)
         task = channel._spawn_bg_task(_resolve_and_submit())
         try: await asyncio.wait_for(asyncio.shield(task), timeout=min(2.2, max(0.3, 2.5 - (time.monotonic() - t0))))
-        except asyncio.TimeoutError: await ack(); channel._spawn_bg_task(channel._finish_delayed_onboarding(task, nonce, uid, client)); return
+        except asyncio.TimeoutError: await ack(); channel._spawn_bg_task(channel._finish_delayed_onboarding(task, nonce, uid, client, stash_failed=stash_failed)); return
         except IAMValidationError as exc: return await ack(response_action="errors", errors={_FIELD_TO_BLOCK.get(exc.field or "", "blk_display_name"): str(exc)})
         except IAMForbiddenError as exc: return await ack(response_action="errors", errors={"blk_scope": str(exc)})
         except (IAMNotFoundError, DuplicatePendingRequestError) as exc: return await ack(response_action="errors", errors={"blk_teams": str(exc)})
-        except Exception:
-            await ack(); return await channel._post_onboarding_notice(client, uid, _DB_ERR, blocks=build_onboarding_cta_blocks(nonce=sign_onboarding_token({"u": uid, "n": nonce}), text="Onboarding failed — click to retry:"))
-        await ack(); channel._spawn_bg_task(channel.replay_stashed_prompt(nonce, uid, client=client))
+        except Exception: await ack(); return await channel._post_onboarding_notice(client, uid, _DB_ERR, blocks=build_onboarding_cta_blocks(nonce=sign_onboarding_token({"u": uid, "n": nonce, **({"f": 1} if stash_failed else {})}), text="Onboarding failed — click to retry:"))
+        await ack(); channel._spawn_bg_task(channel.replay_stashed_prompt(nonce, uid, client=client, stash_failed=stash_failed))

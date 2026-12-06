@@ -17,11 +17,12 @@
 """Dashboard WebSocket adapter -- manages UI client connections and broadcast."""
 from __future__ import annotations
 
+import asyncio
 import inspect
 import json
 import logging
 import time
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from fastapi import WebSocket, WebSocketDisconnect
 
@@ -32,7 +33,7 @@ from ..auth import (
 from ..iam.authz_identity import has_stateless_admin, has_stateless_approver, resolve_principal_from_user
 from ..iam.authz_onboarding import classify_onboarding, is_onboarding_enforced
 from ..iam.models import PrincipalContext
-from ..iam.runtime import is_iam_enabled
+from ..iam.runtime import get_iam_pool, is_iam_enabled
 from ..agents.event_namer import spawn_event_namer_task
 from ..models import ConversationTurn, EventEvidence
 from ..utils.prompt_sanitize import fallback_title
@@ -83,6 +84,8 @@ class DashboardWSAdapter:
         self._auth_enabled = auth_enabled
         self._clients: set[WebSocket] = set()
         self._unonboarded_clients: set[WebSocket] = set()
+        self._degraded_clients: dict[WebSocket, Any] = {}
+        self._bg_tasks: set[asyncio.Task[Any]] = set()
         self._kargo_observer = None
         self._argocd_observer = None
         self._iam_resolver = None
@@ -132,6 +135,13 @@ class DashboardWSAdapter:
         """BroadcastPort implementation -- fan out to all onboarded UI clients (zero I/O)."""
         if not self._clients:
             return
+        if self._degraded_clients and is_onboarding_enforced() and getattr(get_iam_pool(), "is_healthy", False) is True:
+            recovered = dict(self._degraded_clients)
+            self._degraded_clients.clear()
+            self._unonboarded_clients.update(recovered.keys())
+            task = asyncio.create_task(self._reverify_recovered_clients(recovered))
+            self._bg_tasks.add(task)
+            task.add_done_callback(self._bg_tasks.discard)
         data = json.dumps(message)
         disconnected: set[WebSocket] = set()
         for client in tuple(self._clients):
@@ -143,6 +153,21 @@ class DashboardWSAdapter:
                 disconnected.add(client)
         self._clients.difference_update(disconnected)
         self._unonboarded_clients.difference_update(disconnected)
+        for dc in disconnected:
+            self._degraded_clients.pop(dc, None)
+
+    async def _reverify_recovered_clients(self, recovered: dict[WebSocket, Any]) -> None:
+        """Re-verify degraded-connect WS clients after PG16 recovery and re-promote onboarded ones."""
+        for ws, u in recovered.items():
+            if ws not in self._clients or ws not in self._unonboarded_clients:
+                continue
+            try:
+                live_user = await self._resolve_live_user(u)
+            except Exception as exc:
+                logger.warning("WS degraded recovery re-verify failed: %s", exc)
+                continue
+            if classify_onboarding(live_user, stateless_break_glass=False) == "allow":
+                self._unonboarded_clients.discard(ws)
 
     async def websocket_handler(self, websocket: WebSocket) -> None:
         """Handle a single Dashboard WebSocket lifecycle.
@@ -169,13 +194,18 @@ class DashboardWSAdapter:
             return
 
         is_unonboarded = False
+        is_degraded_connect = False
         if is_onboarding_enforced():
             live_user = await self._resolve_live_user(user)
             is_unonboarded = classify_onboarding(live_user, allow_degraded_read=True) != "allow"
+            if not is_unonboarded and classify_onboarding(live_user, stateless_break_glass=False) != "allow":
+                is_degraded_connect = True
 
         try:
             if is_unonboarded:
                 self._unonboarded_clients.add(websocket)
+            elif is_degraded_connect:
+                self._degraded_clients[websocket] = user
             self._clients.add(websocket)
             logger.info("UI WebSocket connected (%d clients) user=%s", len(self._clients), user.label)
 
@@ -206,6 +236,7 @@ class DashboardWSAdapter:
         finally:
             self._clients.discard(websocket)
             self._unonboarded_clients.discard(websocket)
+            self._degraded_clients.pop(websocket, None)
             logger.info("UI WebSocket disconnected (%d clients)", len(self._clients))
 
     async def _check_ws_onboarded(
@@ -228,6 +259,9 @@ class DashboardWSAdapter:
         live_user = await self._resolve_live_user(user)
         outcome = classify_onboarding(live_user, stateless_break_glass=stateless_break_glass)
         if outcome != "allow":
+            if outcome == "onboarding_required":
+                self._unonboarded_clients.add(ws)
+                self._degraded_clients.pop(ws, None)
             kind = "auth_rejected" if outcome == "unauthenticated" else outcome
             msg = (
                 "Onboarding required"
@@ -236,6 +270,8 @@ class DashboardWSAdapter:
             )
             await ws.send_json({"type": "error", "kind": kind, "event_id": event_id, "message": msg})
             return None
+        if classify_onboarding(live_user, stateless_break_glass=False) == "allow":
+            self._degraded_clients.pop(ws, None)
         if ws in self._unonboarded_clients and classify_onboarding(live_user, stateless_break_glass=False) == "allow":
             self._unonboarded_clients.discard(ws)
             await self._send_initial_kargo_state(ws)

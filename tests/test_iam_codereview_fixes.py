@@ -321,13 +321,13 @@ async def test_h1_principal_context_preserves_jwt_exp_and_ws_fail_closed(monkeyp
     from src.auth import UserContext
     from src.iam.models import PrincipalContext
 
-    u = UserContext(user_id="u1", display_name="Admin", email="admin@redhat.com", roles=["obs-admins"], jwt_exp=12345.5)
+    u = UserContext(user_id="u1", display_name="Admin", email="admin@example.com", roles=["obs-admins"], jwt_exp=12345.5)
     pc = PrincipalContext.from_user(u)
     assert pc.jwt_exp == 12345.5
 
     monkeypatch.setattr(auth, "OBS_ADMIN_GROUPS", frozenset({"obs-admins"}))
     expired = UserContext(
-        user_id="u1", display_name="Admin", email="admin@redhat.com",
+        user_id="u1", display_name="Admin", email="admin@example.com",
         roles=["obs-admins"], jwt_exp=time.time() - 30,
     )
     brain = MagicMock()
@@ -335,7 +335,7 @@ async def test_h1_principal_context_preserves_jwt_exp_and_ws_fail_closed(monkeyp
     brain.create_kargo_event = AsyncMock(return_value={"status": "ok"})
     bb = MagicMock()
     bb.create_event = AsyncMock(return_value="evt-1")
-    bb.get_event = AsyncMock(return_value=MagicMock(created_by_email="admin@redhat.com", pending_approval=None))
+    bb.get_event = AsyncMock(return_value=MagicMock(created_by_email="admin@example.com", pending_approval=None))
     bb.append_turn = AsyncMock()
 
     adapter = DashboardWSAdapter(brain, bb, auth_enabled=True)
@@ -446,10 +446,10 @@ async def test_h2_pool_timeouts_postgres_error_bootstrap_json_and_auth_only(monk
     monkeypatch.setattr(auth, "DEX_ENABLED", True)
     monkeypatch.setenv("IAM_ENABLED", "true")
     req = MagicMock(spec=Request)
-    with patch("src.auth.get_user_from_request", return_value=auth.UserContext(user_id="u1", email="u1@redhat.com")), \
+    with patch("src.auth.get_user_from_request", return_value=auth.UserContext(user_id="u1", email="u1@example.com")), \
          patch("src.iam.authz_identity.resolve_principal_from_user") as mock_res:
         p = await require_authenticated_if_enabled(req)
-        assert p.email == "u1@redhat.com"
+        assert p.email == "u1@example.com"
         assert p.resolution == "stateless"
         mock_res.assert_not_called()
 
@@ -466,24 +466,24 @@ async def test_h3_force_admin_override_and_jwt_only_idp_revocation(monkeypatch):
 
     # 1. InMemory force=True overrides idp_managed while keeping self-demote & last-admin guardrails
     mem = InMemoryIAMRepository()
-    await mem.upsert_jit_user(email="idp@redhat.com", is_platform_admin=True, is_platform_admin_source="idp")
-    await mem.upsert_jit_user(email="actor@redhat.com", is_platform_admin=True, is_platform_admin_source="manual")
+    await mem.upsert_jit_user(email="idp@example.com", is_platform_admin=True, is_platform_admin_source="idp")
+    await mem.upsert_jit_user(email="actor@example.com", is_platform_admin=True, is_platform_admin_source="manual")
     with pytest.raises(IdpManagedError):
-        await mem.set_platform_admin(target_email="idp@redhat.com", is_admin=False, actor_email="actor@redhat.com", force=False)
-    demoted = await mem.set_platform_admin(target_email="idp@redhat.com", is_admin=False, actor_email="actor@redhat.com", force=True)
+        await mem.set_platform_admin(target_email="idp@example.com", is_admin=False, actor_email="actor@example.com", force=False)
+    demoted = await mem.set_platform_admin(target_email="idp@example.com", is_admin=False, actor_email="actor@example.com", force=True)
     assert demoted.is_platform_admin is False
     assert demoted.is_platform_admin_source == "manual"
     with pytest.raises(AdminGuardrailError):
-        await mem.set_platform_admin(target_email="actor@redhat.com", is_admin=False, actor_email="actor@redhat.com", force=True)
+        await mem.set_platform_admin(target_email="actor@example.com", is_admin=False, actor_email="actor@example.com", force=True)
     with pytest.raises(AdminGuardrailError):
-        await mem.set_platform_admin(target_email="actor@redhat.com", is_admin=False, actor_email="other@redhat.com", force=True)
+        await mem.set_platform_admin(target_email="actor@example.com", is_admin=False, actor_email="other@example.com", force=True)
 
     # 2. Postgres set_platform_admin forwards force=True
     pg_conn = AsyncMock()
     pg_conn.transaction = MagicMock(return_value=AsyncMock(__aenter__=AsyncMock(), __aexit__=AsyncMock()))
     pg_conn.fetchrow = AsyncMock(side_effect=[
-        {"email": "idp@redhat.com", "is_platform_admin": True, "is_platform_admin_source": "idp"},
-        {"email": "idp@redhat.com", "display_name": "idp", "full_name": "idp", "is_platform_admin": False,
+        {"email": "idp@example.com", "is_platform_admin": True, "is_platform_admin_source": "idp"},
+        {"email": "idp@example.com", "display_name": "idp", "full_name": "idp", "is_platform_admin": False,
          "is_platform_admin_source": "manual", "onboarding_completed_at": None, "ai_governance_ack_at": None,
          "github_username": None, "gitlab_username": None, "default_view": "ops", "default_scope": "private",
          "last_seen_at": datetime.now(timezone.utc), "created_at": datetime.now(timezone.utc)},
@@ -496,39 +496,39 @@ async def test_h3_force_admin_override_and_jwt_only_idp_revocation(monkeypatch):
     pg_pool = MagicMock()
     pg_pool.acquire = _pg_acq
     pg_repo = PostgresIAMRepository(pg_pool)
-    pg_res = await pg_repo.set_platform_admin(target_email="idp@redhat.com", is_admin=False, actor_email="actor@redhat.com", force=True)
+    pg_res = await pg_repo.set_platform_admin(target_email="idp@example.com", is_admin=False, actor_email="actor@example.com", force=True)
     assert pg_res.is_platform_admin is False
 
     # 3. JITIdentityReconciler with group_provider=None revokes IdP grants for JWT users (jwt_exp!=None), not BFF (jwt_exp=None)
     monkeypatch.setattr(auth, "OBS_ADMIN_GROUPS", frozenset({"obs-admins"}))
     rec_repo = InMemoryIAMRepository()
-    await rec_repo.upsert_jit_user(email="admin@redhat.com", is_platform_admin=True, is_platform_admin_source="manual")
-    await rec_repo.create_team(slug="ci-release", name="CI Release", idp_groups=["ci-release-team"], actor_email="admin@redhat.com")
+    await rec_repo.upsert_jit_user(email="admin@example.com", is_platform_admin=True, is_platform_admin_source="manual")
+    await rec_repo.create_team(slug="ci-release", name="CI Release", idp_groups=["ci-release-team"], actor_email="admin@example.com")
     reconciler = JITIdentityReconciler(rec_repo, group_provider=None)
 
     granted = await reconciler.reconcile_user(
-        UserContext(user_id="u1", email="dev@redhat.com", roles=["obs-admins", "ci-release-team"], jwt_exp=time.time() + 300)
+        UserContext(user_id="u1", email="dev@example.com", roles=["obs-admins", "ci-release-team"], jwt_exp=time.time() + 300)
     )
     assert granted.is_platform_admin is True
     assert any(m.team_slug == "ci-release" for m in granted.team_memberships)
 
     # BFF / trusted-proxy (jwt_exp=None) with empty roles must NOT strip IdP grants
     bff_kept = await reconciler.reconcile_user(
-        UserContext(user_id="u1", email="dev@redhat.com", roles=[], source="trusted_proxy", jwt_exp=None)
+        UserContext(user_id="u1", email="dev@example.com", roles=[], source="trusted_proxy", jwt_exp=None)
     )
     assert bff_kept.is_platform_admin is True
     assert any(m.team_slug == "ci-release" for m in bff_kept.team_memberships)
 
     # JWT user WITHOUT groups claim (groups_claim_present=False) must NOT revoke IdP grants
     no_claim_kept = await reconciler.reconcile_user(
-        UserContext(user_id="u1", email="dev@redhat.com", roles=[], source="dashboard", jwt_exp=time.time() + 300, groups_claim_present=False)
+        UserContext(user_id="u1", email="dev@example.com", roles=[], source="dashboard", jwt_exp=time.time() + 300, groups_claim_present=False)
     )
     assert no_claim_kept.is_platform_admin is True
     assert any(m.team_slug == "ci-release" for m in no_claim_kept.team_memberships)
 
     # JWT user with explicit empty groups claim (groups_claim_present=True) DOES revoke IdP grants
     revoked = await reconciler.reconcile_user(
-        UserContext(user_id="u1", email="dev@redhat.com", roles=[], source="dashboard", jwt_exp=time.time() + 300, groups_claim_present=True)
+        UserContext(user_id="u1", email="dev@example.com", roles=[], source="dashboard", jwt_exp=time.time() + 300, groups_claim_present=True)
     )
     assert revoked.is_platform_admin is False
     assert not any(m.team_slug == "ci-release" for m in revoked.team_memberships)
@@ -620,7 +620,7 @@ async def test_m1_m2_m8_slack_domain_ensure_team_and_memory_parity(monkeypatch):
     sg._k8s_api = MagicMock()
     sg._k8s_api.get_cluster_custom_object = MagicMock(
         side_effect=lambda _g, _v, _p, name, _request_timeout=None: (
-            {"users": ["alice"]} if name == "g-unmapped" else {"users": ["bob@redhat.com"]}
+            {"users": ["alice"]} if name == "g-unmapped" else {"users": ["bob@example.com"]}
         )
     )
     _, _, fetched = sg._fetch_groups_detail(["g-unmapped", "g-mapped"])
@@ -630,7 +630,7 @@ async def test_m1_m2_m8_slack_domain_ensure_team_and_memory_parity(monkeypatch):
     # M2: ensure_team preserves prior PATCH edits in InMemory and uses ON CONFLICT DO NOTHING in Postgres
     mem = InMemoryIAMRepository()
     await mem.ensure_team(slug="t1", name="Team One", idp_groups=["grp-a"])
-    await mem.update_team(slug="t1", name="Team One Edited", idp_groups=["grp-b"], actor_email="admin@redhat.com")
+    await mem.update_team(slug="t1", name="Team One Edited", idp_groups=["grp-b"], actor_email="admin@example.com")
     kept = await mem.ensure_team(slug="t1", name="Team One", idp_groups=["grp-a"])
     assert kept.name == "Team One Edited" and kept.idp_groups == ("grp-b",)
 
@@ -654,14 +654,14 @@ async def test_m1_m2_m8_slack_domain_ensure_team_and_memory_parity(monkeypatch):
     assert any("ON CONFLICT (slug) DO NOTHING" in s for s in seen_sql)
 
     # M8: InMemory audit actions & decide_join_request preserves higher existing role
-    await mem.upsert_jit_user(email="u@redhat.com")
-    await mem.reconcile_idp_memberships("u@redhat.com", ["t1"], [])
-    await mem.reconcile_idp_memberships("u@redhat.com", [], ["t1"])
+    await mem.upsert_jit_user(email="u@example.com")
+    await mem.reconcile_idp_memberships("u@example.com", ["t1"], [])
+    await mem.reconcile_idp_memberships("u@example.com", [], ["t1"])
     actions = [a.action for a in await mem.list_audit_log()]
     assert "idp_membership_grant" in actions and "idp_membership_revoke" in actions
 
-    jr = await mem.create_join_request(team_slug="t1", requester_email="u@redhat.com", requested_role="viewer")
-    await mem.upsert_membership(team_slug="t1", user_email="u@redhat.com", role="maintainer", source="manual", actor_email="admin@redhat.com")
-    await mem.decide_join_request(request_id=jr.id, approve=True, actor_email="admin@redhat.com")
+    jr = await mem.create_join_request(team_slug="t1", requester_email="u@example.com", requested_role="viewer")
+    await mem.upsert_membership(team_slug="t1", user_email="u@example.com", role="maintainer", source="manual", actor_email="admin@example.com")
+    await mem.decide_join_request(request_id=jr.id, approve=True, actor_email="admin@example.com")
     members = {m.user_email: m for m in await mem.list_team_members("t1")}
-    assert members["u@redhat.com"].role == "maintainer"
+    assert members["u@example.com"].role == "maintainer"

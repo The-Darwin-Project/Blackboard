@@ -19,15 +19,15 @@ class SlackIamNotifier:
         self._slack, self._redis = slack_channel, redis
         self._sem, self._tasks, self._uid_cache = asyncio.Semaphore(5), set(), {}
 
+    def _done(self, t: asyncio.Task[Any]) -> None:
+        if not t.cancelled() and (exc := t.exception()) is not None: logger.warning("IAM notifier task failed: %s", exc)
+        self._tasks.discard(t)
     def _spawn(self, coro: Any) -> None:
-        t = asyncio.create_task(coro); self._tasks.add(t)
-        t.add_done_callback(lambda t: (None if t.cancelled() else t.exception(), self._tasks.discard(t)))
-
+        t = asyncio.create_task(coro); self._tasks.add(t); t.add_done_callback(self._done)
     async def _cooldown_ok(self, kind: str, req_email: str, target: str) -> bool:
         if self._redis is None: return True
         try: return bool(await asyncio.wait_for(self._redis.set(f"darwin:iam:notify_cd:{kind}:{req_email.strip().lower()}:{target}", "1", nx=True, ex=60), timeout=1.0))
         except Exception: return True
-
     async def _lookup_uid(self, client: Any, email: str) -> str | None:
         norm, cached = email.strip().lower(), self._uid_cache.get(email.strip().lower())
         if cached and (time.time() - cached[1]) < 3600: return cached[0]
@@ -35,7 +35,6 @@ class SlackIamNotifier:
         uid = _sget(_sget(res, "user"), "id")
         if isinstance(uid, str) and uid: self._uid_cache[norm] = (uid, time.time()); return uid
         return None
-
     async def _send_one(self, client: Any, kind: str, record: Any, email: str, dn: str) -> dict[str, str] | None:
         async with self._sem:
             try:
@@ -64,6 +63,9 @@ class SlackIamNotifier:
                     kw = {"status": f["status"], ("decided_by" if kind == "join" else "resolved_by"): f["by"]}
                     await self._freeze(kind, dataclasses.replace(record, **kw))
             except Exception as exc: logger.warning("Failed to save card hash %s:%s: %s", kind, record.id, exc)
+        elif dedup and self._redis is not None:
+            try: await asyncio.wait_for(self._redis.delete(f"darwin:iam:notify_cd:{kind}:{record.requester_email.strip().lower()}:{target}"), timeout=1.0)
+            except Exception: pass
 
     async def _freeze(self, kind: str, record: Any) -> None:
         if (client := getattr(getattr(self._slack, "_app", None), "client", None)) is None or self._redis is None: return

@@ -168,9 +168,9 @@ REPORT_TIMEOUT_SECONDS = 90
 @mgmt_router.post("/report")
 async def generate_observations_report(
     body: ReportRequest,
+    _user=Depends(require_onboarded_mutation),
     blackboard: BlackboardState = Depends(get_blackboard),
     client=Depends(get_report_client),
-    _user=Depends(require_onboarded_mutation),
 ):
     import asyncio
     from ..reports.observations_reporter import generate_report, render_pdf

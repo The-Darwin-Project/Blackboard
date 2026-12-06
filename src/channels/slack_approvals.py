@@ -3,9 +3,7 @@
 # 1. [Constraint]: Register Slack Bolt handlers for approvals. <= 100 lines.
 from __future__ import annotations
 
-import json
-import logging
-import time
+import json, logging, time
 from typing import Any
 
 from .. import auth
@@ -47,7 +45,7 @@ def register_approval_handlers(app: Any, channel: Any) -> None:
         meta, user_id, msg, _, _ = extract_view_fields(body)
         try:
             p = verify_writein_metadata(meta)
-            if p.get("u") and p["u"] != user_id: raise ValueError("User mismatch")
+            if not p.get("u") or p["u"] != user_id: raise ValueError("User mismatch")
             event_id = p.get("e") or p.get("id", "")
             chan_id, thread_ts, msg_ts, approval_id = p.get("c", ""), p.get("th", ""), p.get("m", ""), p.get("a", "")
         except Exception: return await ack(response_action="errors", errors={"writein_input_block": "Invalid or expired session."})

@@ -616,7 +616,7 @@ async def test_t17_register_slack_handlers():
     
     with patch("src.channels.slack_approvals.execute_approval_decision", new_callable=AsyncMock) as m_exec_modal:
         from src.channels.approval_blocks import sign_writein_metadata
-        valid_meta = sign_writein_metadata({"e": "evt-1", "c": "C1", "th": "1", "m": "1", "a": "apv-1"})
+        valid_meta = sign_writein_metadata({"e": "evt-1", "c": "C1", "th": "1", "m": "1", "a": "apv-1", "u": "U1"})
         body_good = {
             "view": {
                 "private_metadata": valid_meta, 

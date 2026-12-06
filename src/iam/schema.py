@@ -67,10 +67,11 @@ CREATE TABLE IF NOT EXISTS workspaces (
 async def ensure_iam_schema(conn: Any) -> None:
     """Create all IAM tables and indexes atomically under a transactional advisory lock."""
     async with conn.transaction():
-        await conn.execute("SELECT pg_advisory_xact_lock(hashtext('darwin_iam_ddl'))")
-        await conn.execute(CORE_SCHEMA_DDL)
-        await conn.execute(REQUESTS_SCHEMA_DDL)
+        await conn.execute("SELECT pg_advisory_xact_lock(hashtext('darwin_iam_ddl'))", timeout=30.0)
+        await conn.execute(CORE_SCHEMA_DDL, timeout=30.0)
+        await conn.execute(REQUESTS_SCHEMA_DDL, timeout=30.0)
         await conn.execute(
-            "INSERT INTO iam_schema_version (version) VALUES (1) ON CONFLICT (version) DO NOTHING"
+            "INSERT INTO iam_schema_version (version) VALUES (1) ON CONFLICT (version) DO NOTHING",
+            timeout=30.0,
         )
         await apply_schema_v2(conn)

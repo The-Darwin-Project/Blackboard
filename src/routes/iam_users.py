@@ -64,7 +64,7 @@ async def bust_user_cache(
     _principal: PrincipalContext = Depends(require_platform_admin_if_enabled),
     _: None = Depends(require_iam_enabled),
 ) -> dict[str, str]:
-    """Invalidate L1 authz cache for a single user (Platform Admin only)."""
+    """Invalidate L1 authz cache for a single user (Platform Admin, or OBS_ADMIN_GROUPS break-glass)."""
     if (cache := get_iam_cache()) is not None:
         await cache.invalidate_user(email)
     norm = normalize_email(email)

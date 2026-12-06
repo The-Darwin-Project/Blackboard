@@ -20,7 +20,7 @@ def derive_slack_hmac_key(domain_tag: bytes, env_vars: Sequence[str], *, allow_e
         val = os.environ.get(var, "").strip()
         if val:
             return hmac.new(val.encode("utf-8"), domain_tag, hashlib.sha256).digest()
-    if allow_ephemeral_fallback or os.environ.get("PYTEST_CURRENT_TEST") or os.environ.get("DARWIN_ALLOW_EPHEMERAL_SLACK_HMAC", "").lower() == "true":
+    if allow_ephemeral_fallback or os.environ.get("DARWIN_ALLOW_EPHEMERAL_SLACK_HMAC", "").lower() == "true":
         return hmac.new(_EPHEMERAL_SECRET, domain_tag, hashlib.sha256).digest()
     raise RuntimeError(f"Missing Slack HMAC secret in environment: {', '.join(env_vars)}")
 

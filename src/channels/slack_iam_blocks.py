@@ -10,13 +10,17 @@ from ..iam.records import AssistanceRequestRecord, JoinRequestRecord
 from ..utils.prompt_sanitize import sanitize_untrusted_line
 
 
+_NAME_TRANS = str.maketrans({"(": "[", ")": "]", "*": "", "_": "", "~": "", "`": ""})
+
+
 def _escape_mrkdwn(text: str) -> str:
     return (text or "").replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
 
 
 def _identity_line(email: str, display_name: str = "") -> str:
     clean_email = _escape_mrkdwn(sanitize_untrusted_line(email, max_len=160, redact=False))
-    clean_name = _escape_mrkdwn(sanitize_untrusted_line(display_name, max_len=120, redact=False)) if display_name else ""
+    raw_name = sanitize_untrusted_line(display_name, max_len=120, redact=False).translate(_NAME_TRANS).strip() if display_name else ""
+    clean_name = _escape_mrkdwn(raw_name) if raw_name else ""
     return f"*{clean_name}* ({clean_email})" if clean_name and clean_name != clean_email else f"*{clean_email}*"
 
 

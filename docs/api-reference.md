@@ -46,8 +46,9 @@ GET  /queue/active                    # List active events with metadata
 GET  /queue/waiting_approval           # Events parked for human approval (all sources)
 GET  /queue/{event_id}                # Full event document with conversation
 GET  /queue/{event_id}/turns          # Paginated conversation turns (optional ?role=, ?since=)
-GET  /queue/{event_id}/report         # Generated markdown report for an event
-POST /queue/{event_id}/approve        # Approve a pending plan (optional {"expected_sha": "..."}; 409 on SHA drift)
+GET   /queue/{event_id}/report        # Generated markdown report for an event
+PATCH /queue/{event_id}/title         # Rename chat/slack event (creator, stateless approvers/admins, or IAM platform admins)
+POST  /queue/{event_id}/approve       # Approve a pending plan (optional {"expected_sha": "..."}; 409 on SHA drift)
 POST /queue/{event_id}/reject         # Reject a pending plan with reason
 POST /queue/{event_id}/close          # User-initiated force close
 POST /queue/{event_id}/plan-step      # Agent plan step status update
@@ -58,6 +59,8 @@ POST /queue/headhunter/poll           # Operator-gated global 10s-debounced poll
 POST /queue/headhunter/breaker/{platform}/reset  # Operator-gated per-platform breaker reset (gitlab|github; 5s lock -> 409)
 POST /queue/headhunter/items/{action} # Operator-gated item action (promote -> 202, dismiss/requeue -> 200; 5s lock -> 409)
 ```
+
+* `PATCH /queue/{event_id}/title` permits renaming `chat` and `slack` events by the event creator, stateless approvers/admins (`APPROVER_GROUPS` / `OBS_ADMIN_GROUPS`), and IAM platform admins (`is_platform_admin=true`, both when `IAM_ENFORCE_ONBOARDING` is `false` and `true`).
 
 ### Headhunter Queue & Operator Controls
 

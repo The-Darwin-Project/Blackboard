@@ -187,6 +187,8 @@ class SlackChannel:
         if email_cache is None:
             email_cache = {}
             self._user_email_cache = email_cache
+        email_ts = getattr(self, "_user_email_ts", None)
+        if email_ts is None: email_ts = {}; self._user_email_ts = email_ts
         ttl = getattr(self, "_USER_CACHE_TTL", 3600)
         cached = name_cache.get(user_id)
         if cached and (time.time() - cached[1]) < ttl:
@@ -203,8 +205,8 @@ class SlackChannel:
             name = str(name) if isinstance(name, str) else user_id
             email = str(email) if isinstance(email, str) else ""
             name_cache[user_id] = (name, time.time())
-            if email or not email_cache.get(user_id):
-                email_cache[user_id] = email
+            email_cache[user_id] = email
+            email_ts[user_id] = time.time()
             return name
         except Exception as e:
             logger.warning(f"Failed to resolve display name for {user_id}: {e}")
@@ -216,7 +218,12 @@ class SlackChannel:
         Returns empty string if profile was resolved but had no email.
         Distinguishes 'not checked yet' (None) from 'checked, no email' ("")."""
         email_cache = getattr(self, "_user_email_cache", None)
-        return email_cache.get(user_id) if email_cache is not None else None
+        if email_cache is None:
+            return None
+        email_ts = getattr(self, "_user_email_ts", None)
+        if email_ts is not None and user_id in email_ts and (time.time() - email_ts[user_id]) >= getattr(self, "_USER_CACHE_TTL", 3600):
+            return None
+        return email_cache.get(user_id)
 
     async def _gate_check(self, client: Any, user_id: str) -> bool:
         """Check if a Slack user is authorized via the OCP Group gate.
@@ -666,13 +673,14 @@ class SlackChannel:
             try:
                 await asyncio.wait_for(client.chat_postEphemeral(**eph_kw), timeout=_SLACK_API_TIMEOUT); return
             except Exception as exc: logger.debug("Onboarding ephemeral failed, falling back to DM: %s", exc)
-        dm_kw = {**kw, "channel": channel_id or user_id, **({"thread_ts": thread_ts} if thread_ts and channel_id.startswith("D") else {})}
+        dm_chan = channel_id if channel_id.startswith("D") else user_id
+        dm_kw = {**kw, "channel": dm_chan, **({"thread_ts": thread_ts} if thread_ts and dm_chan == channel_id else {})}
         try: await asyncio.wait_for(client.chat_postMessage(**dm_kw), timeout=_SLACK_API_TIMEOUT)
         except Exception as exc: logger.warning("Failed to deliver onboarding notice to %s: %s", user_id, exc)
 
     async def _open_onboarding_modal(
         self, client: Any, user_id: str, channel_id: str, nonce: str, trigger_id: str, principal: Any,
-        budget_fn: Any, *, respond: Any = None, thread_ts: str | None = None, skip_teams: bool = False,
+        budget_fn: Any, *, respond: Any = None, thread_ts: str | None = None, skip_teams: bool = False, stash_failed: bool = False,
     ) -> None:
         """Fetch teams within remaining trigger_id budget and open onboarding modal (or CTA fallback)."""
         from ..iam.runtime import get_iam_repo
@@ -687,8 +695,9 @@ class SlackChannel:
             try: teams = await asyncio.wait_for(asyncio.shield(t), timeout=budget_fn())
             except asyncio.TimeoutError: teams = []
         cached_dn = (getattr(self, "_user_name_cache", None) or {}).get(user_id, ("", 0))[0]
+        tok = sign_onboarding_token({"u": user_id, "n": nonce, **({"f": 1} if stash_failed else {})})
         view = build_onboarding_modal(
-            teams=teams, private_metadata=sign_onboarding_token({"u": user_id, "n": nonce}),
+            teams=teams, private_metadata=tok,
             display_name=getattr(principal, "display_name", "") or cached_dn or "",
             github_username=getattr(principal, "github_username", "") or "",
             gitlab_username=getattr(principal, "gitlab_username", "") or "",
@@ -698,39 +707,40 @@ class SlackChannel:
         )
         try: await asyncio.wait_for(client.views_open(trigger_id=trigger_id, view=view), timeout=_SLACK_API_TIMEOUT)
         except (SlackApiError, OSError, asyncio.TimeoutError):
-            cta = build_onboarding_cta_blocks(nonce=sign_onboarding_token({"u": user_id, "n": nonce}))
+            cta = build_onboarding_cta_blocks(nonce=tok)
             await self._post_onboarding_notice(client, user_id, "Session expired — click below to open onboarding:", blocks=cta, channel_id=channel_id, thread_ts=thread_ts, respond=respond)
 
-    async def _finish_delayed_onboarding(self, task: asyncio.Task[Any], nonce: str, user_id: str, client: Any) -> None:
+    async def _finish_delayed_onboarding(self, task: asyncio.Task[Any], nonce: str, user_id: str, client: Any, *, stash_failed: bool = False) -> None:
         """Await a slow (>2.2s) onboarding commit and replay stashed prompt or DM retry CTA."""
         from ..iam.models import DuplicatePendingRequestError, IAMDatabaseUnavailableError, IAMForbiddenError, IAMNotFoundError, IAMValidationError
         from .onboarding_blocks import build_onboarding_cta_blocks
         from .slack_iam_blocks import _escape_mrkdwn
         from .slack_signing import sign_onboarding_token
+        _tok = lambda: sign_onboarding_token({"u": user_id, "n": nonce, **({"f": 1} if stash_failed else {})})
         try: await task
         except IAMDatabaseUnavailableError:
-            cta = build_onboarding_cta_blocks(nonce=sign_onboarding_token({"u": user_id, "n": nonce}), text="IAM database unavailable — click to retry:")
+            cta = build_onboarding_cta_blocks(nonce=_tok(), text="IAM database unavailable — click to retry:")
             await self._post_onboarding_notice(client, user_id, ":warning: IAM database unavailable; please retry.", blocks=cta); return
         except (IAMValidationError, IAMForbiddenError, IAMNotFoundError, DuplicatePendingRequestError) as exc:
-            cta = build_onboarding_cta_blocks(nonce=sign_onboarding_token({"u": user_id, "n": nonce}), text=f"Onboarding failed ({_escape_mrkdwn(str(exc))}) — click to retry:")
+            cta = build_onboarding_cta_blocks(nonce=_tok(), text=f"Onboarding failed ({_escape_mrkdwn(str(exc))}) — click to retry:")
             await self._post_onboarding_notice(client, user_id, ":warning: Onboarding failed; please retry.", blocks=cta); return
         except Exception as exc:
             logger.warning("Delayed Slack onboarding failed for %s: %s", user_id, exc)
-            cta = build_onboarding_cta_blocks(nonce=sign_onboarding_token({"u": user_id, "n": nonce}), text="Onboarding failed — click to retry:")
+            cta = build_onboarding_cta_blocks(nonce=_tok(), text="Onboarding failed — click to retry:")
             await self._post_onboarding_notice(client, user_id, ":warning: Onboarding failed; please retry.", blocks=cta); return
-        await self.replay_stashed_prompt(nonce, user_id, client=client)
+        await self.replay_stashed_prompt(nonce, user_id, client=client, stash_failed=stash_failed)
 
-    async def replay_stashed_prompt(self, nonce: str, user_id: str, *, client: Any) -> None:
+    async def replay_stashed_prompt(self, nonce: str, user_id: str, *, client: Any, stash_failed: bool = False) -> None:
         """Claim a stashed prompt (done EX 86400) and replay via native _ingest_* handlers."""
         async def _refresh_home() -> None:
             if getattr(self, "_blackboard", None) is not None:
                 try: await self._publish_home_tab(client, user_id)
                 except Exception: pass
         if not nonce:
-            await self._post_onboarding_notice(client, user_id, ":white_check_mark: Onboarding complete!")
+            await self._post_onboarding_notice(client, user_id, ":warning: Onboarding complete! Your earlier prompt could not be saved — please re-send it." if stash_failed else ":white_check_mark: Onboarding complete!")
             await _refresh_home(); return
         redis = getattr(getattr(self, "_blackboard", None), "redis", None)
-        if redis is None: return
+        if redis is None: await self._post_onboarding_notice(client, user_id, ":warning: Onboarding complete, but replaying your prompt failed. Please re-send it."); return
         from .slack_stash import claim_stash, mark_stash_done
         kind: Any = None
         try:
