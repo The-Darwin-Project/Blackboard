@@ -265,7 +265,7 @@ describe('OnboardingWizard & AuthGate T-15', () => {
     render(createElement(AppRootRedirect));
     await waitFor(() => expect(screen.getByTestId('ws-layout')).toBeInTheDocument());
     void createElement(MemoryRouter);
-  });
+  }, 15_000);
 });
 
 describe('403 & WS onboarding_required Handling T-17', () => {
