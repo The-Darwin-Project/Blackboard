@@ -102,7 +102,7 @@ Darwin natively integrates with 9 external services and tools across source cont
 
 ### 3.5 Remote Kubernetes Clusters (Multi-Cluster MCP)
 - **Purpose**: Read-only observability, pod log inspection, and event streaming across external/target OpenShift and Kubernetes clusters.
-- **Auth Flow**: Sidecars scan `/secrets/remote-clusters/<name>/kubeconfig`. For each cluster, `credentials.js` registers a dedicated `kubernetes-mcp-server` instance named `K8s_<name>` with arguments `--read-only --toolsets core,config,tekton`.
+- **Auth Flow**: Sidecars scan `/secrets/remote-clusters/<name>/kubeconfig`. For each cluster, `credentials.js` writes a `0o600` TOML config under `/tmp/k8s-mcp/*.toml` (`read_only = true`, `toolsets = ["core", "config", "tekton"]`) and registers a dedicated `kubernetes-mcp-server` instance named `K8s_<name>` via `--config`.
 - **Helm Value**: `remoteClusters.<name>.existingSecret`
 - **Secret Keys**: `kubeconfig` or custom key defined in `values.yaml`.
 - **Mount Path**: `/secrets/remote-clusters/<name>`

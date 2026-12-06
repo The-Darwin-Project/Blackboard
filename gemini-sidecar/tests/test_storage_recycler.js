@@ -283,11 +283,14 @@ test('isProtectedPath protects sensitive credentials, hook paths, and agent rule
   assert.strictEqual(isProtectedPath('/tmp/.darwin-hooks-1000/strike.count'), true);
   assert.strictEqual(isProtectedPath('/tmp/agent-rules/01-rule.md'), true);
   assert.strictEqual(isProtectedPath('/tmp/agent-rules'), true);
+  assert.strictEqual(isProtectedPath('/tmp/k8s-mcp/k8s-mcp-konflux.toml'), true);
+  assert.strictEqual(isProtectedPath('/tmp/k8s-mcp'), true);
   assert.strictEqual(isProtectedPath('/var/secrets/token'), true);
   assert.strictEqual(isProtectedPath('/app/server.js'), true);
 
   // boundary-matched entries do not over-match unrelated siblings
   assert.strictEqual(isProtectedPath('/tmp/agent-rules-scratch/x'), false);
+  assert.strictEqual(isProtectedPath('/tmp/k8s-mcp-scratch/x'), false);
 });
 
 test('isProtectedPath without a workDir keeps the conservative bidirectional CWD shielding', () => {

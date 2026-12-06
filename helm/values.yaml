@@ -11,7 +11,7 @@ global:
 # =============================================================================
 image:
   repository: ghcr.io/the-darwin-project/blackboard
-  tag: "5d07cf8" # Updated by CI to commit SHA
+  tag: "a73ae4e" # Updated by CI to commit SHA
   pullPolicy: IfNotPresent
 replicaCount: 1
 # =============================================================================
@@ -157,7 +157,7 @@ sidecars:
   # Shared image for all sidecars
   image:
     repository: ghcr.io/the-darwin-project/gemini-sidecar
-    tag: "77e6645" # Reverted: 0c17603 sidecars crashing
+    tag: "41f0b73" # Reverted: 0c17603 sidecars crashing
   resources:
     requests:
       memory: 256Mi

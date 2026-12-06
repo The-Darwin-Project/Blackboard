@@ -61,7 +61,12 @@ describe('readonly-role-permissions.json (Claude engine-enforced deny list)', ()
     for (const t of ['mcp__GitHub__push_files', 'mcp__GitHub__create_or_update_file', 'mcp__GitHub__merge_pull_request', 'mcp__GitHub__create_branch',
       'mcp__GitHub__pull_request_review_write', 'mcp__GitLab__glab_mr_merge', 'mcp__GitLab__glab_mr_create', 'mcp__GitLab__glab_ci_run',
       'mcp__ArgoCD__sync_application', 'mcp__ArgoCD__run_resource_action', 'mcp__Jenkins__jenkins_trigger_build',
-      'mcp__Playwright__browser_evaluate', 'mcp__Playwright__browser_run_code_unsafe']) assert.ok(deny.includes(t), t);
+      'mcp__Playwright__browser_evaluate', 'mcp__Playwright__browser_run_code_unsafe',
+      'mcp__K8s_konflux__pods_delete', 'mcp__K8s_konflux__pods_exec', 'mcp__K8s_konflux__pods_run',
+      'mcp__K8s_konflux__resources_create_or_update', 'mcp__K8s_konflux__resources_delete',
+      'mcp__K8s_konflux__resources_scale', 'mcp__K8s_konflux__tekton_pipeline_start',
+      'mcp__K8s_konflux__tekton_pipelinerun_lifecycle', 'mcp__K8s_konflux__tekton_task_start',
+      'mcp__K8s_konflux__tekton_taskrun_restart']) assert.ok(deny.includes(t), t);
   });
   it('keeps read tools available', () => {
     for (const t of ['mcp__GitHub__get_file_contents', 'mcp__GitHub__list_pull_requests', 'mcp__GitLab__glab_mr_view', 'mcp__ArgoCD__get_application',
@@ -116,6 +121,8 @@ describe('readonly-role-permissions.json (Claude engine-enforced deny list)', ()
       'Bash(cat ~/.kube/*)', 'Bash(cat ~/.config/gh/*)', 'Bash(cat ~/.config/glab-cli/*)', 'Bash(cat ~/.config/gcloud/*)',
       'Bash(cat /tmp/vertex-sa*)', 'Bash(cat /tmp/*token*)', 'Bash(cat /tmp/*credential*)',
       'Bash(cat /tmp/git-creds-*)', 'Bash(cat /tmp/git-creds/**)', 'Bash(cat /tmp/gh-token-map*)',
+      'Read(//tmp/k8s-mcp/**)', 'Read(//tmp/k8s-mcp/*)',
+      'Bash(cat /tmp/k8s-mcp/*)', 'Bash(cat /tmp/k8s-mcp/**)',
     ]) {
       assert.ok(deny.includes(r), r);
     }
@@ -128,6 +135,8 @@ describe('readonly-role-permissions.json (Claude engine-enforced deny list)', ()
       'Write(~/.profile*)', 'Edit(~/.profile*)',
       'Write(//tmp/git-creds/**)', 'Edit(//tmp/git-creds/**)',
       'Write(//tmp/gh-token-map*)', 'Edit(//tmp/gh-token-map*)',
+      'Write(//tmp/k8s-mcp/**)', 'Write(//tmp/k8s-mcp/*)',
+      'Edit(//tmp/k8s-mcp/**)', 'Edit(//tmp/k8s-mcp/*)',
       'Write(//secrets/**)', 'Edit(//secrets/**)',
     ]) {
       assert.ok(deny.includes(r), r);
