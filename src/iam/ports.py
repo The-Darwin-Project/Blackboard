@@ -8,13 +8,14 @@ from __future__ import annotations
 from typing import Any, Protocol, Sequence
 
 from src.iam.models import AdminSource, MembershipSource, PrincipalContext, ResourceType, TeamRole
+from src.iam.ports_onboarding import IAMOnboardingPort
 from src.iam.records import (
     AssistanceRequestRecord, IamAuditRecord, JoinRequestRecord,
     ResourceBindingRecord, TeamMemberRecord, TeamRecord, UserRecord,
 )
 
 
-class IAMRepositoryPort(Protocol):
+class IAMRepositoryPort(IAMOnboardingPort, Protocol):
     """Outbound repository port for authoritative IAM state."""
 
     async def ensure_schema(self) -> None: ...

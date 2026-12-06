@@ -9,12 +9,15 @@
  * Darwin Brain Dashboard - Main App component.
  * Sets up TanStack Query, Auth, WebSocket providers and routing.
  */
-import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import { BrowserRouter, Link, Navigate, Route, Routes, useLocation } from 'react-router-dom';
+import { QueryClient, QueryClientProvider, useQueryClient } from '@tanstack/react-query';
+import { BrowserRouter, Link, Navigate, Route, Routes, useLocation, useNavigate } from 'react-router-dom';
 import { AuthProvider, useAuth } from './contexts/AuthContext';
 import { WebSocketProvider } from './contexts/WebSocketContext';
 import { OpsControlProvider } from './contexts/OpsStateContext';
 import { ActiveStreamsProvider } from './contexts/ActiveStreamsContext';
+import { setOnOnboardingRequired, setTokenGetter } from './api/client';
+import { useIamMe } from './hooks/useIam';
+import OnboardingWizard from './components/onboarding/OnboardingWizard';
 import Layout from './components/Layout';
 import Dashboard from './components/Dashboard';
 import GuidePage from './components/GuidePage';
@@ -29,7 +32,7 @@ import MemoryPage from './components/memory/MemoryPage';
 import ShiftsPage from './components/ShiftsPage';
 import JarvisMemoryPage from './components/JarvisMemoryPage';
 import CortexPage from './components/cortex/CortexPage';
-import { lazy, Suspense, Component, type ReactNode } from 'react';
+import { lazy, Suspense, Component, useEffect, useLayoutEffect, useRef, type ReactNode } from 'react';
 import FlowHistoryPage from './components/FlowHistoryPage';
 import TokenUtilizationPage from './components/TokenUtilizationPage';
 import AdminPage from './components/admin/AdminPage';
@@ -87,9 +90,60 @@ function WorkspaceRoute() {
 }
 
 function AuthGate() {
-  const { isAuthenticated, isLoading, authConfig } = useAuth();
+  const { isAuthenticated, isLoading, authConfig, trustedProxyEnabled, getAccessToken, login } = useAuth();
+  const qc = useQueryClient();
+  const navigate = useNavigate();
+  const location = useLocation();
+  const landingHandledRef = useRef(false);
 
-  if (isLoading) {
+  useLayoutEffect(() => {
+    setTokenGetter(getAccessToken);
+  }, [getAccessToken]);
+
+  useEffect(() => {
+    setOnOnboardingRequired(() => {
+      void qc.invalidateQueries({ queryKey: ['iam', 'me'] });
+    });
+    return () => setOnOnboardingRequired(null);
+  }, [qc]);
+
+  const shouldFetchIam = !isLoading && Boolean((authConfig?.enabled && isAuthenticated) || trustedProxyEnabled);
+  const { data: iamMe, isLoading: isIamLoading, isError: isIamError } = useIamMe(shouldFetchIam);
+
+  const showOnboardingWizard = Boolean(
+    iamMe?.iam_enabled &&
+    iamMe?.enforce_onboarding &&
+    !iamMe?.iam_degraded &&
+    iamMe?.email &&
+    (!iamMe?.onboarding_completed_at || !iamMe?.ai_governance_ack_at),
+  );
+  const showProxyAuthGate = Boolean(
+    trustedProxyEnabled && !authConfig?.enabled && (isIamError || (iamMe && !iamMe.email && !iamMe.iam_degraded)),
+  );
+  const showDexMissingEmail = Boolean(
+    authConfig?.enabled && isAuthenticated && iamMe && !iamMe.iam_degraded && !iamMe.email,
+  );
+
+  useEffect(() => {
+    if (landingHandledRef.current || !shouldFetchIam || isIamLoading || !iamMe || iamMe.iam_degraded || showProxyAuthGate || showDexMissingEmail || showOnboardingWizard) {
+      return;
+    }
+    landingHandledRef.current = true;
+    const canRedirect =
+      location.pathname === '/' &&
+      Boolean(
+        iamMe.iam_enabled &&
+        !iamMe.iam_degraded &&
+        (iamMe.resolution === 'l1' || iamMe.resolution === 'db') &&
+        (iamMe.onboarding_completed_at || iamMe.enforce_onboarding) &&
+        iamMe.default_view === 'workspace',
+      );
+    if (canRedirect) {
+      navigate('/workspace', { replace: true });
+    }
+  }, [shouldFetchIam, isIamLoading, iamMe, showProxyAuthGate, showDexMissingEmail, showOnboardingWizard, location.pathname, navigate]);
+
+  if (isLoading || (shouldFetchIam && isIamLoading)) {
     return (
       <div style={{
         display: 'flex', alignItems: 'center', justifyContent: 'center',
@@ -102,6 +156,49 @@ function AuthGate() {
 
   if (authConfig?.enabled && !isAuthenticated) {
     return <LoginPage />;
+  }
+
+  if (showProxyAuthGate) {
+    return (
+      <div className="h-screen bg-bg-primary flex flex-col items-center justify-center gap-3 text-sm text-text-secondary p-6">
+        <p>{isIamError ? 'Unable to verify session via proxy (service error). Please retry.' : 'Authentication required via proxy. Please verify your session and retry.'}</p>
+        <button
+          type="button"
+          onClick={() => void qc.invalidateQueries({ queryKey: ['iam', 'me'] })}
+          className="rounded border border-border bg-bg-secondary px-3 py-1.5 text-xs text-text-primary hover:border-accent"
+        >
+          Retry
+        </button>
+      </div>
+    );
+  }
+
+  if (showDexMissingEmail) {
+    return (
+      <div className="h-screen bg-bg-primary flex flex-col items-center justify-center gap-3 text-sm text-text-secondary p-6">
+        <p>Your OIDC session is missing an email claim. Please retry or sign in again.</p>
+        <div className="flex items-center gap-2">
+          <button
+            type="button"
+            onClick={() => void qc.invalidateQueries({ queryKey: ['iam', 'me'] })}
+            className="rounded border border-border bg-bg-secondary px-3 py-1.5 text-xs text-text-primary hover:border-accent"
+          >
+            Retry
+          </button>
+          <button
+            type="button"
+            onClick={() => login()}
+            className="rounded border border-border bg-bg-secondary px-3 py-1.5 text-xs text-text-primary hover:border-accent"
+          >
+            Sign in again
+          </button>
+        </div>
+      </div>
+    );
+  }
+
+  if (showOnboardingWizard && iamMe) {
+    return <OnboardingWizard iamMe={iamMe} />;
   }
 
   return (

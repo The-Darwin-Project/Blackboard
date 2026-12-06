@@ -38,7 +38,11 @@ async def set_platform_admin(pool: IAMDatabasePool, *, target_email: str, is_adm
                 current_source=row["is_platform_admin_source"], current_is_admin=bool(row["is_platform_admin"]),
                 admin_count=cnt, force=force,
             )
-            await conn.execute("UPDATE users SET is_platform_admin = $2, is_platform_admin_source = 'manual' WHERE email = $1", target, is_admin)
+            await conn.execute(
+                "UPDATE users SET is_platform_admin = $2, is_platform_admin_source = 'manual', "
+                "default_scope = CASE WHEN NOT $2 AND default_scope = 'global' THEN 'private' ELSE default_scope END WHERE email = $1",
+                target, is_admin,
+            )
             await append_audit_log(conn, actor_email=actor, action="set_platform_admin", target_type="user", target_id=target, detail={"is_platform_admin": is_admin, "force": force})
     user = await fetch_principal(pool, target)
     assert user is not None
@@ -56,9 +60,11 @@ async def promote_bootstrap_admins(pool: IAMDatabasePool, admin_emails: Sequence
             await conn.execute("SELECT pg_advisory_xact_lock(hashtext('darwin_iam_bootstrap'))")
             for email in emails:
                 res = await conn.execute(
-                    "INSERT INTO users (email, display_name, full_name, is_platform_admin, is_platform_admin_source) "
-                    "VALUES ($1, $2, $2, TRUE, 'bootstrap') ON CONFLICT (email) DO UPDATE "
-                    "SET is_platform_admin = TRUE, is_platform_admin_source = 'bootstrap' WHERE users.is_platform_admin_source IS NULL",
+                    "INSERT INTO users (email, display_name, full_name, is_platform_admin, is_platform_admin_source, default_view) "
+                    "VALUES ($1, $2, $2, TRUE, 'bootstrap', 'ops') ON CONFLICT (email) DO UPDATE "
+                    "SET is_platform_admin = TRUE, is_platform_admin_source = 'bootstrap', "
+                    "default_view = CASE WHEN users.onboarding_completed_at IS NULL THEN 'ops' ELSE users.default_view END "
+                    "WHERE users.is_platform_admin_source IS NULL",
                     email, email.split("@", 1)[0],
                 )
                 await conn.execute("INSERT INTO workspaces (id, scope, owner_email, name) VALUES ($1, 'private', $2, $2) ON CONFLICT (id) DO NOTHING", f"private:{email}", email)

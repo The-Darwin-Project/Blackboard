@@ -1,51 +1,59 @@
 # BlackBoard/src/iam/cache_pubsub.py
 # @ai-rules:
-# 1. [Constraint]: <= 100L; Pub/Sub get_message(timeout=5.0) strictly inside background task on socket_timeout=None.
-# 2. [Pattern]: Holds Lua CAS SETEX script, PrincipalContext JSON codec, and Pub/Sub invalidation listener.
+# 1. [Constraint]: <= 97L; Pub/Sub get_message(timeout=5.0) inside background task on socket_timeout=None.
+# 2. [Pattern]: Holds Lua CAS SETEX script, PrincipalContext JSON codec, rebind_principal, and Pub/Sub listener.
 # 3. [Constraint]: NEVER import src.dependencies, src.agents, or src.adapters.
 """Redis L1 authz cache Lua script, PrincipalContext codec, and Pub/Sub invalidation listener."""
 from __future__ import annotations
 import asyncio, json, logging
+from dataclasses import replace
 from datetime import datetime
 from typing import Any, Callable
 from redis.exceptions import RedisError
 from src import auth
 from src.iam.models import PrincipalContext, TeamMembershipClaim
-logger = logging.getLogger("darwin.iam.cache")
-GLOBAL_GEN_KEY, IAM_INVALIDATE_CHANNEL = "darwin:iam:v1:global_gen", "darwin:iam:v1:invalidate"
+logger, GLOBAL_GEN_KEY, IAM_INVALIDATE_CHANNEL = logging.getLogger("darwin.iam.cache"), "darwin:iam:v1:global_gen", "darwin:iam:v1:invalidate"
 CAS_SETEX_LUA = (
-    "local cur_g = tonumber(redis.call('GET', KEYS[1]) or '0')\n"
-    "local cur_u = tonumber(redis.call('GET', KEYS[2]) or '0')\n"
-    "if cur_g ~= tonumber(ARGV[1]) or cur_u ~= tonumber(ARGV[2]) then return 0 end\n"
-    "redis.call('SETEX', KEYS[3], tonumber(ARGV[3]), ARGV[4])\nreturn 1\n"
+    "local cur_g = tonumber(redis.call('GET', KEYS[1]) or '0')\nlocal cur_u = tonumber(redis.call('GET', KEYS[2]) or '0')\n"
+    "if cur_g ~= tonumber(ARGV[1]) or cur_u ~= tonumber(ARGV[2]) then return 0 end\nredis.call('SETEX', KEYS[3], tonumber(ARGV[3]), ARGV[4])\nreturn 1\n"
 )
 def is_break_glass(user: Any) -> bool:
+    if getattr(user, "source", "dashboard") != "dashboard": return False
     return bool(auth.OBS_ADMIN_GROUPS & {str(r).strip().lower() for r in (getattr(user, "roles", None) or ()) if str(r).strip()})
+def rebind_principal(p: PrincipalContext, user: Any, norm: str, *, res: str | None = None) -> PrincipalContext:
+    dn = getattr(user, "display_name", None) if p.iam_degraded else (p.display_name or getattr(user, "display_name", None))
+    kw: dict[str, Any] = {"resolution": res} if res is not None else {}
+    return replace(
+        p, **kw, display_name=dn, source=getattr(user, "source", "dashboard"),
+        user_id=getattr(user, "user_id", "anonymous"), full_name=getattr(user, "full_name", None),
+        break_glass_eligible=is_break_glass(user), email=getattr(user, "email", None) or norm,
+        roles=list(getattr(user, "roles", ()) or ()), jwt_exp=getattr(user, "jwt_exp", None),
+        groups_claim_present=bool(getattr(user, "groups_claim_present", False)),
+    )
 def serialize_principal(p: PrincipalContext, *, g: int = 0, u: int = 0) -> str:
     return json.dumps({
-        "g": g, "u": u,
+        "g": g, "u": u, "display_name": p.display_name,
         "is_platform_admin": p.is_platform_admin, "is_platform_admin_source": p.is_platform_admin_source,
         "onboarding_completed_at": p.onboarding_completed_at.isoformat() if p.onboarding_completed_at else None,
         "ai_governance_ack_at": p.ai_governance_ack_at.isoformat() if p.ai_governance_ack_at else None,
-        "github_username": p.github_username, "gitlab_username": p.gitlab_username, "default_view": p.default_view,
-        "default_scope": p.default_scope, "team_memberships": [{"team_slug": m.team_slug, "role": m.role, "source": m.source} for m in p.team_memberships],
+        "github_username": p.github_username, "gitlab_username": p.gitlab_username, "default_view": p.default_view, "default_scope": p.default_scope,
+        "team_memberships": [{"team_slug": m.team_slug, "role": m.role, "source": m.source} for m in p.team_memberships],
     })
 def deserialize_principal(user: Any, raw: str, *, g: int | None = None, u: int | None = None) -> PrincipalContext | None:
     try:
         d = json.loads(raw)
-        if (g is not None and d.get("g") != g) or (u is not None and d.get("u") != u):
-            return None
+        if (g is not None and d.get("g") != g) or (u is not None and d.get("u") != u): return None
         claims = tuple(TeamMembershipClaim(m["team_slug"], m["role"], m.get("source", "manual")) for m in d.get("team_memberships", ()))
         onb, ack = d.get("onboarding_completed_at"), d.get("ai_governance_ack_at")
         return PrincipalContext.from_user(
             user, resolution="l1", iam_degraded=False, break_glass_eligible=is_break_glass(user),
+            display_name=d.get("display_name") or getattr(user, "display_name", ""),
             is_platform_admin=bool(d.get("is_platform_admin", False)), is_platform_admin_source=d.get("is_platform_admin_source"),
             onboarding_completed_at=datetime.fromisoformat(onb) if onb else None, ai_governance_ack_at=datetime.fromisoformat(ack) if ack else None,
             github_username=d.get("github_username"), gitlab_username=d.get("gitlab_username"),
-            default_view=d.get("default_view", "ops"), default_scope=d.get("default_scope", "private"), team_memberships=claims,
+            default_view=d.get("default_view", "workspace"), default_scope="private" if (d.get("default_scope") == "global" and not bool(d.get("is_platform_admin", False))) else d.get("default_scope", "private"), team_memberships=claims,
         )
-    except (json.JSONDecodeError, ValueError, KeyError, TypeError):
-        return None
+    except (json.JSONDecodeError, ValueError, KeyError, TypeError): return None
 async def publish_invalidation(redis_client: Any, norm: str | None = None) -> int | None:
     if norm is None:
         g = int(await redis_client.incr(GLOBAL_GEN_KEY)); await redis_client.publish(IAM_INVALIDATE_CHANNEL, json.dumps({"type": "global"})); return g
@@ -73,19 +81,15 @@ class AuthzCacheSubscriber:
                 if isinstance(kwargs, dict) and "Fake" not in type(self._redis).__name__:
                     import redis.asyncio as aioredis
                     client, owned = aioredis.Redis(**{**kwargs, "socket_timeout": None, "socket_keepalive": True}), True
-                pubsub = client.pubsub(); await pubsub.subscribe(IAM_INVALIDATE_CHANNEL)
-                backoff = 1.0
+                pubsub = client.pubsub(); await pubsub.subscribe(IAM_INVALIDATE_CHANNEL); backoff = 1.0
                 while not self._stopped:
                     msg = await pubsub.get_message(ignore_subscribe_messages=True, timeout=5.0)
                     if msg and msg.get("data"):
-                        backoff = 1.0
-                        d = json.loads(msg["data"] if isinstance(msg["data"], str) else msg["data"].decode("utf-8"))
+                        backoff = 1.0; d = json.loads(msg["data"] if isinstance(msg["data"], str) else msg["data"].decode("utf-8"))
                         self._on_global() if d.get("type") == "global" else (self._on_user(str(d["email"])) if d.get("email") else None)
             except asyncio.CancelledError: raise
             except (RedisError, OSError, TimeoutError, Exception) as exc:
-                logger.warning("IAM cache pubsub error: %s", exc)
-                await asyncio.sleep(backoff)
-                backoff = min(backoff * 2.0, 30.0)
+                logger.warning("IAM cache pubsub error: %s", exc); await asyncio.sleep(backoff); backoff = min(backoff * 2.0, 30.0)
             finally:
                 for res in (pubsub, client if owned else None):
                     if res is not None:

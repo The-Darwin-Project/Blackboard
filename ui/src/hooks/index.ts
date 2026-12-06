@@ -18,3 +18,4 @@ export {
   useIamMe, useInboxCount, useIamInbox, useIamTeams, useTeamMembers,
   useIamBindings, useIamUsers, useIamHealth, useIamAudit, useIamInvalidation,
 } from './useIam';
+export { useMyPendingRequests, useSubmitOnboarding, usePatchPreferences } from './useOnboarding';

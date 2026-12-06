@@ -3,17 +3,18 @@
 # 1. [Constraint]: Pure Slack UI block generation for approval decisions.
 # 2. [Constraint]: <= 100 lines.
 from __future__ import annotations
-import base64, hashlib, hmac, json, os, time
+import time
 from typing import Any
 from ..models import ConversationTurn, WRITE_IN_OPTION_ID
 
-def _derive_writein_hmac_key() -> bytes:
-    for var in ("DARWIN_WRITEIN_HMAC_SECRET", "SLACK_BOT_TOKEN", "SLACK_APP_TOKEN", "SLACK_SIGNING_SECRET"):
-        val = os.environ.get(var, "").strip()
-        if val: return hmac.new(val.encode("utf-8"), b"darwin-slack-writein-v1", hashlib.sha256).digest()
-    return hmac.new(os.urandom(32), b"darwin-slack-writein-v1", hashlib.sha256).digest()
+from .slack_signing import _sign_token, _verify_token, derive_slack_hmac_key
 
-_WRITEIN_HMAC_KEY: bytes = _derive_writein_hmac_key()
+_WRITEIN_ENVS = ("DARWIN_WRITEIN_HMAC_SECRET", "DARWIN_ONBOARDING_HMAC_SECRET", "SLACK_SIGNING_SECRET", "SLACK_BOT_TOKEN", "SLACK_APP_TOKEN")
+
+def _derive_writein_hmac_key() -> bytes:
+    return derive_slack_hmac_key(b"darwin-slack-writein-v1", _WRITEIN_ENVS)
+
+_WRITEIN_HMAC_KEY: bytes = derive_slack_hmac_key(b"darwin-slack-writein-v1", _WRITEIN_ENVS, allow_ephemeral_fallback=True)
 
 def _safe_text(text: str, max_len: int) -> str:
     cleaned = text.replace("\n", " ").strip()
@@ -23,23 +24,10 @@ def _escape_mrkdwn(text: str) -> str:
     return text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
 
 def sign_writein_metadata(payload: dict[str, Any], ttl_sec: int = 900) -> str:
-    ts = int(time.time())
-    data = json.dumps({"p": payload, "t": ts, "ttl": ttl_sec})
-    b64_data = base64.b64encode(data.encode()).decode()
-    sig = hmac.new(_WRITEIN_HMAC_KEY, b64_data.encode(), hashlib.sha256).hexdigest()
-    return f"{b64_data}.{sig}"
+    return _sign_token(payload, key=_derive_writein_hmac_key(), ttl_sec=ttl_sec)
 
 def verify_writein_metadata(token: str) -> dict[str, Any]:
-    if "." not in token:
-        raise ValueError("Invalid token format")
-    b64_data, sig = token.split(".", 1)
-    expected_sig = hmac.new(_WRITEIN_HMAC_KEY, b64_data.encode(), hashlib.sha256).hexdigest()
-    if not hmac.compare_digest(sig, expected_sig):
-        raise ValueError("Signature mismatch")
-    data = json.loads(base64.b64decode(b64_data).decode())
-    if int(time.time()) > data["t"] + data["ttl"]:
-        raise ValueError("Token expired")
-    return data["p"]
+    return _verify_token(token, key=_derive_writein_hmac_key(), required_keys=frozenset(), max_ttl=86400)
 
 def format_frozen_approval_blocks(plan_text: str, options: list, resolution: Any, md_to_mrkdwn=None, truncate=None) -> list[dict[str, Any]]:
     md_to_mrkdwn = md_to_mrkdwn or (lambda x: x)
@@ -86,8 +74,9 @@ def build_approval_blocks(turn: ConversationTurn, event_id: str, md_to_mrkdwn=No
     blocks.append({"type": "actions", "elements": [{"type": "radio_buttons", "action_id": "darwin_approval_radio", "options": slack_options}, {"type": "button", "text": {"type": "plain_text", "text": "Submit"}, "style": "primary", "action_id": "darwin_approval_submit", "value": submit_val}]})
     return blocks
 
-def build_writein_modal(event_id: str, chan_id: str = "", thread_ts: str = "", message_ts: str = "", approval_id: str = "") -> dict[str, Any]:
-    token = sign_writein_metadata({"e": event_id, "c": chan_id, "th": thread_ts, "m": message_ts, "a": approval_id})
+def build_writein_modal(event_id: str, chan_id: str = "", thread_ts: str = "", message_ts: str = "", approval_id: str = "", user_id: str = "") -> dict[str, Any]:
+    meta = {"e": event_id, "c": chan_id, "th": thread_ts, "m": message_ts, "a": approval_id, **({"u": user_id} if user_id else {})}
+    token = sign_writein_metadata(meta)
     return {
         "type": "modal", "callback_id": "darwin_approval_writein_modal", "private_metadata": token,
         "title": {"type": "plain_text", "text": "Write-in Response"}, "submit": {"type": "plain_text", "text": "Submit"},

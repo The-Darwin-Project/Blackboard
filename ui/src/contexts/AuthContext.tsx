@@ -13,7 +13,7 @@
 // 7. [Design]: isRenewing cleared on BOTH addUserLoaded (happy path) and addSilentRenewError (failure path).
 // 8. [Design]: sanitizeRedirectTarget validates via URL parsing + strict origin comparison rather than a
 //    prefix blocklist, because prefix checks are brittle against parser-differential bypasses.
-import { createContext, useContext, useEffect, useState, useCallback, useMemo, useRef, type ReactNode } from 'react';
+import { createContext, useContext, useEffect, useLayoutEffect, useState, useCallback, useMemo, useRef, type ReactNode } from 'react';
 import { UserManager, User, WebStorageStateStore } from 'oidc-client-ts';
 import { getConfig, setTokenGetter, setOnUnauthorized, setWSAuthFailureCallback } from '../api/client';
 import type { AuthConfig } from '../api/types';
@@ -24,6 +24,9 @@ export interface AuthState {
   isLoading: boolean;
   isRenewing: boolean;
   authConfig: AuthConfig | null;
+  iamEnabled?: boolean;
+  trustedProxyEnabled?: boolean;
+  loginDisclaimer?: string;
   postLoginRedirect: string;
   login: () => void;
   logout: () => void;
@@ -64,6 +67,9 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const [isLoading, setIsLoading] = useState(true);
   const [isRenewing, setIsRenewing] = useState(false);
   const [authConfig, setAuthConfig] = useState<AuthConfig | null>(null);
+  const [iamEnabled, setIamEnabled] = useState(false);
+  const [trustedProxyEnabled, setTrustedProxyEnabled] = useState(false);
+  const [loginDisclaimer, setLoginDisclaimer] = useState('');
   const [postLoginRedirect, setPostLoginRedirect] = useState('/');
   const renewalTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const renewingRef = useRef(false);
@@ -84,12 +90,21 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     };
 
     (async () => {
+      const applyUser = (u: User | null) => {
+        const currentToken = u?.access_token ?? null;
+        setTokenGetter(() => currentToken);
+        setUser(u);
+      };
+
       try {
         const config = await getConfig();
         const auth = config.auth ?? { enabled: false };
 
         if (cancelled) return;
         setAuthConfig(auth);
+        setIamEnabled(Boolean(config.iam?.enabled));
+        setTrustedProxyEnabled(Boolean(config.trustedProxyEnabled));
+        setLoginDisclaimer(config.loginDisclaimer || auth.loginDisclaimer || '');
 
         if (!auth.enabled || !auth.issuerUrl || !auth.clientId) {
           setIsLoading(false);
@@ -113,9 +128,9 @@ export function AuthProvider({ children }: { children: ReactNode }) {
           clearRenewalTimeout();
           setIsRenewing(false);
           renewingRef.current = false;
-          setUser(u);
+          applyUser(u);
         };
-        onUserUnloaded = () => { if (!cancelled) setUser(null); };
+        onUserUnloaded = () => { if (!cancelled) applyUser(null); };
         onAccessTokenExpired = () => {
           if (cancelled) return;
           console.warn('[Auth] Token expired -- marking isRenewing (automaticSilentRenew in progress)');
@@ -132,10 +147,10 @@ export function AuthProvider({ children }: { children: ReactNode }) {
               const current = await mgr.getUser();
               if (!cancelled && (!current || current.expired)) {
                 console.warn('[Auth] Session expired after renewal timeout');
-                setUser(null);
+                applyUser(null);
               }
             } catch {
-              if (!cancelled) setUser(null);
+              if (!cancelled) applyUser(null);
             }
           }, 20_000);
         };
@@ -146,7 +161,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
           setIsRenewing(false);
           renewingRef.current = false;
           const current = await mgr.getUser();
-          if (!cancelled && (!current || current.expired)) setUser(null);
+          if (!cancelled && (!current || current.expired)) applyUser(null);
         };
 
         mgr.events.addUserLoaded(onUserLoaded);
@@ -161,7 +176,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
             const target = sanitizeRedirectTarget(raw);
             if (!cancelled) {
               window.history.replaceState({}, '', target);
-              setUser(u);
+              applyUser(u);
               setPostLoginRedirect(target);
             }
           } catch (err) {
@@ -170,7 +185,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         } else {
           const existing = await mgr.getUser();
           if (!cancelled && existing && !existing.expired) {
-            setUser(existing);
+            applyUser(existing);
           }
         }
       } catch (err) {
@@ -229,9 +244,10 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     return promise;
   }, []);
 
-  useEffect(() => {
-    setTokenGetter(getAccessToken);
-  }, [getAccessToken]);
+  useLayoutEffect(() => {
+    const currentToken = user?.access_token ?? null;
+    setTokenGetter(() => currentToken);
+  }, [user]);
 
   const onUnauthorized = useCallback(() => {
     if (user?.expired && !renewingRef.current) {
@@ -256,12 +272,15 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     isLoading,
     isRenewing,
     authConfig,
+    iamEnabled,
+    trustedProxyEnabled,
+    loginDisclaimer,
     postLoginRedirect,
     login,
     logout,
     getAccessToken,
     renewToken,
-  }), [user, isLoading, isRenewing, authConfig, postLoginRedirect, login, logout, getAccessToken, renewToken]);
+  }), [user, isLoading, isRenewing, authConfig, iamEnabled, trustedProxyEnabled, loginDisclaimer, postLoginRedirect, login, logout, getAccessToken, renewToken]);
 
   return (
     <AuthContext.Provider value={value}>
@@ -270,6 +289,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   );
 }
 
+// eslint-disable-next-line react-refresh/only-export-components
 export function useAuth() {
   return useContext(AuthContext);
 }

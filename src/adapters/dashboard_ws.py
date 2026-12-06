@@ -13,15 +13,16 @@
 #    ASGI close() before accept() is treated as a rejected handshake -> browser gets HTTP 403 / code 1006, never 4001.
 # 10. [Pattern]: _handle_user_message uses auth.can_append_message for ownership checks. Structured [Audit]
 #     logs emitted at call site, not inside auth.py.
-# 11. [Pattern]: WS error envelope schema: {"type": "error", "kind": "auth_rejected"|"iam_unavailable"|"rate_limited"|"invalid_payload"|"invalid_option"|"invalid_image"|"image_too_large"|"stale_approval"|"not_waiting"|"sha_drift"|"sha_unresolvable"|"closed"|"error", "event_id": str, "message": str}.
+# 11. [Pattern]: WS error envelope schema: {"type": "error", "kind": "auth_rejected"|"iam_unavailable"|"onboarding_required"|"rate_limited"|"invalid_payload"|"invalid_option"|"invalid_image"|"image_too_large"|"stale_approval"|"not_waiting"|"sha_drift"|"sha_unresolvable"|"closed"|"error", "event_id": str, "message": str}.
 """Dashboard WebSocket adapter -- manages UI client connections and broadcast."""
 from __future__ import annotations
 
+import asyncio
 import inspect
 import json
 import logging
 import time
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from fastapi import WebSocket, WebSocketDisconnect
 
@@ -29,8 +30,10 @@ from ..auth import (
     can_append_message, can_approve_event, get_user_from_websocket, prompt_display_name,
     resolve_approval_identity,
 )
-from ..iam.authz_identity import has_stateless_admin
+from ..iam.authz_identity import has_stateless_admin, has_stateless_approver, resolve_principal_from_user
+from ..iam.authz_onboarding import classify_onboarding, is_onboarding_enforced
 from ..iam.models import PrincipalContext
+from ..iam.runtime import get_iam_pool, is_iam_enabled
 from ..agents.event_namer import spawn_event_namer_task
 from ..models import ConversationTurn, EventEvidence
 from ..utils.prompt_sanitize import fallback_title
@@ -80,6 +83,9 @@ class DashboardWSAdapter:
         self._blackboard = blackboard
         self._auth_enabled = auth_enabled
         self._clients: set[WebSocket] = set()
+        self._unonboarded_clients: set[WebSocket] = set()
+        self._degraded_clients: dict[WebSocket, Any] = {}
+        self._bg_tasks: set[asyncio.Task[Any]] = set()
         self._kargo_observer = None
         self._argocd_observer = None
         self._iam_resolver = None
@@ -96,12 +102,22 @@ class DashboardWSAdapter:
             logger.warning("WS JWT expired during session; rejecting privileged action")
             return _expired_principal(user)
         if self._iam_resolver is None:
+            if is_iam_enabled():
+                try:
+                    return await resolve_principal_from_user(user)
+                except Exception as exc:
+                    logger.warning("WS IAM re-resolution degraded: %s", exc)
+                    return PrincipalContext.from_user(
+                        user, resolution="degraded", iam_degraded=True, break_glass_eligible=has_stateless_admin(user),
+                    )
             return user
         try:
             return await self._iam_resolver(user)
         except Exception as exc:
             logger.warning("WS IAM re-resolution degraded: %s", exc)
-            return PrincipalContext.from_user(user, resolution="degraded", iam_degraded=True)
+            return PrincipalContext.from_user(
+                user, resolution="degraded", iam_degraded=True, break_glass_eligible=has_stateless_admin(user),
+            )
 
     def set_kargo_observer(self, observer) -> None:
         """Inject KargoObserver after initialization (observer starts after adapter)."""
@@ -116,17 +132,42 @@ class DashboardWSAdapter:
         return len(self._clients)
 
     async def __call__(self, message: dict) -> None:
-        """BroadcastPort implementation -- fan out to all connected UI clients."""
+        """BroadcastPort implementation -- fan out to all onboarded UI clients (zero I/O)."""
         if not self._clients:
             return
+        if self._degraded_clients and is_onboarding_enforced() and getattr(get_iam_pool(), "is_healthy", False) is True:
+            recovered = dict(self._degraded_clients)
+            self._degraded_clients.clear()
+            self._unonboarded_clients.update(recovered.keys())
+            task = asyncio.create_task(self._reverify_recovered_clients(recovered))
+            self._bg_tasks.add(task)
+            task.add_done_callback(self._bg_tasks.discard)
         data = json.dumps(message)
         disconnected: set[WebSocket] = set()
-        for client in self._clients:
+        for client in tuple(self._clients):
+            if client in self._unonboarded_clients:
+                continue
             try:
                 await client.send_text(data)
             except Exception:
                 disconnected.add(client)
         self._clients.difference_update(disconnected)
+        self._unonboarded_clients.difference_update(disconnected)
+        for dc in disconnected:
+            self._degraded_clients.pop(dc, None)
+
+    async def _reverify_recovered_clients(self, recovered: dict[WebSocket, Any]) -> None:
+        """Re-verify degraded-connect WS clients after PG16 recovery and re-promote onboarded ones."""
+        for ws, u in recovered.items():
+            if ws not in self._clients or ws not in self._unonboarded_clients:
+                continue
+            try:
+                live_user = await self._resolve_live_user(u)
+            except Exception as exc:
+                logger.warning("WS degraded recovery re-verify failed: %s", exc)
+                continue
+            if classify_onboarding(live_user, stateless_break_glass=False) == "allow":
+                self._unonboarded_clients.discard(ws)
 
     async def websocket_handler(self, websocket: WebSocket) -> None:
         """Handle a single Dashboard WebSocket lifecycle.
@@ -152,12 +193,25 @@ class DashboardWSAdapter:
                 pass
             return
 
-        self._clients.add(websocket)
-        logger.info("UI WebSocket connected (%d clients) user=%s", len(self._clients), user.label)
-
-        await self._send_initial_kargo_state(websocket)
+        is_unonboarded = False
+        is_degraded_connect = False
+        if is_onboarding_enforced():
+            live_user = await self._resolve_live_user(user)
+            is_unonboarded = classify_onboarding(live_user, allow_degraded_read=True) != "allow"
+            if not is_unonboarded and classify_onboarding(live_user, stateless_break_glass=False) != "allow":
+                is_degraded_connect = True
 
         try:
+            if is_unonboarded:
+                self._unonboarded_clients.add(websocket)
+            elif is_degraded_connect:
+                self._degraded_clients[websocket] = user
+            self._clients.add(websocket)
+            logger.info("UI WebSocket connected (%d clients) user=%s", len(self._clients), user.label)
+
+            if not is_unonboarded:
+                await self._send_initial_kargo_state(websocket)
+
             while True:
                 data = await websocket.receive_json()
                 msg_type = data.get("type")
@@ -181,7 +235,47 @@ class DashboardWSAdapter:
             logger.error("WebSocket error: %s", e)
         finally:
             self._clients.discard(websocket)
+            self._unonboarded_clients.discard(websocket)
+            self._degraded_clients.pop(websocket, None)
             logger.info("UI WebSocket disconnected (%d clients)", len(self._clients))
+
+    async def _check_ws_onboarded(
+        self,
+        ws: WebSocket,
+        user,
+        *,
+        event_id: str = "",
+        stateless_break_glass: bool = False,
+        require_email: bool = False,
+        auth_msg: str = "Authentication expired or unavailable",
+    ):
+        """Resolve live WS user once, enforce email/onboarding gate, and promote socket when allowed."""
+        if not self._auth_enabled:
+            return user
+        if not is_onboarding_enforced():
+            if require_email:
+                return await self._require_live_ws_email(ws, user, event_id=event_id, auth_msg=auth_msg)
+            return await self._resolve_live_user(user)
+        live_user = await self._resolve_live_user(user)
+        outcome = classify_onboarding(live_user, stateless_break_glass=stateless_break_glass)
+        if outcome != "allow":
+            if outcome == "onboarding_required":
+                self._unonboarded_clients.add(ws)
+                self._degraded_clients.pop(ws, None)
+            kind = "auth_rejected" if outcome == "unauthenticated" else outcome
+            msg = (
+                "Onboarding required"
+                if outcome == "onboarding_required"
+                else ("IAM service temporarily unavailable" if outcome == "iam_unavailable" else auth_msg)
+            )
+            await ws.send_json({"type": "error", "kind": kind, "event_id": event_id, "message": msg})
+            return None
+        if classify_onboarding(live_user, stateless_break_glass=False) == "allow":
+            self._degraded_clients.pop(ws, None)
+        if ws in self._unonboarded_clients and classify_onboarding(live_user, stateless_break_glass=False) == "allow":
+            self._unonboarded_clients.discard(ws)
+            await self._send_initial_kargo_state(ws)
+        return live_user
 
     async def _require_live_ws_email(
         self, ws: WebSocket, user, *, event_id: str = "", auth_msg: str = "Authentication expired or unavailable",
@@ -198,7 +292,7 @@ class DashboardWSAdapter:
 
     async def _handle_chat(self, ws: WebSocket, data: dict, user) -> None:
         if self._auth_enabled:
-            user = await self._require_live_ws_email(ws, user)
+            user = await self._check_ws_onboarded(ws, user, require_email=True)
             if user is None:
                 return
         raw_msg = data.get("message")
@@ -260,7 +354,7 @@ class DashboardWSAdapter:
     async def _handle_user_message(self, ws: WebSocket, data: dict, user) -> None:
         event_id = data.get("event_id", "")
         if self._auth_enabled:
-            user = await self._require_live_ws_email(ws, user, event_id=event_id)
+            user = await self._check_ws_onboarded(ws, user, event_id=event_id, require_email=True)
             if user is None:
                 return
         message = data.get("message", "")
@@ -317,13 +411,17 @@ class DashboardWSAdapter:
         event_id = data.get("event_id", "")
         if not event_id:
             return
+        live_user = await self._check_ws_onboarded(
+            ws, user, event_id=event_id, stateless_break_glass=has_stateless_approver(user),
+        )
+        if live_user is None:
+            return
         event = await self._blackboard.get_event(event_id)
         if not event:
             return
 
         raw_expected = data.get("expected_sha")
         expected_sha = raw_expected if isinstance(raw_expected, str) else None
-        live_user = await self._resolve_live_user(user)
         if getattr(event, "pending_approval", None) is not None:
             from ..routes.approval_decision import execute_approval_decision
             from ..routes.approval_decision_helpers import DecisionRequest
@@ -358,7 +456,7 @@ class DashboardWSAdapter:
                     payload["live_sha"] = outcome.actual_sha
                 await ws.send_json(payload)
                 return
-            if ws not in self._clients and outcome.turn is not None:
+            if (ws not in self._clients or ws in self._unonboarded_clients) and outcome.turn is not None:
                 await ws.send_json({
                     "type": "turn",
                     "event_id": event_id,
@@ -403,7 +501,7 @@ class DashboardWSAdapter:
             return
 
         clean_by, clean_name = resolve_approval_identity(
-            getattr(user, "email", None), getattr(user, "label", None)
+            getattr(live_user, "email", None), getattr(live_user, "label", None)
         )
         raw_fresh_req = getattr(fresh_event, "approval_requested_sha", None)
         fresh_req_sha = raw_fresh_req if isinstance(raw_fresh_req, str) else None
@@ -451,7 +549,7 @@ class DashboardWSAdapter:
             "event_id": event_id,
             "turn": turn.model_dump(),
         })
-        logger.info("WS approval for event: %s by %s (mr_id=%s, sha=%s)", event_id, user.label, mr_id, mr_sha)
+        logger.info("WS approval for event: %s by %s (mr_id=%s, sha=%s)", event_id, live_user.label, mr_id, mr_sha)
 
     async def _handle_approval_decision(self, ws: WebSocket, data: dict, user) -> None:
         event_id = data.get("event_id", "")
@@ -462,6 +560,11 @@ class DashboardWSAdapter:
         from ..routes.approval_decision_helpers import DecisionRequest
 
         try:
+            live_user = await self._check_ws_onboarded(
+                ws, user, event_id=event_id, stateless_break_glass=has_stateless_approver(user),
+            )
+            if live_user is None:
+                return
             req = DecisionRequest(
                 approval_id=data.get("approval_id"),
                 option_id=str(data.get("option_id") or ""),
@@ -471,7 +574,6 @@ class DashboardWSAdapter:
                 reject_reason=data.get("reject_reason"),
                 expected_sha=data.get("expected_sha"),
             )
-            live_user = await self._resolve_live_user(user)
             outcome = await execute_approval_decision(
                 blackboard=self._blackboard,
                 brain=self._brain,
@@ -503,7 +605,7 @@ class DashboardWSAdapter:
                         payload["approval_id"] = req.approval_id
                 await ws.send_json(payload)
                 return
-            if ws not in self._clients and outcome.turn is not None:
+            if (ws not in self._clients or ws in self._unonboarded_clients) and outcome.turn is not None:
                 await ws.send_json({
                     "type": "turn",
                     "event_id": event_id,
@@ -556,7 +658,7 @@ class DashboardWSAdapter:
         logger.critical("WS emergency stop: %d tasks cancelled", cancelled)
 
     async def _handle_create_kargo_event(self, ws: WebSocket, data: dict, user=None) -> None:
-        if self._auth_enabled and await self._require_live_ws_email(ws, user, auth_msg="Authentication required") is None:
+        if self._auth_enabled and await self._check_ws_onboarded(ws, user, require_email=True, auth_msg="Authentication required") is None:
             return
         project = data.get("project", "")
         stage = data.get("stage", "")

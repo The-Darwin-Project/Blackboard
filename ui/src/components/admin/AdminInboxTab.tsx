@@ -2,7 +2,7 @@
 // @ai-rules:
 // 1. [Constraint]: <= 100L; approves/rejects team join requests and resolves assistance requests.
 // 2. [Pattern]: Join request approval ceiling is viewer | member | maintainer; assistance resolution requires platform_admin.
-import { useState } from 'react';
+import { useRef, useState } from 'react';
 import { decideJoinRequest, extractIamError, resolveAssistanceRequest } from '../../api/iam';
 import type { TeamRole } from '../../api/types';
 import { useIamInbox, useIamInvalidation, useIamTeams } from '../../hooks/useIam';
@@ -15,15 +15,17 @@ export default function AdminInboxTab({ isPlatformAdmin, enabled }: { isPlatform
   const { data: teams = [] } = useIamTeams(enabled);
   const invalidate = useIamInvalidation();
   const [err, setErr] = useState<string | null>(null);
-  const [busyId, setBusyId] = useState<string | null>(null);
+  const [busyIds, setBusyIds] = useState<ReadonlySet<string>>(() => new Set());
+  const busyRef = useRef(new Set<string>());
   const [joinRoles, setJoinRoles] = useState<Record<string, TeamRole>>({});
   const [assistTeams, setAssistTeams] = useState<Record<string, string>>({});
 
   const runAction = async (id: string, fn: () => Promise<unknown>) => {
-    setBusyId(id); setErr(null);
+    if (busyRef.current.has(id)) return;
+    busyRef.current.add(id); setBusyIds(new Set(busyRef.current)); setErr(null);
     try { await fn(); await Promise.all([invalidate('inbox'), invalidate('members'), invalidate('users')]); }
-    catch (e) { setErr(extractIamError(e)); }
-    finally { setBusyId(null); }
+    catch (e) { setErr(extractIamError(e)); void invalidate('inbox'); }
+    finally { busyRef.current.delete(id); setBusyIds(new Set(busyRef.current)); }
   };
 
   const joins = inbox?.join_requests ?? [];
@@ -51,8 +53,8 @@ export default function AdminInboxTab({ isPlatformAdmin, enabled }: { isPlatform
                       onChange={e => setJoinRoles(p => ({ ...p, [req.id]: e.target.value as TeamRole }))}>
                       {JOIN_ROLES.map(r => <option key={r} value={r}>{r}</option>)}
                     </AdminSelect>
-                    <AdminBtn variant="primary" disabled={busyId === req.id} onClick={() => runAction(req.id, () => decideJoinRequest(req.id, { approve: true, role }))}>Approve</AdminBtn>
-                    <AdminBtn disabled={busyId === req.id} onClick={() => runAction(req.id, () => decideJoinRequest(req.id, { approve: false, role }))}>Reject</AdminBtn>
+                    <AdminBtn variant="primary" disabled={busyIds.has(req.id)} onClick={() => runAction(req.id, () => decideJoinRequest(req.id, { approve: true, role }))}>Approve</AdminBtn>
+                    <AdminBtn disabled={busyIds.has(req.id)} onClick={() => runAction(req.id, () => decideJoinRequest(req.id, { approve: false, role }))}>Reject</AdminBtn>
                   </div>
                 </div>
               );
@@ -76,7 +78,7 @@ export default function AdminInboxTab({ isPlatformAdmin, enabled }: { isPlatform
                       <option value="">No team</option>
                       {teams.map(t => <option key={t.slug} value={t.slug}>{t.slug}</option>)}
                     </AdminSelect>
-                    <AdminBtn variant="primary" disabled={busyId === req.id}
+                    <AdminBtn variant="primary" disabled={busyIds.has(req.id)}
                       onClick={() => runAction(req.id, () => resolveAssistanceRequest(req.id, { assigned_team_slug: (assistTeams[req.id] ?? '') || null, role: 'member' }))}>
                       Resolve
                     </AdminBtn>

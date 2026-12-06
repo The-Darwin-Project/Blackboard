@@ -27,7 +27,7 @@ class UserRecord:
     is_platform_admin: bool = False; is_platform_admin_source: Optional[AdminSource] = None
     onboarding_completed_at: Optional[datetime] = None; ai_governance_ack_at: Optional[datetime] = None
     github_username: Optional[str] = None; gitlab_username: Optional[str] = None
-    default_view: str = "ops"; default_scope: WorkspaceScope = "private"
+    default_view: str = "workspace"; default_scope: WorkspaceScope = "private"
     team_memberships: tuple[TeamMembershipClaim, ...] = ()
     last_seen_at: Optional[datetime] = None; created_at: Optional[datetime] = None
 

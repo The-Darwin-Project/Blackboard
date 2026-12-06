@@ -323,7 +323,7 @@ export interface TokenUsageDict {
   calls: number;
 }
 
-export type ApprovalErrorKind = 'sha_drift' | 'sha_unresolvable' | 'closed' | 'stale_approval' | 'not_waiting' | 'invalid_option' | 'invalid_image' | 'image_too_large' | 'ambiguous_options' | 'auth_rejected' | 'iam_unavailable';
+export type ApprovalErrorKind = 'sha_drift' | 'sha_unresolvable' | 'closed' | 'stale_approval' | 'not_waiting' | 'invalid_option' | 'invalid_image' | 'image_too_large' | 'ambiguous_options' | 'auth_rejected' | 'iam_unavailable' | 'onboarding_required';
 
 export type ApprovalEffect = 'approve' | 'steer' | 'reject';
 
@@ -596,6 +596,7 @@ export interface AppConfig {
   appVersion: string;
   auth?: AuthConfig;
   trustedProxyEnabled?: boolean;
+  loginDisclaimer?: string;
   iam?: { enabled: boolean; enforceOnboarding: boolean };
   nightwatcher?: { enabled: boolean };
 }
@@ -605,6 +606,8 @@ export interface AppConfig {
 // =============================================================================
 
 export type TeamRole = 'viewer' | 'member' | 'maintainer' | 'team_admin';
+export type WorkspaceView = 'workspace' | 'ops';
+export type WorkspaceScope = 'private' | 'team' | 'global';
 export type MembershipSource = 'idp' | 'manual' | 'join_request' | 'bootstrap';
 export type AdminSource = 'manual' | 'idp' | 'bootstrap';
 export type ResolutionMode = 'l1' | 'db' | 'degraded' | 'stateless';
@@ -637,6 +640,11 @@ export interface IamMeResponse {
   enforce_onboarding: boolean;
   contact_email?: string;
   onboarding_completed_at?: string | null;
+  ai_governance_ack_at?: string | null;
+  github_username?: string | null;
+  gitlab_username?: string | null;
+  default_view?: WorkspaceView;
+  default_scope?: WorkspaceScope;
   team_memberships: TeamMembershipClaim[];
   managed_team_slugs: string[];
 }
@@ -705,9 +713,50 @@ export interface IamUser {
   full_name: string;
   is_platform_admin: boolean;
   is_platform_admin_source?: AdminSource | null;
+  onboarding_completed_at?: string | null;
+  ai_governance_ack_at?: string | null;
+  github_username?: string | null;
+  gitlab_username?: string | null;
+  default_view?: WorkspaceView;
+  default_scope?: WorkspaceScope;
   team_memberships: TeamMembershipClaim[];
   last_seen_at?: string | null;
   created_at?: string | null;
+}
+
+export interface OnboardingSubmitPayload {
+  display_name: string;
+  github_username?: string | null;
+  gitlab_username?: string | null;
+  default_view: WorkspaceView;
+  default_scope: WorkspaceScope;
+  join_team_slugs: string[];
+  request_assistance: boolean;
+  assistance_message: string;
+  ai_governance_ack: boolean;
+}
+
+export interface OnboardingSubmitResponse {
+  user: IamUser;
+  created_join_requests: IamJoinRequest[];
+  created_assistance_request: IamAssistanceRequest | null;
+}
+
+export interface PreferencesPatchPayload {
+  display_name?: string;
+  github_username?: string;
+  gitlab_username?: string;
+  default_view?: WorkspaceView;
+  default_scope?: WorkspaceScope;
+}
+
+export interface PreferencesPatchResponse {
+  user: IamUser;
+}
+
+export interface MyPendingRequestsResponse {
+  join_requests: IamJoinRequest[];
+  assistance_requests: IamAssistanceRequest[];
 }
 
 export interface IamHealthResponse {

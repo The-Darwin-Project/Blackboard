@@ -1,19 +1,20 @@
 # BlackBoard/src/iam/cache.py
 # @ai-rules:
 # 1. [Constraint]: <= 100L; Security Invariant #1: NEVER cache resolution='degraded' or errors in micro-cache or Redis L1.
-# 2. [Pattern]: MGET gen-versioned L1 + Lua CAS SETEX + asyncio.shield single-flight + sync evict/pop/local-gen (L10).
+# 2. [Pattern]: MGET gen-versioned L1 + Lua CAS SETEX + asyncio.shield single-flight + rebind_principal on _micro/followers.
 # 3. [Constraint]: NEVER import src.dependencies, src.agents, or src.adapters.
 """Generation-versioned Redis L1 authz cache with 5s micro-cache and single-flight coalescing."""
 from __future__ import annotations
 import asyncio, logging, os, time
 from collections import OrderedDict
-from dataclasses import replace
 from typing import Any
 from redis.exceptions import RedisError
-from src.iam.cache_pubsub import AuthzCacheSubscriber, CAS_SETEX_LUA, GLOBAL_GEN_KEY, deserialize_principal, is_break_glass, publish_invalidation, serialize_principal
+from src.iam.cache_pubsub import AuthzCacheSubscriber, CAS_SETEX_LUA, GLOBAL_GEN_KEY, deserialize_principal, is_break_glass, publish_invalidation, rebind_principal, serialize_principal
 from src.iam.models import IAMDatabaseUnavailableError, PrincipalContext, normalize_email
 logger = logging.getLogger("darwin.iam.cache")
 IAM_L1_TIMEOUT_S = float(os.getenv("IAM_L1_TIMEOUT_S", "0.5"))
+def _needs_idp_upgrade(p: PrincipalContext, user: Any) -> bool:
+    return not p.is_platform_admin and p.is_platform_admin_source is None and is_break_glass(user)
 class RedisAuthzCache:
     """Two-tier (5s local LRU + 60s gen-versioned Redis L1) single-flight authz cache."""
     def __init__(self, redis: Any, reconciler: Any, pool: Any = None, *, ttl_s: int = 60, micro_ttl_s: float = 5.0, l1_timeout_s: float | None = None) -> None:
@@ -36,29 +37,28 @@ class RedisAuthzCache:
         self._micro[norm] = (time.monotonic() + self._micro_ttl_s, p); self._micro.move_to_end(norm)
     async def resolve(self, user: Any) -> PrincipalContext:
         norm = normalize_email(getattr(user, "email", None))
-        if not norm: return PrincipalContext.from_user(user, resolution="stateless", is_platform_admin=False)
+        if not norm or "@" not in norm: return PrincipalContext.from_user(user, email=None, resolution="stateless", is_platform_admin=False)
         if self._pool is not None and not self._pool.is_healthy:
             return PrincipalContext.from_user(user, resolution="degraded", iam_degraded=True, break_glass_eligible=is_break_glass(user))
         if (hit := self._micro.get(norm)) is not None:
-            if time.monotonic() < hit[0]:
+            if time.monotonic() < hit[0] and not _needs_idp_upgrade(hit[1], user):
                 self._micro.move_to_end(norm)
-                return replace(
-                    hit[1], resolution="l1", break_glass_eligible=is_break_glass(user),
-                    email=getattr(user, "email", norm), roles=list(getattr(user, "roles", ()) or ()),
-                    jwt_exp=getattr(user, "jwt_exp", None),
-                    groups_claim_present=bool(getattr(user, "groups_claim_present", False)),
-                )
+                return rebind_principal(hit[1], user, norm, res="l1")
             self._micro.pop(norm, None)
         lg, ug = self._local_gen, self._user_local_gen.get(norm, 0)
         g, u, l1_ok, cached = await self._read_l1(user, norm)
-        if cached is not None:
+        if cached is not None and not _needs_idp_upgrade(cached, user):
             if self._local_gen == lg and self._user_local_gen.get(norm, 0) == ug: self._put_micro(norm, cached)
             return cached
-        if (task := self._inflight.get(norm)) is None:
+        leader = (task := self._inflight.get(norm)) is None
+        if leader:
             task = asyncio.create_task(self._resolve_miss(user, norm, lg, ug, g, u, l1_ok))
             self._inflight[norm] = task
             task.add_done_callback(lambda t, k=norm: (None if t.cancelled() else t.exception(), self._inflight.pop(k, None) if self._inflight.get(k) is t else None))
-        return await asyncio.shield(task)
+        out = await asyncio.shield(task)
+        if not leader and _needs_idp_upgrade(out, user):
+            return await self._resolve_miss(user, norm, self._local_gen, self._user_local_gen.get(norm, 0), g, u, l1_ok)
+        return out if leader else rebind_principal(out, user, norm)
     async def _read_l1(self, user: Any, norm: str) -> tuple[int, int, bool, PrincipalContext | None]:
         try:
             vals = await asyncio.wait_for(self._redis.mget(GLOBAL_GEN_KEY, f"darwin:iam:v1:user_gen:{norm}", f"darwin:iam:v1:g{self._known_g}:authz:{norm}"), timeout=self._l1_timeout_s)
@@ -67,7 +67,6 @@ class RedisAuthzCache:
                 self._known_g = g; raw = await asyncio.wait_for(self._redis.get(f"darwin:iam:v1:g{g}:authz:{norm}"), timeout=self._l1_timeout_s)
             if raw:
                 p = deserialize_principal(user, raw, g=g, u=u)
-                if p is None: return g, u, True, None
                 return g, u, True, p
             return g, u, True, None
         except (RedisError, OSError, asyncio.TimeoutError) as exc:

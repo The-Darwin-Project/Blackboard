@@ -26,12 +26,15 @@ import logging
 from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel, Field
 
+from .. import auth
 from ..auth import (
-    DEX_ENABLED, TRUSTED_PROXY_ENABLED, can_append_message, get_user_from_request,
+    can_append_message, get_user_from_request,
     prompt_display_name,
 )
 from ..agents.event_namer import spawn_event_namer_task
 from ..dependencies import get_blackboard, get_brain
+from ..iam.authz_identity import resolve_principal_from_user
+from ..iam.authz_onboarding import assert_onboarded, is_onboarding_enforced
 from ..models import ConversationTurn, EventEvidence
 from ..state.blackboard import BlackboardState
 from ..utils.prompt_sanitize import fallback_title
@@ -75,12 +78,12 @@ async def create_chat_event(
     Poll GET /queue/{event_id} to track conversation progress.
     """
     user = get_user_from_request(http_request)
+    auth_enabled = auth.is_auth_enabled()
     try:
         if request.event_id:
             existing = await blackboard.get_event(request.event_id)
             if existing:
-                _auth_enabled = bool(DEX_ENABLED or TRUSTED_PROXY_ENABLED)
-                if not can_append_message(existing.created_by_email, user.email, auth_enabled=_auth_enabled):
+                if not can_append_message(existing.created_by_email, user.email, auth_enabled=auth_enabled):
                     logger.warning(
                         "[Audit] Denied chat append: event_id=%s caller_email=%s owner_email=%s",
                         request.event_id, user.email, existing.created_by_email,
@@ -88,6 +91,11 @@ async def create_chat_event(
                     raise HTTPException(
                         status_code=403, detail="Not authorized to post to this event"
                     )
+                if auth_enabled and not user.email:
+                    raise HTTPException(status_code=401, detail="Authentication required")
+                if is_onboarding_enforced():
+                    user = await resolve_principal_from_user(user)
+                    assert_onboarded(user)
                 logger.info(
                     "[Audit] Allowed chat append: event_id=%s caller_email=%s owner_email=%s",
                     request.event_id, user.email, existing.created_by_email,
@@ -115,6 +123,12 @@ async def create_chat_event(
             logger.warning(
                 "Chat event_id %s not found; creating a new event instead", request.event_id
             )
+
+        if auth_enabled and not user.email:
+            raise HTTPException(status_code=401, detail="Authentication required")
+        if is_onboarding_enforced():
+            user = await resolve_principal_from_user(user)
+            assert_onboarded(user)
 
         display_label = (
             user.label.split("@")[0]

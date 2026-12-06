@@ -1,3 +1,6 @@
+// BlackBoard/ui/src/contexts/OpsStateContext.ws.test.tsx
+// @ai-rules:
+// 1. [Constraint]: Vitest suite for OpsControlProvider WS message handling, selection lifecycle, and approval error / onboarding_required delegation.
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { renderHook, act, render, screen, fireEvent, cleanup } from '@testing-library/react';
 import { createElement, type ReactNode } from 'react';
@@ -21,6 +24,7 @@ vi.mock('../api/client', () => ({
   getAgents: vi.fn().mockResolvedValue([]),
   getActiveEvents: vi.fn().mockResolvedValue([]),
   getWSAuthFailureCallback: () => () => {},
+  notifyOnboardingRequired: vi.fn(),
 }));
 // Avoid a live fetch (which would overwrite the seeded cache); keep the real invalidation/patch helpers.
 vi.mock('../hooks/useQueue', async (orig) => {

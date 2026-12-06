@@ -5,32 +5,35 @@
 """Pydantic schemas and error mappers for /api/iam/* endpoints."""
 from __future__ import annotations
 from dataclasses import asdict
-from typing import Any, Optional
+from typing import Annotated, Any, Optional
 from fastapi import HTTPException
 from pydantic import BaseModel, Field, model_validator, ConfigDict
 from src.iam.authz_privilege import is_effective_iam_active
 from src.iam.models import (
     AdminGuardrailError, DuplicatePendingRequestError, IAMDatabaseUnavailableError,
-    IAMError, IAMInternalError, IAMNotFoundError, IdpManagedError,
+    IAMError, IAMForbiddenError, IAMInternalError, IAMNotFoundError, IdpManagedError,
     ResourceAlreadyBoundError, ResourceType, TeamRole, IAMValidationError,
 )
 from src.iam.runtime import get_iam_pool, get_iam_repo
 class SafeBaseModel(BaseModel):
+    model_config = ConfigDict(extra="forbid")
     @model_validator(mode="after")
     def _v(self) -> "SafeBaseModel":
         for k, v in self.__dict__.items():
             if isinstance(v, str):
                 if "\x00" in v or any(0xD800 <= ord(c) <= 0xDFFF for c in v): raise ValueError(f"Invalid characters in {k}")
                 if "email" in k.lower() and ("@" not in v or len(v) > 254): raise ValueError(f"Invalid email in {k}")
+            elif isinstance(v, (list, tuple)):
+                for item in v:
+                    if isinstance(item, str) and ("\x00" in item or any(0xD800 <= ord(c) <= 0xDFFF for c in item)): raise ValueError(f"Invalid characters in {k}")
         return self
 class TeamCreateRequest(SafeBaseModel):
     slug: str = Field(..., min_length=1, max_length=64, pattern=r"^[a-z0-9][a-z0-9_-]*$")
     name: str = Field(..., min_length=1, max_length=120)
     description: str = Field(default="", max_length=500)
-    idp_groups: list[str] = Field(default_factory=list)
-class TeamUpdateRequest(SafeBaseModel): name: Optional[str] = Field(default=None, min_length=1, max_length=120); description: Optional[str] = Field(default=None, max_length=500); idp_groups: Optional[list[str]] = None
+    idp_groups: list[Annotated[str, Field(min_length=1, max_length=256)]] = Field(default_factory=list, max_length=50)
+class TeamUpdateRequest(SafeBaseModel): name: Optional[str] = Field(default=None, min_length=1, max_length=120); description: Optional[str] = Field(default=None, max_length=500); idp_groups: Optional[list[Annotated[str, Field(min_length=1, max_length=256)]]] = Field(default=None, max_length=50)
 class MembershipUpsertRequest(SafeBaseModel):
-    model_config = ConfigDict(extra="forbid")
     role: TeamRole
 class JoinRequestCreate(SafeBaseModel): team_slug: str = Field(..., min_length=1, max_length=64); requested_role: TeamRole = "member"; message: str = Field(default="", max_length=1000)
 class JoinDecisionRequest(SafeBaseModel): approve: bool; role: Optional[TeamRole] = None
@@ -61,6 +64,7 @@ def active_repo_or_503() -> Any:
 def raise_iam_http(exc: IAMError) -> None:
     """Map domain IAMError subclasses to HTTP status codes."""
     if isinstance(exc, IAMDatabaseUnavailableError): raise HTTPException(status_code=503, detail="iam_unavailable") from exc
+    if isinstance(exc, IAMForbiddenError): raise HTTPException(status_code=403, detail=str(exc)) from exc
     if isinstance(exc, (IdpManagedError, DuplicatePendingRequestError, ResourceAlreadyBoundError)): raise HTTPException(status_code=409, detail=str(exc)) from exc
     if isinstance(exc, IAMNotFoundError): raise HTTPException(status_code=404, detail=str(exc)) from exc
     if isinstance(exc, (AdminGuardrailError, IAMValidationError)): raise HTTPException(status_code=400, detail=str(exc)) from exc

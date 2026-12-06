@@ -231,6 +231,19 @@ spec:
               value: {{ .Values.iam.bootstrapAdmins | default list | toJson | quote }}
             - name: OIDC_REQUIRE_EMAIL_VERIFIED
               value: {{ include "darwin.iamRequireVerifiedEmail" . | quote }}
+            - name: OIDC_TREAT_MISSING_GROUPS_AS_EMPTY
+              value: {{ (.Values.iam | default dict).treatMissingGroupsAsEmpty | default false | quote }}
+            {{- if (.Values.dex | default dict).loginDisclaimer }}
+            - name: DEX_LOGIN_DISCLAIMER
+              value: {{ .Values.dex.loginDisclaimer | quote }}
+            {{- end }}
+            {{- if (.Values.iam | default dict).onboardingHmacSecretName }}
+            - name: DARWIN_ONBOARDING_HMAC_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.iam.onboardingHmacSecretName | quote }}
+                  key: {{ (.Values.iam | default dict).onboardingHmacSecretKey | default "onboarding-hmac-secret" | quote }}
+            {{- end }}
             {{- if and (.Values.iam.enabled | default false) (eq (include "darwin.iamRequireVerifiedEmail" .) "false") (eq (include "darwin.iamIsSingleOpenshiftDex" .) "false") (not ((.Values.iam | default dict).allowUnverifiedEmail | default false)) }}
             {{- fail "iam.requireVerifiedEmail=true is required unless using single-connector OpenShift Dex (or explicit iam.allowUnverifiedEmail=true)" }}
             {{- end }}
@@ -487,8 +500,6 @@ spec:
               value: {{ .Values.dex.clientId | quote }}
             - name: DEX_INTERNAL_URL
               value: "https://{{ .Release.Name }}-dex:5556"
-            - name: DEX_LOGIN_DISCLAIMER
-              value: {{ .Values.dex.loginDisclaimer | quote }}
             {{- end }}
             - name: LLM_MODEL_HEADHUNTER
               valueFrom:

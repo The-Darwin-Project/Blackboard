@@ -16,3 +16,8 @@ def mock_redis():
     redis.hgetall.return_value = {}
     redis.llen.return_value = 0
     return redis
+
+
+@pytest.fixture(autouse=True)
+def _allow_ephemeral_slack_hmac_in_tests(monkeypatch):
+    monkeypatch.setenv("DARWIN_ALLOW_EPHEMERAL_SLACK_HMAC", "true")

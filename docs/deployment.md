@@ -258,13 +258,34 @@ The script logs the Redis target (`REDIS_URL`, or `REDIS_HOST`/`REDIS_PORT`) bef
 
 If a Shift shows `quota_exhausted`, the batch was restaged and retried next sweep. If it shows `failed` with an "exceeds the TPM burst limit" log/Slack alert, lower `NIGHTWATCHER_BATCH_SIZE`.
 
-### Authentication
+### Authentication & IAM (PostgreSQL 16 `darwin_iam` & Onboarding)
 
 | Variable | Description | Default |
 | --- | --- | --- |
 | `DEX_ENABLED` | Enable Dex OIDC auth | `false` |
+| `DEX_LOGIN_DISCLAIMER` | Top-level AI governance disclaimer shown on Login, Web Wizard, and Preferences modal (`dex.loginDisclaimer`) | (empty) |
 | `TRUSTED_PROXY_ENABLED` | Enable trusted-proxy auth (BFF) | `false` |
 | `TRUSTED_PROXY_SECRET` | Shared secret for BFF | (empty) |
+| `IAM_ENABLED` | Enable PG16 `darwin_iam` authorization & onboarding (`iam.enabled`) | `false` (`true` in Helm) |
+| `IAM_ENFORCE_ONBOARDING` | Gate new work & mutations on completed onboarding + governance ack (`iam.enforceOnboarding`) | `false` |
+| `IAM_PG_HOST` / `IAM_PG_PORT` / `IAM_PG_DB` | PostgreSQL 16 `darwin_iam` connection settings | `localhost` / `5432` / `darwin_iam` |
+| `IAM_PG_USER` / `IAM_PG_PASSWORD` | PostgreSQL 16 `darwin_iam` credentials | `darwin` / (from Secret) |
+| `IAM_OCP_GROUP_SYNC_ENABLED` | Sync OpenShift Group memberships into IAM (`iam.ocpGroupSync.enabled`) | `false` (`true` in Helm) |
+| `IAM_BOOTSTRAP_TEAMS` / `IAM_BOOTSTRAP_ADMINS` | Comma/JSON bootstrap teams and initial platform-admin emails (`iam.bootstrapTeams`, `iam.bootstrapAdmins`) | (empty) |
+| `OIDC_REQUIRE_EMAIL_VERIFIED` | Require `email_verified=true` on JWTs (`iam.requireVerifiedEmail`: `false` only for single-connector OpenShift OAuth) | `true` |
+| `OIDC_TREAT_MISSING_GROUPS_AS_EMPTY` | Treat absent/null `groups` claim as `[]` (`iam.treatMissingGroupsAsEmpty`) | `false` |
+| `DARWIN_ONBOARDING_HMAC_SECRET` | Dedicated HMAC secret for Slack onboarding & admin card tokens (`iam.onboardingHmacSecretName` / `iam.onboardingHmacSecretKey`) | (fallback chain) |
+| `DARWIN_ALLOW_EPHEMERAL_SLACK_HMAC` | Dev/test-only fallback to cached ephemeral HMAC secret when no Slack/onboarding secret is configured | `false` |
+
+#### Onboarding, Slack & Outage Operational Notes
+
+* **HMAC Secret & `onboardingHmacSecretName` Prerequisite**: Setting `iam.onboardingHmacSecretName` injects `DARWIN_ONBOARDING_HMAC_SECRET` via `secretKeyRef` (key `iam.onboardingHmacSecretKey`, default `onboarding-hmac-secret`) — with `strategy: Recreate`, deploying with `iam.onboardingHmacSecretName` set before the Secret exists causes `CreateContainerConfigError`, so create the K8s Secret **before** deploying. Setting or rotating `onboardingHmacSecretName` (or `SLACK_BOT_TOKEN` when unset) invalidates outstanding 24h onboarding CTA tokens and 30d IAM card tokens (`Signature mismatch`) and requires a manual pod restart (external Secrets are not tracked in `checksum/config`). When unset, Slack onboarding/card signing deterministically checks `DARWIN_ONBOARDING_HMAC_SECRET -> SLACK_SIGNING_SECRET -> SLACK_BOT_TOKEN -> SLACK_APP_TOKEN` and fails closed in production (`RuntimeError`) unless `DARWIN_ALLOW_EPHEMERAL_SLACK_HMAC=true` is set for local dev.
+* **Slack Scope & Email Identity Limitation**: Under `IAM_ENFORCE_ONBOARDING=true`, the Slack bot token **must** have `users:read.email` so `admit_slack_user` can resolve the caller's email (`:lock:` notice if missing). If a user's Slack workspace profile email differs from their IdP email, two separate `users` rows are created in `darwin_iam` and require separate onboarding.
+* **Slack Approval Authority (`PrincipalContext` vs `UserContext`)**: When `IAM_ENFORCE_ONBOARDING=true`, Slack plan approvals (`_authorize_plan_decision`) evaluate `PrincipalContext` (including DB `is_platform_admin` and team/resource authority) while keeping static `SlackAccessGate` maintainer break-glass during PG16 outages; when `IAM_ENFORCE_ONBOARDING=false`, off-mode `UserContext` semantics remain unchanged.
+* **Single-Pod Socket Mode Topology**: `SlackIamNotifier` background DM fan-out and interactive `chat.update` sibling card freezing rely on the single-replica `SlackChannel` Socket Mode topology (`replicas: 1`).
+* **Safe Deploy Landing & Trusted-Proxy Behavior**: `/` only auto-redirects to `/workspace` when `default_view === 'workspace'` AND `(onboarding_completed_at || enforce_onboarding)` holds (preventing surprise redirects while `IAM_ENFORCE_ONBOARDING=false`). In `TrustedProxy`-only deployments (`DEX_ENABLED=false`), missing BFF identity headers surface a non-blocking unauthenticated retry notice rather than silently mounting `/ws` as anonymous.
+* **PostgreSQL 16 Outage Policy (Fail-Closed Intake vs Break-Glass)**: During a PG16 outage (`iam_degraded=true`) when `IAM_ENFORCE_ONBOARDING=true`, **new event intake and conversation appends** (`POST /chat/`, WebSocket `chat`, `user_message`, `create_kargo_event`, and Slack `admit_slack_user`) intentionally **fail closed** (`503 iam_unavailable` / WS `kind="iam_unavailable"` / `:warning:` Slack notice) for **all** callers including `OBS_ADMIN_GROUPS` and `APPROVER_GROUPS`. Degraded reads return `200`, while active-event operational/triage endpoints retain stateless break-glass across two distinct group scopes: `OBS_ADMIN_GROUPS`-only (`/queue/admin/*`, `require_obs_admin`, `/observations/manage/report`, `/feedback`, `/api/iam/users/{email}/bust-cache`, WS `emergency_stop`) and `OBS_ADMIN_GROUPS` + `APPROVER_GROUPS` (`/queue/{id}/{title,approve,reject,decision,close}`, Headhunter operator endpoints, WS `approve`/`approval_decision`), plus static `SlackAccessGate` maintainers on Slack `_authorize_plan_decision`.
+* **Idle-Window Helm Rollout & Rollback**: Roll out `iam.enforceOnboarding: true` during an idle event window (or drain active Slack/Web flows first) so `schema_v2` (`iam_schema_version`) and pre-existing sessions settle cleanly. Runtime enforcement flag rollback (`iam.enforceOnboarding: false`) requires only a standard Deployment pod restart (`strategy: Recreate`) with zero DB rollback, whereas the `schema_v2` `default_view` migration (`ALTER TABLE ... DEFAULT 'workspace'` + `chk_users_default_view`) is one-way.
 
 ### Slack
 

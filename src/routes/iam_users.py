@@ -8,12 +8,13 @@ from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 
-from src.iam.authz_privilege import require_platform_admin
+from src.iam.authz_privilege import require_iam_enabled, require_platform_admin, require_platform_admin_if_enabled
 from src.iam.models import IAMError, PrincipalContext, normalize_email
 from src.iam.runtime import get_iam_cache
 from src.routes.iam_bindings import bindings_router
 from src.routes.iam_inbox import inbox_router
 from src.routes.iam_me import me_router
+from src.routes.iam_onboarding import onboarding_router
 from src.routes.iam_schemas import PlatformAdminPatchRequest, active_repo_or_503, raise_iam_http, serialize_record
 from src.routes.iam_team_members import team_members_router
 from src.routes.iam_teams import teams_router
@@ -60,9 +61,10 @@ async def patch_platform_admin(
 @users_router.post("/{email}/bust-cache")
 async def bust_user_cache(
     email: str,
-    _principal: PrincipalContext = Depends(require_platform_admin),
+    _principal: PrincipalContext = Depends(require_platform_admin_if_enabled),
+    _: None = Depends(require_iam_enabled),
 ) -> dict[str, str]:
-    """Invalidate L1 authz cache for a single user (Platform Admin only)."""
+    """Invalidate L1 authz cache for a single user (Platform Admin, or OBS_ADMIN_GROUPS break-glass)."""
     if (cache := get_iam_cache()) is not None:
         await cache.invalidate_user(email)
     norm = normalize_email(email)
@@ -71,6 +73,7 @@ async def bust_user_cache(
 
 iam_router = APIRouter()
 iam_router.include_router(me_router)
+iam_router.include_router(onboarding_router)
 iam_router.include_router(inbox_router)
 iam_router.include_router(teams_router)
 iam_router.include_router(team_members_router)

@@ -76,6 +76,9 @@ iam:
   enforceOnboarding: false
   requireVerifiedEmail: null # null = auto: false ONLY for single-connector OpenShift Dex; true for all other/multi/external connectors
   allowUnverifiedEmail: false
+  treatMissingGroupsAsEmpty: false
+  onboardingHmacSecretName: ""
+  onboardingHmacSecretKey: "onboarding-hmac-secret"
   ocpGroupSync:
     enabled: true
   bootstrapTeams: []

@@ -27,10 +27,10 @@ class JITIdentityReconciler:
 
     async def reconcile_user(self, user: Any) -> PrincipalContext:
         norm = normalize_email(getattr(user, "email", None))
-        if not norm:
-            return PrincipalContext.from_user(user, resolution="stateless", is_platform_admin=False)
+        if not norm or "@" not in norm:
+            return PrincipalContext.from_user(user, email=None, resolution="stateless", is_platform_admin=False)
 
-        jwt_roles = _lower_set(getattr(user, "roles", None))
+        jwt_roles = _lower_set(getattr(user, "roles", None)) if getattr(user, "source", "dashboard") == "dashboard" else frozenset()
         obs_admins = _lower_set(auth.OBS_ADMIN_GROUPS)
         jwt_auth = (
             self._group_provider is None
@@ -50,7 +50,7 @@ class JITIdentityReconciler:
         admin_src: AdminSource | None = None
         if obs_admins and not obs_admins.isdisjoint(user_groups):
             is_idp_admin, admin_src = True, "idp"
-        elif obs_admins and ((provider_healthy and obs_admins <= fetched_lower) or jwt_auth):
+        elif (provider_healthy and obs_admins <= fetched_lower) or jwt_auth:
             is_idp_admin, admin_src = False, None
         elif existing is not None and existing.is_platform_admin and existing.is_platform_admin_source == "idp":
             is_idp_admin, admin_src = True, "idp"
@@ -87,8 +87,11 @@ class JITIdentityReconciler:
 
         return PrincipalContext.from_user(
             user, resolution="db", iam_degraded=False, break_glass_eligible=bool(obs_admins & jwt_roles),
+            display_name=user_rec.display_name or getattr(user, "display_name", None),
             is_platform_admin=user_rec.is_platform_admin, is_platform_admin_source=user_rec.is_platform_admin_source,
             onboarding_completed_at=user_rec.onboarding_completed_at, ai_governance_ack_at=user_rec.ai_governance_ack_at,
             github_username=user_rec.github_username, gitlab_username=user_rec.gitlab_username,
-            default_view=user_rec.default_view, default_scope=user_rec.default_scope, team_memberships=user_rec.team_memberships,
+            default_view=user_rec.default_view,
+            default_scope="private" if (user_rec.default_scope == "global" and not user_rec.is_platform_admin) else user_rec.default_scope,
+            team_memberships=user_rec.team_memberships,
         )

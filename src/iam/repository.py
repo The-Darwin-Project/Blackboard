@@ -10,7 +10,7 @@ import asyncpg
 from src.iam import repo_admin, repo_bindings, repo_requests, repo_teams, repo_team_reconcile, repo_users
 from src.iam.models import IAMDatabaseUnavailableError, IAMError, IAMInternalError, IAMNotFoundError, IAMValidationError
 from src.iam.pool import IAMDatabasePool
-from src.iam.records import TeamMemberRecord, TeamRecord
+from src.iam.repo_onboarding import PostgresOnboardingMixin
 from src.iam.schema import ensure_iam_schema
 logger = logging.getLogger("darwin.iam.repository")
 T = TypeVar("T")
@@ -20,7 +20,7 @@ async def _run(pool: IAMDatabasePool, fn: Callable[..., Coroutine[Any, Any, T]],
     try: res = await fn(pool, *args, **kwargs)
     except IAMError: raise
     except ValueError as exc: raise IAMValidationError(str(exc))
-    except asyncpg.ForeignKeyViolationError as exc: raise IAMNotFoundError(str(exc))
+    except asyncpg.ForeignKeyViolationError as exc: raise IAMNotFoundError("Referenced IAM record not found") from exc
     except asyncpg.UniqueViolationError as exc: raise IAMError("IAM record conflict") from exc
     except (asyncpg.DataError, asyncpg.CheckViolationError, asyncpg.ProgramLimitExceededError): raise IAMValidationError("Invalid IAM input")
     except (asyncpg.DeadlockDetectedError, asyncpg.SerializationError, asyncpg.QueryCanceledError, TimeoutError) as exc:
@@ -42,32 +42,15 @@ async def _run(pool: IAMDatabasePool, fn: Callable[..., Coroutine[Any, Any, T]],
         raise IAMInternalError("Internal IAM storage error") from exc
     if hasattr(pool, "record_success"): pool.record_success()
     return res
-async def _ensure_team(pool: IAMDatabasePool, *, slug: str, name: str, idp_groups: Sequence[str] = ()) -> TeamRecord:
-    async with pool.acquire() as conn:
-        async with conn.transaction():
-            row = await conn.fetchrow("INSERT INTO teams (slug, name, idp_groups) VALUES ($1, $2, $3) ON CONFLICT (slug) DO NOTHING RETURNING *", slug, name, list(idp_groups))
-            if row is None: row = await conn.fetchrow("SELECT * FROM teams WHERE slug = $1", slug)
-            if row is None: raise IAMNotFoundError(f"Team not found after ensure: {slug}")
-            await conn.execute("INSERT INTO workspaces (id, scope, team_slug, name) VALUES ($1, 'team', $2, $3) ON CONFLICT (id) DO NOTHING", f"team:{slug}", slug, name)
-    return repo_teams.row_to_team(row)
-async def _list_teams(pool: IAMDatabasePool) -> list[TeamRecord]:
-    async with pool.acquire() as conn:
-        return [repo_teams.row_to_team(r) for r in await conn.fetch("SELECT * FROM teams ORDER BY slug ASC")]
-async def _get_team(pool: IAMDatabasePool, slug: str) -> TeamRecord | None:
-    async with pool.acquire() as conn:
-        row = await conn.fetchrow("SELECT * FROM teams WHERE slug = $1", slug)
-        return repo_teams.row_to_team(row) if row is not None else None
-async def _list_team_members(pool: IAMDatabasePool, team_slug: str) -> list[TeamMemberRecord]:
-    async with pool.acquire() as conn:
-        rows = await conn.fetch("SELECT * FROM team_memberships WHERE team_slug = $1 ORDER BY user_email ASC", team_slug)
-    return [TeamMemberRecord(r["team_slug"], r["user_email"], r["role"], r["source"], r["granted_by"], r["created_at"]) for r in rows]
-class PostgresIAMRepository:
+
+class PostgresIAMRepository(PostgresOnboardingMixin):
     """Hexagonal PostgreSQL adapter implementing IAMRepositoryPort."""
     def __init__(self, pool: IAMDatabasePool) -> None: self._pool = pool
+    async def _exec(self, fn: Callable[..., Coroutine[Any, Any, T]], *args: Any, **kwargs: Any) -> T:
+        return await _run(self._pool, fn, *args, **kwargs)
     async def ensure_schema(self) -> None:
         async def _ddl(pool: IAMDatabasePool) -> None:
-            async with pool.acquire() as conn:
-                await ensure_iam_schema(conn)
+            async with pool.acquire() as conn: await ensure_iam_schema(conn)
         await _run(self._pool, _ddl)
     async def upsert_jit_user(self, **kw: Any): return await _run(self._pool, repo_users.upsert_jit_user, **kw)
     async def ensure_private_workspace(self, email: str) -> str: return await _run(self._pool, repo_users.ensure_private_workspace, email)
@@ -75,13 +58,13 @@ class PostgresIAMRepository:
     async def list_users(self, **kw: Any): return await _run(self._pool, repo_users.list_users, **kw)
     async def set_platform_admin(self, **kw: Any): return await _run(self._pool, repo_admin.set_platform_admin, **kw)
     async def promote_bootstrap_admins(self, admin_emails: Sequence[str]) -> int: return await _run(self._pool, repo_admin.promote_bootstrap_admins, admin_emails)
-    async def ensure_team(self, **kw: Any): return await _run(self._pool, _ensure_team, **kw)
+    async def ensure_team(self, **kw: Any): return await _run(self._pool, repo_team_reconcile.ensure_team, **kw)
     async def create_team(self, **kw: Any): return await _run(self._pool, repo_teams.create_team, **kw)
     async def update_team(self, **kw: Any): return await _run(self._pool, repo_teams.update_team, **kw)
-    async def list_teams(self): return await _run(self._pool, _list_teams)
-    async def get_team(self, slug: str): return await _run(self._pool, _get_team, slug)
+    async def list_teams(self): return await _run(self._pool, repo_team_reconcile.list_teams)
+    async def get_team(self, slug: str): return await _run(self._pool, repo_team_reconcile.get_team, slug)
     async def delete_team(self, slug: str, actor_email: str = "system") -> None: await _run(self._pool, repo_teams.delete_team, slug, actor_email)
-    async def list_team_members(self, team_slug: str): return await _run(self._pool, _list_team_members, team_slug)
+    async def list_team_members(self, team_slug: str): return await _run(self._pool, repo_team_reconcile.list_team_members, team_slug)
     async def upsert_membership(self, **kw: Any): return await _run(self._pool, repo_teams.upsert_membership, **kw)
     async def remove_membership(self, **kw: Any) -> None: await _run(self._pool, repo_teams.remove_membership, **kw)
     async def reconcile_idp_memberships(self, email: str, matched: Sequence[str], revocable: Sequence[str]) -> None: await _run(self._pool, repo_team_reconcile.reconcile_idp_memberships, email, matched, revocable)

@@ -4,14 +4,14 @@
 # 2. [Pattern]: UserContext is the single identity abstraction -- all consumers use .label for display.
 # 3. [Gotcha]: Slack users always have named identity regardless of DEX_ENABLED setting.
 # 4. [Pattern]: _validate_jwt() is pure crypto -- zero network calls. Keys provided by OIDCKeyAdapter.
-# 5. [Pattern]: get_user_from_request/get_user_from_slack are forward-looking scaffolding (RBAC v2).
-# 6. [Pattern]: require_auth enforces named identity (401); require_authenticated_if_enabled delegates authN-only gate to src/iam/authz_identity.py.
+# 5. [Pattern]: get_user_from_request/get_user_from_slack extract authenticated UserContext across JWT, TrustedProxy, and Slack.
+# 6. [Pattern]: require_auth enforces named identity (401) + onboarding when enforced; require_authenticated_if_enabled delegates authN + onboarding read gate to src/iam/authz_identity.py.
 # 7. [Pattern]: Trusted-proxy path (TRUSTED_PROXY_ENABLED) is checked BEFORE JWT. Uses hmac.compare_digest for timing-safe secret comparison.
 # 8. [Gotcha]: TRUSTED_PROXY_ENABLED and TRUSTED_PROXY_SECRET are read at import time. Tests must patch module constants directly, not env vars.
-# 9. [Pattern]: require_obs_admin layers a group-membership check (OBS_ADMIN_GROUPS) with IAM platform_admin fallback (src/iam/) on top of require_auth; fails closed (403/503).
+# 9. [Pattern]: require_obs_admin enforces Privilege-First OBS_ADMIN_GROUPS / IAM platform_admin (with break-glass onboarding check when enforced) directly over get_user_from_request.
 # 10. [Pattern]: can_append_message / can_override_domain are PURE boolean predicates -- zero side effects,
 #     zero logging. Callers (dashboard_ws.py, chat.py, queue.py) own all structured audit/rejection logging.
-# 11. [Pattern]: can_append_message accepts explicit auth_enabled param; when None, falls back to module globals. require_authenticated_if_enabled & require_obs_admin delegate IAM resolution to src/iam/.
+# 11. [Pattern]: All src.iam.* imports in auth.py MUST remain function-local to avoid UserContext circular imports with src/iam/models.py.
 """User identity domain -- pure JWT validation and UserContext abstraction.
 
 When dex.enabled=false (default): returns anonymous UserContext for Dashboard users.
@@ -111,12 +111,18 @@ class UserContext:
 
 
 def prompt_display_name(user) -> Optional[str]:
-    """Human name for prompts/turn labels: full_name > label (never 'anonymous').
+    """Human name for prompts/turn labels: onboarded display_name > full_name > label (never 'anonymous').
 
     isinstance checks keep duck-typed test doubles (MagicMock) from leaking
     non-string values into pydantic-validated fields. label/display_name are NOT
     changed -- approval stamping and audit use them.
     """
+    if getattr(user, "onboarding_completed_at", None) is not None:
+        dn = getattr(user, "display_name", None)
+        if isinstance(dn, str):
+            cleaned_dn = sanitize_prompt_text(dn, max_len=PROMPT_NAME_MAX_LEN).strip()
+            if cleaned_dn:
+                return cleaned_dn
     full = getattr(user, "full_name", None)
     if isinstance(full, str):
         cleaned = sanitize_prompt_text(full, max_len=PROMPT_NAME_MAX_LEN).strip()
@@ -159,7 +165,7 @@ def _claims_to_user(claims: dict) -> UserContext:
     exp = claims.get("exp")
     raw_groups = claims.get("groups")
     groups_present = ("groups" in claims and isinstance(raw_groups, list)) or (
-        OIDC_TREAT_MISSING_GROUPS_AS_EMPTY and "groups" not in claims
+        OIDC_TREAT_MISSING_GROUPS_AS_EMPTY and raw_groups is None
     )
     return UserContext(
         user_id=claims.get("sub", "unknown"),
@@ -276,21 +282,28 @@ def get_user_from_slack(
 
 
 async def require_auth(request: Request) -> UserContext:
-    """FastAPI Depends() -- enforces named identity. Raises 401 if user has no email (anonymous).
+    """FastAPI Depends() -- enforces named identity (401) and onboarding when enforced.
 
     Use on mutation endpoints that need owner attribution (e.g., TimeKeeper CRUD).
     Read-only endpoints can use get_user_from_request() directly for graceful degradation.
     """
     from fastapi import HTTPException
+    from .iam.authz_onboarding import assert_onboarded, is_onboarding_enforced
 
     user = get_user_from_request(request)
     if not user.email:
         raise HTTPException(status_code=401, detail="Authentication required")
+    if is_onboarding_enforced():
+        from .iam.authz_identity import resolve_principal_from_user
+
+        principal = await resolve_principal_from_user(user)
+        assert_onboarded(principal, allow_degraded_read=False)
+        return principal
     return user
 
 
 async def require_authenticated_if_enabled(request: Request) -> UserContext:
-    """FastAPI Depends() -- enforces 401 when auth is enabled; returns stateless principal when auth is off."""
+    """FastAPI Depends() -- enforces 401 and onboarding read gate when enabled; stateless principal when off."""
     from .iam.authz_identity import require_authenticated_if_enabled as _impl
 
     return await _impl(request)
@@ -299,24 +312,25 @@ async def require_authenticated_if_enabled(request: Request) -> UserContext:
 async def require_obs_admin(request: Request) -> UserContext:
     """FastAPI Depends() -- enforces named identity AND observation-admin group or IAM platform_admin.
 
-    Layered on top of require_auth. Checks OBS_ADMIN_GROUPS statelessly first (survives PG outage),
-    then falls back to IAM principal.is_platform_admin is True when IAM is active (503 if degraded).
+    Privilege-First: checks OBS_ADMIN_GROUPS / platform_admin before onboarding (with break-glass on PG outage).
     """
     from fastapi import HTTPException
-
-    user = await require_auth(request)
-    user_roles_lower = {str(r).strip().lower() for r in (user.roles or ()) if str(r).strip()}
-    obs_admin_groups_lower = {str(g).strip().lower() for g in (OBS_ADMIN_GROUPS or ()) if str(g).strip()}
-    if obs_admin_groups_lower and not obs_admin_groups_lower.isdisjoint(user_roles_lower):
-        return user
-
+    from .iam.authz_identity import has_stateless_admin, resolve_principal_from_user
+    from .iam.authz_onboarding import assert_onboarded, is_onboarding_enforced
     from .iam.runtime import is_iam_enabled
 
-    if is_iam_enabled() and is_auth_enabled():
-        from .iam.authz_identity import resolve_principal_from_user
+    user = get_user_from_request(request)
+    if not user.email:
+        raise HTTPException(status_code=401, detail="Authentication required")
 
+    bg, enforced = has_stateless_admin(user), is_onboarding_enforced()
+    if not enforced and bg:
+        return user
+    if enforced or (is_iam_enabled() and is_auth_enabled()):
         principal = await resolve_principal_from_user(user)
-        if getattr(principal, "is_platform_admin", False) is True:
+        if getattr(principal, "is_platform_admin", False) is True or (enforced and bg):
+            if enforced:
+                assert_onboarded(principal, stateless_break_glass=bg)
             return principal
         if getattr(principal, "iam_degraded", False) is True:
             raise HTTPException(status_code=503, detail="iam_unavailable")

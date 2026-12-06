@@ -6,7 +6,7 @@
 from __future__ import annotations
 from typing import Any
 from fastapi import APIRouter, Depends, HTTPException, Query
-from src.iam.authz_privilege import require_any_admin, require_iam_enabled
+from src.iam.authz_privilege import require_iam_enabled, require_onboarded_any_admin
 from src.iam.models import IAMError, PrincipalContext, normalize_email
 from src.iam.runtime import get_iam_cache
 from src.routes.iam_schemas import MembershipUpsertRequest, active_repo_or_503, raise_iam_http, serialize_record
@@ -21,7 +21,7 @@ def _check_team_scope(principal: PrincipalContext, slug: str, *, requested_role:
 @team_members_router.get("/{slug}/members")
 async def list_team_members(
     slug: str,
-    principal: PrincipalContext = Depends(require_any_admin),
+    principal: PrincipalContext = Depends(require_onboarded_any_admin),
     _: None = Depends(require_iam_enabled),
 ) -> list[dict[str, Any]]:
     """List memberships for a team (Platform Admin or team's own team_admin)."""
@@ -38,7 +38,7 @@ async def upsert_team_member(
     slug: str,
     email: str,
     body: MembershipUpsertRequest,
-    principal: PrincipalContext = Depends(require_any_admin),
+    principal: PrincipalContext = Depends(require_onboarded_any_admin),
     _: None = Depends(require_iam_enabled),
 ) -> dict[str, Any]:
     """Upsert team member role; preserves source='idp' on >=member promo, 409 idp_managed on viewer."""
@@ -68,7 +68,7 @@ async def delete_team_member(
     slug: str,
     email: str,
     force: bool = Query(default=False),
-    principal: PrincipalContext = Depends(require_any_admin),
+    principal: PrincipalContext = Depends(require_onboarded_any_admin),
     _: None = Depends(require_iam_enabled),
 ) -> dict[str, str]:
     """Remove non-IdP membership; returns 409 idp_managed on source='idp' rows."""

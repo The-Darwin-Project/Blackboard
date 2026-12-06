@@ -44,7 +44,7 @@ async def create_binding(
     except asyncpg.UniqueViolationError as exc:
         raise ResourceAlreadyBoundError(f"Resource already bound: {resource_type}:{resource_key}") from exc
     except asyncpg.ForeignKeyViolationError as exc:
-        raise IAMNotFoundError(f"Team not found: {team_slug}") from exc
+        raise IAMNotFoundError("Referenced IAM record not found") from exc
     return _to_binding(row)
 
 
@@ -69,7 +69,7 @@ async def update_binding(pool: IAMDatabasePool, *, binding_id: str, team_slug: s
                     raise IAMNotFoundError(f"Binding not found: {binding_id}")
                 await append_audit_log(conn, actor_email=actor, action="update_binding", target_type="resource_binding", target_id=binding_id, detail={"team_slug": team_slug})
     except asyncpg.ForeignKeyViolationError as exc:
-        raise IAMNotFoundError(f"Team not found: {team_slug}") from exc
+        raise IAMNotFoundError("Referenced IAM record not found") from exc
     return _to_binding(row)
 
 
