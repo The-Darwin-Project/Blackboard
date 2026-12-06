@@ -7,11 +7,14 @@ import base64, hashlib, hmac, json, os, time
 from typing import Any
 from ..models import ConversationTurn, WRITE_IN_OPTION_ID
 
+from .slack_signing import derive_slack_hmac_key
+
 def _derive_writein_hmac_key() -> bytes:
-    for var in ("DARWIN_WRITEIN_HMAC_SECRET", "SLACK_BOT_TOKEN", "SLACK_APP_TOKEN", "SLACK_SIGNING_SECRET"):
-        val = os.environ.get(var, "").strip()
-        if val: return hmac.new(val.encode("utf-8"), b"darwin-slack-writein-v1", hashlib.sha256).digest()
-    return hmac.new(os.urandom(32), b"darwin-slack-writein-v1", hashlib.sha256).digest()
+    return derive_slack_hmac_key(
+        b"darwin-slack-writein-v1",
+        ("DARWIN_WRITEIN_HMAC_SECRET", "SLACK_BOT_TOKEN", "SLACK_APP_TOKEN", "SLACK_SIGNING_SECRET"),
+        allow_ephemeral_fallback=True,
+    )
 
 _WRITEIN_HMAC_KEY: bytes = _derive_writein_hmac_key()
 
@@ -86,8 +89,9 @@ def build_approval_blocks(turn: ConversationTurn, event_id: str, md_to_mrkdwn=No
     blocks.append({"type": "actions", "elements": [{"type": "radio_buttons", "action_id": "darwin_approval_radio", "options": slack_options}, {"type": "button", "text": {"type": "plain_text", "text": "Submit"}, "style": "primary", "action_id": "darwin_approval_submit", "value": submit_val}]})
     return blocks
 
-def build_writein_modal(event_id: str, chan_id: str = "", thread_ts: str = "", message_ts: str = "", approval_id: str = "") -> dict[str, Any]:
-    token = sign_writein_metadata({"e": event_id, "c": chan_id, "th": thread_ts, "m": message_ts, "a": approval_id})
+def build_writein_modal(event_id: str, chan_id: str = "", thread_ts: str = "", message_ts: str = "", approval_id: str = "", user_id: str = "") -> dict[str, Any]:
+    meta = {"e": event_id, "c": chan_id, "th": thread_ts, "m": message_ts, "a": approval_id, **({"u": user_id} if user_id else {})}
+    token = sign_writein_metadata(meta)
     return {
         "type": "modal", "callback_id": "darwin_approval_writein_modal", "private_metadata": token,
         "title": {"type": "plain_text", "text": "Write-in Response"}, "submit": {"type": "plain_text", "text": "Submit"},

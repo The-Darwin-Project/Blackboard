@@ -9,7 +9,7 @@ import time
 from typing import Any
 
 from .. import auth
-from ..auth import get_user_from_slack
+from ..auth import UserContext, get_user_from_slack
 from ..models import ApprovalResolution, WRITE_IN_OPTION_ID
 from ..routes.approval_decision import execute_approval_decision
 from ..routes.approval_decision_helpers import DecisionRequest
@@ -37,7 +37,7 @@ def register_approval_handlers(app: Any, channel: Any) -> None:
         if not selected: return await post_slack_ephemeral_error(client, chan_id, user_id, thread_ts, ":warning: Please select an option.")
         opt_val = selected.get("value")
         if opt_val == WRITE_IN_OPTION_ID:
-            try: await client.views_open(trigger_id=body.get("trigger_id"), view=build_writein_modal(event_id, chan_id, thread_ts, msg_ts, approval_id))
+            try: await client.views_open(trigger_id=body.get("trigger_id"), view=build_writein_modal(event_id, chan_id, thread_ts, msg_ts, approval_id, user_id=user_id))
             except Exception as e: logger.warning(f"Failed to open write-in modal: {e}")
             return
         await _process_decision(client, channel, event_id, user_id, chan_id, thread_ts, opt_val, message_ts=msg_ts, approval_id=approval_id or None)
@@ -47,6 +47,7 @@ def register_approval_handlers(app: Any, channel: Any) -> None:
         meta, user_id, msg, _, _ = extract_view_fields(body)
         try:
             p = verify_writein_metadata(meta)
+            if p.get("u") and p["u"] != user_id: raise ValueError("User mismatch")
             event_id = p.get("e") or p.get("id", "")
             chan_id, thread_ts, msg_ts, approval_id = p.get("c", ""), p.get("th", ""), p.get("m", ""), p.get("a", "")
         except Exception: return await ack(response_action="errors", errors={"writein_input_block": "Invalid or expired session."})
@@ -59,11 +60,13 @@ async def _process_decision(client, channel, event_id, user_id, chan_id, thread_
     try:
         auth_enabled = bool(auth.DEX_ENABLED or auth.TRUSTED_PROXY_ENABLED)
         if decision:
-            user_ctx = get_user_from_slack(user_id, decision.display_name, decision.email, roles=channel._maintainer_roles(decision.email))
+            d_ctx = getattr(decision, "user_ctx", None)
+            user_ctx = d_ctx if isinstance(d_ctx, UserContext) else get_user_from_slack(user_id, decision.display_name, decision.email, roles=channel._maintainer_roles(decision.email))
         elif getattr(channel, "_authorize_plan_decision", None) is not None:
             decision = await channel._authorize_plan_decision(client, event_id=event_id, user=user_id, channel=chan_id, thread_ts=thread_ts, verb="approve")
             if not decision: return
-            user_ctx = get_user_from_slack(user_id, decision.display_name, decision.email, roles=channel._maintainer_roles(decision.email))
+            d_ctx = getattr(decision, "user_ctx", None)
+            user_ctx = d_ctx if isinstance(d_ctx, UserContext) else get_user_from_slack(user_id, decision.display_name, decision.email, roles=channel._maintainer_roles(decision.email))
         else: user_ctx = await get_slack_user_context(client, user_id, auth_enabled)
         out = await execute_approval_decision(
             blackboard=channel._blackboard, brain=channel._brain, event_id=event_id, user=user_ctx,

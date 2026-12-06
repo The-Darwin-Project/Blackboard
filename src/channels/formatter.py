@@ -571,6 +571,23 @@ def build_access_denied_home_view() -> dict:
     }
 
 
+def build_onboarding_home_tab_view(nonce: str = "") -> dict:
+    """Build a banner-only Home tab view prompting un-onboarded users to complete onboarding."""
+    from .onboarding_blocks import build_onboarding_cta_blocks
+
+    return {
+        "type": "home",
+        "blocks": [
+            {"type": "header", "text": {"type": "plain_text", "text": "Darwin - AI Operations Agent"}},
+            {"type": "divider"},
+            *build_onboarding_cta_blocks(
+                nonce=nonce,
+                text="Welcome to Darwin! Complete one-time onboarding to create and manage events.",
+            ),
+        ],
+    }
+
+
 def build_home_tab_view(
     active_events: list[dict],
     recent_closed: list[dict],

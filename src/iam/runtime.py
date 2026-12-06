@@ -36,6 +36,7 @@ class _IamRuntime:
 
 
 _RUNTIME = _IamRuntime()
+_UNSET = object()
 
 
 def set_iam_runtime(
@@ -45,6 +46,7 @@ def set_iam_runtime(
     cache: Any = None,
     ocp_group_gate: Any = None,
     reconnect_task: asyncio.Task | None = None,
+    notifier: Any = _UNSET,
 ) -> None:
     """Install IAM runtime singletons during application lifespan or tests."""
     _RUNTIME.pool = pool
@@ -52,6 +54,8 @@ def set_iam_runtime(
     _RUNTIME.cache = cache
     _RUNTIME.ocp_group_gate = ocp_group_gate
     _RUNTIME.reconnect_task = reconnect_task
+    if notifier is not _UNSET:
+        _RUNTIME.notifier = notifier
 
 
 def reset_iam_runtime() -> None:

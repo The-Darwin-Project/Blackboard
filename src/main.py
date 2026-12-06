@@ -330,6 +330,10 @@ async def lifespan(app: FastAPI):
             brain.register_channel(slack.broadcast_handler)
             await slack.start()
             app.state.slack = slack
+            if is_iam_enabled() and is_auth_enabled():
+                from .channels.slack_iam_notifier import SlackIamNotifier
+                set_iam_notifier(SlackIamNotifier(slack, redis))
+                logger.info("SlackIamNotifier registered")
             logger.info("Slack channel started (Socket Mode)")
         else:
             logger.info("Slack channel disabled (SLACK_BOT_TOKEN/SLACK_APP_TOKEN not set)")
