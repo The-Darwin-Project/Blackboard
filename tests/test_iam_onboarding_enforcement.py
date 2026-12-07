@@ -291,11 +291,8 @@ class TestT9RouteInventoryAndEnforcementPerimeter:
                 mp.setattr(authz_identity, "resolve_principal_from_user", _counting_resolve)
                 async with AsyncClient(transport=ASGITransport(app=test_app), base_url="http://test") as client:
                     hdr_member = _jwt_auth(monkeypatch, "member@example.com", name="Member")
-                    assert (await client.post("/api/observations/manage/report", headers=hdr_member, json={"series_names": ["s1"]})).status_code == 200
-                    assert (await client.get("/shifts/current", headers=hdr_member)).status_code == 200
-                    assert (await client.get("/queue/waiting_approval", headers=hdr_member)).status_code == 200
-                    assert (await client.post("/api/cortex/proposals/dismiss", headers=hdr_member, json={"timestamps": [1.0]})).status_code == 403
-                    assert resolve_calls_unenforced >= 3
+                    assert (await client.post("/api/observations/manage/report", headers=hdr_member, json={"series_names": ["s1"]})).status_code == 200 and (await client.get("/shifts/current", headers=hdr_member)).status_code == 200
+                    assert (await client.get("/queue/waiting_approval", headers=hdr_member)).status_code == 200 and (await client.post("/api/cortex/proposals/dismiss", headers=hdr_member, json={"timestamps": [1.0]})).status_code == 403 and resolve_calls_unenforced >= 3
                     r_pref = await client.patch("/api/iam/me/preferences", headers=hdr_member, json={"default_view": "ops"})
                     assert r_pref.status_code == 403 and r_pref.json()["detail"] == "onboarding_required"
 
@@ -476,24 +473,15 @@ class TestT11Pg16OutageBreakGlassVsFailClosedIntake:
                     assert r.status_code == 503 and r.json()["detail"] == "iam_unavailable"
                 r_dec_reg = await client.post("/queue/evt-owned/decision", headers=hdr_reg, json={"option_id": "approve"})
                 assert r_dec_reg.status_code == 503 and r_dec_reg.json() == {"code": "iam_unavailable", "detail": "iam_unavailable"}
-                for d7_path in (
-                    "/shifts/current", "/api/knowledge-graph/stats", "/api/notebook", "/api/observations",
-                    "/api/observations/manage/export", "/api/cognitive-graph", "/api/cortex/activity",
-                    "/api/cortex/status", "/topology/", "/topology/services",
-                ):
-                    r_d7 = await client.get(d7_path, headers=hdr_reg)
-                    assert r_d7.status_code == 200, f"D7 degraded read failed on {d7_path}: {r_d7.status_code} {r_d7.text}"
+                for d7_path in ("/shifts/current", "/api/knowledge-graph/stats", "/api/notebook", "/api/observations", "/api/observations/manage/export", "/api/cognitive-graph", "/api/cortex/activity", "/api/cortex/status", "/topology/", "/topology/services"):
+                    r_d7 = await client.get(d7_path, headers=hdr_reg); assert r_d7.status_code == 200, f"D7 degraded read failed on {d7_path}: {r_d7.status_code} {r_d7.text}"
                 for tenant_path in ("/queue/waiting_approval", "/reports/list", "/topology/graph"):
-                    r_ten = await client.get(tenant_path, headers=hdr_reg)
-                    assert r_ten.status_code == 503 and r_ten.json()["detail"] == "iam_unavailable", (
-                        f"Expected 503 iam_unavailable on {tenant_path}, got {r_ten.status_code}"
-                    )
+                    r_ten = await client.get(tenant_path, headers=hdr_reg); assert r_ten.status_code == 503 and r_ten.json()["detail"] == "iam_unavailable", f"Expected 503 iam_unavailable on {tenant_path}, got {r_ten.status_code}"
 
                 hdr_ops = _jwt_auth(monkeypatch, "ops@example.com", roles=["obs-admins", "approvers"], name="Ops")
                 assert (await client.post("/chat/", headers=hdr_ops, json={"message": "hi"})).status_code == 503
                 for tenant_path in ("/queue/waiting_approval", "/reports/list", "/topology/graph"):
-                    r_bg = await client.get(tenant_path, headers=hdr_ops)
-                    assert r_bg.status_code == 200, f"OBS_ADMIN_GROUPS break-glass failed on {tenant_path}: {r_bg.status_code}"
+                    r_bg = await client.get(tenant_path, headers=hdr_ops); assert r_bg.status_code == 200, f"OBS_ADMIN_GROUPS break-glass failed on {tenant_path}: {r_bg.status_code}"
                 for m, p, body in (("POST", "/api/observations/manage/report", {"series_names": ["s1"]}), ("POST", "/feedback", _request_kwargs("POST", "/feedback")["json"]), ("DELETE", "/api/observations/manage/obs-1", None), ("POST", "/queue/admin/rebuild-deep-memory", None), ("POST", "/api/iam/users/regular@example.com/bust-cache", None), ("PATCH", "/queue/evt-owned/title", {"title": "Emergency Title"}), ("POST", "/queue/evt-owned/approve", {}), ("POST", "/queue/evt-owned/decision", {"option_id": "approve"}), ("POST", "/queue/evt-owned/close", {"reason": "done"})):
                     assert (await client.request(m, p, headers=hdr_ops, json=body)).status_code == 200
                 with caplog.at_level(logging.INFO): await client.post("/queue/headhunter/poll", headers=hdr_ops)
@@ -555,14 +543,11 @@ class TestT12DashboardWSAdapterOnboarding:
 
             monkeypatch.setenv("IAM_ENABLED", "true"); monkeypatch.setenv("IAM_ENFORCE_ONBOARDING", "false")
             unenforced_calls = 0
-            async def _counting_unenforced(u):
-                nonlocal unenforced_calls; unenforced_calls += 1; return await cache.resolve(u)
-            adapter_unenforced = DashboardWSAdapter(brain=mock_brain, blackboard=mock_bb, auth_enabled=True)
-            adapter_unenforced.set_iam_resolver(_counting_unenforced)
+            async def _counting_unenforced(u): nonlocal unenforced_calls; unenforced_calls += 1; return await cache.resolve(u)
+            adapter_unenforced = DashboardWSAdapter(brain=mock_brain, blackboard=mock_bb, auth_enabled=True); adapter_unenforced.set_iam_resolver(_counting_unenforced)
             app_unenforced = FastAPI(); app_unenforced.websocket("/ws")(adapter_unenforced.websocket_handler)
             with TestClient(app_unenforced).websocket_connect("/ws?token=test-jwt") as ws:
-                assert ws.receive_json()["type"] == "kargo_stages_update"
-                assert len(adapter_unenforced._unonboarded_clients) == 0
+                assert ws.receive_json()["type"] == "kargo_stages_update" and len(adapter_unenforced._unonboarded_clients) == 0
             assert unenforced_calls >= 1
 
             monkeypatch.setenv("IAM_ENFORCE_ONBOARDING", "true")

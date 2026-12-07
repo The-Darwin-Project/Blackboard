@@ -39,7 +39,10 @@ router = APIRouter(prefix="/api", tags=["cognitive-graph"])
 
 
 @router.get("/cognitive-graph")
-async def get_cognitive_graph(_user=Depends(require_authenticated_if_enabled)):
+async def get_cognitive_graph(
+    request: Request,
+    _user=Depends(require_authenticated_if_enabled),
+):
     """Load all neurons (lessons + memories) with heat counters for initial graph render."""
     try:
         archivist = await get_archivist()
@@ -51,6 +54,11 @@ async def get_cognitive_graph(_user=Depends(require_authenticated_if_enabled)):
 
     lessons = await archivist.list_lessons(limit=600)
     memories = await archivist.list_memories(limit=600)
+    if is_tenant_iam_active():
+        if getattr(_user, "iam_degraded", False) and not (getattr(_user, "is_platform_admin", False) is True or getattr(_user, "break_glass_eligible", False) is True):
+            memories = []
+        else:
+            memories = [p for p in memories if filter_items_for_request(request, _user, [p.get("payload") or {}])]
     knowledge = await archivist.list_knowledge(limit=600) if hasattr(archivist, "list_knowledge") else []
 
     neurons = []
@@ -281,20 +289,15 @@ async def get_event_shadow_interventions(
 # =============================================================================
 
 async def _filter_cortex_records(request: Request, caller: PrincipalContext, records: list[dict], blackboard) -> list[dict]:
-    if not is_tenant_iam_active() or not records:
-        return records
-    ev_cache: dict[str, object] = {}
-    out: list[dict] = []
+    if not is_tenant_iam_active() or not records: return records
+    ev_cache: dict[str, object] = {}; out: list[dict] = []
     for rec in records:
         eid = rec.get("event_id") if isinstance(rec, dict) else None
         target: object = rec
         if isinstance(eid, str) and eid:
-            if eid not in ev_cache:
-                ev_cache[eid] = await blackboard.get_event(eid)
-            if ev_cache[eid] is not None:
-                target = ev_cache[eid]
-        if filter_items_for_request(request, caller, [target]):
-            out.append(rec)
+            if eid not in ev_cache: ev_cache[eid] = await blackboard.get_event(eid)
+            if ev_cache[eid] is not None: target = ev_cache[eid]
+        if filter_items_for_request(request, caller, [target]): out.append(rec)
     return out
 
 

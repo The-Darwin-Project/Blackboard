@@ -485,6 +485,8 @@ class Archivist:
             summary["closed_at"] = time.time()
             summary["workspace_scope"] = stamp.workspace_scope
             summary["team_id"] = stamp.team_id
+            summary["workspace_id"] = stamp.workspace_id
+            summary["created_by_email"] = stamp.created_by_email
 
             await self._vector_store.upsert(
                 collection=COLLECTION_NAME,
@@ -584,6 +586,8 @@ class Archivist:
         summary["closed_at"] = time.time()
         summary["workspace_scope"] = stamp.workspace_scope
         summary["team_id"] = stamp.team_id
+        summary["workspace_id"] = stamp.workspace_id
+        summary["created_by_email"] = stamp.created_by_email
 
         await self._vector_store.upsert(
             collection=COLLECTION_NAME,

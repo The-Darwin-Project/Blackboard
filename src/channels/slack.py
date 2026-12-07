@@ -337,36 +337,23 @@ class SlackChannel:
             elif getattr(principal, "iam_degraded", False) and not maintainer_roles:
                 await _deny(":warning: IAM database is temporarily unavailable; please try again.", "iam_unavailable")
                 return None
-            if not await can_slack_user_mutate_event(
+            authorized = await can_slack_user_mutate_event(
                 self, user, event_doc, min_team_role="maintainer", client=client, principal=principal,
-            ):
-                logger.warning(
-                    f"Slack {verb} forbidden on {event_id} by {user} ({_mask_email(email_str)})"
-                )
-                noun = "approve" if verb == "approve" else "reject"
-                plural = "Approvals" if verb == "approve" else "Rejections"
-                await _deny(
-                    f":lock: You are not authorized to {noun} this plan on event {event_id}. "
-                    f"{plural} require ownership or approver permissions.",
-                    "forbidden",
-                )
-                return None
+            )
             user_ctx = principal
         else:
             user_ctx = get_user_from_slack(user, display_name, email_str, roles=maintainer_roles)
-            auth_enabled = bool(DEX_ENABLED or TRUSTED_PROXY_ENABLED)
-            if not can_approve_event(user_ctx, event_doc, auth_enabled=auth_enabled):
-                logger.warning(
-                    f"Slack {verb} forbidden on {event_id} by {user} ({_mask_email(email_str)})"
-                )
-                noun = "approve" if verb == "approve" else "reject"
-                plural = "Approvals" if verb == "approve" else "Rejections"
-                await _deny(
-                    f":lock: You are not authorized to {noun} this plan on event {event_id}. "
-                    f"{plural} require ownership or approver permissions.",
-                    "forbidden",
-                )
-                return None
+            authorized = can_approve_event(user_ctx, event_doc, auth_enabled=bool(DEX_ENABLED or TRUSTED_PROXY_ENABLED))
+        if not authorized:
+            logger.warning(f"Slack {verb} forbidden on {event_id} by {user} ({_mask_email(email_str)})")
+            noun = "approve" if verb == "approve" else "reject"
+            plural = "Approvals" if verb == "approve" else "Rejections"
+            await _deny(
+                f":lock: You are not authorized to {noun} this plan on event {event_id}. "
+                f"{plural} require ownership or approver permissions.",
+                "forbidden",
+            )
+            return None
 
         return _PlanDecision(
             event_doc=event_doc,
@@ -415,6 +402,14 @@ class SlackChannel:
             parts.append(f"Last agent action: {last_action}")
         return "\n".join(parts)
 
+    async def _post_followup_denied(self, client: Any, channel: str, user: str, thread_ts: str, *, is_im: bool = False) -> None:
+        msg = ":lock: You are not authorized to follow up on this event."
+        try:
+            if is_im: await client.chat_postMessage(channel=channel, thread_ts=thread_ts, text=msg)
+            else: await asyncio.wait_for(client.chat_postEphemeral(channel=channel, user=user, thread_ts=thread_ts, text=msg), timeout=_SLACK_API_TIMEOUT)
+        except Exception:
+            pass
+
     async def _create_followup_event(
         self, event_doc: Any, original_id: str, text: str,
         channel: str, thread_ts: str, user_id: str, display_name: str,
@@ -441,7 +436,11 @@ class SlackChannel:
         tenant_kw: dict[str, Any] = {}
         if is_iam_enabled():
             principal = await resolve_slack_principal(self, user_id)
-            stamp = await resolve_slack_intake_stamp(principal, parent_event=event_doc)
+            try:
+                stamp = await resolve_slack_intake_stamp(principal, parent_event=event_doc)
+            except IAMForbiddenError:
+                logger.warning("[Audit] Denied Slack follow-up: event_id=%s user_id=%s", original_id, user_id)
+                return ""
             tenant_kw = {
                 "workspace_scope": stamp.workspace_scope,
                 "team_id": stamp.team_id,
@@ -887,6 +886,7 @@ class SlackChannel:
             if event_doc and event_doc.status == "closed":
                 display_name = await self._resolve_display_name(client, user_id)
                 new_event_id = await self._create_followup_event(event_doc, existing_event_id, text, channel, thread_ts, user_id, display_name)
+                if not new_event_id: await self._post_followup_denied(client, channel, user_id, thread_ts); return
                 await self._safe_react(client, channel, event_ts, "brain")
                 logger.info(f"Slack @mention: smart-routed to new event {new_event_id} (original {existing_event_id} was closed)")
                 return
@@ -1013,6 +1013,7 @@ class SlackChannel:
             self._dm_context[event_id] = {"channel": channel, "thread_ts": thread_ts, "user_id": user, "team_id": team_id, "_last_status_at": 0}
         if event_doc.status == "closed":
             new_event_id = await self._create_followup_event(event_doc, event_id, text, channel, thread_ts, user, display_name)
+            if not new_event_id: await self._post_followup_denied(client, channel, user, thread_ts, is_im=(channel_type == "im")); return
             if channel_type == "im":
                 self._dm_context[new_event_id] = {"channel": channel, "thread_ts": thread_ts, "user_id": user, "team_id": team_id, "_last_status_at": 0}
             try:

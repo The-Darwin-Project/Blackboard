@@ -7659,7 +7659,7 @@ class Brain:
                 })
 
             if hasattr(aligner, "trigger_kargo_event"):
-                event_id = await aligner.trigger_kargo_event(**aligner_kwargs)
+                event_id = await aligner.trigger_kargo_event(**aligner_kwargs, enforce_dedup=True)
             else:
                 for _k in ("workspace_scope", "team_id", "workspace_id", "created_by_email"):
                     aligner_kwargs.pop(_k, None)

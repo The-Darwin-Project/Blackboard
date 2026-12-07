@@ -1306,7 +1306,10 @@ class LiveAPIAdapter:
         # Intentionally unscoped (no service_filter): JARVIS's meta-cognitive role
         # requires cross-service visibility to detect patterns spanning multiple services.
         knowledge = await self._archivist.search_knowledge(query, limit=3) if hasattr(self._archivist, "search_knowledge") else []
-        memories = await self._archivist.search(query, limit=3)
+        memories = [
+            m for m in (await self._archivist.search(query, limit=3) or [])
+            if not _is_private_event(m.get("payload") or {})
+        ]
         lessons = await self._archivist.search_lessons(query, limit=3)
         lines = [f"## Deep Memory Search: '{query}'"]
         if knowledge:
@@ -1440,7 +1443,12 @@ class LiveAPIAdapter:
     async def _tool_send_event_message(self, event_id: str, message: str) -> str:
         if not event_id or not message:
             return "Error: event_id and message required"
-        current_turn = await self._get_event_turn_count(event_id)
+        event = await self._blackboard.get_event(event_id)
+        if not event:
+            return f"Error: event {event_id} not found or deleted."
+        if _is_private_event(event):
+            return f"Blocked: event {event_id} is private and inaccessible to JARVIS."
+        current_turn = len(event.conversation)
         # Rate limiter disabled -- trusting context-driven messaging SI to self-regulate.
         # Re-enable if JARVIS spams: rate_err = await self._check_rate_limit(event_id, current_turn)
         # if rate_err: return rate_err
@@ -1462,10 +1470,6 @@ class LiveAPIAdapter:
                 return f"Blocked: identical message already sent for {event_id} within the last hour."
 
         await self._record_intervention(event_id, current_turn)
-
-        event = await self._blackboard.get_event(event_id)
-        if not event:
-            return f"Error: event {event_id} not found or deleted."
         source = event.source
 
         if self._shadow:
@@ -1537,12 +1541,15 @@ class LiveAPIAdapter:
                 "Enhancement proposal stored: %s (severity=%s, event=%s)",
                 title, severity, event_id,
             )
-            await self._broadcast({
+            broadcast_msg: dict[str, Any] = {
                 "type": "cortex_proposal",
                 "title": title,
                 "severity": severity,
                 "timestamp": time.time(),
-            })
+            }
+            if event_id:
+                broadcast_msg["event_id"] = event_id
+            await self._broadcast(broadcast_msg)
             return f"Proposal '{title}' stored for operator review."
         except Exception as e:
             logger.warning("Proposal store failed: %s", e)

@@ -264,6 +264,8 @@ async def handle_consult_deep_memory(
         except Exception as e:
             logger.warning(f"Deep memory event search failed: {e}")
             results = None
+        if results and ev_for_ctx and is_iam_enabled():
+            results = [r for r in results if is_cross_event_visible(ev_for_ctx, r.get("payload") or {})]
         if results:
             has_results = True
             memory_text += "### Past Events\n"
@@ -391,14 +393,21 @@ async def _filter_journal_entries_for_caller(
     if not entries or not is_iam_enabled():
         return entries
     priv_ids: set[str] = set()
-    redis_client = getattr(bb, "redis", None)
-    priv_key = getattr(bb, "JOURNAL_PRIVATE_IDS_KEY", None)
-    if redis_client is not None and priv_key:
+    priv_fn = getattr(bb, "_priv_journal_ids", None)
+    if callable(priv_fn):
         try:
-            raw_priv = await redis_client.smembers(priv_key)
-            priv_ids = {p.decode() if isinstance(p, bytes) else str(p) for p in (raw_priv or ())}
+            priv_ids = await priv_fn()
         except Exception:
             priv_ids = set()
+    else:
+        redis_client = getattr(bb, "redis", None)
+        priv_key = getattr(bb, "JOURNAL_PRIVATE_IDS_KEY", None)
+        if redis_client is not None and priv_key:
+            try:
+                raw_priv = await redis_client.zrange(priv_key, 0, -1)
+                priv_ids = {p.decode() if isinstance(p, bytes) else str(p) for p in (raw_priv or ())}
+            except Exception:
+                priv_ids = set()
     caller_is_private = (
         caller_event is not None and infer_tenant_stamp(caller_event).workspace_scope == "private"
     )

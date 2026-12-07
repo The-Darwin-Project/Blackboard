@@ -28,7 +28,7 @@ from ..iam.runtime import is_iam_enabled
 from ..state.blackboard import BlackboardState
 from ..utils.adf import adf_to_markdown
 from ..utils.jira_context import is_valid_jira_key
-from .tenant_http_helpers import check_bound_item_mutate_or_403, filter_bound_records_for_request
+from .tenant_http_helpers import check_bound_item_mutate_or_403, filter_bound_records_for_request, is_tenant_iam_active
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/jira", tags=["jira"])
@@ -144,8 +144,11 @@ async def list_missions(
         except Exception:
             logger.exception("Failed to process Jira issue %s", issue.get("key", "<unknown>"))
 
-    if request is not None and not isinstance(caller, fastapi_params.Depends):
-        return await filter_bound_records_for_request(request, caller, results, _jira_candidates)
+    if is_tenant_iam_active():
+        if isinstance(caller, fastapi_params.Depends):
+            raise HTTPException(401, "Authentication required")
+        if request is not None:
+            return await filter_bound_records_for_request(request, caller, results, _jira_candidates)
     return results
 
 

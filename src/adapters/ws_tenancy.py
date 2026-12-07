@@ -4,22 +4,13 @@
 # 2. [Pattern]: BoundedEventStampCache (OrderedDict, O(1) LRU, max 2048) + WSClientSession + filter_ws_frame_for_client.
 """Zero-I/O WebSocket tenant frame filtering and bounded event stamp cache."""
 from __future__ import annotations
-
 from collections import OrderedDict
 from dataclasses import dataclass
 from typing import Any, Mapping
-
-from src.iam.authz_tenancy import (
-    TenantStamp,
-    can_view_tenant_item,
-    infer_tenant_stamp,
-    matches_active_scope_filter,
-)
+from src.iam.authz_tenancy import TenantStamp, can_view_tenant_item, infer_tenant_stamp, matches_active_scope_filter
 from src.iam.binding_resolver import normalize_resource_key
-
 _GLOBAL_STAMP = TenantStamp("global", None, "global", None)
-
-
+_ADMIN_ONLY_WS_TYPES = frozenset({"cortex_session_report", "cortex_handoff_report", "cortex_proposal", "cortex_thinking"})
 @dataclass
 class WSClientSession:
     """Per-connection WebSocket principal and active ScopeSwitcher state."""
@@ -73,13 +64,32 @@ def _filter_kargo_stages(session: WSClientSession, message: dict, kargo_project_
             elif session.active_scope in (None, "global") and (is_pa or not bound or session.active_scope is None): filtered.append(stage)
     return {"type": "kargo_stages_update", "stages": filtered}
 
-def filter_ws_frame_for_client(session: WSClientSession, message: dict, stamp_cache: BoundedEventStampCache, *, iam_enabled: bool = True, kargo_project_teams: Mapping[str, str] | None = None, service_teams: Mapping[str, str] | None = None) -> dict | None:
+def _filter_argocd_health(session: WSClientSession, message: dict, argocd_app_teams: Mapping[str, str] | None, *, service_teams: Mapping[str, str] | None = None) -> dict:
+    apps = message.get("applications")
+    if not isinstance(apps, list): return message
+    is_pa = getattr(session.principal, "is_platform_admin", False) is True
+    if is_pa and session.active_scope in (None, "global"): return {"type": "argocd_health_update", "applications": list(apps)}
+    if session.active_scope == "private": return {"type": "argocd_health_update", "applications": []}
+    a_map, s_map, filtered = argocd_app_teams or {}, service_teams or {}, []
+    for app in apps:
+        if not isinstance(app, dict): continue
+        ak = normalize_resource_key("argocd_app", str(app.get("argocd_app") or app.get("name") or ""))
+        sk = normalize_resource_key("service", str(app.get("service") or ""))
+        team = a_map.get(ak) or (a_map.get(ak.rsplit("/", 1)[-1]) if "/" in ak else None) or s_map.get(sk)
+        stamp = TenantStamp("team", team, f"team:{team}", None) if team else _GLOBAL_STAMP
+        if matches_active_scope_filter(session.principal, stamp, scope=session.active_scope, team_id=session.active_team): filtered.append(app)
+    return {"type": "argocd_health_update", "applications": filtered}
+
+def filter_ws_frame_for_client(session: WSClientSession, message: dict, stamp_cache: BoundedEventStampCache, *, iam_enabled: bool = True, kargo_project_teams: Mapping[str, str] | None = None, service_teams: Mapping[str, str] | None = None, argocd_app_teams: Mapping[str, str] | None = None) -> dict | None:
     """Filter outbound WS broadcast frame in O(1) without I/O or input mutation."""
     if not iam_enabled: return message
-    if message.get("type") == "kargo_stages_update": return _filter_kargo_stages(session, message, kargo_project_teams, service_teams=service_teams)
+    msg_type = message.get("type")
+    if msg_type == "kargo_stages_update": return _filter_kargo_stages(session, message, kargo_project_teams, service_teams=service_teams)
+    if msg_type == "argocd_health_update": return _filter_argocd_health(session, message, argocd_app_teams, service_teams=service_teams)
     eid = extract_event_id_from_frame(message)
-    if eid is None: return message
+    is_pa_global = getattr(session.principal, "is_platform_admin", False) is True and session.active_scope in (None, "global")
+    if eid is None: return (message if is_pa_global else None) if msg_type in _ADMIN_ONLY_WS_TYPES else message
     if eid.startswith("nw-sweep-"): return message if can_view_tenant_item(session.principal, _GLOBAL_STAMP) else None
     stamp = stamp_cache.get(eid)
-    if stamp is None: return message if (getattr(session.principal, "is_platform_admin", False) is True and session.active_scope in (None, "global")) else None
+    if stamp is None: return message if is_pa_global else None
     return message if matches_active_scope_filter(session.principal, stamp, scope=session.active_scope, team_id=session.active_team) else None

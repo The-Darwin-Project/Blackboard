@@ -79,8 +79,8 @@ def _cache_gen() -> tuple[int, int]:
     return fn() if callable(fn) else (0, 0)
 
 
-def _split_bindings(bindings: dict[tuple[str, str], str]) -> tuple[dict[str, str], dict[str, str]]:
-    return {k: v for (rt, k), v in bindings.items() if rt == "kargo_project"}, {k: v for (rt, k), v in bindings.items() if rt == "service"}
+def _split_bindings(bindings: dict[tuple[str, str], str]) -> tuple[dict[str, str], dict[str, str], dict[str, str]]:
+    return {k: v for (rt, k), v in bindings.items() if rt == "argocd_app"}, {k: v for (rt, k), v in bindings.items() if rt == "kargo_project"}, {k: v for (rt, k), v in bindings.items() if rt == "service"}
 
 
 class DashboardWSAdapter:
@@ -107,6 +107,7 @@ class DashboardWSAdapter:
         self._hydrating_eids: set[str] = set()
         self._refreshing_ws: set[WebSocket] = set()
         self._reverify_cooldowns: dict[WebSocket, float] = {}
+        self._argocd_app_teams: dict[str, str] = {}
         self._kargo_project_teams: dict[str, str] = {}
         self._service_teams: dict[str, str] = {}
         reg = getattr(blackboard, "register_stamp_listener", None)
@@ -188,16 +189,16 @@ class DashboardWSAdapter:
         raw_team = (q.get("team_id") or "").strip() or None
         return scope, (raw_team if scope == "team" and raw_team else None)
 
-    def _current_binding_maps(self) -> tuple[dict[str, str], dict[str, str]]:
+    def _current_binding_maps(self) -> tuple[dict[str, str], dict[str, str], dict[str, str]]:
         get_cached = getattr(_binding_resolver, "get_cached_bindings", None)
         if callable(get_cached) and isinstance((cached := get_cached()), dict): return _split_bindings(cached)
         snap = getattr(_binding_resolver, "_CACHE", None)
-        return _split_bindings(snap.bindings) if snap is not None else (self._kargo_project_teams, self._service_teams)
+        return _split_bindings(snap.bindings) if snap is not None else (self._argocd_app_teams, self._kargo_project_teams, self._service_teams)
 
     async def _refresh_kargo_bindings(self, session: WSClientSession | None = None) -> tuple[dict[str, str], dict[str, str]]:
         if not (is_iam_enabled() and self._auth_enabled): return {}, {}
         snap = await _binding_resolver._load_snapshot()
-        if snap is not None: self._kargo_project_teams, self._service_teams = _split_bindings(snap.bindings)
+        if snap is not None: self._argocd_app_teams, self._kargo_project_teams, self._service_teams = _split_bindings(snap.bindings)
         kargo_teams, svc_teams = self._kargo_project_teams, self._service_teams
         if session is not None:
             p, is_pa = session.principal, getattr(session.principal, "is_platform_admin", False) is True
@@ -271,13 +272,14 @@ class DashboardWSAdapter:
                 if enforced: self._unonboarded_clients.update(due.keys())
                 self._spawn_bg(self._reverify_recovered_clients(due))
         iam_active, msg_type = bool(is_iam_enabled() and self._auth_enabled), message.get("type")
-        kargo_teams, svc_teams = self._current_binding_maps() if (iam_active and msg_type == "kargo_stages_update") else (None, None)
-        if iam_active and msg_type != "kargo_stages_update":
+        is_bound_frame = msg_type in ("kargo_stages_update", "argocd_health_update")
+        argocd_teams, kargo_teams, svc_teams = self._current_binding_maps() if (iam_active and is_bound_frame) else (None, None, None)
+        if iam_active and not is_bound_frame:
             eid = extract_event_id_from_frame(message)
             if eid and not eid.startswith("nw-sweep-") and self._stamp_cache.get(eid) is None and eid not in self._hydrating_eids and len(self._hydrating_eids) < 64:
                 self._hydrating_eids.add(eid); self._spawn_bg(self._hydrate_stamp(eid))
         default_json: str | None = None
-        kargo_json_cache: dict[tuple[int, ...], str] = {}
+        bound_json_cache: dict[tuple[Any, ...], str] = {}
         disconnected: set[WebSocket] = set()
         now_wall, now_mono, cur_gen = time.time(), time.monotonic(), (_cache_gen() if iam_active else (0, 0))
         for client in tuple(self._clients):
@@ -293,15 +295,15 @@ class DashboardWSAdapter:
                 meta = self._session_meta.get(client)
                 if meta is not None and client not in self._refreshing_ws and (cur_gen != meta["gen"] or (now_mono - meta["resolved_at"]) >= 60.0):
                     self._refreshing_ws.add(client); self._spawn_bg(self._refresh_session(client))
-                filtered = filter_ws_frame_for_client(session, message, self._stamp_cache, iam_enabled=True, kargo_project_teams=kargo_teams, service_teams=svc_teams)
+                filtered = filter_ws_frame_for_client(session, message, self._stamp_cache, iam_enabled=True, kargo_project_teams=kargo_teams, service_teams=svc_teams, argocd_app_teams=argocd_teams)
                 if filtered is None: continue
                 if filtered is message:
                     if default_json is None: default_json = json.dumps(message)
                     payload_json = default_json
                 else:
-                    cache_key = tuple(id(s) for s in filtered.get("stages", ()))
-                    if (payload_json := kargo_json_cache.get(cache_key)) is None:
-                        payload_json = json.dumps(filtered); kargo_json_cache[cache_key] = payload_json
+                    items = filtered.get("stages") if msg_type == "kargo_stages_update" else filtered.get("applications", ())
+                    cache_key = (msg_type, *(id(s) for s in (items or ())))
+                    if (payload_json := bound_json_cache.get(cache_key)) is None: payload_json = bound_json_cache[cache_key] = json.dumps(filtered)
             try: await client.send_text(payload_json)
             except Exception: disconnected.add(client)
         for dc in disconnected: self._drop_ws_state(dc)
@@ -859,17 +861,13 @@ class DashboardWSAdapter:
         logger.critical("WS emergency stop: %d tasks cancelled", cancelled)
 
     async def _handle_set_scope(self, ws: WebSocket, data: dict, user=None) -> None:
-        raw_scope = (data.get("scope") or "").strip().lower() or None
-        raw_team = (data.get("team_id") or "").strip() or None
-        if raw_scope not in ("private", "team", "global"):
-            await self._ws_err(ws, "invalid_payload", "", f"Invalid scope: {raw_scope}"); return
-        if raw_scope == "team" and not raw_team:
-            await self._ws_err(ws, "invalid_payload", "", "team_id required for team scope"); return
+        raw_scope, raw_team = (data.get("scope") or "").strip().lower() or None, (data.get("team_id") or "").strip() or None
+        if raw_scope not in ("private", "team", "global"): await self._ws_err(ws, "invalid_payload", "", f"Invalid scope: {raw_scope}"); return
+        if raw_scope == "team" and not raw_team: await self._ws_err(ws, "invalid_payload", "", "team_id required for team scope"); return
         live_user = user
         if self._auth_enabled and is_iam_enabled():
             if (live_user := await self._check_ws_onboarded(ws, user, require_email=True)) is None: return
-            if getattr(live_user, "iam_degraded", False) is True:
-                await self._ws_err(ws, "iam_unavailable", "", "IAM service temporarily unavailable"); return
+            if getattr(live_user, "iam_degraded", False) is True: await self._ws_err(ws, "iam_unavailable", "", "IAM service temporarily unavailable"); return
             if raw_scope == "team":
                 is_pa = getattr(live_user, "is_platform_admin", False) is True
                 if not (raw_team and TEAM_SLUG_RE.match(raw_team) and (is_pa or (hasattr(live_user, "has_team_role") and live_user.has_team_role(raw_team, "viewer")))):
@@ -882,25 +880,19 @@ class DashboardWSAdapter:
         if not (event_id := data.get("event_id", "")): return
         live_user = user
         if self._auth_enabled and (live_user := await self._check_ws_onboarded(ws, user, event_id=event_id)) is None: return
-        if not (event := await self._blackboard.get_event(event_id)):
-            await self._ws_err(ws, "not_found", event_id, f"Event {event_id} not found"); return
+        if not (event := await self._blackboard.get_event(event_id)): await self._ws_err(ws, "not_found", event_id, f"Event {event_id} not found"); return
         if self._auth_enabled and is_iam_enabled():
-            if getattr(live_user, "iam_degraded", False) is True:
-                await self._ws_err(ws, "iam_unavailable", event_id, "IAM service temporarily unavailable"); return
-            if not can_view_tenant_item(live_user, event):
-                await self._ws_err(ws, "auth_rejected", event_id, "Not authorized to view this event"); return
+            if getattr(live_user, "iam_degraded", False) is True: await self._ws_err(ws, "iam_unavailable", event_id, "IAM service temporarily unavailable"); return
+            if not can_view_tenant_item(live_user, event): await self._ws_err(ws, "auth_rejected", event_id, "Not authorized to view this event"); return
         await ws.send_json({"type": "subscribed", "event_id": event_id})
 
     async def _handle_create_kargo_event(self, ws: WebSocket, data: dict, user=None) -> None:
         live_user = user
-        if self._auth_enabled and (live_user := await self._check_ws_onboarded(ws, user, require_email=True, auth_msg="Authentication required")) is None:
-            return
+        if self._auth_enabled and (live_user := await self._check_ws_onboarded(ws, user, require_email=True, auth_msg="Authentication required")) is None: return
         project, stage, directive = data.get("project", ""), data.get("stage", ""), data.get("directive", "")
-        if not project or not stage:
-            await ws.send_json({"type": "kargo_event_result", "status": "error", "detail": "Missing project or stage"}); return
+        if not project or not stage: await ws.send_json({"type": "kargo_event_result", "status": "error", "detail": "Missing project or stage"}); return
         if self._auth_enabled and is_iam_enabled():
-            if getattr(live_user, "iam_degraded", False) is True:
-                await self._ws_err(ws, "iam_unavailable", "", "IAM service temporarily unavailable"); return
+            if getattr(live_user, "iam_degraded", False) is True: await self._ws_err(ws, "iam_unavailable", "", "IAM service temporarily unavailable"); return
             auto_stamp = await _binding_resolver.resolve_automated_stamp([("kargo_project", project), ("service", f"{stage}@{project}")])
             if not can_mutate_tenant_item(live_user, auto_stamp, min_team_role="member"):
                 await ws.send_json({"type": "kargo_event_result", "status": "forbidden", "detail": "Insufficient permissions for Kargo project"}); return

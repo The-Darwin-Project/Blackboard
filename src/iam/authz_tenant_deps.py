@@ -5,6 +5,7 @@
 """Tenant-scoped FastAPI authentication dependencies and D8 dual-mode caller resolution."""
 from __future__ import annotations
 
+import ipaddress
 import logging
 
 from fastapi import HTTPException, Request
@@ -17,6 +18,7 @@ from src.iam.runtime import is_iam_enabled
 
 logger = logging.getLogger("darwin.iam.authz_tenant_deps")
 _D8_AUTH_HEADERS = ("authorization", "x-bff-token", "x-forwarded-email")
+_D8_PROXY_HEADERS = ("x-forwarded-for", "x-forwarded-host", "x-forwarded-proto", "forwarded")
 
 
 async def require_tenant_read(request: Request) -> PrincipalContext:
@@ -49,6 +51,19 @@ def extract_requested_scope(request: Request) -> tuple[str | None, str | None]:
     return scope, team
 
 
+def _is_external_d8_request(request: Request) -> bool:
+    if any(bool((request.headers.get(h) or "").strip()) for h in _D8_PROXY_HEADERS):
+        return True
+    host = getattr(getattr(request, "client", None), "host", None)
+    if isinstance(host, str) and host.strip():
+        try:
+            ip = ipaddress.ip_address(host.strip())
+            return not (ip.is_loopback or ip.is_private)
+        except ValueError:
+            pass
+    return False
+
+
 async def resolve_d8_optional_caller(
     request: Request,
     *,
@@ -58,6 +73,9 @@ async def resolve_d8_optional_caller(
     has_auth_header = any(bool((request.headers.get(h) or "").strip()) for h in _D8_AUTH_HEADERS)
     if not has_auth_header:
         if auth.is_auth_enabled():
+            if _is_external_d8_request(request):
+                logger.warning("[Audit] Rejected external headerless D8 request: %s %s", request.method, request.url.path)
+                raise HTTPException(status_code=401, detail="Authentication required")
             logger.info("[Audit] D8 unauthenticated callback: %s %s", request.method, request.url.path)
         return None
     user = auth.get_user_from_request(request)

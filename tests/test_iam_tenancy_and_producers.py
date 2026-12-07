@@ -5,16 +5,15 @@
 # 3. [Constraint]: <= 330L; pytestmark enforces zero RuntimeWarnings; never touch production files; keep PG16 skip gated strictly on unset IAM_TEST_DATABASE_URL.
 """ATDD specs for PR 3 Tenancy Domain, Schema v3, Binding Cache, 18 Producers & G-3 Inference (T-1..T-5)."""
 from __future__ import annotations
-import os, time
+import asyncio, os, time
 from contextlib import contextmanager
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 import asyncpg, fakeredis.aioredis, pytest
-from fastapi import FastAPI
+from fastapi import FastAPI, WebSocketDisconnect
 from httpx import ASGITransport, AsyncClient
 from slack_sdk.web.async_slack_response import AsyncSlackResponse
-from starlette.testclient import TestClient
 from src import auth
 from src.models import EventDocument, EventEvidence, EventInput, ReportMeta, ScheduleCreateRequest, ScheduledEvent, TicketNode
 
@@ -197,10 +196,22 @@ class TestT2InteractiveScopingAndClamping:
                     assert r_tk.status_code == 201 and (tk_s := await drv.bb.get_schedule(r_tk.json()["id"])).team_id == "alpha"
                     await TimeKeeperObserver(drv.bb, interval=999)._fire(tk_s)
                     assert any(e and e.source == "timekeeper" and e.team_id == "alpha" for e in [await drv.bb.get_event(eid) for eid in await drv.bb.get_active_events()])
-                ws_app = FastAPI(); ws_app.websocket("/ws")(DashboardWSAdapter(brain=mock_brain, blackboard=drv.bb, auth_enabled=True).websocket_handler)
-                tok = _jwt_headers(monkeypatch, "alpha-member@example.com", name="AlphaMem")["Authorization"].split(" ", 1)[1]
-                with TestClient(ws_app).websocket_connect(f"/ws?token={tok}&scope=team&team_id=alpha") as ws:
-                    _ = ws.receive_json(); ws.send_json({"type": "chat", "message": "ws team chat", "scope": "team", "team_id": "alpha"}); ack = ws.receive_json()
+                ws_ad = DashboardWSAdapter(brain=mock_brain, blackboard=drv.bb, auth_enabled=True)
+                ws, in_q, out_q = AsyncMock(), asyncio.Queue(), asyncio.Queue()
+                ws.headers, ws.query_params = {}, {"token": _jwt_headers(monkeypatch, "alpha-member@example.com", name="AlphaMem")["Authorization"].split(" ", 1)[1], "scope": "team", "team_id": "alpha"}
+                ws.send_json = AsyncMock(side_effect=lambda d: out_q.put_nowait(d))
+                async def _ws_recv():
+                    v = await in_q.get()
+                    if isinstance(v, BaseException): raise v
+                    return v
+                ws.receive_json = _ws_recv
+                ws_task = asyncio.create_task(ws_ad.websocket_handler(ws))
+                try:
+                    assert (await out_q.get())["type"] == "kargo_stages_update"
+                    in_q.put_nowait({"type": "chat", "message": "ws team chat", "scope": "team", "team_id": "alpha"})
+                    ack = await out_q.get()
+                finally:
+                    in_q.put_nowait(WebSocketDisconnect()); await ws_task
                 assert ack["type"] == "event_created" and (await drv.bb.get_event(ack["event_id"])).team_id == "alpha"
                 sc, mc = _make_slack_channel(drv.bb, mock_brain), AsyncMock(chat_postMessage=AsyncMock(return_value={"ts": "100.1", "channel": "C01ALPHA1"}))
                 await sc._ingest_dm("dm private", "U_MEM", "D_MEM", "im", "1.1", "1.1", client=mc)
@@ -270,6 +281,8 @@ class TestT3All18ProducersAndOffModeZeroIO:
             kargo_obs = SimpleNamespace(get_stage_status=AsyncMock(return_value={"project": "proj-alpha", "stage": "prod", "promotion": "p2", "freight": "f2", "phase": "Errored", "message": "fail2", "failed_step": "test"}))
             res_cr02 = await Brain.create_kargo_event(SimpleNamespace(agents={"_kargo_observer": kargo_obs, "_aligner": al}, blackboard=drv.bb), "proj-alpha", "prod", user=p_mem)
             assert res_cr02["status"] == "created" and created_calls[-1]["team_id"] == "alpha"
+            res_dedup = await Brain.create_kargo_event(SimpleNamespace(agents={"_kargo_observer": kargo_obs, "_aligner": al}, blackboard=drv.bb), "proj-alpha", "prod", user=p_mem)
+            assert res_dedup["status"] == "skipped"  # M6 dedup/cooldown enforced
             monkeypatch.setenv("IAM_ENABLED", "false")
             list_b_spy = AsyncMock(side_effect=AssertionError("IAM_ENABLED=false must perform 0 IAM repo calls")); monkeypatch.setattr(drv.repo, "list_bindings", list_b_spy)
             await al._trigger_event("alpha-svc", "degraded", "off mode", subject_type="argocd_app", argocd_app="alpha-svc")

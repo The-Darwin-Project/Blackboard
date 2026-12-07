@@ -8,15 +8,11 @@ from dataclasses import replace
 import logging
 from typing import Any, Sequence
 from .. import auth
-from ..iam.authz_tenancy import (
-    LEGACY_UNOWNED_OWNER, TenantStamp, can_mutate_tenant_item,
-    can_view_tenant_item, canonical_workspace_id, infer_tenant_stamp, resolve_interactive_scope,
-)
+from ..iam.authz_tenancy import LEGACY_UNOWNED_OWNER, TenantStamp, can_mutate_tenant_item, can_view_tenant_item, canonical_workspace_id, infer_tenant_stamp, resolve_interactive_scope
 from ..iam.binding_resolver import resolve_team_by_slack_channel, resolve_team_slack_channel
 from ..iam.models import IAMForbiddenError, PrincipalContext, TeamRole, normalize_email
 from ..iam.runtime import get_iam_cache, is_iam_enabled
 logger = logging.getLogger("darwin.slack.tenancy")
-
 async def resolve_slack_principal(slack_channel: Any, user_id: str, client: Any = None) -> PrincipalContext:
     """Resolve a Slack user into PrincipalContext (stateless if IAM off; degraded + SlackAccessGate roles on outage)."""
     cached_email = slack_channel._get_cached_email(user_id)
@@ -57,8 +53,12 @@ async def resolve_slack_intake_stamp(
     """Resolve G-4 channel-first TenantStamp for Slack event creation."""
     owner = normalize_email(getattr(principal, "email", None))
     if parent_event is not None:
-        if not can_mutate_tenant_item(principal, parent_event, min_team_role="member"): raise IAMForbiddenError("Not authorized to follow up on this event")
         ps = infer_tenant_stamp(parent_event)
+        if getattr(principal, "iam_degraded", False):
+            allowed = can_view_tenant_item(principal, parent_event) if ps.workspace_scope == "private" else bool(getattr(principal, "is_platform_admin", False) is True or getattr(principal, "break_glass_eligible", False))
+        else:
+            allowed = can_mutate_tenant_item(principal, parent_event, min_team_role="member")
+        if not allowed: raise IAMForbiddenError("Not authorized to follow up on this event")
         return TenantStamp(ps.workspace_scope, ps.team_id, ps.workspace_id, owner or ps.created_by_email)
     if channel_type in ("im", "modal") or (channel_id or "").startswith("D"):
         return TenantStamp("private", None, canonical_workspace_id("private", owner_email=owner or LEGACY_UNOWNED_OWNER), owner)

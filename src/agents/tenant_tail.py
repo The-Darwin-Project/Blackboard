@@ -28,7 +28,7 @@ _WS_ID_RE = re.compile(r"^(?:global|team:[a-z0-9][a-z0-9_-]{0,62}|private:[A-Za-
 
 
 def _clean_part(raw: str | None, fallback: str) -> str:
-    val = sanitize_untrusted_line(raw, max_len=128, redact=False).strip() if raw else ""
+    val = sanitize_untrusted_line(raw, max_len=128, redact=False).replace("|", "").strip() if raw else ""
     return val or fallback
 
 

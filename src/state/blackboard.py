@@ -2675,10 +2675,10 @@ return 1
                 from ..iam.authz_tenancy import infer_tenant_stamp
                 is_priv = infer_tenant_stamp(ev).workspace_scope == "private"
             if is_priv:
-                await self.redis.sadd(self.JOURNAL_PRIVATE_IDS_KEY, eid)
+                await self.redis.zadd(self.JOURNAL_PRIVATE_IDS_KEY, {eid: time.time()})
                 await self.redis.expire(self.JOURNAL_PRIVATE_IDS_KEY, 30 * 86400)
-                if await self.redis.scard(self.JOURNAL_PRIVATE_IDS_KEY) > 4096:
-                    await self.redis.spop(self.JOURNAL_PRIVATE_IDS_KEY, 256)
+                if await self.redis.zcard(self.JOURNAL_PRIVATE_IDS_KEY) > 4096:
+                    await self.redis.zremrangebyrank(self.JOURNAL_PRIVATE_IDS_KEY, 0, -4097)
         key = f"{self.JOURNAL_PREFIX}{svc}"
         timestamp = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M")
         await self.redis.rpush(key, f"[{timestamp}] {text}")
@@ -2691,7 +2691,7 @@ return 1
         return not is_iam_enabled()
 
     async def _priv_journal_ids(self) -> set[str]:
-        raw = await self.redis.smembers(self.JOURNAL_PRIVATE_IDS_KEY)
+        raw = await self.redis.zrange(self.JOURNAL_PRIVATE_IDS_KEY, 0, -1)
         return {p if isinstance(p, str) else p.decode() for p in raw} if raw else set()
 
     async def get_journal(self, service: str, *, include_private_general: bool | None = None) -> list[str]:
