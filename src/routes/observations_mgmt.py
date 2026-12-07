@@ -21,7 +21,7 @@ from datetime import datetime, timezone
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
 
-from ..auth import require_obs_admin
+from ..auth import require_authenticated_if_enabled, require_obs_admin
 from ..dependencies import get_blackboard, get_report_client
 from ..iam.authz_identity import require_onboarded_mutation
 from ..state.blackboard import BlackboardState
@@ -108,6 +108,7 @@ async def export_observations(
     format: str = "json",
     names: str | None = None,
     blackboard: BlackboardState = Depends(get_blackboard),
+    _user=Depends(require_authenticated_if_enabled),
 ):
     obs_data = await blackboard.list_observations()
     all_series = obs_data.get("observations", [])

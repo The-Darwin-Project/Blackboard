@@ -12,8 +12,9 @@ from typing import Literal, Optional
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, ConfigDict, Field
 
-from ..auth import UserContext, require_auth
+from ..auth import require_authenticated_if_enabled
 from ..dependencies import get_blackboard
+from ..iam.authz_privilege import require_platform_admin_if_enabled
 from ..state.blackboard import BlackboardState
 
 logger = logging.getLogger(__name__)
@@ -32,6 +33,7 @@ class NotePatchRequest(BaseModel):
 @router.get("")
 async def get_notebook(
     blackboard: BlackboardState = Depends(get_blackboard),
+    _user=Depends(require_authenticated_if_enabled),
 ):
     """Return all field notes sorted by timestamp."""
     notes = await blackboard.get_notes()
@@ -42,7 +44,7 @@ async def get_notebook(
 async def update_notebook_note(
     note_id: str,
     body: NotePatchRequest,
-    user: UserContext = Depends(require_auth),
+    _user=Depends(require_platform_admin_if_enabled),
     blackboard: BlackboardState = Depends(get_blackboard),
 ):
     """Update a note's content and/or category."""
@@ -57,7 +59,7 @@ async def update_notebook_note(
 @router.delete("/{note_id}")
 async def delete_notebook_note(
     note_id: str,
-    user: UserContext = Depends(require_auth),
+    _user=Depends(require_platform_admin_if_enabled),
     blackboard: BlackboardState = Depends(get_blackboard),
 ):
     """Delete a field note."""

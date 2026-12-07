@@ -69,11 +69,18 @@ from ..auth import (
     get_user_from_request,
     resolve_approval_identity,
 )
-from ..iam.authz_identity import has_stateless_approver, resolve_principal, resolve_principal_from_user
+from ..iam.authz_identity import has_stateless_approver, require_onboarded_mutation, resolve_principal, resolve_principal_from_user
 from ..iam.authz_onboarding import assert_onboarded, classify_onboarding, is_onboarding_enforced
 from ..iam.authz_privilege import require_platform_admin_if_enabled
+from ..iam.authz_tenancy import can_mutate_tenant_item, infer_tenant_stamp, is_private_casual_general
+from ..iam.authz_tenant_deps import require_tenant_read
 from ..iam.models import PrincipalContext, normalize_email
 from ..iam.runtime import is_iam_enabled
+from .tenant_http_helpers import (
+    assert_can_mutate_item_or_403, assert_can_view_item_or_403, check_bound_item_mutate_or_403,
+    filter_bound_records_for_request, filter_items_for_request, is_tenant_iam_active,
+    resolve_active_queue_caller, resolve_d8_caller,
+)
 from ..models import ConversationTurn, EventDocument, EventEvidence, EventStatus, JenkinsPendingItem, PendingAnomaly, PendingApproval
 from ..state.blackboard import BlackboardState
 from ..agents.headhunter_models import HeadhunterOperationError, redact_error_text
@@ -188,81 +195,79 @@ async def _defer_timeline_fields(
     return out
 
 
-@router.get("/active")
-async def list_active_events(
-    blackboard: BlackboardState = Depends(get_blackboard),
-):
-    """Get all active event IDs with basic metadata."""
-    event_ids = await blackboard.get_active_events()
-    events = []
-    for eid in event_ids:
+async def _fetch_live_active_events(blackboard: BlackboardState) -> list[EventDocument]:
+    live_events: list[EventDocument] = []
+    for eid in await blackboard.get_active_events():
         event = await blackboard.get_event(eid)
-        # Defensive filter: mirrors GET /waiting_approval -- a CLOSED (or missing) event
-        # id left over in EVENT_ACTIVE is the same zombie class from the other side of a
-        # partial close_event() failure (#240). Evict it opportunistically.
         if not event or event.status == EventStatus.CLOSED:
             await blackboard.redis.srem(blackboard.EVENT_ACTIVE, eid)
             continue
-        row = {
-            "id": event.id,
-            "title": getattr(event, "title", None),
-            "title_source": getattr(event, "title_source", None),
-            "source": event.source,
-            "service": event.service,
-            "subject_type": getattr(event, "subject_type", "service"),
-            "status": event.status.value,
-            "reason": event.event.reason,
-            "evidence": _serialize_evidence(event),
-            "turns": len(event.conversation),
-            "created": event.event.timeDate,
-            "created_by_email": event.created_by_email,
-            "unread_notes": getattr(event, "unread_notes", 0) or 0,
-            "subscription_active": _has_active_subscription(eid),
-            "token_total": event.token_usage.get("total_tokens") if event.token_usage else None,
-            "approval_requested_sha": getattr(event, "approval_requested_sha", None),
-        }
-        if event.status == EventStatus.DEFERRED:
-            row.update(await _defer_timeline_fields(blackboard, eid, event))
-        events.append(row)
-    return events
+        live_events.append(event)
+    return live_events
+
+
+def _serialize_summary_row(
+    event: EventDocument, *, include_active_fields: bool = False, include_approval_sha: bool = False, include_token_total: bool = False,
+) -> dict:
+    row: dict[str, Any] = {
+        "id": event.id, "title": getattr(event, "title", None), "title_source": getattr(event, "title_source", None),
+        "source": event.source, "service": event.service, "subject_type": getattr(event, "subject_type", "service"),
+        "status": event.status.value, "reason": event.event.reason, "evidence": _serialize_evidence(event),
+        "turns": len(event.conversation), "created": event.event.timeDate, "created_by_email": event.created_by_email,
+        "workspace_scope": getattr(event, "workspace_scope", None), "team_id": getattr(event, "team_id", None), "workspace_id": getattr(event, "workspace_id", None),
+    }
+    if include_active_fields: row.update({"unread_notes": getattr(event, "unread_notes", 0) or 0, "subscription_active": _has_active_subscription(event.id)})
+    if include_active_fields or include_token_total: row["token_total"] = event.token_usage.get("total_tokens") if event.token_usage else None
+    if include_active_fields or include_approval_sha: row["approval_requested_sha"] = getattr(event, "approval_requested_sha", None)
+    return row
+
+
+async def _build_active_row(blackboard: BlackboardState, event: EventDocument) -> dict:
+    row = _serialize_summary_row(event, include_active_fields=True)
+    if event.status == EventStatus.DEFERRED: row.update(await _defer_timeline_fields(blackboard, event.id, event))
+    return row
+
+
+@router.get("/active")
+async def list_active_events(request: Request, blackboard: BlackboardState = Depends(get_blackboard)):
+    """Get all active event IDs with basic metadata."""
+    caller = await resolve_active_queue_caller(request)
+    if caller is None: return []
+    live_events = await _fetch_live_active_events(blackboard)
+    return [await _build_active_row(blackboard, ev) for ev in filter_items_for_request(request, caller, live_events)]
+
+
+@router.get("/active/sidecar")
+async def list_active_events_sidecar(request: Request, blackboard: BlackboardState = Depends(get_blackboard)):
+    """D8 dual-mode active queue endpoint for internal sidecars (excludes private when headerless)."""
+    caller = await resolve_d8_caller(request)
+    live_events = await _fetch_live_active_events(blackboard)
+    visible = (
+        [e for e in live_events if not is_iam_enabled() or infer_tenant_stamp(e).workspace_scope != "private"]
+        if caller is None else filter_items_for_request(request, caller, live_events)
+    )
+    return [await _build_active_row(blackboard, ev) for ev in visible]
 
 
 @router.get("/waiting_approval")
 async def list_waiting_approval_events(
-    blackboard: BlackboardState = Depends(get_blackboard),
+    request: Request, blackboard: BlackboardState = Depends(get_blackboard), caller: PrincipalContext = Depends(require_tenant_read),
 ):
     """Get all waiting-approval event IDs with basic metadata."""
-    event_ids = await blackboard.get_waiting_approval_events()
-    events = []
-    for eid in event_ids:
+    live_events: list[EventDocument] = []
+    for eid in await blackboard.get_waiting_approval_events():
         event = await blackboard.get_event(eid)
-        # Defensive filter: a closed (or missing) event id left over in the
-        # waiting_approval set is a zombie -- desynced from actual event state (#240).
-        # Evict it opportunistically so subsequent polls don't keep re-fetching it.
         if not event or event.status == EventStatus.CLOSED:
             await blackboard.redis.srem(blackboard.EVENT_WAITING_APPROVAL, eid)
             continue
-        events.append({
-            "id": event.id,
-            "title": getattr(event, "title", None),
-            "title_source": getattr(event, "title_source", None),
-            "source": event.source,
-            "service": event.service,
-            "subject_type": getattr(event, "subject_type", "service"),
-            "status": event.status.value,
-            "reason": event.event.reason,
-            "evidence": _serialize_evidence(event),
-            "turns": len(event.conversation),
-            "created": event.event.timeDate,
-            "created_by_email": event.created_by_email,
-            "approval_requested_sha": getattr(event, "approval_requested_sha", None),
-        })
-    return events
+        live_events.append(event)
+    return [_serialize_summary_row(ev, include_approval_sha=True) for ev in filter_items_for_request(request, caller, live_events)]
 
 
 @router.get("/{event_id}/turns")
 async def get_event_turns(
     event_id: str,
+    request: Request,
     role: Optional[str] = Query(None, description="Agent role for gap calculation (qe, sysadmin, developer, architect, security_analyst, code_reviewer)"),
     since: Optional[int] = Query(None, description="Return turns after this turn number (overrides role-based gap)"),
     blackboard: BlackboardState = Depends(get_blackboard),
@@ -274,9 +279,12 @@ async def get_event_turns(
     When `since` is provided: returns turns with turn number > since (explicit polling).
     When neither: returns the full conversation.
     """
+    caller = await resolve_d8_caller(request)
     event = await blackboard.get_event(event_id)
     if not event:
         raise HTTPException(status_code=404, detail=f"Event {event_id} not found")
+    if caller is not None:
+        assert_can_view_item_or_403(caller, event, not_found_detail=f"Event {event_id} not found")
 
     conversation = event.conversation
     role_last_seen_turn = 0
@@ -318,6 +326,7 @@ class PlanStepRequest(BaseModel):
 async def update_plan_step(
     event_id: str,
     req: PlanStepRequest,
+    request: Request,
     blackboard: BlackboardState = Depends(get_blackboard),
 ):
     """Update a plan step status. Called by agent sidecars via bb_update_plan_step MCP tool.
@@ -325,24 +334,26 @@ async def update_plan_step(
     Uses brain.append_and_broadcast to go through the standard broadcast pipeline
     (WS push to UI, Slack mirror, agent blackboard_update).
     """
+    caller = await resolve_d8_caller(request)
     from ..dependencies import get_brain
-    brain = await get_brain()
+    try: brain = await get_brain()
+    except RuntimeError: brain = None
     event = await blackboard.get_event(event_id)
     if not event:
         raise HTTPException(status_code=404, detail=f"Event {event_id} not found")
+    if caller is not None:
+        assert_can_mutate_item_or_403(caller, event, min_team_role="member", not_found_detail=f"Event {event_id} not found")
 
     task_payload = {"step_id": req.step_id, "status": req.status}
     if req.test_evidence is not None:
         task_payload["test_evidence"] = req.test_evidence
 
+    turn_num = await brain.next_turn_number(event_id) if brain is not None else (max((t.turn for t in event.conversation), default=0) + 1)
     turn = ConversationTurn(
-        turn=(await brain.next_turn_number(event_id)),
-        actor=req.role or "agent",
-        action="plan_step",
-        thoughts=req.notes or f"Step {req.step_id}: {req.status}",
-        taskForAgent=task_payload,
+        turn=turn_num, actor=req.role or "agent", action="plan_step",
+        thoughts=req.notes or f"Step {req.step_id}: {req.status}", taskForAgent=task_payload,
     )
-    await brain.append_and_broadcast(event_id, turn)
+    await (brain.append_and_broadcast(event_id, turn) if brain is not None else blackboard.append_turn(event_id, turn))
 
     if req.status == "red_locked":
         await blackboard.stamp_event(event_id, red_locked_at=time.time())
@@ -359,11 +370,11 @@ async def update_plan_step(
 async def get_event_document(
     event_id: str,
     blackboard: BlackboardState = Depends(get_blackboard),
+    caller: PrincipalContext = Depends(require_tenant_read),
 ):
     """Get full event document with conversation timeline."""
     event = await blackboard.get_event(event_id)
-    if not event:
-        raise HTTPException(status_code=404, detail=f"Event {event_id} not found")
+    assert_can_view_item_or_403(caller, event, not_found_detail=f"Event {event_id} not found")
     if not event.token_usage:
         try:
             from src.agents.llm import get_token_meter
@@ -400,34 +411,24 @@ async def update_event_title(
     if auth_enabled and not user.email:
         raise HTTPException(status_code=401, detail="Authentication required")
 
-    principal = user
-    enforced = is_onboarding_enforced()
-    if enforced:
+    if is_iam_enabled() and auth_enabled:
         principal = await resolve_principal_from_user(user)
-        assert_onboarded(principal, stateless_break_glass=has_stateless_approver(user))
-
-    allowed = event.source in ("chat", "slack") and (
-        getattr(principal, "is_platform_admin", False) is True
-        or can_rename_event(
-            event.created_by_email,
-            user.email,
-            event.source,
-            user.roles,
-            auth_enabled=auth_enabled,
+        if is_onboarding_enforced(): assert_onboarded(principal, stateless_break_glass=has_stateless_approver(user))
+        if event.source not in ("chat", "slack"):
+            logger.warning("[Audit] Denied title rename: user=%s event=%s source=%s", user.email, event_id, event.source)
+            raise HTTPException(status_code=403, detail="Forbidden")
+        try: assert_can_mutate_item_or_403(principal, event, min_team_role="member", allow_stateless_approver=True, not_found_detail="Event not found")
+        except HTTPException as exc:
+            if exc.status_code == 403: logger.warning("[Audit] Denied title rename: user=%s event=%s source=%s", user.email, event_id, event.source)
+            raise
+    else:
+        allowed = event.source in ("chat", "slack") and (
+            getattr(user, "is_platform_admin", False) is True
+            or can_rename_event(event.created_by_email, user.email, event.source, user.roles, auth_enabled=auth_enabled)
         )
-    )
-    if not enforced and not allowed and event.source in ("chat", "slack") and is_iam_enabled() and auth_enabled:
-        principal = await resolve_principal_from_user(user)
-        allowed = getattr(principal, "is_platform_admin", False) is True
-
-    if not allowed:
-        if event.source in ("chat", "slack") and getattr(principal, "iam_degraded", False) is True:
-            raise HTTPException(status_code=503, detail="iam_unavailable")
-        logger.warning(
-            "[Audit] Denied title rename: user=%s event=%s source=%s",
-            user.email, event_id, event.source,
-        )
-        raise HTTPException(status_code=403, detail="Forbidden")
+        if not allowed:
+            logger.warning("[Audit] Denied title rename: user=%s event=%s source=%s", user.email, event_id, event.source)
+            raise HTTPException(status_code=403, detail="Forbidden")
 
     if req.title == getattr(event, "title", None):
         if getattr(event, "title_source", None) != "user":
@@ -452,12 +453,16 @@ async def update_event_title(
 @router.get("/{event_id}/approval")
 async def get_event_approval(
     event_id: str,
+    request: Request,
     blackboard: BlackboardState = Depends(get_blackboard),
 ):
     """Return approval status and live stamped metadata for Developer sidecar verification."""
+    caller = await resolve_d8_caller(request)
     event = await blackboard.get_event(event_id)
     if not event:
         raise HTTPException(status_code=404, detail=f"Event {event_id} not found")
+    if caller is not None:
+        assert_can_view_item_or_403(caller, event, not_found_detail=f"Event {event_id} not found")
 
     status_str = event.status.value if hasattr(event.status, "value") else str(event.status)
     is_approved = bool(event.approved_by) and status_str not in (
@@ -808,11 +813,14 @@ async def close_event_by_user(
         norm_owner = normalize_email(getattr(event, "created_by_email", None))
         norm_caller = normalize_email(getattr(principal, "email", None))
         is_owner = norm_owner is not None and norm_owner == norm_caller
-        is_admin = getattr(principal, "is_platform_admin", False) is True or has_stateless_approver(principal)
-        if not is_owner and not is_admin:
-            if getattr(principal, "iam_degraded", False) is True:
-                raise HTTPException(status_code=503, detail="iam_unavailable")
-            raise HTTPException(status_code=403, detail="Forbidden: User not authorized to close this event")
+        if is_iam_enabled():
+            min_role = "member" if (infer_tenant_stamp(event).workspace_scope == "team" and is_owner) else "maintainer"
+            assert_can_mutate_item_or_403(principal, event, min_team_role=min_role, allow_stateless_approver=True, not_found_detail=f"Event {event_id} not found")
+        else:
+            is_admin = getattr(principal, "is_platform_admin", False) is True or has_stateless_approver(principal)
+            if not is_owner and not is_admin:
+                if getattr(principal, "iam_degraded", False) is True: raise HTTPException(status_code=503, detail="iam_unavailable")
+                raise HTTPException(status_code=403, detail="Forbidden: User not authorized to close this event")
 
     if event.status == EventStatus.CLOSED:
         raise HTTPException(status_code=409, detail="Event already closed")
@@ -849,11 +857,12 @@ async def close_event_by_user(
         await blackboard.persist_report(event_id)
     except Exception as e:
         logger.warning(f"Report persistence failed for {event_id} (non-fatal): {e}")
-    # Write to ops journal so Brain has temporal context for this closure
-    await blackboard.append_journal(
-        event.service,
-        f"{event.event.reason} -- user force-closed. {body.reason}"
-    )
+    # Write to ops journal so Brain has temporal context for this closure (skip private events)
+    if not (is_iam_enabled() and infer_tenant_stamp(event).workspace_scope == "private"):
+        await blackboard.append_journal(
+            event.service,
+            f"[{event_id}] User force-closed: {body.reason}",
+        )
     # Archive to deep memory (fire-and-forget, same path as Brain._close_and_broadcast)
     try:
         brain = await get_brain()
@@ -894,7 +903,9 @@ async def enforce_casual_domain(
     # caller is *someone*, not that they own this event. can_override_domain is strictly
     # deny-by-default: unowned/automated events (created_by_email=None) can NEVER be
     # forced to casual. Only the event creator can override domain.
-    if not can_override_domain(event.created_by_email, user.email):
+    if not can_override_domain(event.created_by_email, user.email) or (
+        is_tenant_iam_active() and not can_mutate_tenant_item(user, event, min_team_role="member")
+    ):
         logger.warning(
             "[Audit] Denied domain override: event_id=%s caller_email=%s owner_email=%s",
             event_id, user.email, event.created_by_email,
@@ -923,19 +934,20 @@ async def enforce_casual_domain(
 async def get_event_report(
     event_id: str,
     blackboard: BlackboardState = Depends(get_blackboard),
+    caller: PrincipalContext = Depends(require_tenant_read),
 ):
     """Get full event report as Markdown with service metadata and architecture."""
     event = await blackboard.get_event(event_id)
-    if not event:
-        raise HTTPException(status_code=404, detail="Event not found")
+    assert_can_view_item_or_403(caller, event, not_found_detail="Event not found")
 
     service_meta = await blackboard.get_service(event.service)
 
     from ..utils.event_markdown import event_to_markdown
     content = event_to_markdown(event, service_meta, "")
 
-    # Add journal context
-    journal = await blackboard.get_journal(event.service)
+    # Add journal context (hide private entries unless caller is platform_admin)
+    include_priv = bool(getattr(caller, "is_platform_admin", False) is True) if is_tenant_iam_active() else True
+    journal = await blackboard.get_journal(event.service, include_private_general=include_priv)
     if journal:
         content += "\n\n## Service Ops Journal\n\n"
         for entry in journal:
@@ -946,33 +958,14 @@ async def get_event_report(
 
 @router.get("/closed/list")
 async def list_closed_events(
-    limit: int = Query(50, ge=1, le=200),
-    blackboard: BlackboardState = Depends(get_blackboard),
+    request: Request, limit: int = Query(50, ge=1, le=200),
+    blackboard: BlackboardState = Depends(get_blackboard), caller: PrincipalContext = Depends(require_tenant_read),
 ):
     """Get recently closed events."""
-    closed_ids = await blackboard.get_recently_closed_event_ids(
-        limit=limit, since_seconds=86400,
-    )
-    events = []
-    for eid in closed_ids:
-        event = await blackboard.get_event(eid)
-        if event:
-            events.append({
-                "id": event.id,
-                "title": getattr(event, "title", None),
-                "title_source": getattr(event, "title_source", None),
-                "source": event.source,
-                "service": event.service,
-                "subject_type": getattr(event, "subject_type", "service"),
-                "status": event.status.value,
-                "reason": event.event.reason,
-                "evidence": _serialize_evidence(event),
-                "turns": len(event.conversation),
-                "created": event.event.timeDate,
-                "created_by_email": event.created_by_email,
-                "token_total": event.token_usage.get("total_tokens") if event.token_usage else None,
-            })
-    return events
+    scan_window = min(max(limit * 10, 200), 500) if is_tenant_iam_active() else limit
+    closed_ids = await blackboard.get_recently_closed_event_ids(limit=scan_window, since_seconds=86400)
+    fetched = [ev for eid in closed_ids if (ev := await blackboard.get_event(eid)) is not None]
+    return [_serialize_summary_row(ev, include_token_total=True) for ev in filter_items_for_request(request, caller, fetched)[:limit]]
 
 
 @router.post("/admin/rebuild-deep-memory")
@@ -1044,6 +1037,19 @@ class LessonRequest(BaseModel):
     channel: str = Field(default="external", pattern=r"^(external|experience)$")
 
 
+async def _resolve_memory_target(payload: dict, eid: Any, bb_cache: list[Any]) -> Any:
+    if payload.get("workspace_scope"): return payload
+    if not eid: return None
+    if not bb_cache:
+        try: bb_cache.append(await get_blackboard())
+        except RuntimeError: bb_cache.append(None)
+    return await bb_cache[0].get_event(str(eid)) if bb_cache[0] else None
+
+
+def _needs_memory_tenant_filter(user: Any) -> bool:
+    return bool(is_tenant_iam_active() and isinstance(user, PrincipalContext) and not getattr(user, "is_platform_admin", False))
+
+
 @router.get("/admin/memories")
 async def scroll_memories(
     limit: int = Query(default=50, ge=1, le=200),
@@ -1060,6 +1066,15 @@ async def scroll_memories(
     qdrant_filter = {"must": [{"key": "service", "match": {"value": service}}]} if service else None
     result = await archivist.scroll_memories(limit=limit, offset=cursor, filter=qdrant_filter)
     items = result.get("items", [])
+    if _needs_memory_tenant_filter(_user):
+        from ..iam.authz_tenancy import can_view_tenant_item
+        bb_cache: list[Any] = []
+        visible_items: list[dict] = []
+        for p in items:
+            pl = p.get("payload") or {}
+            if (t := await _resolve_memory_target(pl, pl.get("event_id"), bb_cache)) is not None and can_view_tenant_item(_user, t):
+                visible_items.append(p)
+        items = visible_items
     if q:
         ql = q.lower()
         items = [
@@ -1081,6 +1096,10 @@ async def get_memory(event_id: str, _user=Depends(require_authenticated_if_enabl
     result = await archivist.get_memory(event_id)
     if not result:
         raise HTTPException(404, f"Memory not found for {event_id}")
+    if _needs_memory_tenant_filter(_user):
+        target = await _resolve_memory_target(result.get("payload") or {}, event_id, [])
+        if target is None: raise HTTPException(403, "Forbidden")
+        assert_can_view_item_or_403(_user, target, not_found_detail=f"Memory not found for {event_id}")
     return result
 
 
@@ -1493,9 +1512,24 @@ async def update_knowledge(knowledge_id: str, req: KnowledgeUpdateRequest, _user
     return {"status": "updated", "knowledge_id": knowledge_id}
 
 
+def _aligner_candidates(row: dict) -> list[tuple[str, str]]:
+    cands: list[tuple[str, str]] = [("argocd_app", a)] if (a := str(row.get("argocd_app") or "").strip()) else []
+    if t := str(row.get("target") or "").strip(): cands.extend([("argocd_app", t), ("service", t)])
+    return cands
+
+
+def _jenkins_candidates(row: dict) -> list[tuple[str, str]]:
+    cands: list[tuple[str, str]] = [("ci_job", j)] if (j := str(row.get("job_name") or "").strip()) else []
+    if t := str(row.get("target") or "").strip(): cands.extend([("ci_job", t), ("service", t)])
+    if s := str(row.get("service") or "").strip(): cands.append(("service", s))
+    return cands
+
+
 @router.get("/aligner/pending", response_model=list[PendingAnomaly])
 async def aligner_pending_items(
+    request: Request,
     blackboard: BlackboardState = Depends(get_blackboard),
+    caller: PrincipalContext = Depends(require_tenant_read),
 ):
     """Pending anomalies in the Aligner dwell queue."""
     members = await blackboard.redis.zrange(
@@ -1509,12 +1543,14 @@ async def aligner_pending_items(
         meta = {} if meta_json is None else json.loads(meta_json)
         target, scope = member.split("|", 1) if "|" in member else (member, "unknown")
         result.append({"key": member, "target": target, "first_seen": score, **meta})
-    return result
+    return await filter_bound_records_for_request(request, caller, result, _aligner_candidates)
 
 
 @router.get("/jenkins/pending", response_model=list[JenkinsPendingItem])
 async def jenkins_pending_items(
+    request: Request,
     blackboard: BlackboardState = Depends(get_blackboard),
+    caller: PrincipalContext = Depends(require_tenant_read),
 ):
     """Pending CI signals in the Jenkins dwell queue.
 
@@ -1535,7 +1571,7 @@ async def jenkins_pending_items(
             "first_seen": score,
             **meta,
         })
-    return result
+    return await filter_bound_records_for_request(request, caller, result, _jenkins_candidates)
 
 
 _HH_SEGMENT_RE = re.compile(r"^[A-Za-z0-9_.-]+$")
@@ -1728,7 +1764,11 @@ async def _read_headhunter_snapshot_safe(blackboard: BlackboardState | None, pla
         return None
 
 
-async def _require_headhunter_operator(request: Request, action: str) -> PrincipalContext:
+async def _require_headhunter_operator(
+    request: Request,
+    action: str,
+    repo_candidates: list[tuple[str, str]] | None = None,
+) -> PrincipalContext:
     from .. import auth
 
     auth_enabled = auth.is_auth_enabled()
@@ -1739,15 +1779,20 @@ async def _require_headhunter_operator(request: Request, action: str) -> Princip
         logger.warning("[Audit] Denied Headhunter operator %s: unauthenticated", action)
         raise HTTPException(status_code=401, detail="Authentication required")
     bg, enforced = has_stateless_approver(user), is_onboarding_enforced()
-    if not enforced and bg:
+    if not is_iam_enabled() and bg:
         logger.info("[Audit] Allowed Headhunter operator %s for %s (stateless)", action, user.email)
         return PrincipalContext.from_user(user, resolution="stateless")
     if enforced or is_iam_enabled():
         principal = await resolve_principal_from_user(user)
-        if getattr(principal, "is_platform_admin", False) is True or (enforced and bg):
+        if getattr(principal, "is_platform_admin", False) is True or (getattr(principal, "iam_degraded", False) is True and bg):
             if enforced:
                 assert_onboarded(principal, stateless_break_glass=bg)
             logger.info("[Audit] Allowed Headhunter operator %s for %s (%s)", action, user.email, "stateless" if bg else "platform_admin")
+            return principal
+        if repo_candidates and is_iam_enabled():
+            if enforced: assert_onboarded(principal, stateless_break_glass=bg)
+            await check_bound_item_mutate_or_403(principal, repo_candidates, min_team_role="maintainer", allow_stateless_approver=True)
+            logger.info("[Audit] Allowed Headhunter operator %s for %s (team_maintainer)", action, user.email)
             return principal
         if getattr(principal, "iam_degraded", False) is True:
             raise HTTPException(status_code=503, detail="iam_unavailable")
@@ -1766,15 +1811,31 @@ async def _hh_breaker_dep(request: Request, platform: Literal["gitlab", "github"
     return await _require_headhunter_operator(request, f"breaker_reset:{platform}")
 
 
+def _hh_repo_candidates(plat: Any, *, owner: Any = None, repo: Any = None, path: Any = None, project_id: Any = None, include_service: bool = False) -> list[tuple[str, str]]:
+    ppath = str(path or "").strip() or (f"{owner}/{repo}" if owner and repo else "")
+    if plat == "github":
+        return ([("github_repo", ppath), ("service", ppath)] if include_service else [("github_repo", ppath)]) if ppath else []
+    if plat == "gitlab":
+        cands: list[tuple[str, str]] = [("gitlab_repo", ppath)] if ppath else []
+        if project_id is not None: cands.append(("gitlab_repo", str(project_id)))
+        return cands
+    return []
+
+
 async def _hh_item_dep(request: Request, action: Literal["promote", "dismiss", "requeue"]) -> PrincipalContext:
-    label = f"item_{action}"
+    label, candidates = f"item_{action}", None
     try:
         raw = await request.json()
-        if isinstance(raw, dict) and raw.get("platform") in ("gitlab", "github") and type(raw.get("item_number")) is int:
-            label = f"item_{action}:{raw['platform']}:{raw['item_number']}"
-    except Exception:
-        pass
-    return await _require_headhunter_operator(request, label)
+        if isinstance(raw, dict):
+            plat = raw.get("platform")
+            if plat in ("gitlab", "github") and type(raw.get("item_number")) is int:
+                label = f"item_{action}:{plat}:{raw['item_number']}"
+            if plat == "github" and raw.get("owner") and raw.get("repo"):
+                candidates = _hh_repo_candidates(plat, owner=raw["owner"], repo=raw["repo"])
+            elif plat == "gitlab":
+                candidates = _hh_repo_candidates(plat, project_id=raw.get("project_id")) if raw.get("project_id") is not None else _hh_repo_candidates(plat, owner=raw.get("owner"), repo=raw.get("repo"), path=raw.get("project_path"))
+    except Exception: pass
+    return await _require_headhunter_operator(request, label, repo_candidates=candidates)
 
 
 async def _resolve_di(request: Request | None, dep_fn):
@@ -1849,8 +1910,15 @@ def _match_snapshot_item(snap: object, req: HeadhunterItemActionRequest) -> tupl
     return None
 
 
+def _hh_row_candidates(row: dict) -> list[tuple[str, str]]:
+    return _hh_repo_candidates(row.get("platform"), path=row.get("project_path"), project_id=row.get("project_id"), include_service=True)
+
+
 @router.get("/headhunter/pending")
-async def headhunter_pending_todos():
+async def headhunter_pending_todos(
+    request: Request,
+    caller: PrincipalContext = Depends(require_tenant_read),
+):
     """Return pending/queued/active Headhunter items via pure Redis reads (zero HTTP calls)."""
     from ..agents.headhunter import ACTION_PRIORITY
 
@@ -1901,6 +1969,7 @@ async def headhunter_pending_todos():
     for wid in waiting_ids:
         event_status_by_id[wid] = EventStatus.WAITING_APPROVAL.value
 
+    bb_row_events: dict[int, EventDocument] = {}
     bb_rows: list[dict] = []
     if event_status_by_id:
         eids = list(event_status_by_id)
@@ -1959,6 +2028,7 @@ async def headhunter_pending_todos():
                 row["status"] = ev_status
 
             if row is not None:
+                bb_row_events[id(row)] = event
                 bb_rows.append(row)
 
     pid_to_path: dict[int, str] = {}
@@ -1996,11 +2066,19 @@ async def headhunter_pending_todos():
         seen_snap_keys.update(rkeys)
 
     result.sort(key=lambda t: t.get("created_at") or "")
+    if is_tenant_iam_active():
+        return [
+            row for row in result
+            if (filter_items_for_request(request, caller, [bb_row_events[id(row)]]) if id(row) in bb_row_events
+                else await filter_bound_records_for_request(request, caller, [row], _hh_row_candidates))
+        ]
     return result
 
 
 @router.get("/headhunter/status")
-async def headhunter_platform_status():
+async def headhunter_platform_status(
+    _caller: PrincipalContext = Depends(require_tenant_read),
+):
     """Return per-platform Headhunter poll & circuit-breaker telemetry from Redis snapshots."""
     try:
         blackboard = await get_blackboard()
@@ -2115,11 +2193,12 @@ async def reset_headhunter_breaker(
     return {"reset": True, "debounced": False, "platform": platform, "state": "closed"}
 
 
-@router.post("/headhunter/items/{action}", dependencies=[Depends(_hh_item_dep)])
+@router.post("/headhunter/items/{action}")
 async def headhunter_item_action(
     action: Literal["promote", "dismiss", "requeue"],
     req: HeadhunterItemActionRequest,
     request: Request,
+    caller: PrincipalContext = Depends(_hh_item_dep),
 ):
     """Operator control for a queued/pending Headhunter item (exact snapshot membership required)."""
     try:
@@ -2144,6 +2223,8 @@ async def headhunter_item_action(
             detail=f"Item {req.platform}#{req.item_number} not found in active Headhunter queue/pending snapshot",
         )
     matched_item, matched_raw = matched
+    item_cands = _hh_repo_candidates(req.platform, path=_snap_attr(matched_item, "project_ref", ""), project_id=matched_raw.get("project_id"))
+    await check_bound_item_mutate_or_403(caller, item_cands, min_team_role="maintainer", allow_stateless_approver=True)
 
     hh = await _get_headhunter_or_503(request)
     acquired, lock = await _acquire_hh_poll_lock(hh)
