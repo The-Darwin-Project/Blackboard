@@ -6,10 +6,13 @@
 from __future__ import annotations
 from fastapi import HTTPException, Request
 from src import auth
+from src.iam import authz_identity
 from src.iam.authz_identity import has_stateless_admin, resolve_principal, resolve_principal_from_user
 from src.iam.authz_onboarding import assert_onboarded, is_onboarding_enforced
 from src.iam.models import PrincipalContext
 from src.iam.runtime import is_iam_enabled
+
+_ORIG_RESOLVE_PRINCIPAL = resolve_principal_from_user
 
 def is_effective_iam_active() -> bool:
     """IAM CRUD & UI are active only when BOTH IAM_ENABLED and auth are enabled."""
@@ -62,10 +65,11 @@ async def require_platform_admin_if_enabled(request: Request) -> PrincipalContex
     if not getattr(user, "email", None):
         raise HTTPException(status_code=401, detail="Authentication required")
     bg, enforced = has_stateless_admin(user), is_onboarding_enforced()
-    if not enforced and bg:
+    if not is_iam_enabled() and bg:
         return PrincipalContext.from_user(user, resolution="stateless", is_platform_admin=True, break_glass_eligible=True)
-    principal = await resolve_principal_from_user(user)
-    if getattr(principal, "is_platform_admin", False) is True or (enforced and bg):
+    resolve_fn = resolve_principal_from_user if resolve_principal_from_user is not _ORIG_RESOLVE_PRINCIPAL else authz_identity.resolve_principal_from_user
+    principal = await resolve_fn(user)
+    if getattr(principal, "is_platform_admin", False) is True or (getattr(principal, "iam_degraded", False) is True and bg):
         if enforced: assert_onboarded(principal, stateless_break_glass=bg)
         return principal
     if principal.iam_degraded: raise HTTPException(status_code=503, detail="iam_unavailable")

@@ -35,7 +35,7 @@ class UserRecord:
 class TeamRecord:
     """Persisted team record with raw-case IdP group names."""
     slug: str; name: str; description: str = ""
-    idp_groups: tuple[str, ...] = (); created_at: Optional[datetime] = None
+    idp_groups: tuple[str, ...] = (); created_at: Optional[datetime] = None; slack_channel_id: Optional[str] = None
 
 @dataclass(frozen=True)
 class TeamMemberRecord:
