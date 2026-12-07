@@ -690,14 +690,19 @@ class TestSection6cFitnessAndSeamGuards:
         )
 
     def test_section6c_hexagonal_seam_and_modularity_guards(self):
-        """Verify <=100-line budget on prefix_builder.py & event_state_tail.py, zero Redis/LLM/Brain
-        imports in those pure helpers, and zero runtime src.agents imports in turn_decay.py & maintainers.py."""
+        """Verify <=100-line budget on prefix_builder.py, event_state_tail.py, & tenant_tail.py,
+        zero Redis/LLM/Brain imports in those pure helpers, 0-byte diff on prefix_builder.py &
+        event_state_tail.py vs origin/main, and zero runtime src.agents imports in turn_decay.py & maintainers.py."""
+        import subprocess
+
         prefix_builder_path = _REPO_ROOT / "src" / "agents" / "prefix_builder.py"
         event_state_tail_path = _REPO_ROOT / "src" / "agents" / "event_state_tail.py"
+        tenant_tail_path = _REPO_ROOT / "src" / "agents" / "tenant_tail.py"
         turn_decay_path = _REPO_ROOT / "src" / "utils" / "turn_decay.py"
         maintainers_path = _REPO_ROOT / "src" / "utils" / "maintainers.py"
 
-        for pure_path in (prefix_builder_path, event_state_tail_path):
+        for pure_path in (prefix_builder_path, event_state_tail_path, tenant_tail_path):
+            assert pure_path.exists(), f"Missing required pure tail/prefix module: {pure_path.relative_to(_REPO_ROOT)}"
             line_count = len(pure_path.read_text(encoding="utf-8").splitlines())
             assert line_count <= 100, f"{pure_path.name} has {line_count} lines (ceiling: 100)"
             _assert_no_forbidden_imports(
@@ -714,3 +719,24 @@ class TestSection6cFitnessAndSeamGuards:
 
         for util_path in (turn_decay_path, maintainers_path):
             _assert_no_forbidden_imports(util_path, ("src.agents",))
+
+        has_origin_main = subprocess.run(
+            ["git", "rev-parse", "--verify", "--quiet", "origin/main"],
+            cwd=str(_REPO_ROOT),
+            capture_output=True,
+            text=True,
+        )
+        if has_origin_main.returncode == 0:
+            diff_proc = subprocess.run(
+                [
+                    "git", "diff", "--exit-code", "origin/main", "--",
+                    "src/agents/prefix_builder.py", "src/agents/event_state_tail.py",
+                ],
+                cwd=str(_REPO_ROOT),
+                capture_output=True,
+                text=True,
+            )
+            assert diff_proc.returncode == 0, (
+                "VMER-2450 invariant violated: prefix_builder.py / event_state_tail.py must have 0-byte diff vs origin/main:\n"
+                f"{diff_proc.stdout}"
+            )

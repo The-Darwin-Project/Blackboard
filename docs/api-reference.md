@@ -43,6 +43,7 @@ POST /chat/
 
 ```text
 GET  /queue/active                    # List active events with metadata
+GET  /queue/active/sidecar            # Internal D8 sidecar active-events list (unauthenticated headerless callback; RBAC if auth headers supplied)
 GET  /queue/waiting_approval           # Events parked for human approval (all sources)
 GET  /queue/{event_id}                # Full event document with conversation
 GET  /queue/{event_id}/turns          # Paginated conversation turns (optional ?role=, ?since=)
@@ -61,6 +62,8 @@ POST /queue/headhunter/items/{action} # Operator-gated item action (promote -> 2
 ```
 
 * `PATCH /queue/{event_id}/title` permits renaming `chat` and `slack` events by the event creator, stateless approvers/admins (`APPROVER_GROUPS` / `OBS_ADMIN_GROUPS`), and IAM platform admins (`is_platform_admin=true`, both when `IAM_ENFORCE_ONBOARDING` is `false` and `true`).
+* **Workspace Scope Filtering (`X-Darwin-Scope` / `X-Darwin-Team`):** When `IAM_ENABLED=true` and auth is enabled, tenant-scoped list/read routes accept `X-Darwin-Scope` (`private` | `team` | `global`) and `X-Darwin-Team` (`<team-slug>`) headers (or `?scope=` / `?team_id=` query equivalents). Non-admins selecting `global` view **`Global Fleet (Read-Only)`** (`global`-scoped items only; mutations on `global` items fail `403 Forbidden`), whereas `is_platform_admin` callers view **`Global (All)`** across all workspaces and may mutate any scope (**G-2**).
+* **Single-Item Error Ordering (`G-5`) & `GET /queue/active`:** Single-item reads and mutations (`/queue/{event_id}*`, `/events/{id}/*`, `/reports/{event_id}`, `/api/journal/{service_name}`) return `404 Not Found` when the target item is missing **before** evaluating `403 Forbidden`, preserving standard REST `404`-vs-`403` semantics. `GET /queue/active` stays exempt from `403 onboarding_required`: valid Release Console `X-BFF-Token`-only reachability probes (with empty `X-Forwarded-Email`) return `200 []`, while authenticated callers receive active events filtered by `can_view_tenant_item` and active scope selection; sidecar MCP tools use `GET /queue/active/sidecar` (`D8`).
 
 ### Headhunter Queue & Operator Controls
 
@@ -123,9 +126,9 @@ POST   /api/iam/join-requests                     # Submit team join request (40
 POST   /api/iam/join-requests/{id}/decision       # Approve/reject join request (Admin; 400 on already_decided or invalid role)
 POST   /api/iam/assistance-request                # Submit onboarding assistance request (409 on pending duplicate)
 POST   /api/iam/assistance-requests/{id}/resolve  # Resolve assistance request (Platform Admin; 400 on already_decided or role=team_admin)
-GET    /api/iam/teams                             # List teams (idp_groups redacted for non-admins; exempt)
-POST   /api/iam/teams                             # Create team (Platform Admin)
-PATCH  /api/iam/teams/{slug}                      # Update team metadata / IdP groups (Platform Admin)
+GET    /api/iam/teams                             # List teams (idp_groups redacted unless platform_admin or team_admin of that team; exempt)
+POST   /api/iam/teams                             # Create team (Platform Admin; optional slack_channel_id, 409 on duplicate)
+PATCH  /api/iam/teams/{slug}                      # Update team description/slack_channel_id (team_admin of {slug}) or name/idp_groups (Platform Admin)
 DELETE /api/iam/teams/{slug}                      # Delete team (Platform Admin)
 GET    /api/iam/teams/{slug}/members              # List team memberships (Admin)
 PUT    /api/iam/teams/{slug}/members/{email}      # Upsert member role (409 idp_managed on viewer for IdP rows)
@@ -178,6 +181,7 @@ PATCH /api/iam/me/preferences
   * `ALWAYS_ONBOARDED_ROUTES`: `PATCH /api/iam/me/preferences` requires both `onboarding_completed_at` and `ai_governance_ack_at` (`403 onboarding_required`) even when `IAM_ENFORCE_ONBOARDING=false`.
   * `GATED_ROUTES`: all user/admin mutations (`POST /chat/`, `POST /feedback` which returns `401` for anonymous callers when auth is enabled, `POST /jira/missions/{key}/*`, `POST /api/observations/manage/report`, `/api/timekeeper*`, `/api/notebook/*`, `/queue/{id}/{title,approve,reject,decision,close,enforce-casual}`, `/queue/admin/*`, `/queue/headhunter/*`, and authenticated `/shifts/*`, `/api/knowledge-graph/*`, `GET /queue/admin/*`) return `403 {"detail": "onboarding_required"}` until onboarded (or `503 iam_unavailable` when PG16 is down without stateless break-glass).
   * REST `POST /api/iam/join-requests/{id}/decision` and `POST /api/iam/assistance-requests/{id}/resolve` restrict roles to `JOIN_ROLES` (`viewer` | `member` | `maintainer`, rejecting `team_admin` with `400`) and return `400 Bad Request` on `already_decided`.
+  * **Team Slack Channel Binding (`PATCH /api/iam/teams/{slug}` & `POST /api/iam/teams`)**: `team_admin` callers of `{slug}` may update `description` and `slack_channel_id` (changing `name` or `idp_groups` remains `platform_admin`-only -> `403`). Setting `slack_channel_id` validates `^C[A-Z0-9]{4,31}$`, rejects the default `#darwin-infra` (`SLACK_INFRA_CHANNEL`) with `400`, runs a `2.0s`-bounded Slack `conversations_info` `is_member` check (`400` if not a member, `503` if the Slack client is unavailable or times out for non-platform-admins), and enforces `409 Conflict` uniqueness (`uq_teams_slack_channel_id`).
 
 ```text
 POST /queue/admin/rebuild-deep-memory # Re-index deep memory from closed events
@@ -300,7 +304,7 @@ POST /api/cortex/proposals/dismiss    # Dismiss proposals by timestamps {timesta
 ## Flow Observability
 
 ```text
-GET /flow                             # Queue depth, active events, automated WIP (excludes chat, slack, jarvis), agent utilization, token totals, per-pool TPM metrics (vertex_gemini, vertex_claude, enmaas, peak_pool_utilization_pct)
+GET /flow                             # Queue depth, active events, automated WIP (excludes chat, slack, jarvis), wip_by_team, agent utilization, token totals, per-pool TPM metrics (vertex_gemini, vertex_claude, enmaas, peak_pool_utilization_pct)
 GET /flow/history                     # FlowSnapshot time-series (60s intervals, Redis sorted set; includes automated WIP and per-pool TPM metrics)
 GET /flow/{event_id}                  # Value stream breakdown (queue_wait, routing, execution, total_lead_time)
 ```

@@ -442,16 +442,30 @@ async def test_h2_pool_timeouts_postgres_error_bootstrap_json_and_auth_only(monk
     await on_iam_healthy(boot_pool, InMemoryIAMRepository())
     assert boot_pool.is_healthy is True
 
-    # 4. require_authenticated_if_enabled is authN-only (zero IAM resolver/DB hits)
+    # 4. require_authenticated_if_enabled is authN-only when IAM_ENABLED=false, and resolves principal without onboarding block when IAM_ENABLED=true
+    from src.iam.models import PrincipalContext
+
     monkeypatch.setattr(auth, "DEX_ENABLED", True)
-    monkeypatch.setenv("IAM_ENABLED", "true")
+    monkeypatch.setenv("IAM_ENABLED", "false")
     req = MagicMock(spec=Request)
-    with patch("src.auth.get_user_from_request", return_value=auth.UserContext(user_id="u1", email="u1@example.com")), \
+    user_ctx = auth.UserContext(user_id="u1", email="u1@example.com")
+    with patch("src.auth.get_user_from_request", return_value=user_ctx), \
          patch("src.iam.authz_identity.resolve_principal_from_user") as mock_res:
         p = await require_authenticated_if_enabled(req)
         assert p.email == "u1@example.com"
         assert p.resolution == "stateless"
         mock_res.assert_not_called()
+
+    monkeypatch.setenv("IAM_ENABLED", "true")
+    monkeypatch.setenv("IAM_ENFORCE_ONBOARDING", "false")
+    resolved_p = PrincipalContext.from_user(user_ctx, resolution="postgres", onboarding_completed_at=None)
+    with patch("src.auth.get_user_from_request", return_value=user_ctx), \
+         patch("src.iam.authz_identity.resolve_principal_from_user", new=AsyncMock(return_value=resolved_p)) as mock_res:
+        p = await require_authenticated_if_enabled(req)
+        mock_res.assert_awaited_once_with(user_ctx)
+        assert p is resolved_p
+        assert p.email == "u1@example.com"
+        assert p.onboarding_completed_at is None
 
 
 @pytest.mark.asyncio

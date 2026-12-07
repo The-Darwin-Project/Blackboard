@@ -127,9 +127,14 @@ The BFF maintains a local set of `event_id`s belonging to the current user:
 
 ## 5. REST Endpoints
 
-Read-only Ops GET endpoints (such as `GET /queue/active`) remain unauthenticated in PR 2 (internal cluster access; multi-tenant scoping lands in PR 3), whereas user/admin mutations (`POST /chat/`, `/queue/{id}/*`, `/queue/admin/*`, `/feedback`, etc.) and `/api/iam/*` + `GET /auth/me` routes authenticate via `X-Forwarded-Email` + `X-BFF-Token` when `TRUSTED_PROXY_ENABLED=true`.
+When `IAM_ENABLED=true` and auth is enabled, tenant-scoped REST endpoints (including `GET /queue/active`, `GET /queue/{event_id}`, and `GET /queue/closed/list`) authenticate via `X-Forwarded-Email` + `X-BFF-Token` (`401` on invalid or missing proxy credentials) and support workspace filtering via `X-Darwin-Scope` / `X-Darwin-Team` headers (`?scope=` / `?team_id=` query equivalents).
 
 ### `GET /queue/active` -- List active events
+
+**BFF Health Probe (`200 []`) vs Scoped Response:**
+- When `TRUSTED_PROXY_ENABLED=true`, an `X-BFF-Token`-only reachability probe (valid `X-BFF-Token` with empty `X-Forwarded-Email`) returns `200 []` without requiring `X-Forwarded-Email`, even during PG16 degradation (`D7` liveness).
+- Missing/invalid proxy credentials (`X-BFF-Token` or `X-Forwarded-Email` when not a valid probe) return `401 Unauthorized` when `IAM_ENABLED=true` and auth is enabled.
+- User-forwarded `X-Darwin-Scope` (`private` | `team` | `global`) and `X-Darwin-Team` (`<team-slug>`) filter active events by caller visibility (`can_view_tenant_item`) and requested scope, strictly exempt from `403 onboarding_required` (`T-8`).
 
 **Response:** Array of event metadata objects
 
@@ -262,3 +267,7 @@ Key `action` values: `triage`, `investigate`, `plan`, `execute`, `approve`, `rej
 - **WebSocket `onboarding_required` & `_unonboarded_clients`**: Un-onboarded sockets may still connect, are tracked in `_unonboarded_clients` (suppressing cluster broadcasts with zero I/O in the broadcast loop), receive `{"type": "error", "kind": "onboarding_required", ...}` on work frames (`chat`, `user_message`, `approve`, `approval_decision`, `create_kargo_event`) without dropping the socket, and promote automatically on the next inbound work frame (or `/ws` reconnect) once `POST /api/iam/onboarding` completes (`emergency_stop` remains exempt).
 - **BFF Exemptions**: `GET /queue/active`, `GET /auth/me`, `GET /api/iam/me`, `GET /api/iam/teams`, `GET /api/iam/me/requests`, and `POST /api/iam/onboarding` are strictly exempt from `onboarding_required`.
 - **Pre-Flip Release Console BFF Verification**: Before enabling `IAM_ENFORCE_ONBOARDING=true` in production, verify the Release Console BFF: (1) forwards `X-Forwarded-Email` + `X-BFF-Token` on `GET /auth/me` / `POST /api/iam/onboarding` / `PATCH /api/iam/me/preferences` with exact schema keys (`SafeBaseModel` `extra="forbid"` returns `422` on unknown keys), (2) relays WS `type === "error"` frames (even with `event_id === ""`) and handles HTTP `403 {"detail": "onboarding_required"}` + WS `kind="onboarding_required"` by directing the user to complete onboarding rather than retrying in a tight loop, and (3) keeps `GET /queue/active` polling functional for active session sync.
+
+## Workspace-Scope Isolation (VMER-2506 PR 3)
+- **Active Queue Probe & User Scope Forwarding (`T-8`)**: `GET /queue/active` returns `200 []` for valid `X-BFF-Token`-only BFF reachability probes (empty `X-Forwarded-Email`), `401` on missing/invalid proxy credentials when `IAM_ENABLED=true` + auth is enabled, and workspace-filtered active events when the BFF forwards `X-Forwarded-Email` + `X-BFF-Token` with optional `X-Darwin-Scope` / `X-Darwin-Team` (`?scope=` / `?team_id=`), exempt from `403 onboarding_required`.
+- **WebSocket `set_scope` & Tenant Filtering**: BFF sockets may send `{"type": "set_scope", "scope": "private"|"team"|"global", "team_id": "<slug>|null"}` to scope broadcast delivery alongside `can_view_tenant_item` enforcement; `G-2` keeps `global` read-only for non-admins (`403` on mutations) and `G-5` enforces `404` before `403` on single-item routes.

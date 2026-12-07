@@ -95,6 +95,19 @@ LINE_BUDGET_FILES = [
     "ui/src/components/onboarding/OnboardingTeamSection.tsx",
     "ui/src/components/onboarding/ProfilePreferencesModal.tsx",
     "ui/src/components/Header.tsx",
+    # VMER-2506 PR 3: 12 new <=100L modules (89 total)
+    "src/iam/schema_v3.py",
+    "src/iam/authz_tenancy.py",
+    "src/iam/binding_resolver.py",
+    "src/iam/authz_tenant_deps.py",
+    "src/routes/tenant_http_helpers.py",
+    "src/adapters/ws_tenancy.py",
+    "src/channels/slack_tenancy.py",
+    "src/agents/tenant_tail.py",
+    "ui/src/utils/workspaceScope.ts",
+    "ui/src/contexts/WorkspaceScopeContext.tsx",
+    "ui/src/components/ScopeSwitcher.tsx",
+    "ui/src/components/admin/AdminTeamChannelCard.tsx",
 ]
 
 
@@ -144,9 +157,9 @@ class TestModularityAndHeaders:
             f"{rel_path} missing relative path header comment"
         )
 
-    def test_line_budget_registry_has_77_unique_entries(self):
-        assert len(LINE_BUDGET_FILES) == 77
-        assert len(set(LINE_BUDGET_FILES)) == 77
+    def test_line_budget_registry_has_89_unique_entries(self):
+        assert len(LINE_BUDGET_FILES) == 89
+        assert len(set(LINE_BUDGET_FILES)) == 89
 
     def test_cli_executor_under_1000_lines(self):
         target = REPO_ROOT / "gemini-sidecar" / "cli-executor.js"
@@ -208,6 +221,7 @@ class TestHexagonalBoundaries:
             "src/iam/ports_onboarding.py",
             "src/iam/onboarding.py",
             "src/iam/request_decisions.py",
+            "src/iam/authz_tenancy.py",
         )
         for rel in pure_modules:
             py_file = REPO_ROOT / rel
@@ -258,9 +272,25 @@ class TestHexagonalBoundaries:
                 ("src.iam.authz_onboarding", "src.iam.authz_identity", "src.iam.authz_privilege")
             )
         )
+        + list(
+            itertools.permutations(
+                ("src.auth", "src.iam.authz_tenancy", "src.iam.authz_tenant_deps"),
+                2,
+            )
+        )
         + [
             ("src.auth", "src.iam.authz_onboarding"),
             ("src.iam.authz_onboarding", "src.auth"),
+            ("src.iam.authz_tenancy", "src.iam.authz_identity"),
+            ("src.iam.authz_identity", "src.iam.authz_tenancy"),
+            ("src.iam.authz_tenancy", "src.iam.authz_tenant_deps"),
+            ("src.iam.authz_tenant_deps", "src.iam.authz_tenancy"),
+            ("src.iam.authz_tenant_deps", "src.iam.authz_identity"),
+            ("src.iam.authz_identity", "src.iam.authz_tenant_deps"),
+            ("src.iam.authz_tenant_deps", "src.iam.authz_privilege"),
+            ("src.iam.authz_privilege", "src.iam.authz_tenant_deps"),
+            ("src.iam.authz_tenancy", "src.iam.authz_onboarding", "src.iam.authz_identity", "src.iam.authz_privilege", "src.iam.authz_tenant_deps", "src.auth"),
+            ("src.auth", "src.iam.authz_tenant_deps", "src.iam.authz_privilege", "src.iam.authz_identity", "src.iam.authz_onboarding", "src.iam.authz_tenancy"),
         ],
     )
     def test_authz_and_auth_cold_import_orders_are_acyclic(self, order: tuple[str, ...]):
@@ -308,4 +338,39 @@ class TestHexagonalBoundaries:
                     )
         assert has_native_acquire_timeout, (
             "src/iam/pool.py must call pool.acquire(timeout=...) natively"
+        )
+
+    def test_t16_auth_identity_rule_globs_cover_tenancy_paths(self):
+        """F-19: .cursor/rules/11-auth-identity.mdc globs must match all IAM, Slack, onboarding, and scope paths."""
+        import yaml
+
+        rule_path = REPO_ROOT / ".cursor" / "rules" / "11-auth-identity.mdc"
+        assert rule_path.exists(), "Missing .cursor/rules/11-auth-identity.mdc"
+        text = rule_path.read_text(encoding="utf-8")
+        assert text.startswith("---\n"), "11-auth-identity.mdc must start with YAML frontmatter"
+        frontmatter = yaml.safe_load(text.split("---\n", 2)[1])
+        globs = {g.strip() for g in str(frontmatter.get("globs", "")).split(",") if g.strip()}
+        required = {
+            "**/src/iam/**",
+            "**/src/routes/iam_*.py",
+            "**/src/channels/slack*.py",
+            "**/ui/src/components/onboarding/**",
+            "**/ui/src/components/admin/**",
+            "**/ui/src/contexts/WorkspaceScope*",
+            "**/ui/src/components/ScopeSwitcher*",
+        }
+        missing = sorted(required - globs)
+        assert not missing, f"F-19: 11-auth-identity.mdc globs missing {missing}"
+
+    def test_t16_helm_values_preserve_g6_phased_rollout_defaults(self):
+        """G-6: helm/values.yaml keeps iam.enabled=true and iam.enforceOnboarding=false."""
+        import yaml
+
+        values_path = REPO_ROOT / "helm" / "values.yaml"
+        assert values_path.exists(), "Missing helm/values.yaml"
+        data = yaml.safe_load(values_path.read_text(encoding="utf-8"))
+        iam_cfg = data.get("iam", {})
+        assert iam_cfg.get("enabled") is True, f"Expected iam.enabled=true, got {iam_cfg.get('enabled')!r}"
+        assert iam_cfg.get("enforceOnboarding") is False, (
+            f"Expected iam.enforceOnboarding=false (G-6), got {iam_cfg.get('enforceOnboarding')!r}"
         )

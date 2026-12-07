@@ -231,6 +231,11 @@ class TestT2GraphifyignoreBounding:
             f"Expected total indexed files to be <= 500 (target ~450-480), but got {total_files}. "
             "Update .graphifyignore to prune additional unneeded files."
         )
+        total_words = scan_result.get("total_words", 0)
+        assert total_words < 500_000, (
+            f"Expected total indexed words to be < 500,000, but got {total_words}. "
+            "Update .graphifyignore to prune additional unneeded files."
+        )
         # Upper threshold warning should not trigger
         assert scan_result.get("warning") is None or "Large corpus" not in scan_result.get("warning", ""), (
             f"Upper threshold warning unexpectedly triggered: {scan_result.get('warning')}"
