@@ -22,6 +22,8 @@ import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { ChevronLeft, ChevronRight, Bot, Radio, GitMerge, Clock, CheckCircle2, Compass, Terminal, Code2, FlaskConical, Snowflake, Shield, Users, Radar } from 'lucide-react';
 import type { AgentRegistryEntry } from '../../api/types';
 import { useOpsControl } from '../../contexts/OpsStateContext';
+import { useWorkspaceScope } from '../../contexts/WorkspaceScopeContext';
+import { scopedKey } from '../../utils/workspaceScope';
 import * as queueHooks from '../../hooks/useQueue';
 const {
   useActiveEvents,
@@ -161,6 +163,7 @@ const useQueueInvalidationSafe = HAS_QUEUE_INVALIDATION
   : useFallbackQueueInvalidation;
 
 export default function EventSidebar() {
+  const { queryScopeKey } = useWorkspaceScope();
   const { selectedEventId, selectEvent, setHotspot, connected, send, openContentTile, registeredAgents, kargoStages } = useOpsControl();
   const { invalidateAll } = useQueueInvalidationSafe();
   const [collapsed, setCollapsed] = useState(false);
@@ -199,7 +202,7 @@ export default function EventSidebar() {
   const { data: activeEvents } = useActiveEvents();
   const { data: waitingApprovalEvents } = useWaitingApprovalEvents();
   const { data: closedEvents } = useQuery({
-    queryKey: ['closedEvents'],
+    queryKey: scopedKey(['closedEvents'], queryScopeKey),
     queryFn: () => getClosedEvents(20),
     refetchInterval: 10_000,
   });

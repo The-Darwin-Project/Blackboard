@@ -12,6 +12,8 @@ import { useQuery } from '@tanstack/react-query';
 import { AlertCircle, CheckCircle2, GitCommit, Clock } from 'lucide-react';
 import { useActiveEvents, useService } from '../hooks';
 import { getClosedEvents } from '../api/client';
+import { useWorkspaceScope } from '../contexts/WorkspaceScopeContext';
+import { scopedKey } from '../utils/workspaceScope';
 import type { ActiveEvent, ArgoCDOperation } from '../api/types';
 
 interface OperationTimelineProps {
@@ -29,10 +31,11 @@ function toTimestamp(value?: string): number {
 }
 
 function OperationTimeline({ serviceName }: OperationTimelineProps) {
+  const { queryScopeKey } = useWorkspaceScope();
   const { data: service } = useService(serviceName);
   const { data: activeEvents } = useActiveEvents();
   const { data: closedEvents } = useQuery({
-    queryKey: ['closedEvents', 50],
+    queryKey: scopedKey(['closedEvents', 50], queryScopeKey),
     queryFn: () => getClosedEvents(50),
     staleTime: 30_000,
   });

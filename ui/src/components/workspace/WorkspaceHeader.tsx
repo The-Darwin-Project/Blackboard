@@ -13,9 +13,11 @@ import { Link } from 'react-router-dom';
 import { PanelLeft, PanelRight, Radio, Pencil, User } from 'lucide-react';
 import { useAuth } from '../../contexts/AuthContext';
 import { useOpsControl } from '../../contexts/OpsStateContext';
+import { useWorkspaceScope } from '../../contexts/WorkspaceScopeContext';
 import { useEventDocument } from '../../hooks/useQueue';
 import { updateEventTitle } from '../../api/client';
 import ProfilePreferencesModal from '../onboarding/ProfilePreferencesModal';
+import ScopeSwitcher from '../ScopeSwitcher';
 import CopyButton from './CopyButton';
 import type { AgentRegistryEntry } from '../../api/types';
 
@@ -31,7 +33,8 @@ export default function WorkspaceHeader({
   selectedEventId, isSessionsOpen, onToggleSessions, isInspectorOpen, onToggleInspector,
 }: WorkspaceHeaderProps) {
   const auth = useAuth();
-  const iamEnabled = Boolean(auth?.iamEnabled);
+  const { iamEnabled: scopeIamEnabled, isReadOnlyGlobal } = useWorkspaceScope();
+  const iamEnabled = Boolean(auth?.iamEnabled || scopeIamEnabled);
   const opsControl = useOpsControl();
   const effectiveEventId = selectedEventId !== undefined ? selectedEventId : opsControl.selectedEventId;
   const { data: eventDoc } = useEventDocument(effectiveEventId || '');
@@ -52,6 +55,7 @@ export default function WorkspaceHeader({
   const sessionLabel = eventDoc?.service || effectiveEventId || 'New Task';
 
   const startEditing = () => {
+    if (isReadOnlyGlobal) return;
     setErrorMessage(null);
     setDraftTitle(eventDoc?.title || '');
     setIsEditing(true);
@@ -139,9 +143,10 @@ export default function WorkspaceHeader({
             {effectiveEventId && (
               <button
                 onClick={startEditing}
-                className="p-1 text-text-muted hover:text-text-secondary rounded hover:bg-bg-tertiary transition-colors"
+                disabled={isReadOnlyGlobal}
+                className="p-1 text-text-muted hover:text-text-secondary rounded hover:bg-bg-tertiary transition-colors disabled:opacity-40 disabled:cursor-not-allowed"
                 aria-label="Rename Event"
-                title="Rename Event"
+                title={isReadOnlyGlobal ? 'Read-Only Global Fleet view' : 'Rename Event'}
               >
                 <Pencil size={11} />
               </button>
@@ -162,6 +167,7 @@ export default function WorkspaceHeader({
       </div>
 
       <div className="flex items-center gap-2 flex-shrink-0">
+        <ScopeSwitcher />
         {iamEnabled && (
           <button
             type="button"

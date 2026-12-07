@@ -11,6 +11,7 @@ import { Link, useNavigate } from 'react-router-dom';
 import { Shield, User, Zap } from 'lucide-react';
 import { useIamMe, useInboxCount } from '../hooks/useIam';
 import ProfilePreferencesModal from './onboarding/ProfilePreferencesModal';
+import ScopeSwitcher from './ScopeSwitcher';
 
 interface HeaderProps {
   tabs: Array<{ id: string; label: string }>;
@@ -52,6 +53,7 @@ export default function Header({ tabs, activeTab, onSelectTab }: HeaderProps) {
       </nav>
 
       <div className="ml-auto flex items-center gap-2">
+        <ScopeSwitcher />
         {iamEnabled && (
           <button
             type="button"

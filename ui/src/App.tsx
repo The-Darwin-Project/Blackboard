@@ -13,6 +13,7 @@ import { QueryClient, QueryClientProvider, useQueryClient } from '@tanstack/reac
 import { BrowserRouter, Link, Navigate, Route, Routes, useLocation, useNavigate } from 'react-router-dom';
 import { AuthProvider, useAuth } from './contexts/AuthContext';
 import { WebSocketProvider } from './contexts/WebSocketContext';
+import { WorkspaceScopeProvider } from './contexts/WorkspaceScopeContext';
 import { OpsControlProvider } from './contexts/OpsStateContext';
 import { ActiveStreamsProvider } from './contexts/ActiveStreamsContext';
 import { setOnOnboardingRequired, setTokenGetter } from './api/client';
@@ -203,42 +204,44 @@ function AuthGate() {
 
   return (
     <WebSocketProvider>
-      <OpsControlProvider>
-        <ActiveStreamsProvider>
-          <Routes>
-            <Route path="/workspace/:eventId?" element={<WorkspaceRoute />} />
-            <Route path="/" element={<Layout />}>
-              <Route index element={<Dashboard />} />
-              <Route path="topology" element={<TopologyView />} />
-              <Route path="reports" element={
-                import.meta.env.VITE_EVENT_HISTORY_ENABLED === 'true'
-                  ? <EventHistory />
-                  : <ReportsPage />
-              } />
-              <Route path="incidents" element={<IncidentsPage />} />
-              <Route path="insights" element={<InsightsPage />} />
-              <Route path="wip" element={
-                <WipErrorBoundary>
-                  <FlowHistoryPage />
-                </WipErrorBoundary>
-              } />
-              <Route path="flow/tokens" element={
-                <WipErrorBoundary>
-                  <TokenUtilizationPage />
-                </WipErrorBoundary>
-              } />
-              <Route path="guide" element={<GuidePage />} />
-              <Route path="timekeeper" element={<TimeKeeperPage />} />
-              <Route path="shifts" element={<ShiftsPage />} />
-              <Route path="memory" element={<MemoryPage />} />
-              <Route path="jarvis-memory" element={<JarvisMemoryPage />} />
-              <Route path="cortex" element={<CortexPage />} />
-              <Route path="admin" element={<AdminPage />} />
-              <Route path="*" element={<Navigate to="/" replace />} />
-            </Route>
-          </Routes>
-        </ActiveStreamsProvider>
-      </OpsControlProvider>
+      <WorkspaceScopeProvider>
+        <OpsControlProvider>
+          <ActiveStreamsProvider>
+            <Routes>
+              <Route path="/workspace/:eventId?" element={<WorkspaceRoute />} />
+              <Route path="/" element={<Layout />}>
+                <Route index element={<Dashboard />} />
+                <Route path="topology" element={<TopologyView />} />
+                <Route path="reports" element={
+                  import.meta.env.VITE_EVENT_HISTORY_ENABLED === 'true'
+                    ? <EventHistory />
+                    : <ReportsPage />
+                } />
+                <Route path="incidents" element={<IncidentsPage />} />
+                <Route path="insights" element={<InsightsPage />} />
+                <Route path="wip" element={
+                  <WipErrorBoundary>
+                    <FlowHistoryPage />
+                  </WipErrorBoundary>
+                } />
+                <Route path="flow/tokens" element={
+                  <WipErrorBoundary>
+                    <TokenUtilizationPage />
+                  </WipErrorBoundary>
+                } />
+                <Route path="guide" element={<GuidePage />} />
+                <Route path="timekeeper" element={<TimeKeeperPage />} />
+                <Route path="shifts" element={<ShiftsPage />} />
+                <Route path="memory" element={<MemoryPage />} />
+                <Route path="jarvis-memory" element={<JarvisMemoryPage />} />
+                <Route path="cortex" element={<CortexPage />} />
+                <Route path="admin" element={<AdminPage />} />
+                <Route path="*" element={<Navigate to="/" replace />} />
+              </Route>
+            </Routes>
+          </ActiveStreamsProvider>
+        </OpsControlProvider>
+      </WorkspaceScopeProvider>
     </WebSocketProvider>
   );
 }

@@ -36,7 +36,7 @@ function SparkCard({ title, data, dataKey, color, unit = '' }: SparkCardProps) {
       <div className="flex items-center justify-between mb-2">
         <h3 className="text-sm font-medium text-text-primary">{title}</h3>
         <span className="text-lg font-mono" style={{ color }}>
-          {typeof latest === 'number' ? latest.toFixed(dataKey.toString().includes('sec') || dataKey.toString().includes('ms') ? 1 : 0) : latest}{unit}
+          {typeof latest === 'number' ? latest.toFixed(dataKey.toString().includes('sec') || dataKey.toString().includes('ms') ? 1 : 0) : typeof latest === 'string' || typeof latest === 'boolean' ? String(latest) : ''}{unit}
         </span>
       </div>
       <div className="h-16">

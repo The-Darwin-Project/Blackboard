@@ -6,6 +6,7 @@ import { useState } from 'react';
 import { createIamTeam, deleteIamTeam, extractIamError } from '../../api/iam';
 import { useIamInvalidation, useIamTeams } from '../../hooks/useIam';
 import { AdminBtn, AdminCard, AdminInput, Badge, EmptyHint, ErrorBanner } from './AdminPrimitives';
+import AdminTeamChannelCard from './AdminTeamChannelCard';
 import AdminTeamMembersPanel from './AdminTeamMembersPanel';
 
 export default function AdminTeamsTab({ isPlatformAdmin, enabled }: { isPlatformAdmin: boolean; enabled: boolean }) {
@@ -78,6 +79,7 @@ export default function AdminTeamsTab({ isPlatformAdmin, enabled }: { isPlatform
           </div>
         )}
       </AdminCard>
+      {selectedTeam && <AdminTeamChannelCard key={selectedTeam.slug} team={selectedTeam} isPlatformAdmin={isPlatformAdmin} />}
       {selectedTeam && <AdminTeamMembersPanel team={selectedTeam} isPlatformAdmin={isPlatformAdmin} />}
     </div>
   );
