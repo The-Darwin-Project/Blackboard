@@ -155,6 +155,14 @@ _RESUME_REFS = _build_skill_refs(["shared-context", "darwin-ecosystem"])
 _STABILIZATION_WATCH_TIMEOUT_S = 30.0
 
 
+def _is_private_event(event: Any) -> bool:
+    from ..iam.authz_tenancy import infer_tenant_stamp
+    from ..iam.runtime import is_iam_enabled
+    if not is_iam_enabled() or event is None:
+        return False
+    return getattr(event, "workspace_scope", None) == "private" or infer_tenant_stamp(event).workspace_scope == "private"
+
+
 async def _is_event_closed_or_missing(blackboard: Any, event_id: str) -> bool:
     """Return True if the event does not exist or has a closed/resolved status."""
     import inspect
@@ -1039,10 +1047,10 @@ class LiveAPIAdapter:
         event_ids = await self._blackboard.get_active_events()
         if not event_ids:
             return "No active events."
-        lines = [f"Active events: {len(event_ids)}"]
+        event_lines: list[str] = []
         for eid in event_ids[:20]:
             event = await self._blackboard.get_event(eid)
-            if not event:
+            if not event or _is_private_event(event):
                 continue
             elapsed_m = 0
             if event.queued_at:
@@ -1050,16 +1058,18 @@ class LiveAPIAdapter:
             turns = len(event.conversation)
             phase = _resolve_phase(event.brain_phase)
             service = getattr(event, "service", "?")
-            lines.append(
+            event_lines.append(
                 f"  {eid} | {phase} | {elapsed_m}m | {service} | {turns} turns"
             )
-        return "\n".join(lines)
+        if not event_lines:
+            return "No active events."
+        return "\n".join([f"Active events: {len(event_lines)}", *event_lines])
 
     async def _tool_view_event_blackboard(self, event_id: str) -> str:
         if not event_id:
             return "Error: event_id required"
         event = await self._blackboard.get_event(event_id)
-        if not event:
+        if not event or _is_private_event(event):
             return f"Event {event_id} not found"
         elapsed_m = 0
         if event.queued_at:
@@ -1106,7 +1116,7 @@ class LiveAPIAdapter:
             return "Error: from_turn and to_turn must be integers"
 
         event = await self._blackboard.get_event(event_id)
-        if not event:
+        if not event or _is_private_event(event):
             return f"Event {event_id} not found"
 
         conversation = event.conversation
@@ -1148,6 +1158,12 @@ class LiveAPIAdapter:
     async def _tool_get_pulse_history(self, event_id: str, last_n_minutes: int = 10) -> str:
         if not event_id:
             return "Error: event_id required"
+        from ..iam.runtime import is_iam_enabled
+        prefetched_event = None
+        if is_iam_enabled():
+            prefetched_event = await self._blackboard.get_event(event_id)
+            if prefetched_event is not None and _is_private_event(prefetched_event):
+                return f"No pulse batches for {event_id} in last {last_n_minutes} minutes."
         since_ts = time.time() - (last_n_minutes * 60)
         since_ms = int(since_ts * 1000)
         batches = await self._pulse_tracker.get_batches(
@@ -1651,6 +1667,11 @@ class LiveAPIAdapter:
     # Session lifecycle
     # -------------------------------------------------------------------------
 
+    async def _trigger_system_review(self, *, reason: str = "", from_tool: bool = False) -> str | None:
+        """Fetch active event IDs and delegate to _create_system_review_event."""
+        active_ids = await self._blackboard.get_active_events()
+        return await self._create_system_review_event(active_ids, reason=reason, from_tool=from_tool)
+
     async def _create_system_review_event(
         self, active_ids: list[str], *, reason: str = "", from_tool: bool = False,
     ) -> str | None:
@@ -1678,11 +1699,24 @@ class LiveAPIAdapter:
                 self._meta_event_parked_set = frozenset(eid for eid in active_normalized if eid != existing)
                 return None
 
+        from ..iam.authz_tenancy import infer_tenant_stamp
+        from ..iam.runtime import is_iam_enabled
+
+        iam_on = is_iam_enabled()
         summary_lines = []
-        for eid in active_ids[:10]:
+        visible_active_ids: list[str] = []
+        for eid in active_ids:
             eid_str = eid.decode("utf-8", errors="replace") if isinstance(eid, bytes) else str(eid)
             event = await self._blackboard.get_event(eid_str)
             if not event:
+                continue
+            if iam_on:
+                if infer_tenant_stamp(event).workspace_scope != "global":
+                    continue
+            elif getattr(event, "workspace_scope", None) in ("private", "team"):
+                continue
+            visible_active_ids.append(eid_str)
+            if len(summary_lines) >= 10:
                 continue
             defer_count = 0
             defer_total_s = 0
@@ -1743,7 +1777,7 @@ class LiveAPIAdapter:
         )
         display_text = (
             preamble
-            + f"Here's what I see ({len(active_ids)} events still active):\n\n"
+            + f"Here's what I see ({len(visible_active_ids)} events still active):\n\n"
             + "\n".join(summary_lines)
             + skill_manifest
             + "\n\nSource: https://github.com/The-Darwin-Project/Blackboard"
@@ -1769,9 +1803,11 @@ class LiveAPIAdapter:
                 domain_confidence="assessed",
             ),
             subject_type="system",
+            workspace_scope="global",
+            workspace_id="global",
         )
         self._active_meta_event_id = event_id
-        self._meta_event_parked_set = frozenset(eid.decode("utf-8", errors="replace") if isinstance(eid, bytes) else str(eid) for eid in active_ids)
+        self._meta_event_parked_set = frozenset(visible_active_ids)
         logger.info("JARVIS created system_review event: %s", event_id)
 
         # Inform JARVIS Live session unless this was tool-initiated (JARVIS

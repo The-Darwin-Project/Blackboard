@@ -119,18 +119,24 @@ class GraphEdge(BaseModel):
 
 class TicketNode(BaseModel):
     """An ephemeral node representing an active event/ticket in the graph."""
+    id: str | None = None
     event_id: str
+    service: str | None = None
     status: str = Field(..., description="EventStatus value: new, active, deferred, waiting_approval")
-    source: str = Field(..., description="aligner, chat, slack, headhunter (future)")
+    source: str = Field("", description="aligner, chat, slack, headhunter (future)")
     reason: str = Field(..., description="Truncated event reason (first 80 chars)")
-    turn_count: int
-    elapsed_seconds: float
+    turn_count: int = 0
+    elapsed_seconds: float = 0.0
     current_agent: str | None = None
     defer_count: int = 0
     defer_until: float | None = Field(None, description="Unix seconds when defer timer fires")
     defer_started_at: float | None = Field(None, description="Unix seconds of last brain.defer turn")
     has_work_plan: bool = False
     resolved_service: str | None = None
+    workspace_scope: Optional[Literal["private", "team", "global"]] = None
+    team_id: Optional[str] = None
+    workspace_id: Optional[str] = None
+    created_by_email: Optional[str] = None
 
 
 class AppNode(BaseModel):
@@ -499,6 +505,14 @@ class EventDocument(BaseModel):
         None,
         description="Optional team/tenant attribution slug for token usage telemetry"
     )
+    workspace_scope: Optional[Literal["private", "team", "global"]] = Field(
+        None,
+        description="Tenant workspace scope: private | team | global"
+    )
+    workspace_id: Optional[str] = Field(
+        None,
+        description="Canonical workspace identifier: private:<email> | team:<slug> | global"
+    )
     # Human-readable title & origin
     title: Optional[str] = Field(None, description="Concise human-readable event title")
     title_source: Optional[Literal["fallback", "llm", "user"]] = Field(None, description="Origin of event title")
@@ -545,22 +559,26 @@ class EventDocument(BaseModel):
 class ScheduledEvent(BaseModel):
     """A scheduled task persisted in Redis. Created from ScheduleCreateRequest."""
     id: str = Field(default_factory=lambda: f"sched-{uuid.uuid4().hex[:8]}")
-    name: str = Field(..., min_length=5, max_length=120)
+    name: str = Field(..., min_length=1, max_length=120)
     schedule_type: Literal["one_shot", "recurring"]
     cron: Optional[str] = None
-    fire_at: float = Field(..., description="Next trigger timestamp (ZSET score)")
+    fire_at: float = Field(0.0, description="Next trigger timestamp (ZSET score)")
     repo_url: Optional[str] = None
     mr_url: Optional[str] = None
     service: Optional[str] = None
-    instructions: str = Field(..., min_length=10, max_length=2000)
+    instructions: str = Field(..., min_length=1, max_length=2000)
     approval_mode: Literal["autonomous", "notify_and_wait"] = "autonomous"
-    on_failure: Literal["notify", "close_event", "retry_once", "escalate_human"]
+    on_failure: Literal["notify", "close_event", "retry_once", "escalate_human"] = "notify"
     notify_emails: list[str] = Field(default_factory=list)
     domain: Literal["clear", "complicated"] = "clear"
     severity: Literal["info", "warning"] = "info"
     created_by: str = "system"
     enabled: bool = True
     last_fired: Optional[float] = None
+    workspace_scope: Optional[Literal["private", "team", "global"]] = None
+    team_id: Optional[str] = None
+    workspace_id: Optional[str] = None
+    created_by_email: Optional[str] = None
 
 
 class ScheduleCreateRequest(BaseModel):
@@ -578,6 +596,8 @@ class ScheduleCreateRequest(BaseModel):
     notify_emails: list[str] = Field(default_factory=list)
     domain: Literal["clear", "complicated"] = "clear"
     severity: Literal["info", "warning"] = "info"
+    workspace_scope: Optional[Literal["private", "team", "global"]] = None
+    team_id: Optional[str] = None
 
     @field_validator("cron")
     @classmethod
@@ -629,7 +649,15 @@ class ScheduleCreateRequest(BaseModel):
             raise ValueError("Service name must be 2-120 characters")
         return v
 
-    def to_scheduled_event(self, created_by: str) -> "ScheduledEvent":
+    def to_scheduled_event(
+        self,
+        created_by: str,
+        *,
+        workspace_scope: Optional[Literal["private", "team", "global"]] = None,
+        team_id: Optional[str] = None,
+        workspace_id: Optional[str] = None,
+        created_by_email: Optional[str] = None,
+    ) -> "ScheduledEvent":
         """Convert validated request to a ScheduledEvent for Redis storage."""
         fire_at = self.fire_at
         if self.schedule_type == "recurring" and self.cron:
@@ -654,6 +682,10 @@ class ScheduleCreateRequest(BaseModel):
             domain=self.domain,
             severity=self.severity,
             created_by=created_by,
+            workspace_scope=workspace_scope,
+            team_id=team_id,
+            workspace_id=workspace_id,
+            created_by_email=created_by_email,
         )
 
 
@@ -761,6 +793,7 @@ class FlowMetricsResponse(BaseModel):
     jenkins_view_unhealthy: bool = False
     wip_used: int = 0
     wip_cap: int = 0
+    wip_by_team: dict[str, int] = Field(default_factory=dict)
     wip_utilization_pct: float = 0.0
     wip_available: int = 0
     avg_reconcile_ms: float = 0.0
@@ -847,6 +880,7 @@ class FlowSnapshot(BaseModel):
     enmaas_tpm_limit: int = 0
     claude_token_total_delta: int = 0
     sidecar_token_total_delta: int = 0
+    wip_by_team: dict[str, int] = Field(default_factory=dict)
 
 
 class PendingAnomaly(BaseModel):
@@ -880,15 +914,19 @@ class ReportMeta(BaseModel):
     """Report summary for list views. Created by persist_report, stored as JSON."""
     event_id: str
     service: str
-    source: str
+    source: str = ""
     subject_type: str = "service"
-    domain: str
-    severity: str
+    domain: str = "complicated"
+    severity: str = "info"
     reason: str
-    turns: int
-    closed_at: str
+    turns: int = 0
+    closed_at: str | float = ""
     indexed_at: float = 0.0
     triggered_by: str | None = None
+    workspace_scope: Optional[Literal["private", "team", "global"]] = None
+    team_id: Optional[str] = None
+    workspace_id: Optional[str] = None
+    created_by_email: Optional[str] = None
 
 
 class ReportSearchResponse(BaseModel):

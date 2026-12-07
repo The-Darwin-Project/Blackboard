@@ -98,10 +98,10 @@ class ObservationRepository(Protocol):
 
     async def append_journal(self, service: str, entry: str) -> None: ...
 
-    async def get_journal(self, service: str) -> list[str]: ...
+    async def get_journal(self, service: str, *, include_private_general: bool = True) -> list[str]: ...
 
     async def get_recent_journal_entries(
-        self, limit: int = 30, per_service: int = 3,
+        self, limit: int = 30, per_service: int = 3, *, include_private_general: bool = True,
     ) -> list[str]: ...
 
     # --- Field Notes Notebook (HASH) ---
@@ -207,7 +207,7 @@ class TopologyRepository(Protocol):
 
     async def get_graph_data(self) -> GraphResponse: ...
 
-    async def generate_mermaid(self) -> str: ...
+    async def generate_mermaid(self, ticket_filter: object = None) -> str: ...
 
     async def update_service_discovery(
         self,
@@ -366,9 +366,21 @@ class EventRepository(Protocol):
         initial_turns: Optional[list[ConversationTurn]] = None,
         title: Optional[str] = None,
         title_source: Optional[str] = None,
+        workspace_scope: Optional[str] = None,
+        team_id: Optional[str] = None,
+        workspace_id: Optional[str] = None,
     ) -> str: ...
 
     async def get_event(self, event_id: str) -> Optional[EventDocument]: ...
+
+    async def update_event_tenant(
+        self,
+        event_id: str,
+        *,
+        workspace_scope: str,
+        team_id: Optional[str],
+        workspace_id: str,
+    ) -> Optional[EventDocument]: ...
 
     # --- Frozen Turn-0 event anchor (VMER-2450) ---
 
@@ -503,7 +515,7 @@ class EventRepository(Protocol):
     async def get_closed_event_ids(self, limit: int = 500) -> list[str]: ...
 
     async def get_recent_closed_for_service(
-        self, service: str, minutes: int = 15,
+        self, service: str, minutes: int = 15, *, exclude_private: bool = False,
     ) -> list[tuple[str, float, str]]: ...
 
     async def get_recent_closed_by_source(

@@ -420,9 +420,12 @@ class JenkinsObserver:
         self,
         blackboard: "BlackboardState",
         jenkins_adapter: Optional["JenkinsAdapter"] = None,
+        *,
+        brain: Any = None,
     ):
         self.blackboard = blackboard
         self._adapter = jenkins_adapter
+        self.brain = brain
         self._running = False
         self._task: Optional[asyncio.Task] = None
         self._pending_count: int = 0
@@ -1071,7 +1074,9 @@ class JenkinsObserver:
             return None
         return f"{detail}, no staged escalation"
 
-    async def _process_candidates(self, groups: list[list[tuple[str, dict]]]) -> None:
+    async def _process_candidates(
+        self, groups: list[list[tuple[str, dict]]], *, ignore_dry_run: bool = False
+    ) -> None:
         """Phase 4: per-group dedup/escalation/WIP gating, triage, and event creation."""
         available = await self._get_wip_headroom()
 
@@ -1106,7 +1111,7 @@ class JenkinsObserver:
 
             evidence_obj = await self._triage_and_build_evidence(signals)
 
-            if self._dry_run:
+            if self._dry_run and not ignore_dry_run:
                 logger.info(
                     "JenkinsObserver DRY-RUN: would create event for service=%s evidence=%s",
                     service_name, json.dumps(evidence_obj.model_dump(), default=str)[:500],
@@ -1116,13 +1121,32 @@ class JenkinsObserver:
                 continue
 
             try:
+                from ..iam.binding_resolver import resolve_automated_stamp
+                from ..iam.runtime import is_iam_enabled
+
                 reason = f"CI gating failure: {service_name}"
+                create_kwargs: dict[str, Any] = {}
+                if is_iam_enabled():
+                    candidates: list[tuple[str, str]] = []
+                    for _, meta in signals:
+                        if jn := meta.get("job_name"):
+                            candidates.append(("ci_job", jn))
+                        if svc := meta.get("service"):
+                            candidates.append(("service", svc))
+                    candidates.append(("service", service_name))
+                    stamp = await resolve_automated_stamp(candidates)
+                    create_kwargs = {
+                        "workspace_scope": stamp.workspace_scope,
+                        "team_id": stamp.team_id,
+                        "workspace_id": stamp.workspace_id,
+                    }
                 await self.blackboard.create_event(
                     source="aligner",
                     service=service_name,
                     reason=reason,
                     evidence=evidence_obj,
                     subject_type="ci_gating",
+                    **create_kwargs,
                 )
                 
                 for _, meta in signals:
@@ -1150,6 +1174,13 @@ class JenkinsObserver:
                 logger.exception("JenkinsObserver: event creation failed for %s, restaging", service_name)
                 for key, meta in signals:
                     await self.blackboard.restage_jenkins_signal(key, meta)
+
+    async def _process_grouped_signals(self, signals_or_groups: list[Any]) -> None:
+        """Process a flat signal list or list of signal groups directly (bypasses dry-run for direct callers)."""
+        if not signals_or_groups:
+            return
+        groups = [signals_or_groups] if isinstance(signals_or_groups[0], tuple) else signals_or_groups
+        await self._process_candidates(groups, ignore_dry_run=True)
 
     async def _triage_and_build_evidence(
         self, signals: list[tuple[str, dict]]

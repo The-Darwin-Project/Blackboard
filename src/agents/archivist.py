@@ -61,6 +61,9 @@ import uuid
 from datetime import datetime
 from typing import TYPE_CHECKING, Any
 
+from ..iam.authz_tenancy import infer_tenant_stamp, is_private_casual_general
+from ..iam.runtime import is_iam_enabled
+
 if TYPE_CHECKING:
     from ..models import EventDocument
 
@@ -387,6 +390,9 @@ class Archivist:
         for consistent schema and authorization boundary enforcement.
         """
         try:
+            if is_iam_enabled() and infer_tenant_stamp(event).workspace_scope == "private":
+                logger.debug("Archivist skipping private event %s", getattr(event, "id", "?"))
+                return
             if not await self._ensure_initialized():
                 return
 
@@ -474,8 +480,11 @@ class Archivist:
             vector = await self._embed(embed_text)
 
             point_id = str(uuid.uuid5(uuid.NAMESPACE_URL, f"darwin:{event.id}"))
+            stamp = infer_tenant_stamp(event)
             summary["event_id"] = event.id
             summary["closed_at"] = time.time()
+            summary["workspace_scope"] = stamp.workspace_scope
+            summary["team_id"] = stamp.team_id
 
             await self._vector_store.upsert(
                 collection=COLLECTION_NAME,
@@ -570,8 +579,11 @@ class Archivist:
         vector = await self._embed(embed_text)
 
         point_id = str(uuid.uuid5(uuid.NAMESPACE_URL, f"darwin:{event.id}"))
+        stamp = infer_tenant_stamp(event)
         summary["event_id"] = event.id
         summary["closed_at"] = time.time()
+        summary["workspace_scope"] = stamp.workspace_scope
+        summary["team_id"] = stamp.team_id
 
         await self._vector_store.upsert(
             collection=COLLECTION_NAME,
@@ -679,7 +691,7 @@ class Archivist:
             backfilled = 0
             for eid, _ in missing:
                 event = await blackboard.get_event(eid)
-                if event:
+                if event and not (is_iam_enabled() and is_private_casual_general(event)):
                     logger.info(f"Backfill: archiving missed event {eid}")
                     await self.archive_event(event)
                     backfilled += 1

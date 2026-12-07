@@ -282,22 +282,26 @@ def get_user_from_slack(
 
 
 async def require_auth(request: Request) -> UserContext:
-    """FastAPI Depends() -- enforces named identity (401) and onboarding when enforced.
+    """FastAPI Depends() -- enforces named identity (401) and IAM/onboarding resolution when enabled.
 
     Use on mutation endpoints that need owner attribution (e.g., TimeKeeper CRUD).
     Read-only endpoints can use get_user_from_request() directly for graceful degradation.
     """
     from fastapi import HTTPException
     from .iam.authz_onboarding import assert_onboarded, is_onboarding_enforced
+    from .iam.runtime import is_iam_enabled
 
     user = get_user_from_request(request)
     if not user.email:
         raise HTTPException(status_code=401, detail="Authentication required")
-    if is_onboarding_enforced():
+    if is_iam_enabled() and is_auth_enabled():
         from .iam.authz_identity import resolve_principal_from_user
 
         principal = await resolve_principal_from_user(user)
-        assert_onboarded(principal, allow_degraded_read=False)
+        if is_onboarding_enforced():
+            assert_onboarded(principal, allow_degraded_read=False)
+        elif getattr(principal, "iam_degraded", False):
+            raise HTTPException(status_code=503, detail="iam_unavailable")
         return principal
     return user
 
@@ -453,6 +457,20 @@ def can_approve_event(
     approver_groups_lower = {str(g).strip().lower() for g in (APPROVER_GROUPS or ()) if str(g).strip()}
     obs_admin_groups_lower = {str(g).strip().lower() for g in (OBS_ADMIN_GROUPS or ()) if str(g).strip()}
     has_approver_role = bool(user_roles_lower & (approver_groups_lower | obs_admin_groups_lower))
+
+    from .iam.models import PrincipalContext
+    from .iam.runtime import is_iam_enabled
+
+    if is_iam_enabled() and isinstance(user, PrincipalContext):
+        from .iam.authz_tenancy import can_mutate_tenant_item, infer_tenant_stamp
+
+        if can_mutate_tenant_item(user, event, min_team_role="maintainer"):
+            return True
+        if getattr(user, "iam_degraded", False) is True:
+            return bool(getattr(user, "break_glass_eligible", False) is True) or (
+                has_approver_role and infer_tenant_stamp(event).workspace_scope != "private"
+            )
+        return False
 
     norm_created = _normalize_email(getattr(event, "created_by_email", None))
     if norm_created is not None:

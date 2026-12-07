@@ -11,6 +11,8 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
+from ..iam.authz_tenancy import infer_tenant_stamp, is_private_casual_general
+from ..iam.runtime import is_iam_enabled
 from ..models import ConversationTurn
 
 if TYPE_CHECKING:
@@ -103,6 +105,19 @@ async def handle_take_note(
     bb = ctx.get_blackboard()
     if category not in bb.VALID_CATEGORIES:
         category = "convention"
+    if is_iam_enabled():
+        caller_event = await bb.get_event(event_id)
+        if caller_event is not None and infer_tenant_stamp(caller_event).workspace_scope == "private":
+            turn = ConversationTurn(
+                turn=(await ctx.next_turn_number(event_id)),
+                actor="brain",
+                action="tool_result",
+                thoughts="Skipped shared FieldNote notebook write: private chats do not write to the shared FieldNote notebook.",
+                waitingFor="take_note",
+                response_parts=response_parts,
+            )
+            await ctx.append_and_broadcast(event_id, turn)
+            return True
     result = await bb.take_note(event_id, content, category)
     turn = ConversationTurn(
         turn=(await ctx.next_turn_number(event_id)),

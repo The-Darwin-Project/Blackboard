@@ -1898,11 +1898,23 @@ class GitLabPlatform:
             clean_plan = clean_plan.split("\n", 1)[1] if "\n" in clean_plan else clean_plan
         if clean_plan.endswith("```"):
             clean_plan = clean_plan[:-3].rstrip()
+        from ..iam.binding_resolver import resolve_automated_stamp
+        from ..iam.runtime import is_iam_enabled
+
+        create_kwargs: dict[str, Any] = {}
+        if is_iam_enabled():
+            stamp = await resolve_automated_stamp([("gitlab_repo", project_path), ("service", resolved_service)])
+            create_kwargs = {
+                "workspace_scope": stamp.workspace_scope,
+                "team_id": stamp.team_id,
+                "workspace_id": stamp.workspace_id,
+            }
         event_id = await self.blackboard.create_event(
             source="headhunter",
             service=resolved_service,
             reason=clean_plan,
             evidence=evidence,
+            **create_kwargs,
         )
         seen_note_ids = context.get("_seen_note_ids")
         if isinstance(seen_note_ids, list) and seen_note_ids:
@@ -1921,6 +1933,14 @@ class GitLabPlatform:
             self.remove_from_snapshot_cache(pid_val, iid_val)
         logger.info(f"GitLab event created: {event_id} for {todo['action_name']} on !{target['iid']}")
         return event_id
+
+    async def create_event(self, *args: Any, **kwargs: Any) -> str:
+        """Accept either (work_item, plan_text, context) or (project, target, todo, plan_text, context)."""
+        if len(args) == 5:
+            project, target, todo, plan_text, context = args
+            work_item = {**todo, "project": project, "target": target}
+            return await self.create_platform_event(work_item, plan_text, context)
+        return await self.create_platform_event(*args, **kwargs)
 
     async def post_feedback(self, event: object) -> None:
         """Post GitLab feedback (comment + mark_as_done + live MR SHA sync) for a closed event."""

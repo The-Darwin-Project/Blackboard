@@ -41,7 +41,7 @@ import re
 import time
 import uuid
 from datetime import datetime
-from typing import TYPE_CHECKING, List, Optional
+from typing import TYPE_CHECKING, Any, Callable, List, Optional
 
 from redis.exceptions import ResponseError, WatchError
 
@@ -221,6 +221,7 @@ return 1
 
     def __init__(self, redis: Redis):
         self.redis = redis
+        self._stamp_listeners: list[Callable[[Any], None]] = []
         self._clear_escalation_script = self.redis.register_script(
             self._LUA_CLEAR_ESCALATION
         )
@@ -230,6 +231,17 @@ return 1
         self._set_max_script = self.redis.register_script(
             self._LUA_SET_MAX
         )
+
+    def register_stamp_listener(self, cb: Callable[[Any], None]) -> None:
+        """Register a synchronous listener notified on event creation/hydration/tenant update."""
+        listeners = getattr(self, "_stamp_listeners", None)
+        if listeners is None: listeners = self._stamp_listeners = []
+        if cb not in listeners: listeners.append(cb)
+
+    def _notify_stamp_listeners(self, event: EventDocument) -> None:
+        for cb in getattr(self, "_stamp_listeners", ()):
+            try: cb(event)
+            except Exception as exc: logger.warning("Stamp listener error (non-fatal): %s", exc)
     
     # =========================================================================
     # Structure Layer (Topology Graph)
@@ -579,7 +591,10 @@ return 1
         
         return GraphResponse(nodes=nodes, edges=edges, tickets=ticket_nodes, apps=app_nodes)
     
-    async def generate_mermaid(self) -> str:
+    async def generate_mermaid(
+        self,
+        ticket_filter: Optional[Callable[[TicketNode], bool]] = None,
+    ) -> str:
         """
         Generate Mermaid diagram from topology with health-based colors.
         
@@ -667,6 +682,8 @@ return 1
         
         # Add ticket nodes from active general/headhunter events
         ticket_nodes = await self._get_ticket_nodes()
+        if ticket_filter is not None:
+            ticket_nodes = [t for t in ticket_nodes if ticket_filter(t)]
         ticket_ids: list[str] = []
         for ticket in ticket_nodes:
             tid = f"ticket_{ticket.event_id.replace('-', '_')}"
@@ -1185,6 +1202,9 @@ return 1
         initial_turns: Optional[list[ConversationTurn]] = None,
         title: Optional[str] = None,
         title_source: Optional[str] = None,
+        workspace_scope: Optional[str] = None,
+        team_id: Optional[str] = None,
+        workspace_id: Optional[str] = None,
     ) -> str:
         """Create a new event and add to the queue for Brain triage.
 
@@ -1209,6 +1229,9 @@ return 1
             ),
             queued_at=time.time(),
             created_by_email=created_by_email,
+            team_id=team_id,
+            workspace_scope=workspace_scope,
+            workspace_id=workspace_id,
             title=title,
             title_source=title_source,
             slack_channel_id=slack_channel_id,
@@ -1233,6 +1256,7 @@ return 1
             pipe.sadd(self.EVENT_ACTIVE, event.id)
             pipe.lpush(self.EVENT_QUEUE, event.id)
             await pipe.execute()
+        self._notify_stamp_listeners(event)
         logger.info(
             f"Created event: {event.id} ({source}) for {service} "
             f"({len(event.conversation)} seeded turn(s))"
@@ -1244,7 +1268,29 @@ return 1
         data = await self.redis.get(f"{self.EVENT_PREFIX}{event_id}")
         if not data:
             return None
-        return EventDocument(**json.loads(data))
+        event = EventDocument(**json.loads(data))
+        self._notify_stamp_listeners(event)
+        return event
+
+    async def update_event_tenant(
+        self, event_id: str, *, workspace_scope: str, team_id: Optional[str], workspace_id: str,
+    ) -> Optional[EventDocument]:
+        """Atomically update tenant ownership fields on an EventDocument (WATCH/MULTI)."""
+        key, retries = f"{self.EVENT_PREFIX}{event_id}", max(10, _WATCH_MAX_RETRIES)
+        async with self.redis.pipeline(transaction=True) as pipe:
+            for attempt in range(retries):
+                try:
+                    await pipe.watch(key)
+                    if not (data := await pipe.get(key)):
+                        await pipe.unwatch(); return None
+                    event = EventDocument(**json.loads(data))
+                    event.workspace_scope, event.team_id, event.workspace_id = workspace_scope, team_id, workspace_id
+                    pipe.multi(); pipe.set(key, json.dumps(event.model_dump())); await pipe.execute()
+                    self._notify_stamp_listeners(event); return event
+                except WatchError:
+                    if attempt < retries - 1: await asyncio.sleep(0.005)
+        logger.warning("update_event_tenant exhausted %d WatchError retries for %s", retries, event_id)
+        return None
 
     async def append_turn(
         self,
@@ -1810,6 +1856,11 @@ return 1
                 s.atdd_cycle_sec for s in group
                 if getattr(s, "atdd_cycle_sec", None) is not None
             ]
+            wip_by_team: dict[str, int] = {}
+            for s in group:
+                for tk, tv in (getattr(s, "wip_by_team", None) or {}).items():
+                    if isinstance(tv, int) and not isinstance(tv, bool):
+                        wip_by_team[tk] = max(wip_by_team.get(tk, 0), tv)
             result.append(FlowSnapshot(
                 timestamp=float(ts),
                 # Gauges: round(sum/n)
@@ -1848,6 +1899,7 @@ return 1
                 claude_tpm_limit=max((getattr(s, "claude_tpm_limit", 0) for s in group), default=0),
                 enmaas_tpm_used=round(sum(getattr(s, "enmaas_tpm_used", 0) for s in group) / n),
                 enmaas_tpm_limit=max((getattr(s, "enmaas_tpm_limit", 0) for s in group), default=0),
+                wip_by_team=wip_by_team,
                 # Deltas: sum()
                 reconcile_count_delta=sum(s.reconcile_count_delta for s in group),
                 error_count_delta=sum(s.error_count_delta for s in group),
@@ -2081,7 +2133,9 @@ return 1
             ) if event.status.value == "deferred" else (None, None)
 
             tickets.append(TicketNode(
+                id=eid,
                 event_id=eid,
+                service=event.service,
                 status=event.status.value,
                 source=event.source,
                 reason=event.event.reason[:80],
@@ -2092,6 +2146,10 @@ return 1
                 defer_until=defer_until,
                 defer_started_at=defer_started_at,
                 has_work_plan=has_plan,
+                workspace_scope=event.workspace_scope,
+                team_id=event.team_id,
+                workspace_id=event.workspace_id,
+                created_by_email=event.created_by_email,
             ))
 
         return tickets
@@ -2101,7 +2159,7 @@ return 1
         return await self.redis.zrevrange(self.EVENT_CLOSED, 0, limit - 1)
 
     async def get_recent_closed_for_service(
-        self, service: str, minutes: int = 15
+        self, service: str, minutes: int = 15, *, exclude_private: bool = False
     ) -> list[tuple[str, float, str]]:
         """Get recently closed events for a service.
         Returns list of (event_id, close_timestamp, closing_summary).
@@ -2110,8 +2168,8 @@ return 1
         """
         cutoff = time.time() - (minutes * 60)
         # Single ZRANGEBYSCORE with scores -- no separate zscore() calls needed
-        closed_with_scores: list[tuple[str, float]] = await self.redis.zrangebyscore(
-            self.EVENT_CLOSED, cutoff, time.time(), withscores=True
+        closed_with_scores: list[tuple[str, float]] = await self.redis.zrevrangebyscore(
+            self.EVENT_CLOSED, time.time(), cutoff, start=0, num=500, withscores=True
         )
         if not closed_with_scores:
             return []
@@ -2128,6 +2186,8 @@ return 1
                 continue
             event = EventDocument(**json.loads(raw))
             if event.service != service:
+                continue
+            if exclude_private and getattr(event, "workspace_scope", None) == "private":
                 continue
             # Get closing summary from last turn
             summary = ""
@@ -2593,28 +2653,67 @@ return 1
         """Roll back the round-cap NX guard if comment/event emission failed."""
         await self.redis.delete(f"darwin:github:pr_feedback_cap:{owner}:{repo}:{pr_number}")
 
-    async def append_journal(self, service: str, entry: str) -> None:
+    JOURNAL_PRIVATE_IDS_KEY = "darwin:journal_private_ids"
+    _JOURNAL_EID_RE = re.compile(r"\[([A-Za-z0-9_-]+)\]")
+
+    async def append_journal(
+        self, *args: Any, service: str | None = None, entry: str | None = None, workspace_scope: str | None = None,
+    ) -> None:
         """Append a one-line ops journal entry for a service."""
         from datetime import datetime, timezone
-        key = f"{self.JOURNAL_PREFIX}{service}"
+        eid: str | None = str(args[1]) if len(args) >= 3 else None
+        svc = service or (str(args[0]) if args else "general")
+        if len(args) >= 3:
+            raw_entry = str(args[2])
+            text = raw_entry if raw_entry.startswith(f"[{eid}]") else f"[{eid}] {raw_entry}"
+        else:
+            text = str(args[1]) if len(args) == 2 else (entry or "")
+        if eid is None and (m := self._JOURNAL_EID_RE.search(text)): eid = m.group(1)
+        if eid:
+            is_priv = workspace_scope == "private"
+            if not is_priv and (ev := await self.get_event(eid)) is not None:
+                from ..iam.authz_tenancy import infer_tenant_stamp
+                is_priv = infer_tenant_stamp(ev).workspace_scope == "private"
+            if is_priv:
+                await self.redis.sadd(self.JOURNAL_PRIVATE_IDS_KEY, eid)
+                await self.redis.expire(self.JOURNAL_PRIVATE_IDS_KEY, 30 * 86400)
+                if await self.redis.scard(self.JOURNAL_PRIVATE_IDS_KEY) > 4096:
+                    await self.redis.spop(self.JOURNAL_PRIVATE_IDS_KEY, 256)
+        key = f"{self.JOURNAL_PREFIX}{svc}"
         timestamp = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M")
-        await self.redis.rpush(key, f"[{timestamp}] {entry}")
+        await self.redis.rpush(key, f"[{timestamp}] {text}")
         await self.redis.ltrim(key, -self.JOURNAL_MAX_ENTRIES, -1)
 
-    async def get_journal(self, service: str) -> list[str]:
-        """Get all ops journal entries for a service (newest last)."""
-        key = f"{self.JOURNAL_PREFIX}{service}"
-        return await self.redis.lrange(key, 0, -1)
+    @staticmethod
+    def _include_priv_journal(include_private_general: bool | None) -> bool:
+        if include_private_general is not None: return include_private_general
+        from ..iam.runtime import is_iam_enabled
+        return not is_iam_enabled()
 
-    async def get_recent_journal_entries(self, limit: int = 30, per_service: int = 3) -> list[str]:
+    async def _priv_journal_ids(self) -> set[str]:
+        raw = await self.redis.smembers(self.JOURNAL_PRIVATE_IDS_KEY)
+        return {p if isinstance(p, str) else p.decode() for p in raw} if raw else set()
+
+    async def get_journal(self, service: str, *, include_private_general: bool | None = None) -> list[str]:
+        """Get all ops journal entries for a service (newest last)."""
+        entries = await self.redis.lrange(f"{self.JOURNAL_PREFIX}{service}", 0, -1)
+        if self._include_priv_journal(include_private_general) or not (priv_ids := await self._priv_journal_ids()):
+            return entries
+        return [s for s in (e if isinstance(e, str) else e.decode() for e in entries) if not any(f"[{pid}]" in s for pid in priv_ids)]
+
+    async def get_recent_journal_entries(
+        self, limit: int = 30, per_service: int = 3, *, include_private_general: bool | None = None,
+    ) -> list[str]:
         """Get recent journal entries across ALL services, sorted by timestamp descending."""
         from datetime import datetime as _dt
+        priv_ids = set() if self._include_priv_journal(include_private_general) else await self._priv_journal_ids()
         entries: list[tuple[_dt, str, str]] = []
         async for key in self.redis.scan_iter(match=f"{self.JOURNAL_PREFIX}*"):
             service = key.removeprefix(self.JOURNAL_PREFIX) if isinstance(key, str) else key.decode().removeprefix(self.JOURNAL_PREFIX)
             raw = await self.redis.lrange(key, -per_service, -1)
             for entry in raw:
                 entry_str = entry if isinstance(entry, str) else entry.decode()
+                if priv_ids and any(f"[{pid}]" in entry_str for pid in priv_ids): continue
                 try:
                     ts_str = entry_str.split("]")[0].lstrip("[")
                     ts = _dt.strptime(ts_str, "%Y-%m-%d %H:%M")
@@ -3284,7 +3383,7 @@ return 1
             markdown = event_to_markdown(event, service_meta, mermaid)
 
             # Add journal context
-            journal = await self.get_journal(event.service)
+            journal = await self.get_journal(event.service, include_private_general=False)
             if journal:
                 markdown += "\n\n## Service Ops Journal\n\n"
                 for entry in journal:
@@ -3321,6 +3420,10 @@ return 1
                 "closed_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
                 "indexed_at": indexed_at,
                 "triggered_by": triggered_by,
+                "workspace_scope": getattr(event, "workspace_scope", None),
+                "team_id": getattr(event, "team_id", None),
+                "workspace_id": getattr(event, "workspace_id", None),
+                "created_by_email": getattr(event, "created_by_email", None),
             }
 
             obs_summary = await self.get_observation_summary(event_id)
@@ -3344,141 +3447,87 @@ return 1
         except Exception as e:
             logger.warning(f"persist_report failed for {event_id} (non-fatal): {e}")
 
-    async def list_reports(
-        self, limit: int = 50, offset: int = 0, service: Optional[str] = None
-    ) -> list[dict]:
-        """List persisted report metadata, sorted newest first.
-
-        Uses MGET for batch fetching instead of N individual GETs.
-        """
-        # Fetch all IDs from sorted set (newest first)
-        all_ids: list[str] = await self.redis.zrevrangebyscore(
-            self.REPORT_INDEX,
-            max="+inf",
-            min="-inf",
-        )
-        if not all_ids:
-            return []
-
-        # Batch fetch all report keys
-        keys = [f"{self.REPORT_PREFIX}{eid}" for eid in all_ids]
-        raw_values = await self.redis.mget(keys)
-
+    async def _scan_report_index(
+        self, *, limit_needed: int, max_score: Any = "+inf", min_score: Any = "-inf",
+        cursor_score: Optional[float] = None, cursor_event_id: Optional[str] = None,
+        withscores: bool = False, match_fn: Optional[Callable[[dict], bool]] = None,
+    ) -> tuple[list[dict], bool, Optional[tuple[str, float]]]:
         results: list[dict] = []
         expired_ids: list[str] = []
-        for eid, raw in zip(all_ids, raw_values):
-            if not raw:
-                expired_ids.append(eid)
-                continue
-            data = json.loads(raw)
-            # Optional service filter
-            if service and data.get("service") != service:
-                continue
-            # Strip markdown for list response (metadata only)
-            meta = {k: v for k, v in data.items() if k != "markdown"}
-            results.append(meta)
+        past_cursor, scanned, zset_exhausted = cursor_score is None, 0, False
+        last_scanned: Optional[tuple[str, float]] = None
+        while scanned < 2500 and len(results) < limit_needed:
+            batch_num = min(250, 2500 - scanned)
+            batch = await self.redis.zrevrangebyscore(
+                self.REPORT_INDEX, max=max_score, min=min_score, start=scanned, num=batch_num, withscores=withscores,
+            )
+            if not batch: zset_exhausted = True; break
+            scanned += len(batch)
+            eids = [eid for eid, _ in batch] if withscores else batch
+            raw_values = await self.redis.mget([f"{self.REPORT_PREFIX}{eid}" for eid in eids])
+            for item, raw in zip(batch, raw_values):
+                eid, score = item if withscores else (item, None)
+                if not past_cursor:
+                    if score == cursor_score and eid == cursor_event_id: past_cursor = True; continue
+                    elif score < cursor_score: past_cursor = True  # type: ignore[operator]
+                    else: continue
+                if withscores: last_scanned = (eid, score)  # type: ignore[assignment]
+                if not raw: expired_ids.append(eid); continue
+                meta = {k: v for k, v in json.loads(raw).items() if k != "markdown"}
+                if withscores: meta.setdefault("indexed_at", score)
+                if match_fn is None or match_fn(meta):
+                    results.append(meta)
+                    if len(results) >= limit_needed: break
+            if len(batch) < batch_num: zset_exhausted = True; break
+        if expired_ids: await self.redis.zrem(self.REPORT_INDEX, *expired_ids)
+        return results, zset_exhausted, last_scanned
 
-        # Clean up expired entries from the index
-        if expired_ids:
-            await self.redis.zrem(self.REPORT_INDEX, *expired_ids)
-
-        # Apply pagination
+    async def list_reports(
+        self, limit: int = 50, offset: int = 0, service: Optional[str] = None, *, predicate: Optional[Callable[[dict], bool]] = None,
+    ) -> list[dict]:
+        """List persisted report metadata, sorted newest first."""
+        def _match(m: dict) -> bool:
+            return (not service or m.get("service") == service) and (predicate is None or predicate(m))
+        results, _, _ = await self._scan_report_index(limit_needed=offset + limit, match_fn=_match)
         return results[offset : offset + limit]
 
     async def search_reports(
-        self,
-        *,
-        limit: int = 50,
-        cursor: Optional[str] = None,
-        start_time: Optional[float] = None,
-        end_time: Optional[float] = None,
-        service: Optional[str] = None,
-        source: Optional[str] = None,
-        domain: Optional[str] = None,
-        severity: Optional[str] = None,
-        q: Optional[str] = None,
+        self, *, limit: int = 50, cursor: Optional[str] = None, start_time: Optional[float] = None,
+        end_time: Optional[float] = None, service: Optional[str] = None, source: Optional[str] = None,
+        domain: Optional[str] = None, severity: Optional[str] = None, q: Optional[str] = None,
+        predicate: Optional[Callable[[dict], bool]] = None,
     ) -> dict:
         """Search reports with compound cursor pagination and facet filters.
 
         Returns {items: list[dict], next_cursor: str|None, has_more: bool}.
         Cursor format: '{score}:{event_id}' for stable keyset pagination.
         """
-        max_score = end_time if end_time is not None else "+inf"
-        min_score = start_time if start_time is not None else "-inf"
-
-        all_with_scores: list[tuple[str, float]] = await self.redis.zrevrangebyscore(
-            self.REPORT_INDEX,
-            max=max_score,
-            min=min_score,
-            withscores=True,
-        )
-        if not all_with_scores:
-            return {"items": [], "next_cursor": None, "has_more": False}
-
-        if len(all_with_scores) > 1000:
-            logger.warning(f"search_reports: large ZSET range ({len(all_with_scores)} IDs)")
-
         cursor_score: Optional[float] = None
         cursor_event_id: Optional[str] = None
-        if cursor:
-            parts = cursor.split(":", 1)
-            if len(parts) == 2:
-                cursor_score = float(parts[0])
-                cursor_event_id = parts[1]
-
-        keys = [f"{self.REPORT_PREFIX}{eid}" for eid, _ in all_with_scores]
-        raw_values = await self.redis.mget(keys)
-
-        results: list[dict] = []
-        expired_ids: list[str] = []
-        past_cursor = cursor is None
-
-        for (eid, score), raw in zip(all_with_scores, raw_values):
-            if not raw:
-                expired_ids.append(eid)
-                continue
-
-            if not past_cursor:
-                if score == cursor_score and eid == cursor_event_id:
-                    past_cursor = True
-                    continue
-                elif score < cursor_score:
-                    past_cursor = True
-                else:
-                    continue
-
-            data = json.loads(raw)
-            meta = {k: v for k, v in data.items() if k != "markdown"}
-            meta.setdefault("indexed_at", score)
-
-            if service and meta.get("service") != service:
-                continue
-            if source and meta.get("source") != source:
-                continue
-            if domain and meta.get("domain") != domain:
-                continue
-            if severity and meta.get("severity") != severity:
-                continue
-            if q:
-                q_lower = q.lower()
-                searchable = f"{meta.get('event_id', '')} {meta.get('service', '')} {meta.get('reason', '')}".lower()
-                if q_lower not in searchable:
-                    continue
-
-            results.append(meta)
-
-        if expired_ids:
-            await self.redis.zrem(self.REPORT_INDEX, *expired_ids)
-
-        has_more = len(results) > limit
-        page = results[:limit]
-
-        next_cursor = None
-        if has_more and page:
-            last = page[-1]
-            next_cursor = f"{last['indexed_at']}:{last['event_id']}"
-
-        return {"items": page, "next_cursor": next_cursor, "has_more": has_more}
+        if cursor and len(parts := cursor.split(":", 1)) == 2:
+            cursor_score, cursor_event_id = float(parts[0]), parts[1]
+        max_score: Any = end_time if end_time is not None else "+inf"
+        if cursor_score is not None:
+            max_score = min(cursor_score, end_time) if end_time is not None else cursor_score
+        q_lower = q.lower() if q else None
+        def _match(m: dict) -> bool:
+            if service and m.get("service") != service: return False
+            if source and m.get("source") != source: return False
+            if domain and m.get("domain") != domain: return False
+            if severity and m.get("severity") != severity: return False
+            if q_lower and q_lower not in f"{m.get('event_id', '')} {m.get('service', '')} {m.get('reason', '')}".lower(): return False
+            return predicate is None or predicate(m)
+        results, zset_exhausted, last_scanned = await self._scan_report_index(
+            limit_needed=limit + 1, max_score=max_score, min_score=start_time if start_time is not None else "-inf",
+            cursor_score=cursor_score, cursor_event_id=cursor_event_id, withscores=True, match_fn=_match,
+        )
+        if len(results) > limit:
+            page = results[:limit]; last = page[-1]
+            return {"items": page, "next_cursor": f"{last['indexed_at']}:{last['event_id']}", "has_more": True}
+        if not zset_exhausted and last_scanned is not None:
+            l_eid, l_score = last_scanned
+            return {"items": results, "next_cursor": f"{l_score}:{l_eid}", "has_more": True}
+        return {"items": results, "next_cursor": None, "has_more": False}
 
     async def get_report(self, event_id: str) -> Optional[dict]:
         """Get a persisted report by event ID (full content including markdown)."""

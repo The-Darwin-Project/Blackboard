@@ -131,10 +131,24 @@ class TimeKeeperObserver:
             triggered_by=sched.created_by,
         )
 
+        from ..iam.authz_tenancy import infer_tenant_stamp
+        from ..iam.runtime import is_iam_enabled
+
+        create_kwargs: dict = {}
+        if is_iam_enabled():
+            stamp = infer_tenant_stamp(sched)
+            create_kwargs = {
+                "workspace_scope": stamp.workspace_scope,
+                "team_id": stamp.team_id,
+                "workspace_id": stamp.workspace_id,
+                "created_by_email": stamp.created_by_email,
+            }
+
         event_id = await self.blackboard.create_event(
             source="timekeeper",
             service=sched.service or "general",
             reason=reason,
             evidence=evidence,
+            **create_kwargs,
         )
         logger.info("TimeKeeper fired %s (%s) -> %s", sched.id, sched.name, event_id)
