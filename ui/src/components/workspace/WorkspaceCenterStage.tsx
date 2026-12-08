@@ -87,6 +87,7 @@ export default function WorkspaceCenterStage({
       <div className="flex-shrink-0 border-t border-border bg-bg-secondary/30">
         <ChatInput
           eventId={selectedEventId}
+          hideReplyBadge
           wsSend={opsControl?.connected ? (opsControl.send as (msg: object) => void) : undefined}
         />
       </div>

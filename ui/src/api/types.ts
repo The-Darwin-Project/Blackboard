@@ -286,6 +286,17 @@ export interface EventInput {
   timeDate: string;
 }
 
+export type AttachmentKind = 'image' | 'pdf' | 'text';
+
+export interface TurnAttachment {
+  name: string;
+  mime_type: string;
+  kind: AttachmentKind;
+  size_bytes: number;
+  data_url?: string | null;
+  text_content?: string | null;
+}
+
 // TODO(dex): Add currentUser to WebSocket context for authenticated sessions
 export interface ConversationTurn {
   turn: number;
@@ -302,6 +313,7 @@ export interface ConversationTurn {
   waitingFor?: string;
   pendingApproval?: boolean;
   image?: string;
+  attachments?: TurnAttachment[] | null;
   status?: MessageStatus;
   source?: string;
   user_name?: string;
@@ -425,6 +437,8 @@ export interface ChatEventRequest {
   message: string;
   service?: string;
   event_id?: string;
+  image?: string;
+  attachments?: TurnAttachment[];
 }
 
 export interface ChatEventResponse {

@@ -2,38 +2,39 @@
 // @ai-rules:
 // 1. [Pattern]: Dual send path -- WS user_message when connected, REST otherwise. eventId is always
 //    threaded through so the REST fallback appends to the selected event instead of creating a new one.
-// 2. [Pattern]: Image paste via clipboard -> resizeImage -> pendingImage state.
-// 3. [Constraint]: wsSend is optional; falls back to useChat REST when not available.
+// 2. [Pattern]: Shared multi-file/paste/drag attachment state via useComposerAttachments().
+// 3. [Constraint]: wsSend is optional; falls back to useChat REST when not available. Preserve exact 4-arg sendMessage arity when attachments are empty.
 // 4. [Pattern]: Per-event draft isolation via draftsRef Map<string, Draft>. On eventId change,
-//    saves current message and image to the old event's draft and restores the new event's draft
-//    (or empty if none). The save-and-restore runs synchronously in one effect after eventId commits.
+//    saves current message and attachments to the old event's draft and restores the new event's draft.
 // 5. [Pattern]: Step 9 resilience -- captures lastSubmissionRef on send, listens to WS error envelopes
 //    via useWSMessage, restores draft non-clobbering on error, and renders dismissible alert banner.
 /**
- * Event-aware chat input with image paste support and resilient error feedback.
+ * Event-aware chat input with multi-file attachment, smart paste, and resilient error feedback.
  * Handles both "reply to event" (WS) and "create new event" (REST) modes.
  */
 import { useState, useEffect, useRef, useCallback, type FormEvent, type KeyboardEvent } from 'react';
-import { Send, Loader2, AlertCircle, X } from 'lucide-react';
+import { Send, Loader2, AlertCircle, Paperclip, X } from 'lucide-react';
 import { useChat, useEventDocument } from '../hooks';
-
+import type { TurnAttachment } from '../api/types';
 import { useResizablePanel } from '../hooks/useResizablePanel';
-import { resizeImage } from '../utils/imageResize';
+import { useComposerAttachments } from '../hooks/useComposerAttachments';
 import { useWSMessage } from '../contexts/WebSocketContext';
+import AttachmentTray from './AttachmentTray';
 
 interface ChatInputProps {
   eventId?: string | null;
   wsSend?: (msg: object) => void;
+  hideReplyBadge?: boolean;
 }
 
 interface Draft {
   text: string;
-  image: string | null;
+  attachments: TurnAttachment[];
 }
 
 interface LastSubmission {
   text: string;
-  image: string | null;
+  attachments: TurnAttachment[];
   eventId: string | null;
   timestamp: number;
 }
@@ -42,44 +43,46 @@ const MIN_INPUT_HEIGHT = 80;
 const MAX_INPUT_HEIGHT = 400;
 const DEFAULT_INPUT_HEIGHT = 120;
 
-function ChatInput({ eventId, wsSend }: ChatInputProps) {
+function ChatInput({ eventId, wsSend, hideReplyBadge }: ChatInputProps) {
   const { data: eventDoc } = useEventDocument(eventId ?? null);
   const isWaitingApproval = Boolean(eventId) && eventDoc?.status === 'waiting_approval';
   const [message, setMessage] = useState('');
-  const [pendingImage, setPendingImage] = useState<string | null>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const { sendMessage, isPending } = useChat(wsSend);
+  const {
+    attachments, setAttachments, error: attachmentError, setError: setAttachmentError,
+    isDragging, addFiles, removeAttachment, clearAttachments, handlePaste, dragHandlers,
+  } = useComposerAttachments();
   const draftsRef = useRef<Map<string, Draft>>(new Map());
   const prevEventIdRef = useRef<string | null | undefined>(eventId);
   const lastSubmissionRef = useRef<LastSubmission | null>(null);
+  const fileInputRef = useRef<HTMLInputElement>(null);
 
   // Per-event draft isolation: save draft for old event, restore for new event
   useEffect(() => {
     const prevId = prevEventIdRef.current;
     if (prevId === eventId) return;
 
-    // Save current message & image as draft for the previous event
     if (prevId) {
       const currentMsg = message.trim();
-      if (currentMsg || pendingImage) {
-        draftsRef.current.set(prevId, { text: currentMsg, image: pendingImage });
+      if (currentMsg || attachments.length > 0) {
+        draftsRef.current.set(prevId, { text: currentMsg, attachments });
       } else {
         draftsRef.current.delete(prevId);
       }
     }
 
-    // Restore draft for the new event (or empty if no draft saved)
     const draft = eventId ? draftsRef.current.get(eventId) : null;
     setMessage(draft?.text ?? '');
-    setPendingImage(draft?.image ?? null);
+    setAttachments(draft?.attachments ?? []);
     setErrorMessage(null);
+    setAttachmentError(null);
     prevEventIdRef.current = eventId;
-  }, [eventId]); // eslint-disable-line react-hooks/exhaustive-deps -- message & pendingImage read intentionally excluded
+  }, [eventId]); // eslint-disable-line react-hooks/exhaustive-deps -- message & attachments read intentionally excluded
 
   // Listen for WS error envelopes (Step 9)
   useWSMessage(useCallback((msg) => {
     if (msg.type !== 'error') return;
-    // Guard by event_id if present
     if (msg.event_id && msg.event_id !== eventId) return;
 
     console.warn('[ChatInput] Received error envelope:', msg);
@@ -87,13 +90,12 @@ function ChatInput({ eventId, wsSend }: ChatInputProps) {
     setErrorMessage(errText);
     if (msg.kind === 'sha_drift' || msg.kind === 'sha_unresolvable' || msg.kind === 'closed') return;
 
-    // Non-clobbering draft restore from lastSubmissionRef
     const lastSub = lastSubmissionRef.current;
     if (lastSub && (!lastSub.eventId || lastSub.eventId === eventId)) {
       setMessage((cur) => cur.trim() ? cur : lastSub.text);
-      setPendingImage((cur) => cur ? cur : lastSub.image);
+      setAttachments((cur) => cur.length > 0 ? cur : lastSub.attachments);
     }
-  }, [eventId]));
+  }, [eventId, setAttachments]));
 
   const { size: formHeight, isResizing, startResize, panelRef: formRef } = useResizablePanel<HTMLFormElement>({
     direction: 'vertical', min: MIN_INPUT_HEIGHT, max: MAX_INPUT_HEIGHT, defaultSize: DEFAULT_INPUT_HEIGHT,
@@ -102,63 +104,56 @@ function ChatInput({ eventId, wsSend }: ChatInputProps) {
   const handleSubmit = (e: FormEvent) => {
     e.preventDefault();
     const trimmed = message.trim();
-    if (!trimmed && !pendingImage) return;
+    if (!trimmed && attachments.length === 0) return;
 
-    // Record last submission for potential rollback on WS error
     lastSubmissionRef.current = {
       text: trimmed,
-      image: pendingImage,
+      attachments,
       eventId: eventId || null,
       timestamp: Date.now(),
     };
 
-    // Clear saved draft for this event upon submission
-    if (eventId) {
-      draftsRef.current.delete(eventId);
-    }
+    if (eventId) draftsRef.current.delete(eventId);
     setErrorMessage(null);
+    setAttachmentError(null);
 
+    const firstImage = attachments.find((a) => a.kind === 'image')?.data_url ?? undefined;
     if (eventId && wsSend) {
       wsSend({
         type: 'user_message',
         event_id: eventId,
         message: trimmed,
-        ...(pendingImage ? { image: pendingImage } : {}),
+        ...(firstImage ? { image: firstImage } : {}),
+        ...(attachments.length > 0 ? { attachments } : {}),
       });
+    } else if (attachments.length === 0) {
+      sendMessage(trimmed, undefined, undefined, eventId || undefined);
     } else {
-      sendMessage(trimmed, undefined, pendingImage || undefined, eventId || undefined);
+      sendMessage(trimmed, undefined, firstImage, eventId || undefined, attachments);
     }
     setMessage('');
-    setPendingImage(null);
+    clearAttachments();
   };
 
   const handleKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {
-    if (e.key === 'Enter' && !e.shiftKey) {
+    if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing && e.keyCode !== 229) {
       e.preventDefault();
       handleSubmit(e);
     }
   };
 
-  const handlePaste = (e: React.ClipboardEvent) => {
-    const items = e.clipboardData?.items;
-    if (!items) return;
-    for (const item of items) {
-      if (item.type.startsWith('image/')) {
-        const file = item.getAsFile();
-        if (!file) continue;
-        resizeImage(file, 1024, 1_400_000).then((dataUrl) => {
-          if (dataUrl) setPendingImage(dataUrl);
-          else alert('Image too large even after resize.');
-        });
-        e.preventDefault();
-        break;
-      }
-    }
-  };
-
+  const activeError = errorMessage ?? attachmentError;
 
   return (
-    <form ref={formRef} onSubmit={handleSubmit} style={{ flexShrink: 0, display: 'flex', flexDirection: 'column', height: formHeight }}>
+    <form
+      ref={formRef}
+      onSubmit={handleSubmit}
+      {...dragHandlers}
+      style={{
+        flexShrink: 0, display: 'flex', flexDirection: 'column', minHeight: formHeight,
+        ...(isDragging ? { outline: '2px solid #3b82f6', outlineOffset: -2 } : {}),
+      }}
+    >
       {/* Top-edge resize handle (drag up to expand) */}
       <div className={`flex-shrink-0 flex items-center justify-center cursor-row-resize group ${isResizing ? 'bg-accent/20' : ''}`}
         style={{ height: 6, borderTop: '1px solid #334155' }}
@@ -166,9 +161,9 @@ function ChatInput({ eventId, wsSend }: ChatInputProps) {
         <div className={`h-0.5 w-12 rounded-full transition-colors ${isResizing ? 'bg-accent' : 'bg-border group-hover:bg-accent/60'}`} />
       </div>
 
-      <div style={{ flex: 1, display: 'flex', flexDirection: 'column', overflow: 'hidden', padding: '6px 12px 12px' }}>
+      <div style={{ flex: 1, display: 'flex', flexDirection: 'column', padding: '6px 12px 12px' }}>
         {/* Error Alert Banner */}
-        {errorMessage && (
+        {activeError && (
           <div style={{
             display: 'flex', alignItems: 'center', justifyContent: 'space-between',
             padding: '6px 10px', marginBottom: 6, borderRadius: 6,
@@ -177,11 +172,11 @@ function ChatInput({ eventId, wsSend }: ChatInputProps) {
           }}>
             <div style={{ display: 'flex', alignItems: 'center', gap: 6, minWidth: 0 }}>
               <AlertCircle className="w-4 h-4 flex-shrink-0" />
-              <span className="truncate">{errorMessage}</span>
+              <span className="truncate">{activeError}</span>
             </div>
             <button
               type="button"
-              onClick={() => setErrorMessage(null)}
+              onClick={() => { setErrorMessage(null); setAttachmentError(null); }}
               style={{ background: 'transparent', border: 'none', color: '#f87171', cursor: 'pointer', padding: '0 4px', display: 'flex', alignItems: 'center' }}
               aria-label="Dismiss error"
             >
@@ -191,7 +186,7 @@ function ChatInput({ eventId, wsSend }: ChatInputProps) {
         )}
 
         {/* Event context indicator */}
-        {eventId && (
+        {eventId && !hideReplyBadge && (
           <div style={{
             display: 'flex', alignItems: 'center', gap: 6, marginBottom: 6, flexShrink: 0,
             padding: '4px 10px', borderRadius: 6,
@@ -213,51 +208,64 @@ function ChatInput({ eventId, wsSend }: ChatInputProps) {
             </button>
           </div>
         )}
-        <>
-          {/* Image preview */}
-          {pendingImage && (
-              <div style={{ marginBottom: 6, display: 'flex', alignItems: 'center', gap: 8, flexShrink: 0 }}>
-                <img src={pendingImage} alt="Attached" style={{ maxHeight: 50, maxWidth: 120, borderRadius: 6, border: '1px solid #334155' }} />
-                <button type="button" onClick={() => setPendingImage(null)} aria-label="Remove image"
-                  style={{ background: '#334155', border: 'none', color: '#94a3b8', borderRadius: 4, padding: '2px 8px', cursor: 'pointer', fontSize: 11 }}>
-                  Remove
-                </button>
-              </div>
+        <AttachmentTray attachments={attachments} onRemove={removeAttachment} />
+        <div style={{ display: 'flex', gap: 8, flex: 1, minHeight: 0 }}>
+          <input
+            ref={fileInputRef}
+            type="file"
+            multiple
+            style={{ display: 'none' }}
+            onChange={(e) => {
+              if (e.target.files?.length) void addFiles(e.target.files);
+              e.target.value = '';
+            }}
+          />
+          <button
+            type="button"
+            aria-label="Attach files"
+            disabled={isPending || isWaitingApproval}
+            onClick={() => fileInputRef.current?.click()}
+            style={{
+              background: '#1e293b', color: '#94a3b8', border: '1px solid #334155',
+              padding: '8px 10px', borderRadius: 8, cursor: 'pointer',
+              display: 'flex', alignItems: 'center', justifyContent: 'center', alignSelf: 'flex-end',
+            }}
+            title="Attach files"
+          >
+            <Paperclip className="w-4 h-4" />
+          </button>
+          <textarea
+            value={message}
+            onChange={(e) => setMessage(e.target.value)}
+            onKeyDown={handleKeyDown}
+            onPaste={(e) => void handlePaste(e)}
+            placeholder={eventId ? 'Reply to event... (Ctrl+V to paste screenshot)' : 'Ask the Brain...'}
+            style={{
+              flex: 1, minHeight: 52, background: '#1e293b', border: '1px solid #334155',
+              borderRadius: 8, padding: '8px 12px', color: '#e2e8f0', fontSize: 14,
+              resize: 'none', overflow: 'auto',
+              fontFamily: 'inherit', lineHeight: '1.4',
+            }}
+            disabled={isPending || isWaitingApproval}
+          />
+          <button
+            type="submit"
+            disabled={(!message.trim() && attachments.length === 0) || isPending || isWaitingApproval}
+            style={{
+              background: '#3b82f6', color: '#fff', border: 'none',
+              padding: '8px 12px', borderRadius: 8, cursor: 'pointer',
+              opacity: isPending ? 0.5 : 1, display: 'flex', alignItems: 'center',
+              justifyContent: 'center', alignSelf: 'flex-end',
+            }}
+            title="Send (Enter)"
+          >
+            {isPending ? (
+              <Loader2 className="w-5 h-5 animate-spin" />
+            ) : (
+              <Send className="w-5 h-5" />
             )}
-            <div style={{ display: 'flex', gap: 8, flex: 1, minHeight: 0 }}>
-              <textarea
-                value={message}
-                onChange={(e) => setMessage(e.target.value)}
-                onKeyDown={handleKeyDown}
-                onPaste={handlePaste}
-                placeholder={eventId ? 'Reply to event... (Ctrl+V to paste screenshot)' : 'Ask the Brain...'}
-                style={{
-                  flex: 1, background: '#1e293b', border: '1px solid #334155',
-                  borderRadius: 8, padding: '8px 12px', color: '#e2e8f0', fontSize: 14,
-                  resize: 'none', overflow: 'auto',
-                  fontFamily: 'inherit', lineHeight: '1.4',
-                }}
-                disabled={isPending || isWaitingApproval}
-              />
-              <button
-                type="submit"
-                disabled={(!message.trim() && !pendingImage) || isPending || isWaitingApproval}
-                style={{
-                  background: '#3b82f6', color: '#fff', border: 'none',
-                  padding: '8px 12px', borderRadius: 8, cursor: 'pointer',
-                  opacity: isPending ? 0.5 : 1, display: 'flex', alignItems: 'center',
-                  justifyContent: 'center', alignSelf: 'flex-end',
-                }}
-                title="Send (Enter)"
-              >
-                {isPending ? (
-                  <Loader2 className="w-5 h-5 animate-spin" />
-                ) : (
-                  <Send className="w-5 h-5" />
-                )}
-              </button>
-            </div>
-          </>
+          </button>
+        </div>
       </div>
     </form>
   );

@@ -1,7 +1,7 @@
 // BlackBoard/ui/src/components/workspace/WorkspaceEmptyState.tsx
 // @ai-rules:
-// 1. [Constraint]: When onSelectEvent is provided it owns selection AND navigation; do not also call navigate().
-// 2. [Pattern]: Without onSelectEvent, fall back to opsControl.selectEvent + navigate to /workspace/:id.
+// 1. [Constraint]: <= 100 lines. When onSelectEvent is provided it owns selection AND navigation; do not also call navigate().
+// 2. [Pattern]: Preserve exact 2-arg createChatEvent(text, 'general') arity when attachments are empty.
 /**
  * Cold-boot empty state for Agent Workspace when no session is selected.
  * Offers starter chips and dispatches new sessions via POST /chat/ (createChatEvent).
@@ -11,6 +11,7 @@ import { Bot } from 'lucide-react';
 import { createChatEvent } from '../../api/client';
 import { useOpsControlSafe } from '../../contexts/OpsStateContext';
 import { useQueueInvalidation } from '../../hooks/useQueue';
+import { useComposerAttachments } from '../../hooks/useComposerAttachments';
 import WorkspaceStarterChips from './WorkspaceStarterChips';
 import WorkspacePromptForm from './WorkspacePromptForm';
 import { useSafeNavigate } from './useSafeNavigate';
@@ -27,38 +28,43 @@ export default function WorkspaceEmptyState({ onSelectEvent }: WorkspaceEmptySta
   const opsControl = useOpsControlSafe();
   const navigate = useSafeNavigate();
   const { invalidateActive } = useQueueInvalidation();
+  const {
+    attachments, error: attachmentError, setError: setAttachmentError,
+    isDragging, addFiles, removeAttachment, clearAttachments, handlePaste, dragHandlers,
+  } = useComposerAttachments();
 
   useEffect(() => {
     isMountedRef.current = true;
-    return () => {
-      isMountedRef.current = false;
-    };
+    return () => { isMountedRef.current = false; };
   }, []);
 
   const handleStartSession = async (messageText: string) => {
-    if (!messageText.trim() || isSubmitting) return;
+    const trimmed = messageText.trim();
+    if ((!trimmed && attachments.length === 0) || isSubmitting) return;
     setIsSubmitting(true);
     setError(null);
     try {
-      const res = await createChatEvent(messageText.trim(), 'general');
+      const firstImage = attachments.find((a) => a.kind === 'image')?.data_url ?? undefined;
+      const res = attachments.length === 0
+        ? await createChatEvent(trimmed, 'general')
+        : await createChatEvent(trimmed, 'general', undefined, {
+            ...(firstImage ? { image: firstImage } : {}),
+            attachments,
+          });
       if (res?.event_id) {
+        clearAttachments();
+        setPrompt('');
         invalidateActive();
-        if (onSelectEvent) {
-          // Parent handler selects the event and navigates; a second navigate() would duplicate history
-          onSelectEvent(res.event_id);
-        } else {
+        if (onSelectEvent) onSelectEvent(res.event_id);
+        else {
           opsControl?.selectEvent(res.event_id);
           navigate?.(`/workspace/${encodeURIComponent(res.event_id)}`);
         }
       }
     } catch (err: unknown) {
-      if (isMountedRef.current) {
-        setError(err instanceof Error ? err.message : 'Failed to start session');
-      }
+      if (isMountedRef.current) setError(err instanceof Error ? err.message : 'Failed to start session');
     } finally {
-      if (isMountedRef.current) {
-        setIsSubmitting(false);
-      }
+      if (isMountedRef.current) setIsSubmitting(false);
     }
   };
 
@@ -67,21 +73,25 @@ export default function WorkspaceEmptyState({ onSelectEvent }: WorkspaceEmptySta
       <div className="w-14 h-14 rounded-2xl bg-accent/15 border border-accent/30 flex items-center justify-center mb-4 text-accent shadow-lg shadow-accent/5">
         <Bot size={32} />
       </div>
-
       <h1 className="text-xl font-semibold text-text-primary mb-2">How can I help you today?</h1>
       <p className="text-sm text-text-muted mb-6 max-w-md">
         Select a common workflow below or type an objective to coordinate the swarm.
       </p>
-
       <WorkspaceStarterChips onSelectPrompt={setPrompt} disabled={isSubmitting} />
-
       <WorkspacePromptForm
         prompt={prompt}
         isSubmitting={isSubmitting}
         onChangePrompt={setPrompt}
         onSubmitPrompt={(p) => void handleStartSession(p)}
+        attachments={attachments}
+        attachmentError={attachmentError}
+        isDragging={isDragging}
+        onAddFiles={(files) => void addFiles(files)}
+        onRemoveAttachment={removeAttachment}
+        onDismissAttachmentError={() => setAttachmentError(null)}
+        onPaste={(e) => void handlePaste(e)}
+        dragHandlers={dragHandlers}
       />
-
       {error && <div className="mt-3 text-xs text-rose-400 bg-rose-950/40 px-3 py-1.5 rounded border border-rose-800/40">{error}</div>}
     </div>
   );
