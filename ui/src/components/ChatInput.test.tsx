@@ -5,9 +5,20 @@
 //    wsSend is unavailable (WS disconnected), and must use the WS path directly when eventId
 //    and wsSend are both present. A future refactor dropping eventId in either branch should
 //    fail this test.
+import type { ComponentProps } from 'react';
 import { render, screen, cleanup, fireEvent, waitFor, act } from '@testing-library/react';
 import { describe, it, expect, vi, afterEach } from 'vitest';
 import ChatInput from './ChatInput';
+import { ApprovalWriteInBox } from './approval/ApprovalWriteInBox';
+import { resizeImage } from '../utils/imageResize';
+
+vi.mock('../utils/imageResize', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../utils/imageResize')>();
+  return {
+    ...actual,
+    resizeImage: vi.fn(actual.resizeImage),
+  };
+});
 
 const mockSendMessage = vi.fn();
 
@@ -301,5 +312,227 @@ describe('ChatInput Step 9 resilience (WS error envelope handling)', () => {
 
     expect(screen.getByText('HEAD SHA changed')).toBeTruthy();
     expect(textarea.value).toBe('');
+  });
+});
+
+describe('ChatInput multi-line, IME, attachments & smart paste (D-1, T-2, T-3, T-8)', () => {
+  type ExtendedChatInputProps = ComponentProps<typeof ChatInput> & {
+    hideReplyBadge?: boolean;
+  };
+
+  function getComposerTextarea() {
+    return screen.getByPlaceholderText(/reply to event|ask the brain/i) as HTMLTextAreaElement;
+  }
+
+  it('D-1: renders "Replying to" badge by default when eventId is set and hides it when hideReplyBadge is true', () => {
+    const { rerender } = render(<ChatInput eventId="evt-badge-1" wsSend={vi.fn()} />);
+    expect(screen.getByText('Replying to')).toBeInTheDocument();
+
+    const hiddenProps: ExtendedChatInputProps = {
+      eventId: 'evt-badge-1',
+      wsSend: vi.fn(),
+      hideReplyBadge: true,
+    };
+    rerender(<ChatInput {...hiddenProps} />);
+    expect(screen.queryByText('Replying to')).toBeNull();
+  });
+
+  it('T-2: Enter with isComposing: true does not submit', () => {
+    const wsSend = vi.fn();
+    render(<ChatInput eventId="evt-ime-1" wsSend={wsSend} />);
+    const textarea = getComposerTextarea();
+    fireEvent.change(textarea, { target: { value: 'かな' } });
+
+    const imeEnter = new KeyboardEvent('keydown', {
+      key: 'Enter',
+      code: 'Enter',
+      isComposing: true,
+      bubbles: true,
+      cancelable: true,
+    });
+    fireEvent(textarea, imeEnter);
+
+    expect(wsSend).not.toHaveBeenCalled();
+    expect(mockSendMessage).not.toHaveBeenCalled();
+  });
+
+  it('T-3 (WS): attaches a log file via paperclip picker and submits attachment-only reply over WS', async () => {
+    const wsSend = vi.fn();
+    const { container } = render(<ChatInput eventId="evt-ws-att" wsSend={wsSend} />);
+
+    expect(screen.getByRole('button', { name: 'Attach files' })).toBeInTheDocument();
+    const fileInput = container.querySelector('input[type="file"]') as HTMLInputElement | null;
+    expect(fileInput).not.toBeNull();
+
+    const logFile = new File(['crash line 1\n'], 'app.log', { type: 'text/plain' });
+    fireEvent.change(fileInput!, { target: { files: [logFile] } });
+
+    await waitFor(() => expect(screen.getByText('app.log')).toBeInTheDocument());
+
+    const submitBtn = container.querySelector('button[type="submit"]') as HTMLButtonElement;
+    expect(submitBtn).not.toBeDisabled();
+    fireEvent.click(submitBtn);
+
+    expect(wsSend).toHaveBeenCalledTimes(1);
+    expect(wsSend).toHaveBeenCalledWith(
+      expect.objectContaining({
+        type: 'user_message',
+        event_id: 'evt-ws-att',
+        message: '',
+        attachments: [
+          expect.objectContaining({
+            name: 'app.log',
+            kind: 'text',
+            text_content: 'crash line 1\n',
+          }),
+        ],
+      })
+    );
+  });
+
+  it('T-3 (REST fallback): attaches a log file and passes attachments as 5th argument to sendMessage', async () => {
+    const { container } = render(<ChatInput eventId="evt-active01" wsSend={undefined} />);
+
+    const fileInput = container.querySelector('input[type="file"]') as HTMLInputElement | null;
+    expect(fileInput).not.toBeNull();
+
+    const logFile = new File(['rest fallback log'], 'app.log', { type: 'text/plain' });
+    fireEvent.change(fileInput!, { target: { files: [logFile] } });
+
+    await waitFor(() => expect(screen.getByText('app.log')).toBeInTheDocument());
+    fireEvent.submit(getComposerTextarea().closest('form')!);
+
+    expect(mockSendMessage).toHaveBeenCalledTimes(1);
+    expect(mockSendMessage).toHaveBeenCalledWith(
+      '',
+      undefined,
+      undefined,
+      'evt-active01',
+      [
+        expect.objectContaining({
+          name: 'app.log',
+          kind: 'text',
+          text_content: 'rest fallback log',
+        }),
+      ]
+    );
+  });
+
+  it('T-3 (draft isolation): isolates and restores attachments draft when switching eventId away and back', async () => {
+    const wsSend = vi.fn();
+    const { container, rerender } = render(<ChatInput eventId="evt-draft-1" wsSend={wsSend} />);
+    const fileInput = container.querySelector('input[type="file"]') as HTMLInputElement | null;
+    expect(fileInput).not.toBeNull();
+
+    const logFile = new File(['draft content'], 'app.log', { type: 'text/plain' });
+    fireEvent.change(fileInput!, { target: { files: [logFile] } });
+    await waitFor(() => expect(screen.getByText('app.log')).toBeInTheDocument());
+
+    rerender(<ChatInput eventId="evt-draft-2" wsSend={wsSend} />);
+    await waitFor(() => expect(screen.queryByText('app.log')).toBeNull());
+
+    rerender(<ChatInput eventId="evt-draft-1" wsSend={wsSend} />);
+    await waitFor(() => expect(screen.getByText('app.log')).toBeInTheDocument());
+  });
+
+  it('T-3 (WS error rollback): restores submitted attachments on WS error without clobbering', async () => {
+    const wsSend = vi.fn();
+    const { container } = render(<ChatInput eventId="evt-err-1" wsSend={wsSend} />);
+    const fileInput = container.querySelector('input[type="file"]') as HTMLInputElement | null;
+    expect(fileInput).not.toBeNull();
+
+    const logFile = new File(['error rollback content'], 'app.log', { type: 'text/plain' });
+    fireEvent.change(fileInput!, { target: { files: [logFile] } });
+    await waitFor(() => expect(screen.getByText('app.log')).toBeInTheDocument());
+
+    fireEvent.submit(getComposerTextarea().closest('form')!);
+    await waitFor(() => expect(screen.queryByText('app.log')).toBeNull());
+
+    act(() => {
+      latestWsHandler!({
+        type: 'error',
+        kind: 'invalid_payload',
+        event_id: 'evt-err-1',
+        message: 'Attachment rejected',
+      });
+    });
+
+    expect(screen.getByText('Attachment rejected')).toBeInTheDocument();
+    expect(screen.getByText('app.log')).toBeInTheDocument();
+  });
+
+  it('T-3 / T-4: rejects unsafe .env file with inline error banner and never calls window.alert', async () => {
+    const alertSpy = vi.spyOn(window, 'alert').mockImplementation(() => {});
+    const { container } = render(<ChatInput eventId="evt-safe-1" wsSend={vi.fn()} />);
+
+    const fileInput = container.querySelector('input[type="file"]') as HTMLInputElement | null;
+    expect(fileInput).not.toBeNull();
+
+    const envFile = new File(['SECRET=1234'], '.env', { type: 'text/plain' });
+    fireEvent.change(fileInput!, { target: { files: [envFile] } });
+
+    await waitFor(() => {
+      expect(screen.getByText(/credential files cannot be attached/i)).toBeInTheDocument();
+    });
+    expect(screen.queryByText('.env')).toBeNull();
+    expect(alertSpy).not.toHaveBeenCalled();
+    alertSpy.mockRestore();
+  });
+
+  it('T-8: pasting > 150 lines / > 8 KB plain text creates pasted-snippet-1.txt chip', async () => {
+    render(<ChatInput eventId="evt-paste-1" wsSend={vi.fn()} />);
+    const textarea = getComposerTextarea();
+
+    const largeText = 'X'.repeat(9000);
+    const pasteEvent = new Event('paste', { bubbles: true, cancelable: true }) as unknown as ClipboardEvent;
+    Object.defineProperty(pasteEvent, 'clipboardData', {
+      value: {
+        getData: (mime: string) => (mime === 'text/plain' ? largeText : ''),
+        items: [],
+        files: [],
+      },
+    });
+    fireEvent(textarea, pasteEvent);
+
+    await waitFor(() => {
+      expect(screen.getByText('pasted-snippet-1.txt')).toBeInTheDocument();
+      expect(screen.getByLabelText('Remove pasted-snippet-1.txt')).toBeInTheDocument();
+    });
+  });
+});
+
+describe('ApprovalWriteInBox oversize paste guard (T-4)', () => {
+  it('T-4: when resizeImage resolves to null, does not fall back to FileReader and renders inline oversize warning', async () => {
+    vi.mocked(resizeImage).mockResolvedValueOnce(null);
+    const setImage = vi.fn();
+    const setText = vi.fn();
+    const readAsDataURLSpy = vi.spyOn(FileReader.prototype, 'readAsDataURL');
+
+    render(
+      <ApprovalWriteInBox
+        text=""
+        setText={setText}
+        image={null}
+        setImage={setImage}
+        disabled={false}
+      />
+    );
+
+    const textarea = screen.getByPlaceholderText(/Provide instructions/i);
+    const bigPng = new File(['raw-oversize-bytes'], 'huge.png', { type: 'image/png' });
+
+    fireEvent.paste(textarea, {
+      clipboardData: {
+        items: [{ kind: 'file', type: 'image/png', getAsFile: () => bigPng }],
+        files: [bigPng],
+      },
+    });
+
+    await waitFor(() => {
+      expect(screen.getByText(/too large|exceeds|1\.4\s*mb|could not resize/i)).toBeInTheDocument();
+    });
+    expect(setImage).not.toHaveBeenCalled();
+    expect(readAsDataURLSpy).not.toHaveBeenCalled();
+    readAsDataURLSpy.mockRestore();
   });
 });

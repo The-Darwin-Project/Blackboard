@@ -309,3 +309,238 @@ async def test_chat_sanitizes_hostile_full_name_in_turn_label():
     name = mock_bb.create_event.await_args.kwargs["initial_turns"][0].user_name
     assert "\n" not in name and "\u202e" not in name and "\x00" not in name
     assert len(name) <= 80
+
+
+# =============================================================================
+# Step 2 (T-3, T-4): Attachment-Bearing REST POST /chat/ Executable Specs
+# =============================================================================
+
+
+class _ChatRouteAttachmentDriver:
+    """Layer 3 driver building valid/invalid attachment payloads for POST /chat/."""
+
+    PNG_BYTES = b"\x89PNG\r\n\x1a\n" + b"\x00" * 16
+
+    @staticmethod
+    def data_url(mime: str, raw: bytes) -> str:
+        import base64
+
+        return f"data:{mime};base64,{base64.b64encode(raw).decode('ascii')}"
+
+    @classmethod
+    def png_attachment(cls, name: str = "shot.png", *, extra: bytes = b"") -> dict:
+        url = cls.data_url("image/png", cls.PNG_BYTES + extra)
+        return {
+            "name": name,
+            "mime_type": "image/png",
+            "kind": "image",
+            "size_bytes": len(url),
+            "data_url": url,
+        }
+
+    @staticmethod
+    def text_attachment(name: str, content: str, *, mime_type: str = "text/plain") -> dict:
+        return {
+            "name": name,
+            "mime_type": mime_type,
+            "kind": "text",
+            "size_bytes": len(content.encode("utf-8")),
+            "text_content": content,
+        }
+
+
+class _ChatRouteAttachmentDSL:
+    """Layer 2 Domain DSL for attachment-bearing REST chat create and reply flows."""
+
+    @staticmethod
+    async def post_chat(
+        *,
+        message: str,
+        attachments: list[dict] | None = None,
+        event_id: str | None = None,
+        mock_bb=None,
+        mock_brain=None,
+    ):
+        body: dict = {"message": message, "service": "general"}
+        if attachments is not None:
+            body["attachments"] = attachments
+        if event_id is not None:
+            body["event_id"] = event_id
+        return await _post_chat(body, mock_bb, mock_brain)
+
+
+class TestChatRouteAttachments:
+    """Layer 1: REST /chat/ attachment persistence, scrubbing, seed naming, and rejection."""
+
+    @pytest.mark.asyncio
+    async def test_post_chat_empty_message_with_attachments_creates_event_and_scrubs_secrets(self):
+        """
+        Given POST /chat/ with message="" and valid PNG + pod log containing a ghp_ secret and IPv4
+        When creating a new event
+        Then 200 is returned, pre-scrubbed attachments + image are persisted on initial turn,
+             reason/display_text/title/namer seed use 'Attached: ...', and IPv4 is preserved.
+        """
+        png = _ChatRouteAttachmentDriver.png_attachment("shot.png")
+        secret_token = "ghp_" + "a" * 36
+        log_text = f"pod=10.128.0.5 token={secret_token} contact=ops@example.com"
+        log_att = _ChatRouteAttachmentDriver.text_attachment("pod.log", log_text)
+
+        mock_bb = AsyncMock()
+        mock_bb.create_event = AsyncMock(return_value="evt-attnew01")
+        mock_brain = MagicMock()
+
+        with patch("src.routes.chat.spawn_event_namer_task") as mock_namer:
+            resp = await _ChatRouteAttachmentDSL.post_chat(
+                message="",
+                attachments=[png, log_att],
+                mock_bb=mock_bb,
+                mock_brain=mock_brain,
+            )
+
+        assert resp.status_code == 200
+        assert resp.json()["event_id"] == "evt-attnew01"
+        assert resp.json()["status"] == "created"
+
+        kwargs = mock_bb.create_event.await_args.kwargs
+        expected_seed = "Attached: shot.png, pod.log"
+        assert kwargs["reason"] == expected_seed
+        assert kwargs["evidence"].display_text == expected_seed
+        assert kwargs["title"] == expected_seed
+
+        seeded_turn = kwargs["initial_turns"][0]
+        assert seeded_turn.thoughts == ""
+        assert seeded_turn.image == png["data_url"]
+        assert seeded_turn.attachments is not None
+        assert len(seeded_turn.attachments) == 2
+        assert "10.128.0.5" in (seeded_turn.attachments[1].text_content or "")
+        assert "ops@example.com" in (seeded_turn.attachments[1].text_content or "")
+        assert secret_token not in (seeded_turn.attachments[1].text_content or "")
+
+        mock_namer.assert_called_once()
+        assert mock_namer.call_args.args[3] == expected_seed
+
+    @pytest.mark.asyncio
+    async def test_post_chat_reply_with_attachments_appends_scrubbed_turn_and_image(self):
+        """
+        Given an active event_id and POST /chat/ reply with message="" and PNG + secret-bearing log
+        When appending the turn
+        Then 200 status='appended' is returned with pre-scrubbed attachments and image on the turn.
+        """
+        event = _make_event_document("evt-attrep01")
+        png = _ChatRouteAttachmentDriver.png_attachment("screen.png")
+        secret_token = "ghp_" + "b" * 36
+        log_att = _ChatRouteAttachmentDriver.text_attachment(
+            "trace.log", f"node=10.128.0.9 auth={secret_token}"
+        )
+
+        mock_bb = AsyncMock()
+        mock_bb.get_event = AsyncMock(return_value=event)
+        mock_bb.append_turn = AsyncMock(return_value=2)
+        mock_brain = MagicMock()
+        mock_brain.clear_waiting = MagicMock()
+        mock_brain.resume_if_parked = AsyncMock(return_value=True)
+        mock_brain.enqueue_for_processing = MagicMock(return_value=True)
+
+        resp = await _ChatRouteAttachmentDSL.post_chat(
+            message="",
+            attachments=[png, log_att],
+            event_id="evt-attrep01",
+            mock_bb=mock_bb,
+            mock_brain=mock_brain,
+        )
+
+        assert resp.status_code == 200
+        assert resp.json()["status"] == "appended"
+        appended_turn = mock_bb.append_turn.await_args.args[1]
+        assert appended_turn.thoughts == ""
+        assert appended_turn.image == png["data_url"]
+        assert appended_turn.attachments is not None
+        assert len(appended_turn.attachments) == 2
+        assert "10.128.0.9" in (appended_turn.attachments[1].text_content or "")
+        assert secret_token not in (appended_turn.attachments[1].text_content or "")
+
+    @pytest.mark.asyncio
+    async def test_post_chat_empty_message_without_attachments_returns_422(self):
+        """
+        Given POST /chat/ with whitespace-only message and no attachments
+        When creating a new event
+        Then 422 is returned before any Blackboard write.
+        """
+        mock_bb = AsyncMock()
+        mock_bb.create_event = AsyncMock(return_value="evt-never01")
+
+        resp = await _ChatRouteAttachmentDSL.post_chat(
+            message="   ",
+            attachments=None,
+            mock_bb=mock_bb,
+        )
+
+        assert resp.status_code == 422
+        mock_bb.create_event.assert_not_called()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("case", ["single_over_1_4mb", "combined_over_3_5mb"])
+    async def test_post_chat_oversized_attachment_returns_413_before_redis_write(self, case):
+        """
+        Given an attachment exceeding the 1.4 MB single-image cap or 3.5 MB total cap
+        When submitting to POST /chat/
+        Then 413 is returned before create_event or append_turn is invoked.
+        """
+        if case == "single_over_1_4mb":
+            atts = [_ChatRouteAttachmentDriver.png_attachment("huge.png", extra=b"A" * 1_100_000)]
+            assert len(atts[0]["data_url"]) > 1_400_000
+        else:
+            # Three 1.3 MB data URLs (~975 KB raw each) -> ~3.9 MB > 3.5 MB total cap
+            atts = [
+                _ChatRouteAttachmentDriver.png_attachment(f"p{i}.png", extra=b"B" * 975_000)
+                for i in range(3)
+            ]
+            assert sum(len(a["data_url"]) for a in atts) > 3_500_000
+
+        mock_bb = AsyncMock()
+        mock_bb.create_event = AsyncMock(return_value="evt-never413")
+        mock_bb.append_turn = AsyncMock(return_value=1)
+
+        resp = await _ChatRouteAttachmentDSL.post_chat(
+            message="inspect",
+            attachments=atts,
+            mock_bb=mock_bb,
+        )
+
+        assert resp.status_code == 413
+        mock_bb.create_event.assert_not_called()
+        mock_bb.append_turn.assert_not_called()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("bad_kind", ["svg", "dotenv"])
+    async def test_post_chat_unsafe_svg_or_env_returns_422_before_redis_write(self, bad_kind):
+        """
+        Given an SVG image or .env credential file
+        When submitting to POST /chat/
+        Then 422 is returned before create_event or append_turn is invoked.
+        """
+        if bad_kind == "svg":
+            svg_url = _ChatRouteAttachmentDriver.data_url("image/svg+xml", b"<svg onload=alert(1)/>")
+            bad = {
+                "name": "vector.svg",
+                "mime_type": "image/svg+xml",
+                "kind": "image",
+                "size_bytes": len(svg_url),
+                "data_url": svg_url,
+            }
+        else:
+            bad = _ChatRouteAttachmentDriver.text_attachment(".env", "API_KEY=supersecret123")
+
+        mock_bb = AsyncMock()
+        mock_bb.create_event = AsyncMock(return_value="evt-never422")
+        mock_bb.append_turn = AsyncMock(return_value=1)
+
+        resp = await _ChatRouteAttachmentDSL.post_chat(
+            message="check this",
+            attachments=[bad],
+            mock_bb=mock_bb,
+        )
+
+        assert resp.status_code == 422
+        mock_bb.create_event.assert_not_called()
+        mock_bb.append_turn.assert_not_called()

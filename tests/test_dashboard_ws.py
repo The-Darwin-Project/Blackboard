@@ -338,3 +338,288 @@ async def test_ws_chat_sanitizes_hostile_full_name():
     for name in (kwargs["initial_turns"][0].user_name, kwargs["evidence"].triggered_by):
         assert "\n" not in name and "\u2028" not in name and "\u202e" not in name
         assert len(name) <= 80
+
+
+# =============================================================================
+# Step 2 (T-3, T-4): WebSocket chat & user_message Attachment Executable Specs
+# =============================================================================
+
+
+class _WsAttachmentDriver:
+    """Layer 3 driver constructing WS chat / user_message payloads and capturing frames."""
+
+    PNG_BYTES = b"\x89PNG\r\n\x1a\n" + b"\x00" * 16
+
+    @staticmethod
+    def data_url(mime: str, raw: bytes) -> str:
+        import base64
+
+        return f"data:{mime};base64,{base64.b64encode(raw).decode('ascii')}"
+
+    @classmethod
+    def png_attachment(cls, name: str = "shot.png", *, extra: bytes = b"") -> dict:
+        url = cls.data_url("image/png", cls.PNG_BYTES + extra)
+        return {
+            "name": name,
+            "mime_type": "image/png",
+            "kind": "image",
+            "size_bytes": len(url),
+            "data_url": url,
+        }
+
+    @staticmethod
+    def text_attachment(name: str, content: str, *, mime_type: str = "text/plain") -> dict:
+        return {
+            "name": name,
+            "mime_type": mime_type,
+            "kind": "text",
+            "size_bytes": len(content.encode("utf-8")),
+            "text_content": content,
+        }
+
+    @staticmethod
+    def sent_frames(ws: AsyncMock) -> list[dict]:
+        return [c.args[0] for c in ws.send_json.await_args_list if c.args]
+
+
+class _WsAttachmentDSL:
+    """Layer 2 Domain DSL for WS chat create and user_message reply flows."""
+
+    @staticmethod
+    def make_reply_adapter(event_id: str = "evt-wsrep01"):
+        event = EventDocument(
+            id=event_id,
+            source="chat",
+            service="general",
+            event=EventInput(
+                reason="seed",
+                evidence=EventEvidence(
+                    display_text="seed",
+                    source_type="chat",
+                    domain="disorder",
+                    severity="info",
+                ),
+            ),
+            created_by_email=None,
+        )
+        bb = MagicMock()
+        bb.get_event = AsyncMock(return_value=event)
+        bb.append_turn = AsyncMock(return_value=2)
+        brain = MagicMock()
+        brain.clear_waiting = MagicMock()
+        brain.resume_if_parked = AsyncMock(return_value=True)
+        brain.enqueue_for_processing = MagicMock()
+        adapter = DashboardWSAdapter(brain=brain, blackboard=bb, auth_enabled=False)
+        return adapter, bb, brain
+
+
+class TestDashboardWsAttachments:
+    """Layer 1: WS chat and user_message attachment validation, scrubbing, and rejection."""
+
+    @pytest.mark.asyncio
+    async def test_ws_chat_with_attachments_and_empty_message_creates_seeded_event(self):
+        """
+        Given WS chat payload with message="" and valid PNG + pod log containing ghp_ secret & IPv4
+        When _handle_chat processes the frame
+        Then event is created with pre-scrubbed attachments (IPv4 kept), image set, and 'Attached: ...' seed.
+        """
+        from unittest.mock import patch
+
+        adapter, bb = _chat_adapter("evt-wsatt01")
+        ws = AsyncMock()
+        user = auth.UserContext(
+            user_id="u1",
+            display_name="dev@example.com",
+            email="dev@example.com",
+            full_name="Dev Operator",
+        )
+        png = _WsAttachmentDriver.png_attachment("shot.png")
+        secret_token = "ghp_" + "c" * 36
+        log_att = _WsAttachmentDriver.text_attachment(
+            "pod.log", f"ip=10.128.0.5 token={secret_token}"
+        )
+
+        with patch("src.adapters.dashboard_ws.spawn_event_namer_task") as mock_namer:
+            await adapter._handle_chat(
+                ws,
+                {"message": "", "service": "general", "attachments": [png, log_att]},
+                user,
+            )
+
+        bb.create_event.assert_awaited_once()
+        kwargs = bb.create_event.await_args.kwargs
+        expected_seed = "Attached: shot.png, pod.log"
+        assert kwargs["reason"] == expected_seed
+        assert kwargs["evidence"].display_text == expected_seed
+        assert kwargs["title"] == expected_seed
+
+        seeded_turn = kwargs["initial_turns"][0]
+        assert seeded_turn.thoughts == ""
+        assert seeded_turn.image == png["data_url"]
+        assert seeded_turn.attachments is not None
+        assert len(seeded_turn.attachments) == 2
+        assert "10.128.0.5" in (seeded_turn.attachments[1].text_content or "")
+        assert secret_token not in (seeded_turn.attachments[1].text_content or "")
+        mock_namer.assert_called_once()
+        assert mock_namer.call_args.args[3] == expected_seed
+
+        frames = _WsAttachmentDriver.sent_frames(ws)
+        assert [f["type"] for f in frames] == ["event_created"]
+        assert frames[0]["reason"] == expected_seed
+
+    @pytest.mark.asyncio
+    async def test_r3_3_ws_user_message_rejects_falsy_attachments(self):
+        """
+        [R3-3]: _handle_user_message with "attachments": {} rejects with invalid_payload error.
+        """
+        adapter, bb, _ = _WsAttachmentDSL.make_reply_adapter("evt-wsrep03")
+        ws = AsyncMock()
+        user = auth.UserContext(user_id="u1", display_name="dev@example.com", email="dev@example.com")
+
+        await adapter._handle_user_message(
+            ws,
+            {"event_id": "evt-wsrep03", "message": "see attached", "attachments": {}},
+            user,
+        )
+
+        bb.append_turn.assert_not_called()
+        frames = _WsAttachmentDriver.sent_frames(ws)
+        assert len(frames) == 1
+        assert frames[0]["type"] == "error"
+        assert frames[0]["kind"] == "invalid_payload"
+        assert frames[0]["message"] == "attachments must be a list"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("bad_kind", ["dotenv", "svg", "oversized"])
+    async def test_ws_chat_empty_message_with_invalid_attachments_emits_error_without_create(self, bad_kind):
+        """
+        Given WS chat with message="" and an invalid attachment (.env, SVG, or oversized)
+        When _handle_chat processes the frame
+        Then invalid_payload error is emitted and create_event is NOT called.
+        """
+        adapter, bb = _chat_adapter("evt-neverws")
+        ws = AsyncMock()
+        user = auth.UserContext(user_id="u1", display_name="dev@example.com", email="dev@example.com")
+
+        if bad_kind == "dotenv":
+            bad = _WsAttachmentDriver.text_attachment(".env", "SECRET=abcdef123456")
+        elif bad_kind == "svg":
+            svg_url = _WsAttachmentDriver.data_url("image/svg+xml", b"<svg/>")
+            bad = {
+                "name": "bad.svg",
+                "mime_type": "image/svg+xml",
+                "kind": "image",
+                "size_bytes": len(svg_url),
+                "data_url": svg_url,
+            }
+        else:
+            bad = _WsAttachmentDriver.png_attachment("huge.png", extra=b"Z" * 1_100_000)
+
+        await adapter._handle_chat(ws, {"message": "", "attachments": [bad]}, user)
+
+        bb.create_event.assert_not_called()
+        frames = _WsAttachmentDriver.sent_frames(ws)
+        assert len(frames) == 1
+        assert frames[0]["type"] == "error"
+        assert frames[0]["kind"] == "invalid_payload"
+
+    @pytest.mark.asyncio
+    async def test_ws_user_message_empty_text_with_valid_attachments_appends_turn(self):
+        """
+        Given WS user_message with message="" and valid PNG + secret-bearing log
+        When _handle_user_message processes the frame
+        Then turn is appended (not silently dropped) with pre-scrubbed attachments and image.
+        """
+        adapter, bb, brain = _WsAttachmentDSL.make_reply_adapter("evt-wsrep01")
+        ws = AsyncMock()
+        user = auth.UserContext(
+            user_id="u1",
+            display_name="dev@example.com",
+            email="dev@example.com",
+            full_name="Dev Operator",
+        )
+        png = _WsAttachmentDriver.png_attachment("diag.png")
+        secret_token = "ghp_" + "d" * 36
+        log_att = _WsAttachmentDriver.text_attachment(
+            "app.log", f"host=10.128.0.12 token={secret_token}"
+        )
+
+        await adapter._handle_user_message(
+            ws,
+            {"event_id": "evt-wsrep01", "message": "", "attachments": [png, log_att]},
+            user,
+        )
+
+        bb.append_turn.assert_awaited_once()
+        appended_turn = bb.append_turn.await_args.args[1]
+        assert appended_turn.thoughts == ""
+        assert appended_turn.image == png["data_url"]
+        assert appended_turn.attachments is not None
+        assert len(appended_turn.attachments) == 2
+        assert "10.128.0.12" in (appended_turn.attachments[1].text_content or "")
+        assert secret_token not in (appended_turn.attachments[1].text_content or "")
+
+        frames = _WsAttachmentDriver.sent_frames(ws)
+        assert any(f.get("type") == "turn" and f.get("event_id") == "evt-wsrep01" for f in frames)
+        brain.enqueue_for_processing.assert_called_once_with("evt-wsrep01")
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("bad_kind", ["dotenv", "svg", "oversized"])
+    async def test_ws_user_message_invalid_attachments_emits_error_without_append(self, bad_kind):
+        """
+        Given WS user_message with an invalid attachment (.env, SVG, or oversized)
+        When _handle_user_message processes the frame
+        Then invalid_payload error is emitted and append_turn is NOT called.
+        """
+        adapter, bb, _ = _WsAttachmentDSL.make_reply_adapter("evt-wsrep02")
+        ws = AsyncMock()
+        user = auth.UserContext(user_id="u1", display_name="dev@example.com", email="dev@example.com")
+
+        if bad_kind == "dotenv":
+            bad = _WsAttachmentDriver.text_attachment(".env", "DB_PASSWORD=topsecretvalue")
+        elif bad_kind == "svg":
+            svg_url = _WsAttachmentDriver.data_url("image/svg+xml", b"<svg/>")
+            bad = {
+                "name": "bad.svg",
+                "mime_type": "image/svg+xml",
+                "kind": "image",
+                "size_bytes": len(svg_url),
+                "data_url": svg_url,
+            }
+        else:
+            bad = _WsAttachmentDriver.png_attachment("huge.png", extra=b"Y" * 1_100_000)
+
+        await adapter._handle_user_message(
+            ws,
+            {"event_id": "evt-wsrep02", "message": "see attached", "attachments": [bad]},
+            user,
+        )
+
+        bb.append_turn.assert_not_called()
+        frames = _WsAttachmentDriver.sent_frames(ws)
+        assert len(frames) == 1
+        assert frames[0]["type"] == "error"
+        assert frames[0]["kind"] == "invalid_payload"
+        assert frames[0]["event_id"] == "evt-wsrep02"
+
+    @pytest.mark.asyncio
+    async def test_r3_3_ws_user_message_rejects_falsy_attachments(self):
+        """
+        [R3-3]: _handle_user_message with "attachments": {} rejects with invalid_payload error.
+        """
+        adapter, bb, _ = _WsAttachmentDSL.make_reply_adapter("evt-wsrep03")
+        ws = AsyncMock()
+        user = auth.UserContext(user_id="u1", display_name="dev@example.com", email="dev@example.com")
+
+        await adapter._handle_user_message(
+            ws,
+            {"event_id": "evt-wsrep03", "message": "see attached", "attachments": {}},
+            user,
+        )
+
+        bb.append_turn.assert_not_called()
+        frames = _WsAttachmentDriver.sent_frames(ws)
+        assert len(frames) == 1
+        assert frames[0]["type"] == "error"
+        assert frames[0]["kind"] == "invalid_payload"
+        assert frames[0]["message"] == "attachments must be a list"

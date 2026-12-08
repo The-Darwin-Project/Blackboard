@@ -97,4 +97,125 @@ describe('WorkspaceEmptyState (T-5)', () => {
     await waitFor(() => expect(navigateMock).toHaveBeenCalledTimes(1));
     expect(navigateMock).toHaveBeenCalledWith('/workspace/evt%2Fnew%201');
   });
+
+  it('T-1: Shift+Enter in cold-boot textarea does not submit; Enter submits multi-line prompt', async () => {
+    vi.mocked(client.createChatEvent).mockResolvedValueOnce({
+      event_id: 'evt-multiline-1',
+      status: 'created',
+    } as never);
+
+    renderWithProviders(<WorkspaceEmptyState onSelectEvent={mockOnSelectEvent} />);
+
+    const input = screen.getByPlaceholderText(/message|ask|prompt|instruct/i);
+    expect(input.tagName).toBe('TEXTAREA');
+
+    fireEvent.change(input, { target: { value: 'Line 1\nLine 2' } });
+    fireEvent.keyDown(input, { key: 'Enter', code: 'Enter', shiftKey: true });
+    expect(client.createChatEvent).not.toHaveBeenCalled();
+
+    fireEvent.keyDown(input, { key: 'Enter', code: 'Enter', shiftKey: false });
+    await waitFor(() => {
+      expect(client.createChatEvent).toHaveBeenCalledWith('Line 1\nLine 2', 'general');
+      expect(mockOnSelectEvent).toHaveBeenCalledWith('evt-multiline-1');
+    });
+  });
+
+  it('T-3: attaching a valid file enables submit with empty prompt and sends attachments in createChatEvent', async () => {
+    vi.mocked(client.createChatEvent).mockResolvedValueOnce({
+      event_id: 'evt-att-1',
+      status: 'created',
+    } as never);
+
+    const { container } = renderWithProviders(<WorkspaceEmptyState onSelectEvent={mockOnSelectEvent} />);
+
+    expect(screen.getByRole('button', { name: 'Attach files' })).toBeInTheDocument();
+    const fileInput = container.querySelector('input[type="file"]') as HTMLInputElement | null;
+    expect(fileInput).not.toBeNull();
+
+    const logFile = new File(['pod crash log'], 'pod.log', { type: 'text/plain' });
+    fireEvent.change(fileInput!, { target: { files: [logFile] } });
+
+    await waitFor(() => {
+      expect(screen.getByText('pod.log')).toBeInTheDocument();
+    });
+
+    const submitBtn = container.querySelector('button[type="submit"]') as HTMLButtonElement;
+    expect(submitBtn).not.toBeDisabled();
+    fireEvent.click(submitBtn);
+
+    await waitFor(() => {
+      expect(client.createChatEvent).toHaveBeenCalledWith(
+        '',
+        'general',
+        undefined,
+        {
+          attachments: [
+            expect.objectContaining({
+              name: 'pod.log',
+              kind: 'text',
+              text_content: 'pod crash log',
+            }),
+          ],
+        }
+      );
+      expect(mockOnSelectEvent).toHaveBeenCalledWith('evt-att-1');
+    });
+  });
+
+  it('T-8: short paste stays inline while > 150 lines or > 8 KB plain-text paste auto-attaches pasted-snippet-1.txt', async () => {
+    renderWithProviders(<WorkspaceEmptyState onSelectEvent={mockOnSelectEvent} />);
+    const input = screen.getByPlaceholderText(/message|ask|prompt|instruct/i);
+    expect(input.tagName).toBe('TEXTAREA');
+
+    const smallPaste = new Event('paste', { bubbles: true, cancelable: true }) as unknown as ClipboardEvent;
+    Object.defineProperty(smallPaste, 'clipboardData', {
+      value: {
+        getData: (mime: string) => (mime === 'text/plain' ? 'short inline snippet' : ''),
+        items: [],
+        files: [],
+      },
+    });
+    fireEvent(input, smallPaste);
+    expect(screen.queryByLabelText('Remove pasted-snippet-1.txt')).toBeNull();
+
+    const largeLines = Array.from({ length: 151 }, (_, i) => `line-${i + 1}`).join('\n');
+    const largePaste = new Event('paste', { bubbles: true, cancelable: true }) as unknown as ClipboardEvent;
+    Object.defineProperty(largePaste, 'clipboardData', {
+      value: {
+        getData: (mime: string) => (mime === 'text/plain' ? largeLines : ''),
+        items: [],
+        files: [],
+      },
+    });
+    fireEvent(input, largePaste);
+
+    await waitFor(() => {
+      expect(screen.getByText('pasted-snippet-1.txt')).toBeInTheDocument();
+      expect(screen.getByLabelText('Remove pasted-snippet-1.txt')).toBeInTheDocument();
+    });
+  });
+
+  it('C9-4: After submitting a prompt, textarea is cleared and Enter again does not invoke createChatEvent a second time', async () => {
+    vi.mocked(client.createChatEvent).mockResolvedValue({
+      event_id: 'evt-clear-1',
+      status: 'created',
+    } as never);
+
+    renderWithProviders(<WorkspaceEmptyState onSelectEvent={mockOnSelectEvent} />);
+
+    const input = screen.getByPlaceholderText(/message|ask|prompt|instruct/i) as HTMLTextAreaElement;
+    fireEvent.change(input, { target: { value: 'First prompt' } });
+    fireEvent.keyDown(input, { key: 'Enter', code: 'Enter' });
+
+    await waitFor(() => {
+      expect(client.createChatEvent).toHaveBeenCalledWith('First prompt', 'general');
+      expect(input.value).toBe('');
+    });
+
+    vi.mocked(client.createChatEvent).mockClear();
+    
+    // Press enter again
+    fireEvent.keyDown(input, { key: 'Enter', code: 'Enter' });
+    expect(client.createChatEvent).not.toHaveBeenCalled();
+  });
 });

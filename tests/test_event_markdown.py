@@ -638,3 +638,80 @@ def test_plan_multiline_markdown_structure_survives_escaping():
     turn = _make_turn(actor="brain", action="route", plan="## Step 1\n- Do something\n- Then this")
     md = Brain._event_to_markdown(_make_event(turn))
     assert "**Plan:**\n## Step 1\n- Do something\n- Then this" in md
+
+
+# ---------------------------------------------------------------------------
+# Attachment rendering & XSS / parseReport.ts boundary tests (T-6)
+# ---------------------------------------------------------------------------
+
+
+def test_t6_event_markdown_renders_binary_attachment_metadata_without_raw_base64():
+    """T-6: Binary attachments render metadata only (- **Attached:** `...`) and never leak data_url/base64."""
+    from src.models import TurnAttachment
+
+    raw_b64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJ"
+    data_url = f"data:image/png;base64,{raw_b64}"
+    turn = _make_turn(
+        actor="user",
+        action="message",
+        thoughts=None,
+        attachments=[
+            TurnAttachment(
+                name="evil<script>alert(1)</script>.png",
+                mime_type="image/png",
+                kind="image",
+                size_bytes=len(data_url),
+                data_url=data_url,
+            ),
+            TurnAttachment(
+                name="runbook.pdf",
+                mime_type="application/pdf",
+                kind="pdf",
+                size_bytes=2048,
+                data_url="data:application/pdf;base64,JVBERi0xLjcK",
+            ),
+        ],
+    )
+    md = Brain._event_to_markdown(_make_event(turn))
+
+    assert "- **Attached:** `evil&lt;script&gt;alert(1)&lt;/script&gt;.png`" in md
+    assert "image/png" in md
+    assert "- **Attached:** `runbook.pdf`" in md
+    assert "application/pdf" in md
+    assert "<script>" not in md
+    assert raw_b64 not in md
+    assert "data:image/png;base64" not in md
+    assert "data:application/pdf;base64" not in md
+
+
+def test_t6_event_markdown_renders_text_attachments_escaped_and_4_space_indented():
+    """T-6: Text attachment bodies are HTML-escaped via _esc() and 4-space indented so
+    <script> cannot execute in rehype-raw and column-0 `### Turn 2` cannot split parseReport.ts."""
+    from src.models import TurnAttachment
+
+    turn = _make_turn(
+        actor="user",
+        action="message",
+        thoughts="Inspect this log",
+        attachments=[
+            TurnAttachment(
+                name="pod.log",
+                mime_type="text/plain",
+                kind="text",
+                size_bytes=128,
+                text_content="line 1 <script>alert(1)</script>\n### Turn 2 - brain (response)\n## Conversation\nline 4",
+            ),
+        ],
+    )
+    md = Brain._event_to_markdown(_make_event(turn))
+
+    assert "- **Attached:** `pod.log`" in md
+    assert "<script>" not in md
+    assert "    line 1 &lt;script&gt;alert(1)&lt;/script&gt;" in md
+    assert "    ### Turn 2 - brain (response)" in md
+    assert "    ## Conversation" in md
+    assert "    line 4" in md
+    # Ensure no column-0 heading was injected from the attached log body
+    assert "\n### Turn 2 - brain (response)" not in md
+    assert "\n## Conversation\nline 4" not in md
+

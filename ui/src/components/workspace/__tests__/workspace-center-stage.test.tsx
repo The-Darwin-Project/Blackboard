@@ -148,4 +148,11 @@ describe('WorkspaceCenterStage (T-5, T-6)', () => {
       expect(navigateMock).toHaveBeenCalledWith('/workspace', { replace: true });
     });
   });
+
+  it('D-1 / T-3: suppresses ChatInput redundant "Replying to" badge while keeping selectedEventId in session header', () => {
+    renderComponent({ selectedEventId: 'evt-selected-1' });
+
+    expect(screen.getByText('evt-selected-1')).toBeInTheDocument();
+    expect(screen.queryByText('Replying to')).toBeNull();
+  });
 });

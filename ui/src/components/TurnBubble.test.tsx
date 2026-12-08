@@ -18,7 +18,7 @@
  */
 import type { ComponentProps } from 'react';
 import { render, screen, fireEvent, waitFor } from '@testing-library/react';
-import { describe, it, expect, beforeEach, vi } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import TurnBubble from './TurnBubble';
 import type { ConversationTurn, MessageStatus } from '../api/types';
 
@@ -912,5 +912,145 @@ describe('TurnBubble: ResultViewer Expand/Collapse (T-18)', () => {
   it('T-18b: Given an execute turn with result <= 500 chars, When rendered, Then no Expand control is shown', () => {
     renderTurnBubble({ actor: 'developer', action: 'execute', result: 'short result' });
     expect(screen.queryByRole('button', { name: 'Expand' })).toBeNull();
+  });
+});
+
+// =============================================================================
+// T-6: TurnAttachments deduplication, Blob URLs, unmount revoke & dynamic fence
+// =============================================================================
+describe('TurnBubble & TurnAttachments safe viewer (T-6)', () => {
+  const TINY_PNG_DATA_URL =
+    'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=';
+  const TINY_PDF_DATA_URL = 'data:application/pdf;base64,JVBERi0xLjQK';
+
+  let origCreateObjectURL: typeof URL.createObjectURL;
+  let origRevokeObjectURL: typeof URL.revokeObjectURL;
+  let createObjectUrlMock: ReturnType<typeof vi.fn>;
+  let revokeObjectUrlMock: ReturnType<typeof vi.fn>;
+  let windowOpenSpy: ReturnType<typeof vi.spyOn>;
+
+  beforeEach(() => {
+    origCreateObjectURL = URL.createObjectURL;
+    origRevokeObjectURL = URL.revokeObjectURL;
+    let urlCounter = 0;
+    createObjectUrlMock = vi.fn(() => `blob:http://localhost/mock-${++urlCounter}`);
+    revokeObjectUrlMock = vi.fn();
+    URL.createObjectURL = createObjectUrlMock as unknown as typeof URL.createObjectURL;
+    URL.revokeObjectURL = revokeObjectUrlMock as unknown as typeof URL.revokeObjectURL;
+    windowOpenSpy = vi.spyOn(window, 'open').mockImplementation(() => null);
+  });
+
+  afterEach(() => {
+    URL.createObjectURL = origCreateObjectURL;
+    URL.revokeObjectURL = origRevokeObjectURL;
+    windowOpenSpy.mockRestore();
+  });
+
+  it('T-6a: Given turn.attachments with an image AND legacy turn.image, When rendered, Then only 1 image preview renders', () => {
+    const { container } = renderTurnBubble({
+      actor: 'user',
+      action: 'message',
+      thoughts: 'screenshot attached',
+      image: TINY_PNG_DATA_URL,
+      attachments: [
+        {
+          name: 'screenshot.png',
+          mime_type: 'image/png',
+          kind: 'image',
+          size_bytes: 96,
+          data_url: TINY_PNG_DATA_URL,
+        },
+      ],
+    });
+
+    const imgs = container.querySelectorAll('img');
+    expect(imgs).toHaveLength(1);
+    expect(imgs[0].alt).toBe('screenshot.png');
+  });
+
+  it('T-6b: Given image and PDF attachments, When clicked, Then they open via Blob + URL.createObjectURL (not data: URI) and unmount revokes object URLs', () => {
+    const { unmount } = renderTurnBubble({
+      actor: 'user',
+      action: 'message',
+      thoughts: 'files',
+      attachments: [
+        {
+          name: 'diag.png',
+          mime_type: 'image/png',
+          kind: 'image',
+          size_bytes: 96,
+          data_url: TINY_PNG_DATA_URL,
+        },
+        {
+          name: 'runbook.pdf',
+          mime_type: 'application/pdf',
+          kind: 'pdf',
+          size_bytes: 128,
+          data_url: TINY_PDF_DATA_URL,
+        },
+      ],
+    });
+
+    fireEvent.click(screen.getByAltText('diag.png'));
+    expect(createObjectUrlMock).toHaveBeenCalledTimes(1);
+    expect(createObjectUrlMock).toHaveBeenCalledWith(expect.any(Blob));
+    expect(windowOpenSpy).toHaveBeenCalledWith('blob:http://localhost/mock-1', '_blank', 'noopener,noreferrer');
+    expect(windowOpenSpy).not.toHaveBeenCalledWith(expect.stringMatching(/^data:/), expect.anything(), expect.anything());
+
+    fireEvent.click(screen.getByText('runbook.pdf'));
+    expect(createObjectUrlMock).toHaveBeenCalledTimes(2);
+    expect(windowOpenSpy).toHaveBeenCalledWith('blob:http://localhost/mock-2', '_blank', 'noopener,noreferrer');
+
+    unmount();
+    expect(revokeObjectUrlMock).toHaveBeenCalledWith('blob:http://localhost/mock-1');
+    expect(revokeObjectUrlMock).toHaveBeenCalledWith('blob:http://localhost/mock-2');
+  });
+
+  it('T-6c: Given a text attachment containing ``` and <script>alert(1)</script>, When clicked, Then MarkdownViewer receives N+1 dynamically fenced content', () => {
+    const maliciousText = '```\n<script>alert(1)</script>\n```\n';
+    renderTurnBubble({
+      actor: 'user',
+      action: 'message',
+      thoughts: 'inspect log',
+      attachments: [
+        {
+          name: 'evil.log',
+          mime_type: 'text/plain',
+          kind: 'text',
+          size_bytes: maliciousText.length,
+          text_content: maliciousText,
+        },
+      ],
+    });
+
+    fireEvent.click(screen.getByText('evil.log'));
+
+    expect(screen.getByTestId('markdown-viewer')).toBeInTheDocument();
+    expect(screen.getByTestId('markdown-viewer-filename').textContent).toBe('evil.log');
+    const renderedContent = screen.getByTestId('markdown-viewer-content').textContent ?? '';
+
+    const match = renderedContent.match(/^(`{4,}|~{3,})[^\n]*\n([\s\S]*)\n\1\s*$/);
+    expect(match).not.toBeNull();
+    expect(match![2]).toContain('<script>alert(1)</script>');
+  });
+
+  it('T-6d: Given legacy turn.image without turn.attachments, When clicked, Then it opens via safe Blob URL (not data: URI) and revokes on unmount', () => {
+    const { unmount } = renderTurnBubble({
+      actor: 'user',
+      action: 'message',
+      thoughts: 'legacy screenshot',
+      image: TINY_PNG_DATA_URL,
+    });
+
+    const img = screen.getByAltText('User attachment');
+    fireEvent.click(img);
+
+    expect(createObjectUrlMock).toHaveBeenCalledTimes(1);
+    expect(createObjectUrlMock).toHaveBeenCalledWith(expect.any(Blob));
+    expect(windowOpenSpy).toHaveBeenCalledWith('blob:http://localhost/mock-1', '_blank', 'noopener,noreferrer');
+    expect(windowOpenSpy).not.toHaveBeenCalledWith(expect.stringMatching(/^data:/), expect.anything(), expect.anything());
+
+    unmount();
+    expect(revokeObjectUrlMock).toHaveBeenCalledWith('blob:http://localhost/mock-1');
   });
 });
