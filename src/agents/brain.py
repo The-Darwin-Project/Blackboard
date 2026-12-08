@@ -339,6 +339,7 @@ from ..models import (
     _resolve_phase,
 )
 from ..ports import BroadcastPort, JarvisPeerPort
+from ..utils.attachments import strip_binary_turn_payloads
 from ..utils.event_markdown import event_to_markdown
 from ..utils.jira_context import extract_jira_context
 from ..utils.maintainers import maintainer_env_key, resolve_maintainer_emails
@@ -6679,7 +6680,7 @@ class Brain:
                                 await agent_conn.ws.send_json({
                                     "type": "blackboard_update",
                                     "event_id": event_id,
-                                    "turn": t.model_dump(),
+                                    "turn": strip_binary_turn_payloads(t.model_dump()),
                                     "event_status": "active",
                                     "total_turns": t.turn,
                                 })
@@ -6721,7 +6722,7 @@ class Brain:
                     await agent_conn.ws.send_json({
                         "type": "blackboard_update",
                         "event_id": event_id,
-                        "turn": turn.model_dump(),
+                        "turn": strip_binary_turn_payloads(turn.model_dump()),
                         "event_status": status,
                         "total_turns": total,
                     })

@@ -95,6 +95,24 @@ def _redact_pem_private_keys(text: str) -> str:
     return "".join(out)
 
 
+def redact_secrets_only(text: str) -> str:
+    """Strip PEM keys, URL credentials, JWTs, and named-prefix/keyed secrets while preserving IPv4s and emails."""
+    if not text:
+        return text
+    # PEM and URL credentials run before email matching so userinfo@host isn't partially obscured.
+    text = _redact_pem_private_keys(text)
+    text = _URL_CREDENTIALS_RE.sub("://[REDACTED]@", text)
+    text = _JWT_RE.sub("[redacted-jwt]", text)
+    text = _AWS_ACCESS_KEY_RE.sub("[redacted-aws-key]", text)
+    text = _GOOGLE_API_KEY_RE.sub("[redacted-google-api-key]", text)
+    text = _GITHUB_TOKEN_RE.sub("[redacted-github-token]", text)
+    text = _SLACK_TOKEN_RE.sub("[redacted-slack-token]", text)
+    text = _BEARER_TOKEN_RE.sub("Bearer [redacted-token]", text)
+    # Preserve the original separator (':' or '=') instead of always rewriting to '='.
+    text = _KEYED_SECRET_RE.sub(lambda m: f"{m.group(1)}{m.group(2)}[redacted-secret]", text)
+    return text
+
+
 def redact_pii(text: str) -> str:
     """Strip email addresses, IPv4 addresses, JWTs, and common named-prefix/keyed secret
     patterns before text becomes eligible for durable external storage. See module
@@ -102,19 +120,7 @@ def redact_pii(text: str) -> str:
     """
     if not text:
         return text
-    # PEM and URL credentials run before the email pattern, which would otherwise consume
-    # the "password@host" part of a credentialed URL and obscure the match.
-    text = _redact_pem_private_keys(text)
-    text = _URL_CREDENTIALS_RE.sub("://[REDACTED]@", text)
+    text = redact_secrets_only(text)
     text = _EMAIL_RE.sub("[redacted-email]", text)
-    text = _JWT_RE.sub("[redacted-jwt]", text)
-    text = _AWS_ACCESS_KEY_RE.sub("[redacted-aws-key]", text)
-    text = _GOOGLE_API_KEY_RE.sub("[redacted-google-api-key]", text)
-    text = _GITHUB_TOKEN_RE.sub("[redacted-github-token]", text)
-    text = _SLACK_TOKEN_RE.sub("[redacted-slack-token]", text)
-    text = _BEARER_TOKEN_RE.sub("Bearer [redacted-token]", text)
-    # Preserve the original separator (':' or '=') instead of always rewriting to '='
-    # (codereview cosmetic finding).
-    text = _KEYED_SECRET_RE.sub(lambda m: f"{m.group(1)}{m.group(2)}[redacted-secret]", text)
     text = _IPV4_RE.sub("[redacted-ip]", text)
     return text

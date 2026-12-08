@@ -4,13 +4,13 @@
 # 2. [Constraint]: <= 100 lines.
 from __future__ import annotations
 
-import base64
 from dataclasses import dataclass
 from typing import Optional
 
 from pydantic import BaseModel, Field
 
 from ..models import ConversationTurn, WRITE_IN_OPTION_ID
+from ..utils.attachments import validate_image_attachment  # re-exported for callers
 
 
 class DecisionRequest(BaseModel):
@@ -33,42 +33,6 @@ class ApprovalDecisionOutcome:
     request_turn: Optional[ConversationTurn] = None
     expected_sha: Optional[str] = None
     actual_sha: Optional[str] = None
-
-
-def validate_image_attachment(image: str | None) -> str | None:
-    """Validate base64 image constraints. Returns error message or None if OK."""
-    if not image:
-        return None
-    if len(image) > 1_400_000:
-        return "image_too_large"
-    
-    if not image.startswith("data:image/"):
-        return "Invalid image URI scheme"
-        
-    mime_type = image.split(";")[0].split("/")[1]
-    if mime_type not in ("png", "jpeg", "jpg", "webp", "gif"):
-        return f"Unsupported image type: {mime_type}"
-        
-    try:
-        header, b64_data = image.split(",", 1)
-        b64_data = b64_data.strip()
-        if len(b64_data) < 16:
-            return "Image payload too small"
-        raw_bytes = base64.b64decode(b64_data[:32])
-        # Simple magic byte checks
-        if mime_type == "png" and not raw_bytes.startswith(b"\x89PNG\r\n\x1a\n"):
-            return "File content does not match PNG signature"
-        elif mime_type in ("jpeg", "jpg") and not raw_bytes.startswith(b"\xff\xd8"):
-            return "File content does not match JPEG signature"
-        elif mime_type == "gif" and not raw_bytes.startswith(b"GIF8"):
-            return "File content does not match GIF signature"
-        elif mime_type == "webp" and not raw_bytes[8:12] == b"WEBP":
-            return "File content does not match WEBP signature"
-        base64.b64decode(b64_data, validate=True)
-    except Exception:
-        return "Invalid base64 encoding"
-
-    return None
 
 
 def resolve_selected_option(

@@ -25,6 +25,7 @@ import time
 from typing import TYPE_CHECKING, Any
 
 from fastapi import WebSocket, WebSocketDisconnect
+from pydantic import ValidationError
 
 from ..auth import (
     can_append_message, can_approve_event, get_user_from_websocket, prompt_display_name,
@@ -35,7 +36,13 @@ from ..iam.authz_onboarding import classify_onboarding, is_onboarding_enforced
 from ..iam.models import PrincipalContext
 from ..iam.runtime import get_iam_pool, is_iam_enabled
 from ..agents.event_namer import spawn_event_namer_task
-from ..models import ConversationTurn, EventEvidence
+from ..models import ConversationTurn, EventEvidence, TurnAttachment
+from ..utils.attachments import (
+    AttachmentValidationError,
+    synthesize_attachment_seed_text,
+    validate_image_attachment,
+    validate_turn_attachments,
+)
 from ..utils.prompt_sanitize import fallback_title
 from ..utils.vcs_approval import check_approval_sha_drift, resolve_live_head_sha
 
@@ -69,6 +76,13 @@ def _strip_expired_roles(user):
     if _is_jwt_expired(user):
         return _expired_principal(user)
     return user
+
+
+def _parse_ws_attachments(raw_atts: Any, image: str | None) -> tuple[list[TurnAttachment], str | None]:
+    if raw_atts is not None and not isinstance(raw_atts, list):
+        raise AttachmentValidationError("attachments must be a list", status_code=422)
+    parsed_atts = [TurnAttachment.model_validate(item) for item in (raw_atts or [])]
+    return validate_turn_attachments(parsed_atts, legacy_image=image)
 
 
 class DashboardWSAdapter:
@@ -303,10 +317,41 @@ class DashboardWSAdapter:
             if getattr(user, "label", None) and user.label != "anonymous"
             else user.source
         )
+        raw_atts = data.get("attachments")
         image = data.get("image")
-        image_rejected = bool(image and len(image) > 1_400_000)
-        if image_rejected:
-            image = None
+        scrubbed_atts: list[TurnAttachment] = []
+        first_image: str | None = None
+        image_rejected = False
+        legacy_err_msg = "Image too large (max 1MB). Image was not attached."
+        if not raw_atts and message.strip() and (raw_atts is None or isinstance(raw_atts, list)):
+            err = validate_image_attachment(image) if image else None
+            if err:
+                image_rejected = True
+                if err != "image_too_large":
+                    legacy_err_msg = err
+            else:
+                first_image = image or None
+        else:
+            try:
+                scrubbed_atts, first_image = _parse_ws_attachments(raw_atts, image)
+            except (AttachmentValidationError, ValidationError) as exc:
+                await ws.send_json({
+                    "type": "error", "kind": "invalid_payload",
+                    "event_id": "", "message": str(exc),
+                })
+                return
+            if not message.strip() and not scrubbed_atts and not first_image:
+                await ws.send_json({
+                    "type": "error", "kind": "invalid_payload",
+                    "event_id": "", "message": "Message or attachment required",
+                })
+                return
+
+        seed_text = (
+            message
+            if message.strip()
+            else (synthesize_attachment_seed_text(scrubbed_atts) or "Attached: image")
+        )
         # Seed the first user turn WITH the event (create_event persists it before LPUSH)
         # so the Brain can never pop a blank chat event (evt-996e33ec).
         user_turn = ConversationTurn(
@@ -314,16 +359,17 @@ class DashboardWSAdapter:
             actor="user",
             action="message",
             thoughts=message,
-            image=image,
+            image=first_image,
+            attachments=scrubbed_atts or None,
             user_name=prompt_display_name(user),
         )
-        fallback = fallback_title(message)
+        fallback = fallback_title(seed_text)
         event_id = await self._blackboard.create_event(
             source="chat",
             service=service,
-            reason=message,
+            reason=seed_text,
             evidence=EventEvidence(
-                display_text=message,
+                display_text=seed_text,
                 source_type="chat",
                 triggered_by=prompt_display_name(user) or display_label,
                 domain="disorder",
@@ -335,19 +381,19 @@ class DashboardWSAdapter:
             title_source="fallback",
         )
         try:
-            spawn_event_namer_task(self._blackboard, self._brain, event_id, message, "chat")
+            spawn_event_namer_task(self._blackboard, self._brain, event_id, seed_text, "chat")
         except Exception as e:
             logger.warning("Failed to spawn event namer task for %s: %s", event_id, e)
         if image_rejected:
             await ws.send_json({
                 "type": "error", "kind": "invalid_payload",
-                "event_id": event_id, "message": "Image too large (max 1MB). Image was not attached.",
+                "event_id": event_id, "message": legacy_err_msg,
             })
         await ws.send_json({
             "type": "event_created",
             "event_id": event_id,
             "service": service,
-            "reason": message,
+            "reason": seed_text,
         })
         logger.info("WS chat event created: %s", event_id)
 
@@ -357,15 +403,33 @@ class DashboardWSAdapter:
             user = await self._check_ws_onboarded(ws, user, event_id=event_id, require_email=True)
             if user is None:
                 return
-        message = data.get("message", "")
+        raw_msg = data.get("message", "")
+        message = raw_msg if isinstance(raw_msg, str) else str(raw_msg or "")
+        raw_atts = data.get("attachments")
         image = data.get("image")
-        if image and len(image) > 1_400_000:
-            await ws.send_json({
-                "type": "error", "kind": "invalid_payload",
-                "event_id": event_id, "message": "Image too large (max 1MB). Image was not attached.",
-            })
-            image = None
-        if not event_id or not message:
+        scrubbed_atts: list[TurnAttachment] = []
+        first_image: str | None = None
+        if raw_atts is not None and raw_atts != []:
+            try:
+                scrubbed_atts, first_image = _parse_ws_attachments(raw_atts, image)
+            except (AttachmentValidationError, ValidationError) as exc:
+                await ws.send_json({
+                    "type": "error", "kind": "invalid_payload",
+                    "event_id": event_id, "message": str(exc),
+                })
+                return
+        elif image:
+            err = validate_image_attachment(image)
+            if err:
+                await ws.send_json({
+                    "type": "error", "kind": "invalid_payload",
+                    "event_id": event_id,
+                    "message": "Image too large (max 1MB). Image was not attached." if err == "image_too_large" else err,
+                })
+                image = None
+            else:
+                first_image = image
+        if not event_id or (not message.strip() and not scrubbed_atts and not first_image):
             return
         event = await self._blackboard.get_event(event_id)
         if not event:
@@ -393,7 +457,8 @@ class DashboardWSAdapter:
             actor="user",
             action="message",
             thoughts=message,
-            image=image,
+            image=first_image,
+            attachments=scrubbed_atts or None,
             user_name=prompt_display_name(user),
         )
         await self._blackboard.append_turn(event_id, turn)

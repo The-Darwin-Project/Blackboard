@@ -50,8 +50,9 @@ class ClaudeAdapter:
 
     @staticmethod
     def _estimate_tokens(contents: str | list) -> int:
-        """Rough pre-request token estimate (char count / 4)."""
-        return max(1, len(str(contents)) // 4)
+        """Estimate request tokens without stringifying binary media payloads."""
+        from ..context_parts import estimate_content_tokens
+        return estimate_content_tokens(contents)
 
     async def acquire_stream_reservation(
         self, contents: str | list, priority: int = PRIORITY_NORMAL
@@ -206,22 +207,30 @@ class ClaudeAdapter:
         return ClaudeAdapter._convert_multimodal(contents)
 
     @staticmethod
+    def _encode_binary_part(part: dict) -> dict:
+        """Encode a binary media dict as an Anthropic image or PDF document block."""
+        import base64
+
+        mime_type = part["mime_type"]
+        block_type = "document" if mime_type == "application/pdf" else "image"
+        return {
+            "type": block_type,
+            "source": {
+                "type": "base64",
+                "media_type": mime_type,
+                "data": base64.b64encode(part["bytes"]).decode(),
+            },
+        }
+
+    @staticmethod
     def _convert_multimodal(contents: list) -> list[dict]:
         """Convert provider-agnostic multimodal list to Anthropic messages."""
-        import base64
         blocks = []
         for item in contents:
             if isinstance(item, str):
                 blocks.append({"type": "text", "text": item})
             elif isinstance(item, dict) and "bytes" in item:
-                blocks.append({
-                    "type": "image",
-                    "source": {
-                        "type": "base64",
-                        "media_type": item["mime_type"],
-                        "data": base64.b64encode(item["bytes"]).decode(),
-                    },
-                })
+                blocks.append(ClaudeAdapter._encode_binary_part(item))
         return [{"role": "user", "content": blocks}]
 
     @staticmethod
@@ -232,18 +241,6 @@ class ClaudeAdapter:
         functionCall parts -> tool_use content blocks tracked in FIFO pending_tool_ids.
         functionResponse parts -> tool_result blocks emitted strictly before text/image blocks.
         """
-        import base64
-
-        def _encode_image(part: dict) -> dict:
-            return {
-                "type": "image",
-                "source": {
-                    "type": "base64",
-                    "media_type": part["mime_type"],
-                    "data": base64.b64encode(part["bytes"]).decode(),
-                },
-            }
-
         messages: list[dict] = []
         tool_call_counter = 0
         pending_tool_ids: list[str] = []
@@ -269,7 +266,7 @@ class ClaudeAdapter:
                         })
                         pending_tool_ids.append(tid)
                     elif isinstance(p, dict) and "bytes" in p:
-                        blocks.append(_encode_image(p))
+                        blocks.append(ClaudeAdapter._encode_binary_part(p))
                     elif isinstance(p, dict) and not p.get("thought") and p.get("text"):
                         blocks.append({"type": "text", "text": p["text"]})
                     elif isinstance(p, str) and p:
@@ -293,7 +290,7 @@ class ClaudeAdapter:
                                 "content": str(fr.get("response", "")),
                             })
                         elif isinstance(p, dict) and "bytes" in p:
-                            other_blocks.append(_encode_image(p))
+                            other_blocks.append(ClaudeAdapter._encode_binary_part(p))
                         elif isinstance(p, dict) and not p.get("thought") and p.get("text"):
                             other_blocks.append({"type": "text", "text": p["text"]})
                         elif isinstance(p, str) and p:
@@ -307,10 +304,10 @@ class ClaudeAdapter:
                     blocks = fr_blocks + other_blocks
                 elif pending_tool_ids:
                     text_parts: list[str] = []
-                    image_blocks: list[dict] = []
+                    media_blocks: list[dict] = []
                     for p in parts:
                         if isinstance(p, dict) and "bytes" in p:
-                            image_blocks.append(_encode_image(p))
+                            media_blocks.append(ClaudeAdapter._encode_binary_part(p))
                         elif isinstance(p, dict) and not p.get("thought") and p.get("text"):
                             text_parts.append(p["text"])
                         elif isinstance(p, str) and p:
@@ -323,11 +320,11 @@ class ClaudeAdapter:
                             "content": wrapped_content,
                         })
                     pending_tool_ids = []
-                    blocks.extend(image_blocks)
+                    blocks.extend(media_blocks)
                 else:
                     for p in parts:
                         if isinstance(p, dict) and "bytes" in p:
-                            blocks.append(_encode_image(p))
+                            blocks.append(ClaudeAdapter._encode_binary_part(p))
                         elif isinstance(p, dict) and not p.get("thought") and p.get("text"):
                             blocks.append({"type": "text", "text": p["text"]})
                         elif isinstance(p, str) and p:

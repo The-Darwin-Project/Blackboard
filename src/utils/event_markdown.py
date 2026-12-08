@@ -287,6 +287,24 @@ def event_to_markdown(event: EventDocument, service_meta=None, mermaid: str = ""
                 lines.append(f"**Thoughts:** {_esc(turn.thoughts)}")
             if turn.result:
                 lines.append(f"**Result:** {_esc(turn.result)}")
+        raw_atts = getattr(turn, "attachments", None)
+        if isinstance(raw_atts, (list, tuple)) and raw_atts:
+            for att in raw_atts:
+                name = att.get("name", "") if isinstance(att, dict) else getattr(att, "name", "")
+                mime = att.get("mime_type", "") if isinstance(att, dict) else getattr(att, "mime_type", "")
+                size_bytes = int((att.get("size_bytes", 0) if isinstance(att, dict) else getattr(att, "size_bytes", 0)) or 0)
+                kind = att.get("kind", "") if isinstance(att, dict) else getattr(att, "kind", "")
+                text_body = att.get("text_content", "") if isinstance(att, dict) else (getattr(att, "text_content", None) or "")
+                safe_name = _esc(str(name).replace("`", "'"))
+                safe_mime = _esc(mime)
+                if kind == "text":
+                    lines.append(f"- **Attached:** `{safe_name}` ({safe_mime}, {size_bytes} bytes):")
+                    lines.append("")
+                    escaped_body = _esc(text_body).replace("\r\n", "\n").replace("\r", "\n")
+                    for body_line in escaped_body.split("\n"):
+                        lines.append(f"    {body_line}")
+                else:
+                    lines.append(f"- **Attached:** `{safe_name}` ({safe_mime}, {size_bytes} bytes)")
         if turn.plan:
             lines.append(f"**Plan:**\n{_esc(turn.plan)}")
         if turn.evidence:

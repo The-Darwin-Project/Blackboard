@@ -249,6 +249,22 @@ def _section(text: str) -> dict[str, Any]:
     return {"type": "section", "text": {"type": "mrkdwn", "text": _truncate(text)}}
 
 
+def _format_attachments_summary(turn: "ConversationTurn") -> str:
+    """Format sanitized attachment filenames and metadata for Slack cards/reports."""
+    raw_atts = getattr(turn, "attachments", None)
+    if not isinstance(raw_atts, (list, tuple)) or not raw_atts:
+        return ""
+    items: list[str] = []
+    for att in raw_atts:
+        raw_name = getattr(att, "name", "") or "attachment"
+        safe_name = re.sub(r"[\r\n\t]+", " ", str(raw_name)).replace("`", "'").strip()
+        raw_mime = getattr(att, "mime_type", "") or ""
+        safe_mime = re.sub(r"[\r\n\t]+", " ", str(raw_mime)).strip()
+        size_bytes = int(getattr(att, "size_bytes", 0) or 0)
+        items.append(f"`{safe_name}` ({safe_mime}, {size_bytes} bytes)")
+    return "Attached: " + ", ".join(items)
+
+
 def format_tool_result_blocks(turn: "ConversationTurn", event_id: str = "") -> list[dict]:
     """Format a user-visible tool result turn into Block Kit blocks."""
     tool_name = turn.waitingFor or "tool"
@@ -352,7 +368,9 @@ def format_turn(turn: "ConversationTurn", event_id: str = "") -> list[dict]:
         blocks.append(_section(f":chart_with_upwards_trend: {turn.thoughts or turn.result or 'Metrics confirmed.'}"))
 
     elif key in ("user.message", "user.approve", "user.reject", "user.select_option", "user.write_in"):
-        text = turn.thoughts or turn.result or turn.action
+        att_summary = _format_attachments_summary(turn)
+        base_text = turn.thoughts or turn.result or ("" if att_summary else turn.action)
+        text = f"{base_text}\n{att_summary}".strip() if att_summary else base_text
         if turn.user_name:
             prefix = f"*{turn.user_name}:* "
         elif turn.source == "slack":
@@ -419,8 +437,12 @@ def build_event_report_md(event_doc: "EventDocument") -> str:
             if text:
                 lines.append(f"**System Nudge:** {text}")
         elif t.actor == "user":
-            text = (t.thoughts or t.result or t.action or "")[:300]
-            lines.append(f"**Message:** {text}")
+            att_summary = _format_attachments_summary(t)
+            text = (t.thoughts or t.result or ("" if att_summary else t.action) or "")[:300]
+            if text:
+                lines.append(f"**Message:** {text}")
+            if att_summary:
+                lines.append(att_summary)
         elif t.action in ("think", "thoughts"):
             text = (t.thoughts or "")[:300]
             if text:

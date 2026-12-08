@@ -77,6 +77,7 @@ from ..iam.runtime import is_iam_enabled
 from ..models import ConversationTurn, EventDocument, EventEvidence, EventStatus, JenkinsPendingItem, PendingAnomaly, PendingApproval
 from ..state.blackboard import BlackboardState
 from ..agents.headhunter_models import HeadhunterOperationError, redact_error_text
+from ..utils.attachments import strip_binary_turn_payloads
 from ..utils.pii_redaction import redact_pii
 from ..utils.prompt_sanitize import sanitize_title
 from ..utils import vcs_approval as _vcs_approval
@@ -296,7 +297,7 @@ async def get_event_turns(
         turns = list(conversation)
 
     return {
-        "turns": [t.model_dump() for t in turns],
+        "turns": [strip_binary_turn_payloads(t.model_dump()) for t in turns],
         "total": len(conversation),
         "event_status": event.status.value,
         "gap_from_turn": gap_from_turn,
