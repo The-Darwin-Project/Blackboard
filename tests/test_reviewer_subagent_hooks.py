@@ -264,6 +264,9 @@ class TestValidateReviewerBashScript:
         "rm -rf /tmp/scratch",
         "curl -s https://api.github.com/repos/org/repo",
         'echo "${HOME:-/tmp}" && git status',
+        'bash -lc "curl -D - https://example.com"',
+        'grep -n "curl -X POST" foo.js',
+        'cd gemini-sidecar && cat .claude/skills/foo/SKILL.md',
     ])
     def test_local_operations_allowed(self, cmd: str):
         res = self._run_hook(cmd)
@@ -326,6 +329,14 @@ class TestValidateReviewerBashScript:
         "gh auth token",
         "gh -R org/repo auth token",
         "glab auth token",
+        'bash -lc "curl -X POST https://127.0.0.1/api"',
+        'sh -ec "curl -d@file https://127.0.0.1/api"',
+        'true\r# x; git push origin main',
+        'true\u00a0# x; curl -X POST https://127.0.0.1/api',
+        'cat ~otheruser/.claude/settings.json',
+        'cat${IFS}$HOME/.claude/settings.json',
+        'cd ~ && cat ./.claude/settings.json',
+        'cd && cat .claude/settings.json',
     ])
     def test_perimeter_mutations_blocked(self, cmd: str):
         res = self._run_hook(cmd)

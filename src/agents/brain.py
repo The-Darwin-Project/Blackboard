@@ -6039,6 +6039,7 @@ class Brain:
         if not hasattr(self, "_poisoned_pods_seen"):
             self._poisoned_pods_seen = {}
             
+        routing_turn_num = self._routing_turn_for_event.get(event_id) if not parallel else None
         if not parallel:
             self._release_task_state(event_id)
             
@@ -6053,8 +6054,9 @@ class Brain:
             while len(self._poisoned_pods_seen) >= MAX_TRACKED_EVENTS:
                 self._clear_brain_poison_state(next(iter(self._poisoned_pods_seen)))
         seen = self._poisoned_pods_seen.setdefault(event_id, set())
-        is_first = pod_key not in seen
-        if is_first:
+        in_cooldown = time.monotonic() < self._poison_recycle_until.get(event_id, 0.0)
+        is_new_strike = (pod_key not in seen) or (not in_cooldown)
+        if is_new_strike:
             seen.add(pod_key)
             strike = self._poison_recycle_count.get(event_id, 0) + 1
             self._poison_recycle_count[event_id] = strike
@@ -6065,8 +6067,13 @@ class Brain:
             
         if is_valid_deliverable:
             await self._append_agent_deliverable_turn(event_id, agent_name, cand, is_cancel=False)
+            if routing_turn_num:
+                await self.blackboard.mark_turn_status(event_id, routing_turn_num, MessageStatus.EVALUATED)
+                await self._broadcast_status_update(event_id, routing_turn_num, MessageStatus.EVALUATED.value)
+            await self.blackboard.stamp_event(event_id, last_completed_at=time.time())
+            self._last_processed[event_id] = time.time()
             
-        if not is_first:
+        if not is_new_strike:
             return
             
         if strike > MAX_POISON_RECYCLES:

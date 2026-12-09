@@ -594,6 +594,39 @@ describe('hasReadOnlyHttpMutation', () => {
     }
   });
 
+  it('H-1 hasReadOnlyHttpMutation shell-wrapper & multi-exec coverage', () => {
+    spawnSyncSpyCount = 0;
+    const denied = [
+      'bash -lc "curl -X POST https://127.0.0.1/api"',
+      'sh -ec "curl -X PUT https://127.0.0.1/api"',
+      'bash -xc "wget --post-data=a https://127.0.0.1/api"',
+      'ksh -c "curl -d x https://127.0.0.1/api"',
+      'ash -c "curl -d@f https://127.0.0.1/api"',
+      'script -qc "curl --data-binary @f https://127.0.0.1/api" /dev/null',
+      'su -lc "curl -sXPOST https://127.0.0.1/api" root',
+      'runuser --command="curl -X DELETE https://127.0.0.1/api" root',
+      'sudo -s "curl -X POST https://127.0.0.1/api"',
+      'env bash -lc "curl -X DELETE https://127.0.0.1/api"',
+      'bash -c',
+      'echo "curl -X POST https://127.0.0.1/api" | bash',
+      'eval "$DYNAMIC_PAYLOAD"',
+      'find . -exec true \\; -exec curl -X POST https://127.0.0.1/api \\;',
+      'find . -okdir curl -X POST https://127.0.0.1/api \\;'
+    ];
+    for (const cmd of denied) {
+      assert.equal(mg.hasReadOnlyHttpMutation(cmd), true, cmd);
+      assert.equal(spawnSyncSpyCount, 0, cmd);
+    }
+    const allowed = [
+      'bash tests/run.sh',
+      'bash -lc "curl -D - https://example.com"'
+    ];
+    for (const cmd of allowed) {
+      assert.equal(mg.hasReadOnlyHttpMutation(cmd), false, cmd);
+      assert.equal(spawnSyncSpyCount, 0, cmd);
+    }
+  });
+
   it('denied', () => {
     spawnSyncSpyCount = 0;
     const denied = [
@@ -690,5 +723,38 @@ describe('--normalize parameter expansion ${...} handling', () => {
   it('i) Direct mg.hasReadOnlyHttpMutation(...) === true', () => {
     assert.equal(mg.hasReadOnlyHttpMutation('echo ${x:- #}; curl -X POST https://127.0.0.1/api'), true);
     assert.equal(mg.hasReadOnlyHttpMutation('echo "${x:-\'$(curl -X POST https://127.0.0.1/api)\'}"'), true);
+  });
+
+  it('H-2 \\r and Unicode whitespace # comment-desync coverage', () => {
+    const chars = ['\r', '\x0b', '\x0c', '\u00a0', '\u2028'];
+    const cp = require('child_process');
+    const mgPath = path.resolve(__dirname, '../hooks/merge-guard.js');
+    for (const char of chars) {
+      const c1 = `true${char}# x; git push origin main`;
+      const c2 = `true${char}# x; curl -X POST https://127.0.0.1/api`;
+      const c3 = `$(true${char}# x; git push origin main)`;
+      
+      assert.equal(mg.classify(sh(c1), { cwd: repo }).guard, true, c1);
+      assert.equal(mg.classify(sh(c2), { cwd: repo }).guard, true, c2);
+      assert.equal(mg.classify(sh(c3), { cwd: repo }).guard, true, c3);
+      
+      const r1 = cp.spawnSync(process.execPath, [mgPath, '--normalize', '--flatten-newlines'], { input: c1, encoding: 'utf8' });
+      assert.equal(r1.status, 1, `Failed to fail closed on ${c1}`);
+    }
+
+    const cCRLF = 'echo hi\r\n# comment\ngit status';
+    const rCRLF = cp.spawnSync(process.execPath, [mgPath, '--normalize', '--flatten-newlines'], { input: cCRLF, encoding: 'utf8' });
+    assert.equal(rCRLF.status, 0);
+    const partsCRLF = rCRLF.stdout.split('\0');
+    assert.equal(partsCRLF.length, 5);
+    assert.equal(partsCRLF[3], '0');
+    assert.equal(mg.classify(sh(cCRLF), { cwd: repo }).guard, false);
+
+    const cUnicode = 'echo "hello\u00a0world"';
+    const rUnicode = cp.spawnSync(process.execPath, [mgPath, '--normalize', '--flatten-newlines'], { input: cUnicode, encoding: 'utf8' });
+    assert.equal(rUnicode.status, 0);
+    const partsUnicode = rUnicode.stdout.split('\0');
+    assert.equal(partsUnicode.length, 5);
+    assert.equal(partsUnicode[3], '0');
   });
 });

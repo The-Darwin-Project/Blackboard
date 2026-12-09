@@ -78,7 +78,7 @@ fi
 # Output: OK|||<tool>|||<guard>|||<readok>|||<command>  (or __MALFORMED__). Missing helper/node => deny.
 HOOK_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 _HOME_ESC=$(printf '%s' "${HOME%/}" | sed 's/[.[\*^$()+?{|]/\\&/g')
-_HOME_GROUP="(~|\\\$HOME|\\\$\\{HOME\\}|/home/[A-Za-z0-9._-]+|/tekton/home|/root${_HOME_ESC:+|${_HOME_ESC}})"
+_HOME_GROUP="(~[A-Za-z0-9._-]*|\\\$HOME|\\\$\\{HOME\\}|/home/[^/[:space:];&|]+|/tekton/home|/root${_HOME_ESC:+|${_HOME_ESC}})"
 PARSED=$(printf '%s' "$INPUT" | timeout -k 1 2 node "$HOOK_DIR/merge-guard.js" 2>/dev/null); NODE_RC=$?
 
 if [ "$NODE_RC" -ne 0 ]; then
@@ -430,8 +430,8 @@ BLOCK_PATTERN+='|\bln\s+.*(/tmp/git-creds|/secrets|/var/run/secrets|/\.ssh|/\.ku
 BLOCK_PATTERN+='|/dev/(tcp|udp)/'
 
 # Sensitive read traversal (secrets, auth tokens, git credentials)
-CRED_READ_PATTERN='(^|[[:space:]=<>"'\''@\{,:])('"${_HOME_GROUP}"'/(\.(claude|gemini)(\b|/)|\.[^/[:space:];&|]*[*?\[])|/proc/[^[:space:];&|]*([*?$[{]|/(root|cwd|fd|environ|mem)(\b|/)|/task/))'
-CRED_READ_PATTERN+='|(^|[[:space:]/=<>"'\''~@\{,:]|\$HOME/|\$\{HOME\}/)(\.(ssh|git-credentials|gitconfig|aws|netrc|curlrc|wgetrc|claude\.json|credentials\.json|docker|kube|config/(gh|glab-cli|gcloud|git|curl))(\b|/)|(mcp_config\.json|oauth_creds\.json|antigravity-oauth-token)\b)'
+CRED_READ_PATTERN='(^|[[:space:]=<>"'\''@{},:])('"${_HOME_GROUP}"'/(\.(claude|gemini)(\b|/)|\.[^/[:space:];&|]*[*?\[])|/proc/[^[:space:];&|]*([*?$[{]|/(root|cwd|fd|environ|mem)(\b|/)|/task/)|\bcd([[:space:]]+-[LP]+)*([[:space:]]+'"${_HOME_GROUP}"')?[[:space:]]*[;&|]+.*\.(claude|gemini)(\b|/))'
+CRED_READ_PATTERN+='|(^|[[:space:]/=<>"'\''~@{},:]|\$HOME/|\$\{HOME\}/)(\.(ssh|git-credentials|gitconfig|aws|netrc|curlrc|wgetrc|claude\.json|credentials\.json|docker|kube|config/(gh|glab-cli|gcloud|git|curl))(\b|/)|(mcp_config\.json|oauth_creds\.json|antigravity-oauth-token)\b)'
 CRED_READ_PATTERN+='|/tmp/(gh[-_a-zA-Z0-9*?]*|git-creds(\b|[-/])|k8s-mcp(\b|[-/])|vertex-sa|[^[:space:]]*token|[^[:space:]]*credential)|/secrets/|(/var)?/run/secrets'
 
 
@@ -455,7 +455,17 @@ ${STRIPPED_CMD//[\"\'\\]/}" -iE "$CRED_READ_PATTERN"; then
 fi
 
 # Curl/Wget mutations
+_HTTP_ANCHOR='(^|[;&|({`]|(\b(then|do|else|env|sudo|command|exec|nohup|timeout|xargs)\b))[[:space:]]*'
+_HTTP_MUT_FLAG=0
 if [ "$HTTP_MUT" = "1" ]; then
+    _HTTP_MUT_FLAG=1
+elif grep_ere "$NORM_CMD" -iE "${_HTTP_ANCHOR}(([^[:space:]]*/)?curl\b[^;&|\`]*((-X|--request)[[:space:]=]*(POST|PUT|DELETE|PATCH)\b|--(data|form|json|upload-file)\b)|([^[:space:]]*/)?wget\b[^;&|\`]*(--post-|--body-|--method[[:space:]=]*(POST|PUT|DELETE|PATCH)\b))"; then
+    _HTTP_MUT_FLAG=1
+elif grep_ere "$NORM_CMD" -E "${_HTTP_ANCHOR}([^[:space:]]*/)?curl\b[^;&|\`]*[[:space:]]-[A-Za-z0-9]*[dFT]"; then
+    _HTTP_MUT_FLAG=1
+fi
+
+if [ "$_HTTP_MUT_FLAG" = "1" ]; then
     LOG_CMD=$(printf '%s' "$COMMAND" | cut -c1-120)
     node -e "
       process.stdout.write(JSON.stringify({

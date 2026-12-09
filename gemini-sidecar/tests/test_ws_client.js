@@ -902,3 +902,55 @@ describe('T-15: ws-client poisoned state handling', () => {
     }
   });
 });
+
+describe('crash-diagnostics.js tests', () => {
+  it('redactDiagnosticText redacts credentials', () => {
+    const { redactDiagnosticText } = require('../crash-diagnostics.js');
+    const input = [
+      'sk-ant-api03-SECRET123456',
+      'github_pat_11ABCDEF123456',
+      'AIzaSyDummyKey1234567890',
+      'ya29.a0AfH6SM_dummy',
+      'x-api-key: supersecret',
+      'eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjMifQ.signaturepart',
+      '-----BEGIN PRIVATE KEY-----\nABC\n-----END PRIVATE KEY-----'
+    ].join(' ');
+    const redacted = redactDiagnosticText(input);
+    assert.equal(redacted.includes('SECRET123456'), false, 'sk-ant-api leaked');
+    assert.equal(redacted.includes('ABCDEF123456'), false, 'github_pat leaked');
+    assert.equal(redacted.includes('DummyKey1234567890'), false, 'AIza leaked');
+    assert.equal(redacted.includes('a0AfH6SM_dummy'), false, 'ya29 leaked');
+    assert.equal(redacted.includes('supersecret'), false, 'x-api-key leaked');
+    assert.equal(redacted.includes('eyJzdWIiOiIxMjMifQ'), false, 'JWT leaked');
+    assert.equal(redacted.includes('ABC'), false, 'PEM block leaked');
+  });
+
+  it('formatCrashDiagnostic caps stderr to 2048 chars', () => {
+    const { formatCrashDiagnostic } = require('../crash-diagnostics.js');
+    const longStderr = 'a'.repeat(5000);
+    const result = formatCrashDiagnostic(longStderr);
+    assert.equal(result.length < 3000, true, 'stderr not capped');
+  });
+
+  it('verifies /health reason when state.markPoisoned(...) is called also redacts credentials', async () => {
+    const { state, restore } = freshClient();
+    delete require.cache[require.resolve('../http-handler.js')];
+    const httpHandler = require('../http-handler.js');
+    try {
+      state.markPoisoned('sk-ant-api03-SECRET123456 github_pat_11ABCDEF123456 AIzaSyDummyKey1234567890');
+      const req = { method: 'GET', url: '/health' };
+      let bodyData = '';
+      const res = { writeHead: () => {}, end: (d) => { bodyData = d; } };
+      await httpHandler.handleRequest(req, res);
+      const body = JSON.parse(bodyData);
+      assert.equal(body.status, 'poisoned');
+      assert.equal(body.reason.includes('SECRET123456'), false, 'sk-ant-api leaked in /health');
+      assert.equal(body.reason.includes('ABCDEF123456'), false, 'github_pat leaked in /health');
+      assert.equal(body.reason.includes('DummyKey1234567890'), false, 'AIza leaked in /health');
+    } finally {
+      if (state.resetForTests) state.resetForTests();
+      delete require.cache[require.resolve('../http-handler.js')];
+      if (restore) restore();
+    }
+  });
+});
