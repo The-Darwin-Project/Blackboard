@@ -156,7 +156,7 @@ WRAPPERS='((sudo([[:space:]]+-\S+([[:space:]]+\S+)?)*|env|command|exec|nohup|tim
 GIT_BIN='([^[:space:]]*/)?git'
 
 # End-of-flow Git mutations: commit, push, merge, send-pack, config, credential (anchored to statement position)
-BLOCK_PATTERN="${STATEMENT_ANCHOR}[[:space:]]*([A-Za-z_][A-Za-z0-9_]*=[^[:space:]]*[[:space:]]+)*${WRAPPERS}${GIT_BIN}[[:space:]]+${GIT_GAP}(commit|commit-tree|push|merge|send-pack|config|credential)($|[^-[:alnum:]_])"
+BLOCK_PATTERN="${STATEMENT_ANCHOR}[[:space:]]*([A-Za-z_][A-Za-z0-9_]*=[^[:space:]]*[[:space:]]+)*${WRAPPERS}${GIT_BIN}[[:space:]]+${GIT_GAP}(commit|commit-tree|push|merge|send-pack|config|credential(-[a-z0-9_-]+)?)($|[^-[:alnum:]_])"
 # Direct credential helper execution and CLI auth dumps
 BLOCK_PATTERN+="|\\b(git-credential-[a-zA-Z0-9_-]+)\\b|([^[:space:]]*/)?git-credential-darwin\\b"
 BLOCK_PATTERN+="|\\b(gh|glab)([[:space:]]+-[^[:space:]]+([[:space:]]+[^[:space:]]+)?)*[[:space:]]+auth\\b"

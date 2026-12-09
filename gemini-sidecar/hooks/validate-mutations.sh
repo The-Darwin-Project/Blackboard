@@ -398,7 +398,7 @@ BLOCK_PATTERN=''
 BLOCK_PATTERN+="\bcd[[:space:]]+(\.git|\"[^\"]*\.git\")[[:space:]]*[;&].*(>>?|>[[:space:]]*[|])[[:space:]]*config"
 
 # End-of-flow Git mutations (commit, push, merge, send-pack, config, credential). Local git operations (clone, fetch, checkout, branch, clean, apply) are allowed.
-BLOCK_PATTERN+="|\\bgit${_G}[[:space:]]+(commit|commit-tree|push|merge|send-pack|config|credential)($|[^-[:alnum:]_])"
+BLOCK_PATTERN+="|\\bgit${_G}[[:space:]]+(commit|commit-tree|push|merge|send-pack|config|credential(-[a-z0-9_-]+)?)($|[^-[:alnum:]_])"
 # Direct credential helper execution and CLI auth dumps
 BLOCK_PATTERN+="|\\b(git-credential-[a-zA-Z0-9_-]+)\\b|([^[:space:]]*/)?git-credential-darwin\\b"
 BLOCK_PATTERN+="|\\b(gh|glab)([[:space:]]+-[^[:space:]]+([[:space:]]+[^[:space:]]+)?)*[[:space:]]+auth\\b"

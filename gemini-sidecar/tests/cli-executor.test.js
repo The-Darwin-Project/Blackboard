@@ -1922,6 +1922,96 @@ describe('config timer validation: edge cases (mutation-hardening)', () => {
 const { isPoisonedProcessFailure } = require('../crash-diagnostics.js');
 
 describe('T-13 and T-14: requestFindings sessionId and short-circuits', () => {
+    it('T-13b: executeCLI with plain non-JSON stdout and NO session_id settles cleanly without throwing ReferenceError', async (t) => {
+        const { mod, restore } = freshExecutor({ AGENT_CLI: 'claude' });
+        try {
+            // First run to leak session_id if globally scoped
+            mockSpawn(t, (args, idx) => {
+                if (idx === 0) return { code: 0, stdout: '{"session_id": "claude-s1"}' };
+                return { code: 0, stdout: '{"result": "findings"}' };
+            });
+            await mod.executeCLI('test1', { role: 'developer' });
+
+            // Second run with plain text
+            let calls2 = mockSpawn(t, (args, idx) => {
+                if (idx === 0) return { code: 0, stdout: 'just plain text' };
+                return { code: 0, stdout: '{"result": "findings"}' };
+            });
+            const result = await mod.executeCLI('test2', { role: 'developer' });
+
+            assert.equal(result.status, 'success');
+            if (calls2.length > 1) {
+                assert.ok(!calls2[1].includes('claude-s1'), 'should not leak localSessionId');
+            }
+        } finally {
+            restore();
+        }
+    });
+
+    it('T-14b: executeCLI spawns with a unique opts.env.DARWIN_RUN_TOKEN even when workStyle is omitted', async (t) => {
+        const { mod, restore } = freshExecutor({ AGENT_CLI: 'claude' });
+        try {
+            let spawnOpts;
+            t.mock.method(cp, 'spawn', (cmd, args, opts) => {
+                spawnOpts = opts;
+                const child = new EventEmitter();
+                child.stdout = new EventEmitter();
+                child.stderr = new EventEmitter();
+                setTimeout(() => child.emit('close', 0, null), 5);
+                return child;
+            });
+            await mod.executeCLI('test', { role: 'developer' });
+            assert.ok(spawnOpts, 'should have spawned');
+            assert.ok(spawnOpts.env.DARWIN_RUN_TOKEN, 'should have DARWIN_RUN_TOKEN');
+            assert.match(spawnOpts.env.DARWIN_RUN_TOKEN, /^[0-9a-f-]{36}$/i, 'should be a UUID');
+        } finally {
+            restore();
+        }
+    });
+
+    it('T-14c: createInactivityWatchdog signals via PGID process.kill or signalChildTree', async (t) => {
+        const { mod, restore } = freshExecutor({ AGENT_CLI: 'claude', TIMEOUT_MS: '10' });
+        try {
+            let processKillCalled = false;
+            t.mock.method(process, 'kill', (pid, sig) => {
+                processKillCalled = true;
+                return true;
+            });
+
+            t.mock.method(cp, 'spawn', (cmd, args, opts) => {
+                const child = new EventEmitter();
+                child.pid = 1234;
+                child.stdout = new EventEmitter();
+                child.stderr = new EventEmitter();
+                child.kill = (sig) => { return true; };
+                return child;
+            });
+            
+            await Promise.race([
+                mod.executeCLI('test', { role: 'developer' }),
+                new Promise((resolve) => setTimeout(resolve, 50))
+            ]);
+            
+            assert.ok(processKillCalled, 'Watchdog should use process.kill(-pid) or signalChildTree');
+        } finally {
+            restore();
+        }
+    });
+
+    it('T-14d: requestFindings rejects invalid sessionId with flags/spaces', async (t) => {
+        const { mod, restore } = freshExecutor({ AGENT_CLI: 'claude' });
+        try {
+            const calls = mockSpawn(t, (args, idx) => {
+                if (idx === 0) return { code: 0, stdout: 'plain' };
+                return { code: 0, stdout: '{}' };
+            });
+            await mod.executeCLI('test', { role: 'developer', sessionId: '--settings=/tmp/evil.json' });
+            assert.equal(calls.length, 1, 'requestFindings should not be called with an invalid sessionId');
+        } finally {
+            restore();
+        }
+    });
+
     it('T-13: executeCLI flushes lineBuffer and passes --resume <sessionId> to requestFindings with 90000ms timeout and onActivity pings', async (t) => {
         const { mod, restore } = freshExecutor({ AGENT_CLI: 'claude' });
         try {

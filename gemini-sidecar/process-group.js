@@ -38,7 +38,7 @@ function signalChildTree(child, sig = "SIGTERM") {
     try { child?.kill?.(sig); } catch {}
     if (hasValidPgid(child)) {
         const tokenPids = findPidsByRunToken(child._darwinRunToken);
-        const exited = child.exitCode !== null || child.signalCode !== null;
+        const exited = (child.exitCode != null) || (child.signalCode != null);
         for (const { pid } of tokenPids) {
             try { process.kill(pid, sig); } catch {}
         }

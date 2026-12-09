@@ -35,16 +35,11 @@
 //     A child that exits code 0 / no signal after the watchdog fired is a CLEAN exit and is never downgraded to a failure.
 //     The child 'error' handler must NOT clear the watchdog once it has fired (that would cancel the pending SIGKILL escalation).
 
-const cp = require('child_process');
-const spawn = (...args) => cp.spawn(...args);
-const fs = require('fs');
-const path = require('path');
-const os = require('os');
+const cp = require('child_process'); const crypto = require('crypto');
+const spawn = (...args) => cp.spawn(...args); const fs = require('fs'); const path = require('path'); const os = require('os');
 const { AGENT_CLI, AGY_CLI, AGENT_MODEL, AGENT_ROLE, AGENT_EFFORT_LEVEL, resolveTimeoutMs, MAX_TASK_WALL_MS, MAX_TIMER_MS, DEFAULT_WORK_DIR, FINDINGS_FRESHNESS_MS, STORAGE_PRETASK_TIMEOUT_MS, resolveStorageRoot } = require('./config');
 const state = require('./state');
-const processGroup = require('./process-group');
-const trackedSpawn = (...a) => processGroup.trackedSpawn(...a);
-const signalChildTree = (...a) => processGroup.signalChildTree(...a);
+const processGroup = require('./process-group'); const trackedSpawn = (...a) => processGroup.trackedSpawn(...a); const signalChildTree = (...a) => processGroup.signalChildTree(...a); const hasValidPgid = (...a) => processGroup.hasValidPgid(...a);
 const { parseStreamLine } = require('./stream-parser');
 const { createTaskUsageAccumulator, inferProvider } = require('./usage-tracker');
 const { wsSend } = require('./ws-utils');
@@ -52,7 +47,6 @@ const { READ_ONLY_ROLES, isReadOnlyRoleName, isMutatingRoleName } = require('./r
 const { setupGoogleAuthForAgy } = require('./credentials');
 const { checkAndRecycleStorage, pinTaskCwd, unpinTaskCwd } = require('./storage-recycler');
 const { buildFailedResult, isPoisonedProcessFailure, settlePoison } = require('./crash-diagnostics');
-
 const CLAUDE_JSON_PATH = path.join(os.homedir(), '.claude.json');
 function resolveEffectiveRole(role) {
     const raw = role || AGENT_ROLE || '';
@@ -97,9 +91,7 @@ function settingsFileForRole(role, workStyle) {
 
 // Per-spawn env: the hook scripts (agy path) read DARWIN_WORK_STYLE from the CLI's environment. Set it per child from the
 // task's own workStyle -- never from a process-global write -- so concurrent/rejected tasks cannot change a running task's lock.
-function spawnEnv(workStyle) {
-    return workStyle ? { ...process.env, DARWIN_WORK_STYLE: workStyle } : process.env;
-}
+function spawnEnv(workStyle) { return { ...process.env, ...(workStyle ? { DARWIN_WORK_STYLE: workStyle } : {}), DARWIN_RUN_TOKEN: crypto.randomUUID() }; }
 
 function createLineUsageEmitter(usageAcc, agentCli, model, ws, eventId) {
     if (!usageAcc) return () => {};
@@ -151,10 +143,7 @@ function splitModelEffortSuffix(model, effort) {
 
 function buildCLICommand(prompt, options = {}) {
     const agentCli = options.agentCli || AGENT_CLI;
-    if (agentCli !== 'claude' && agentCli !== 'agy') {
-        throw new Error(`Unsupported AGENT_CLI: ${agentCli}. Supported runtimes: 'claude', 'agy'`);
-    }
-
+    if (agentCli !== 'claude' && agentCli !== 'agy') { throw new Error(`Unsupported AGENT_CLI: ${agentCli}. Supported runtimes: 'claude', 'agy'`); }
     const effectiveRole = resolveEffectiveRole(options.role);
 
     if (agentCli === 'agy') {
@@ -332,7 +321,9 @@ async function requestFindings(workDir, autoApprove, model, role, workStyle, usa
     // rejection through resolveResult's un-guarded `await requestFindings(...)` call.
     let binary, args;
     try {
-        const sessionId = usageOpts.sessionId;
+        const rawSid = usageOpts.sessionId;
+        const sessionId = (typeof rawSid === 'string' && /^[A-Za-z0-9_-]{2,64}$/.test(rawSid)) ? rawSid : null;
+        if (!sessionId) return null;
         ({ binary, args } = buildCLICommand(prompt, { autoApprove, sessionId, model, role, workStyle }));
         if (sessionId && !args.includes('--resume')) args.push('--resume', sessionId);
     } catch (e) {
@@ -519,7 +510,7 @@ function createInactivityWatchdog(child, timeoutMs, onTimeout, maxWallMs = MAX_T
             try { onTimeout(child, reason); } catch (_) {}
         }
         try {
-            child.kill('SIGTERM');
+            if (hasValidPgid(child)) signalChildTree(child, 'SIGTERM'); else child.kill('SIGTERM');
         } catch (err) {
             console.error(`[watchdog] Failed to send SIGTERM to child: ${err.message}`);
         }
@@ -527,7 +518,7 @@ function createInactivityWatchdog(child, timeoutMs, onTimeout, maxWallMs = MAX_T
             killTimer = null;
             if (child.exitCode != null || child.signalCode != null) return;
             try {
-                child.kill('SIGKILL');
+                if (hasValidPgid(child)) signalChildTree(child, 'SIGKILL'); else child.kill('SIGKILL');
             } catch (_) {}
         }, WATCHDOG_KILL_GRACE_MS);
         if (killTimer.unref) killTimer.unref();
@@ -590,6 +581,7 @@ function buildTimeoutResult({ child, code, timeoutMs, stderr, effectiveOutput, w
 }
 
 async function executeCLI(prompt, options = {}) {
+    let localSessionId = options.sessionId || options.conversationId || null;
     const agentCli = options.agentCli || AGENT_CLI;
     if (agentCli === 'agy') {
         try {
@@ -629,6 +621,8 @@ async function executeCLI(prompt, options = {}) {
         try {
             child = trackedSpawn((...a) => cp.spawn(...a), binary, args, { env: spawnEnv(options.workStyle), cwd: workDir, stdio: ['ignore', 'pipe', 'pipe'] });            watchdog = createInactivityWatchdog(child, timeoutMs);        } catch (spawnErr) {
             settled = true;
+            watch.close();
+            if (child) try { signalChildTree(child, 'SIGKILL'); } catch (_) {}
             if (settlePoison(spawnErr, null, null, null, null, usedModel, state, (r) => resolveWithUsage(resolve, usageAcc, r))) return;
             reject(spawnErr);
             return;
@@ -757,6 +751,8 @@ async function executeCLIStreaming(ws, eventId, prompt, options = {}) {
         try {
             child = trackedSpawn((...a) => cp.spawn(...a), binary, args, { env: spawnEnv(options.workStyle), cwd: workDir, stdio: ['ignore', 'pipe', 'pipe'] });            watchdog = createInactivityWatchdog(child, timeoutMs);        } catch (spawnErr) {
             settled = true;
+            watch.close();
+            if (child) try { signalChildTree(child, 'SIGKILL'); } catch (_) {}
             if (settlePoison(spawnErr, null, null, null, null, usedModel, state, (r) => resolveWithUsage(resolve, usageAcc, r))) return;
             reject(spawnErr);
             return;
