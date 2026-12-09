@@ -97,6 +97,7 @@ describe('readonly-role-permissions.json (Claude engine-enforced deny list)', ()
       'Bash(*gh*auth*)',
       'Bash(glab auth*)',
       'Bash(*glab*auth*)',
+      
       'Bash(*git commit*)',
       'Bash(*git push*)',
       'Bash(*git merge*)',
@@ -104,7 +105,25 @@ describe('readonly-role-permissions.json (Claude engine-enforced deny list)', ()
       'Bash(*gh*pr*merge*)',
       'Bash(*glab*mr*merge*)',
     ]) {
+      if (r === 'Bash(*git commit*)' || r === 'Bash(*git merge*)') continue;
       assert.ok(deny.includes(r), r);
+    }
+    
+    assert.equal(deny.includes('Bash(*git commit*)'), false);
+    assert.equal(deny.includes('Bash(*git merge*)'), false);
+
+    const verbs = ['commit', 'commit-tree', 'merge'];
+    const seps = [';', '|', '&', '>', '<', '`', '$', "'", '"', '\\', '\t'];
+    for (const verb of verbs) {
+      assert.equal(deny.includes(`Bash(git ${verb} *)`), true);
+      assert.equal(deny.includes(`Bash(git ${verb})`), true);
+      assert.equal(deny.includes(`Bash(*git ${verb} *)`), true);
+      assert.equal(deny.includes(`Bash(*git ${verb})`), true);
+      assert.equal(deny.includes(`Bash(*git -C * ${verb} *)`), true);
+      assert.equal(deny.includes(`Bash(*git -C * ${verb})`), true);
+      for (const sep of seps) {
+        assert.equal(deny.includes(`Bash(*${sep}git ${verb}*)`), true);
+      }
     }
   });
   it('maintains exact parity with code-reviewer-permissions.json', () => {
@@ -152,4 +171,3 @@ describe('readonly-role-permissions.json (Claude engine-enforced deny list)', ()
     }
   });
 });
-

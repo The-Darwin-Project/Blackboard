@@ -26,7 +26,20 @@ let _blackboardTurns = [];      // Turns pushed by Brain via WebSocket blackboar
 let _blackboardStatus = 'unknown';
 let _blackboardTotal = 0;
 let _hookHighwater = 0;         // Shared between PostToolUse hook and bb_catch_up MCP to prevent duplicate injection
+let _poisoned = false;
+let _poisonReason = '';
 const MAX_QUEUE_SIZE = 100;
+
+function sanitizePoisonReason(raw) {
+  return String(raw || 'poisoned')
+    .replace(/[\r\n\t]+/g, ' ')
+    .replace(/:\/\/[^/@\s]+@/g, '://<redacted>@')
+    .replace(/\b(Bearer|Basic|token)\s+[^\s"']+/gi, '$1 <redacted>')
+    .replace(/\b(ghp_|gho_|ghu_|ghs_|glpat-|AKIA)[A-Za-z0-9_-]+/g, '$1<redacted>')
+    .replace(/([A-Za-z_-]*(?:token|password|apikey|api_key|secret)\s*[:=]\s*)[^\s,"']+/gi, '$1<redacted>')
+    .trim()
+    .slice(0, 200) || 'poisoned';
+}
 
 module.exports = {
   getCallbackResult: () => _callbackResult,
@@ -59,4 +72,13 @@ module.exports = {
   getHookHighwater: () => _hookHighwater,
   setHookHighwater: (n) => { _hookHighwater = n; },
   clearBlackboardCache: () => { _blackboardTurns = []; _blackboardStatus = 'unknown'; _blackboardTotal = 0; _hookHighwater = 0; },
+  isPoisoned: () => _poisoned,
+  getPoisonReason: () => _poisonReason,
+  markPoisoned: (reason) => { _poisoned = true; if (!_poisonReason) _poisonReason = sanitizePoisonReason(reason); },
+  resetForTests: () => {
+    _poisoned = false; _poisonReason = '';
+    _callbackResult = null; currentTask = null; _pendingHuddleReply = null;
+    _inboundMessages = []; _teammateMessages = []; _lastTaskContext = null;
+    _blackboardTurns = []; _blackboardStatus = 'unknown'; _blackboardTotal = 0; _hookHighwater = 0;
+  }
 };

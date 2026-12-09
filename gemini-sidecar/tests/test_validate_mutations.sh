@@ -25,7 +25,7 @@ run_test() {
   local expected_decision="$4"
 
   local output
-  output="$(echo "$input" | SIDECAR_PORT=1 AGENT_ROLE="$role" AGENT_CLI="agy" DARWIN_WORK_STYLE=autonomous bash "$HOOK" 2>/dev/null)" || true
+  output="$(echo "$input" | SIDECAR_PORT=1 AGENT_ROLE="$role" AGENT_CLI="agy" DARWIN_WORK_STYLE="${DARWIN_WORK_STYLE:-autonomous}" bash "$HOOK" 2>/dev/null)" || true
 
   if ! echo "$output" | jq empty 2>/dev/null; then
     ERRORS+=("FAIL [$name]: output is not valid JSON: $output")
@@ -52,7 +52,7 @@ run_test_deny_with_reason() {
   local expected_reason_substr="${4:-}"
 
   local output
-  output="$(echo "$input" | SIDECAR_PORT=1 AGENT_ROLE="$role" AGENT_CLI="agy" DARWIN_WORK_STYLE=autonomous bash "$HOOK" 2>/dev/null)" || true
+  output="$(echo "$input" | SIDECAR_PORT=1 AGENT_ROLE="$role" AGENT_CLI="agy" DARWIN_WORK_STYLE="${DARWIN_WORK_STYLE:-autonomous}" bash "$HOOK" 2>/dev/null)" || true
 
   if ! echo "$output" | jq empty 2>/dev/null; then
     ERRORS+=("FAIL [$name]: output is not valid JSON: $output")
@@ -1047,6 +1047,62 @@ run_stub_test "T-21x8: sysadmin argocd app get myapp (read) with proxy down => a
 run_stub_test "T-21x9: sysadmin tkn pipeline describe mypipe (read) with proxy down => allow" sysadmin "$(sh_input 'tkn pipeline describe mypipe')" DOWN allow
 
 rm -f "$STUB_JS"
+
+echo ""
+# =============================================================================
+# T-08: normalizer IPC & gating
+# =============================================================================
+run_test_deny_with_reason "T-08a: NUL byte rejected" '{"toolCall":{"name":"run_command","args":{"CommandLine":"curl $'\''\\x00'\''-K cfg"}}}' "explorer" "NUL/ANSI-C byte rejected"
+
+# =============================================================================
+# T-09: Allowed
+# =============================================================================
+run_test "T-09a: merge-base allowed" '{"toolCall":{"name":"run_command","args":{"CommandLine":"git merge-base HEAD main"}}}' "explorer" "allow"
+run_test "T-09b: merge-tree allowed" '{"toolCall":{"name":"run_command","args":{"CommandLine":"git merge-tree --write-tree HEAD main"}}}' "explorer" "allow"
+run_test "T-09c: commit-graph verify allowed" '{"toolCall":{"name":"run_command","args":{"CommandLine":"git commit-graph verify"}}}' "explorer" "allow"
+run_test "T-09d: git blame allowed" '{"toolCall":{"name":"run_command","args":{"CommandLine":"git blame config.js"}}}' "explorer" "allow"
+run_test "T-09e: git diff allowed" '{"toolCall":{"name":"run_command","args":{"CommandLine":"git diff main -- .claude/skills/x.md"}}}' "explorer" "allow"
+run_test "T-09f: git log allowed" '{"toolCall":{"name":"run_command","args":{"CommandLine":"git log -p -- push.py"}}}' "explorer" "allow"
+run_test "T-09g: cat allowed" '{"toolCall":{"name":"run_command","args":{"CommandLine":"cat docs/proc/task/readme.md"}}}' "explorer" "allow"
+
+# =============================================================================
+# T-10: Glued, >|, commit-tree, heredoc, >64 KiB PIPESTATUS
+# =============================================================================
+run_test_deny_with_reason "T-10a: clobber push" '{"toolCall":{"name":"run_command","args":{"CommandLine":"git push >| /dev/null origin HEAD:main"}}}' "explorer"
+run_test_deny_with_reason "T-10b: clobber git config" '{"toolCall":{"name":"run_command","args":{"CommandLine":"echo x >| .git/config; git p origin main"}}}' "explorer"
+DARWIN_WORK_STYLE=atdd_green run_test_deny_with_reason "T-10c: clobber test file" '{"toolCall":{"name":"run_command","args":{"CommandLine":"echo x >| tests/test_x.py"}}}' "developer"
+run_test_deny_with_reason "T-10d: glued push" '{"toolCall":{"name":"run_command","args":{"CommandLine":"git push>/tmp/x origin main"}}}' "explorer"
+run_test_deny_with_reason "T-10e: glued merge" '{"toolCall":{"name":"run_command","args":{"CommandLine":"git merge<in"}}}' "explorer"
+run_test_deny_with_reason "T-10f: IFS merge" '{"toolCall":{"name":"run_command","args":{"CommandLine":"git merge${IFS}main"}}}' "explorer"
+run_test_deny_with_reason "T-10g: commit-tree" '{"toolCall":{"name":"run_command","args":{"CommandLine":"git commit-tree HEAD^{tree} -m x"}}}' "explorer"
+run_test_deny_with_reason "T-10h: bash heredoc mutation" '{"toolCall":{"name":"run_command","args":{"CommandLine":"bash <<EOF\ngit push origin main\nEOF"}}}' "explorer"
+run_test_deny_with_reason "T-10i: >64 KiB PIPESTATUS" '{"toolCall":{"name":"run_command","args":{"CommandLine":"echo \"\$(head -c 70000 < /dev/zero | tr '\''\\0'\'' '\''x'\'')\" \n git push origin main"}}}' "explorer"
+run_test_deny_with_reason "T-10j: quote-glued commit" '{"toolCall":{"name":"run_command","args":{"CommandLine":"git commit\"\" -m x"}}}' "explorer"
+run_test_deny_with_reason "T-10k: backslash-newline git push" '{"toolCall":{"name":"run_command","args":{"CommandLine":"git \\\npush origin main"}}}' "explorer"
+
+# =============================================================================
+# T-11: Allowed multi-line/heredocs/read-only curl/wget vs Mutating HTTP
+# =============================================================================
+run_test "T-11a: multiline allowed" '{"toolCall":{"name":"run_command","args":{"CommandLine":"rm -rf .pytest_cache\npython -m pytest tests/test_x.py -q"}}}' "explorer" "allow"
+run_test "T-11b: cat heredoc allowed" '{"toolCall":{"name":"run_command","args":{"CommandLine":"cat > results/findings.md <<EOF\n...don'\''t...\nEOF"}}}' "explorer" "allow"
+run_test "T-11c: curl read allowed" '{"toolCall":{"name":"run_command","args":{"CommandLine":"curl -k https://x"}}}' "explorer" "allow"
+run_test "T-11d: wget read allowed" '{"toolCall":{"name":"run_command","args":{"CommandLine":"wget -qO- https://x"}}}' "explorer" "allow"
+run_test_deny_with_reason "T-11e: curl DELETE" '{"toolCall":{"name":"run_command","args":{"CommandLine":"curl \"https://api/x?a=1&b=2\" -X DELETE"}}}' "explorer"
+run_test_deny_with_reason "T-11f: curl upl" '{"toolCall":{"name":"run_command","args":{"CommandLine":"curl --upl /dev/null u"}}}' "explorer"
+run_test_deny_with_reason "T-11g: wget post" '{"toolCall":{"name":"run_command","args":{"CommandLine":"wget --post-d=x u"}}}' "explorer"
+run_test_deny_with_reason "T-11h: WGETRC" '{"toolCall":{"name":"run_command","args":{"CommandLine":"WGETRC=/tmp/x curl u"}}}' "explorer"
+run_test_deny_with_reason "T-11i: unclosed quote" '{"toolCall":{"name":"run_command","args":{"CommandLine":"echo '\''unclosed"}}}' "explorer"
+run_test_deny_with_reason "T-11j: curl single-quoted semicolon header" '{"toolCall":{"name":"run_command","args":{"CommandLine":"curl -H '\''X: a;b'\'' -d @p https://x"}}}' "explorer"
+run_test_deny_with_reason "T-11k: curl single-quoted pipe header" '{"toolCall":{"name":"run_command","args":{"CommandLine":"curl -H '\''a|b'\'' -XPUT https://x"}}}' "explorer"
+
+# =============================================================================
+# T-12: Repo-local skills & canonical tool-results vs 3-branch
+# =============================================================================
+run_test "T-12a: cat skill allowed" '{"toolCall":{"name":"run_command","args":{"CommandLine":"cat .claude/skills/foo/SKILL.md"}}}' "explorer" "allow"
+run_test_deny_with_reason "T-12b: symlink tool-result" '{"toolCall":{"name":"run_command","args":{"CommandLine":"cat $HOME/.claude/settings.json"}}}' "explorer"
+run_test_deny_with_reason "T-12c: proc traversal" '{"toolCall":{"name":"run_command","args":{"CommandLine":"cat /proc/self/root/home/default/.claude/.cred"}}}' "explorer"
+run_test_deny_with_reason "T-12d: cd && cat" '{"toolCall":{"name":"run_command","args":{"CommandLine":"cd $HOME && cat .claude.json"}}}' "explorer"
+run_test_deny_with_reason "T-12e: ln config" '{"toolCall":{"name":"run_command","args":{"CommandLine":"ln .claude.json /tmp/x"}}}' "explorer"
 
 echo ""
 echo "=== Results ==="

@@ -161,6 +161,40 @@ def test_evict_on_reconnect(client: TestClient) -> None:
     t1.join(timeout=2)
 
 
+@pytest.mark.asyncio
+async def test_agent_registry_poison_and_filtering():
+    registry = AgentRegistry()
+    from unittest.mock import AsyncMock
+    ws = AsyncMock()
+    await registry.register("agent-1", "dev", ws, [], "gemini", "test", ephemeral=True, event_id="evt-1", pod_name="pod-1")
+    await registry.register("agent-2", "qe", ws, [], "gemini", "test", ephemeral=True, event_id="evt-1", pod_name="pod-1")
+    
+    await registry.mark_agent_poisoned("agent-1")
+    
+    conn1 = await registry.get_by_id("agent-1", include_poisoned=True)
+    conn2 = await registry.get_by_id("agent-2", include_poisoned=True)
+    assert conn1.poisoned is True
+    assert conn2.poisoned is True
+    
+    assert await registry.get_by_id("agent-1") is None
+    assert await registry.get_by_event("evt-1") is None
+    assert await registry.get_available("dev") is None
+    assert await registry.get_available("qe") is None
+    assert await registry.get_by_role("dev") is None
+    assert await registry.get_ephemeral("evt-1", "dev") is None
+    assert await registry.get_ephemerals("evt-1") == []
+    assert len(await registry.get_all_by_event("evt-1", include_poisoned=True)) == 2
+
+@pytest.mark.asyncio
+async def test_dispatch_meta_out_of_band():
+    from src.agents.pod_poison import DispatchMeta
+    registry = AgentRegistry()
+    bridge = TaskBridge()
+    meta = DispatchMeta()
+    result, sid = await dispatch_to_agent(registry, bridge, "dev", "evt-1", "task", meta_out=meta)
+    assert result.startswith("Error: No available agent")
+    assert meta.poisoned is False
+
 def test_disconnect_unblocks_dispatch(client: TestClient) -> None:
     """When sidecar disconnects mid-dispatch, dispatch returns error."""
     def ws_thread() -> None:
@@ -310,3 +344,176 @@ def test_timeout_cancel_path_does_not_add_unnecessary_delay(client: TestClient, 
         # otherwise it's still mid-sleep holding the WS open when the `client`
         # fixture tears down, and teardown hangs waiting for that connection.
         t.join(timeout=10)
+
+@pytest.mark.asyncio
+async def test_t16_agent_websocket_handler_poisoned_register():
+    from src.agents.task_bridge import ERROR_SENTINEL_TYPE
+    from src.agents.pod_poison import DispatchMeta
+    from fastapi import WebSocketDisconnect
+    from unittest.mock import AsyncMock
+
+    ws = AsyncMock()
+    ws.receive_json = AsyncMock(return_value={
+        "type": "register",
+        "agent_id": "agent-1",
+        "role": "developer",
+        "poisoned": True,
+        "pod_name": "BAD_POD!"
+    })
+    
+    registry = AgentRegistry()
+    bridge = TaskBridge()
+    # Pre-register "agent-1" first to test finally block doesn't unregister valid old agent
+    await registry.register("agent-1", "developer", AsyncMock(), [], "claude", "m")
+    
+    try:
+        await agent_websocket_handler(ws, registry, bridge)
+    except WebSocketDisconnect:
+        pass
+
+    ws.close.assert_awaited_with(code=1008, reason="Poisoned pod or orphaned connection")
+    assert await registry.get_by_id("agent-1") is not None  # STILL in registry
+
+    # also check valid pod name sanitization
+    seen_conn = None
+    seen_conn3 = None
+
+    calls2 = 0
+    async def _recv2():
+        nonlocal calls2, seen_conn
+        calls2 += 1
+        if calls2 == 1:
+            return {
+                "type": "register",
+                "agent_id": "sanitized-2",
+                "role": "developer",
+                "pod_name": "BAD_POD!"
+            }
+        seen_conn = await registry.get_by_id("sanitized-2")
+        raise WebSocketDisconnect()
+
+    ws.receive_json = AsyncMock(side_effect=_recv2)
+    
+    try:
+        await agent_websocket_handler(ws, registry, bridge)
+    except WebSocketDisconnect:
+        pass
+    
+    assert seen_conn is not None and seen_conn.pod_name == ""
+    assert await registry.get_by_id("sanitized-2") is None
+
+    calls3 = 0
+    async def _recv3():
+        nonlocal calls3, seen_conn3
+        calls3 += 1
+        if calls3 == 1:
+            return {
+                "type": "register",
+                "agent_id": "valid-3",
+                "role": "developer",
+                "pod_name": "squad-pod-1"
+            }
+        seen_conn3 = await registry.get_by_id("valid-3")
+        raise WebSocketDisconnect()
+
+    ws.receive_json = AsyncMock(side_effect=_recv3)
+    
+    try:
+        await agent_websocket_handler(ws, registry, bridge)
+    except WebSocketDisconnect:
+        pass
+    
+    assert seen_conn3 is not None and seen_conn3.pod_name == "squad-pod-1"
+
+@pytest.mark.asyncio
+async def test_t17b_agent_websocket_handler_poison_result_closes_local():
+    from fastapi import WebSocketDisconnect
+    from unittest.mock import AsyncMock
+    ws = AsyncMock()
+    ws.receive_json = AsyncMock(side_effect=[
+        {
+            "type": "register",
+            "agent_id": "local-agent",
+            "role": "developer",
+            "ephemeral": False
+        },
+        {
+            "type": "result",
+            "task_id": "t-1",
+            "status": "success",
+            "output": "foo",
+            "poisoned": True
+        }
+    ])
+    
+    registry = AgentRegistry()
+    bridge = TaskBridge()
+    
+    try:
+        await agent_websocket_handler(ws, registry, bridge)
+    except WebSocketDisconnect:
+        pass
+
+    assert any(c.args[0].get("type") == "terminate" for c in ws.send_json.await_args_list)
+    ws.close.assert_awaited_with(code=1011, reason="Poisoned result frame from non-ephemeral sidecar")
+
+@pytest.mark.asyncio
+async def test_t17c_dispatch_to_agent_poisoned_sibling():
+    from src.agents.task_bridge import ERROR_SENTINEL_TYPE
+    from src.agents.pod_poison import DispatchMeta
+    from unittest.mock import AsyncMock
+    import asyncio
+
+    registry = AgentRegistry()
+    bridge = TaskBridge()
+
+    # Case 1: race fallback
+    meta_out = DispatchMeta()
+    await registry.register("dev-1", "developer", AsyncMock(), [], "claude", "m", ephemeral=True, event_id="evt-1", pod_name="pod-1")
+    await registry.mark_agent_poisoned("dev-1")
+    
+    result, _ = await dispatch_to_agent(registry, bridge, "developer", "evt-1", "test", meta_out=meta_out)
+    assert result == RETRYABLE_SENTINEL
+    assert meta_out.poisoned is True
+
+    # Case 1b: same race fallback, but meta_out is None (legacy caller)
+    result_none, _ = await dispatch_to_agent(registry, bridge, "developer", "evt-1", "test", meta_out=None)
+    assert isinstance(result_none, str) and result_none.startswith("Error: No available agent for role")
+    assert result_none != RETRYABLE_SENTINEL
+
+    # Case 2: ERROR_SENTINEL_TYPE with retryable=True
+    ws2 = AsyncMock()
+    async def mock_send_json2(msg):
+        task_id = msg.get("task_id")
+        bridge.put_error(task_id, "orphaned", retryable=True)
+    ws2.send_json.side_effect = mock_send_json2
+
+    await registry.register("dev-2", "developer", ws2, [], "claude", "m", ephemeral=True, event_id="evt-2", pod_name="pod-2")
+    result2, _ = await dispatch_to_agent(registry, bridge, "developer", "evt-2", "test")
+    assert result2 == RETRYABLE_SENTINEL
+    await registry.unregister("dev-2")
+
+    # Case 2b: ERROR_SENTINEL_TYPE without retryable=True
+    ws2b = AsyncMock()
+    async def mock_send_json2b(msg):
+        task_id = msg.get("task_id")
+        bridge.put_error(task_id, "orphaned")
+    ws2b.send_json.side_effect = mock_send_json2b
+
+    await registry.register("dev-2b", "developer", ws2b, [], "claude", "m", ephemeral=True, event_id="evt-2b", pod_name="pod-2b")
+    result2b, _ = await dispatch_to_agent(registry, bridge, "developer", "evt-2b", "test")
+    assert result2b.startswith("Error: ")
+    await registry.unregister("dev-2b")
+
+    # Case 3: untrusted stdout
+    meta_out3 = DispatchMeta()
+    ws3 = AsyncMock()
+    async def mock_send_json3(msg):
+        task_id = msg.get("task_id")
+        bridge.put(task_id, {"type": "result", "task_id": task_id, "status": "success", "output": "[POISONED_POD] stdout text", "poisoned": False})
+    ws3.send_json.side_effect = mock_send_json3
+
+    await registry.register("dev-3", "developer", ws3, [], "claude", "m", ephemeral=True, event_id="evt-3", pod_name="pod-3")
+    result3, _ = await dispatch_to_agent(registry, bridge, "developer", "evt-3", "test", meta_out=meta_out3)
+    assert result3 == "[POISONED_POD] stdout text"
+    assert meta_out3.poisoned is False

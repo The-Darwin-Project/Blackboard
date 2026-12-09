@@ -13,6 +13,7 @@ const { describe, it } = require('node:test');
 const assert = require('node:assert/strict');
 const path = require('path');
 const fs = require('fs');
+
 const os = require('os');
 const { EventEmitter } = require('events');
 
@@ -624,5 +625,280 @@ describe('ws-client hardening: a DIFFERENT task becoming current', () => {
       assert.equal(state.getCurrentTask()?.taskId, 'B');
       assert.equal(resultsOf(ws).length, 0);
     } finally { restore(); }
+  });
+});
+
+describe('Sidecar PID Reaper (T-04)', () => {
+  it('killChild() calls signalChildTree when hasValidPgid(child) is true, even if exitCode !== null', async () => {
+    const { mod, state, restore } = freshClient();
+    try {
+      // Mock signalChildTree which resides in process-group.js
+      let signaled = false;
+      const fakeChild = new EventEmitter();
+      fakeChild.pid = 9999;
+      fakeChild.exitCode = 0; // Exited child
+      fakeChild.pgid = 9999; // valid pgid
+      
+      const pgMod = {
+        hasValidPgid: (c) => c.pgid === c.pid,
+        signalChildTree: (c) => { signaled = true; },
+        sweepOrphanProcessGroup: () => {},
+        attachExitPipeDrain: () => {},
+        trackedSpawn: () => {},
+        findPidsByRunToken: () => []
+      };
+      
+      // Inject process-group module temporarily
+      const pgPath = path.join(__dirname, '..', 'process-group.js');
+      require.cache[pgPath] = { id: pgPath, filename: pgPath, loaded: true, exports: pgMod };
+      
+      // Re-require ws-client so it picks up the mocked process-group.js
+      delete require.cache[resolveMod('ws-client.js')];
+      const freshMod = require(resolveMod('ws-client.js'));
+      
+      state.setCurrentTask({ taskId: 't-kill', eventId: 'evt-1', ws: { readyState: 1, send: () => {} }, child: fakeChild });
+      await freshMod.handleServerMessage(null, { type: 'cancel', task_id: 't-kill' });
+      
+      assert.ok(signaled, 'killChild() should call signalChildTree for exited child with valid pgid');
+    } finally {
+      delete require.cache[path.join(__dirname, '..', 'process-group.js')];
+      const state = require(resolveMod('state.js'));
+      state.clearCurrentTask();
+      restore();
+    }
+  });
+});
+
+describe('T-15: ws-client poisoned state handling', () => {
+  it('state.markPoisoned redacts credentials and caps body.reason.length <= 200 on GET /health', async () => {
+    const { state, restore } = freshClient();
+    delete require.cache[require.resolve('../http-handler.js')];
+    const httpHandler = require(require('path').join(__dirname, '../http-handler.js'));
+    try {
+      const reasonStr = 'stderr leak Authorization: Bearer secret-jwt-123 https://u:pw@host/x ghp_ABCDEF123456 ' + 'x'.repeat(300);
+      state.markPoisoned(reasonStr);
+      
+      const req = { method: 'GET', url: '/health' };
+      let bodyData = '';
+      const res = {
+        writeHead: () => {},
+        end: (data) => { bodyData = data; }
+      };
+      
+      await httpHandler.handleRequest(req, res);
+      const body = JSON.parse(bodyData);
+      
+      assert.equal(body.status, 'poisoned');
+      assert.equal(!body.reason.includes('secret-jwt-123'), true, "Failed to redact Bearer token");
+      assert.equal(!body.reason.includes('pw@'), true, "Failed to redact Basic Auth");
+      assert.equal(!body.reason.includes('ghp_ABCDEF123456'), true, "Failed to redact GH token");
+      assert.equal(body.reason.length <= 200, true, "Failed to cap reason length: " + body.reason.length);
+    } finally {
+      if (state.resetForTests) state.resetForTests();
+      delete require.cache[require.resolve('../http-handler.js')];
+      if (restore) restore();
+    }
+  });
+
+  it('handleTask non-poisoned, non-429 spawnErr does not retry and emits a single error message', async () => {
+    let callCount = 0;
+    const { mod, state, restore } = freshClient({
+      executeCLIStreaming: async () => {
+        callCount++;
+        throw new Error('Missing role settings file');
+      }
+    });
+    try {
+      const ws = makeWs();
+      await mod.handleTask(ws, makeMsg());
+      assert.equal(callCount, 1);
+      assert.equal(state.isPoisoned(), false);
+      const resultsOf = ws => ws.sent.filter(m => m.type === 'error');
+      const resList = resultsOf(ws);
+      assert.equal(resList.length, 1);
+      assert.match(resList[0].message, /Missing role settings file/);
+    } finally {
+      if (state.resetForTests) state.resetForTests();
+      restore();
+    }
+  });
+
+  it('buildRegisterPayload includes pod_name and poisoned flag', async () => {
+    const { mod, state, restore } = freshClient();
+    try {
+      const p1 = mod.buildRegisterPayload();
+      assert.equal(p1.pod_name, os.hostname());
+      assert.equal(p1.poisoned, false);
+      
+      state.markPoisoned('test poison');
+      const p2 = mod.buildRegisterPayload();
+      assert.equal(p2.poisoned, true);
+    } finally {
+      if (state.resetForTests) state.resetForTests();
+      restore();
+    }
+  });
+
+  it('tryWake returns early when state.isPoisoned() is true', async () => {
+    let callCount = 0;
+    const { mod, state, restore } = freshClient({
+      executeCLIStreaming: async () => { callCount++; return { status: 'success', output: 'ok' }; }
+    });
+    try {
+      state.markPoisoned('test poison');
+      mod.tryWake('FRIDAY', 'hi', 'e1');
+      assert.equal(callCount, 0);
+    } finally {
+      if (state.resetForTests) state.resetForTests();
+      restore();
+    }
+  });
+
+  it('handleTask returns failed poisoned result immediately when already poisoned without spawning', async () => {
+    let callCount = 0;
+    const { mod, state, restore } = freshClient({
+      executeCLIStreaming: async () => { callCount++; return { status: 'success', output: 'ok' }; }
+    });
+    try {
+      state.markPoisoned('prior eagain');
+      const ws = makeWs();
+      await mod.handleTask(ws, makeMsg());
+      assert.equal(callCount, 0);
+      assert.equal(ws.sent.length, 1);
+      const resultsOf = ws => ws.sent.filter(m => m.type === 'result');
+      const resList = resultsOf(ws);
+      assert.equal(resList.length, 1);
+      const res = resList[0];
+      assert.equal(res.type, 'result');
+      assert.equal(res.status, 'failed');
+      assert.equal(res.poisoned, true);
+    } finally {
+      if (state.resetForTests) state.resetForTests();
+      restore();
+    }
+  });
+
+  it('handleTask catch (spawnErr) EAGAIN does not retry, marks poisoned, and emits poisoned: true', async () => {
+    let callCount = 0;
+    const { mod, state, restore } = freshClient({
+      executeCLIStreaming: async () => {
+        callCount++;
+        throw Object.assign(new Error('spawn EAGAIN'), { code: 'EAGAIN' });
+      }
+    });
+    try {
+      const ws = makeWs();
+      await mod.handleTask(ws, makeMsg());
+      assert.equal(callCount, 1);
+      assert.equal(state.isPoisoned(), true);
+      const resultsOf = ws => ws.sent.filter(m => m.type === 'result');
+      const resList = resultsOf(ws);
+      assert.equal(resList.length, 1);
+      const res = resList[0];
+      assert.equal(res.type, 'result');
+      assert.equal(res.status, 'failed');
+      assert.equal(res.poisoned, true);
+      assert.equal(res.output, 'spawn EAGAIN');
+    } finally {
+      if (state.resetForTests) state.resetForTests();
+      restore();
+    }
+  });
+
+  it('handleTask Pre-is429Error poison short-circuit', async () => {
+    let callCount = 0;
+    const { mod, state, restore } = freshClient({
+      executeCLIStreaming: async () => {
+        callCount++;
+        return { status: 'failed', poisoned: true, stderr: '429 + EAGAIN', stdout: '', output: '' };
+      }
+    });
+    try {
+      const ws = makeWs();
+      await mod.handleTask(ws, makeMsg());
+      assert.equal(callCount, 1);
+      const resultsOf = ws => ws.sent.filter(m => m.type === 'result');
+      const resList = resultsOf(ws);
+      assert.equal(resList.length, 1);
+      const res = resList[0];
+      assert.equal(res.type, 'result');
+      assert.equal(res.status, 'failed');
+      assert.equal(res.poisoned, true);
+      assert.equal(res.output, '429 + EAGAIN');
+    } finally {
+      if (state.resetForTests) state.resetForTests();
+      restore();
+    }
+  });
+
+  it('handleTask status: success, poisoned: true preserves output and sets poisoned', async () => {
+    const { mod, state, restore } = freshClient({
+      executeCLIStreaming: async () => {
+        return { status: 'success', output: 'ok', stderr: 'no leak', poisoned: true };
+      }
+    });
+    try {
+      const ws = makeWs();
+      await mod.handleTask(ws, makeMsg());
+      const resultsOf = ws => ws.sent.filter(m => m.type === 'result');
+      const resList = resultsOf(ws);
+      assert.equal(resList.length, 1);
+      const res = resList[0];
+      assert.equal(ws.sent.some(m => m.type === 'progress' && m.message === 'ArgoCD MCP configured'), true);
+      assert.equal(res.type, 'result');
+      assert.equal(res.status, 'success');
+      assert.equal(res.poisoned, true);
+      assert.equal(res.output, 'ok');
+    } finally {
+      if (state.resetForTests) state.resetForTests();
+      restore();
+    }
+  });
+
+  it('GET /health returns 503 poisoned and does not write terminate when poisoned', async () => {
+    const { mod, state, restore } = freshClient();
+    delete require.cache[require.resolve('../http-handler.js')];
+    const httpHandler = require(path.join(__dirname, '../http-handler.js'));
+    let writtenTerminate = false;
+    const mockFs = { writeFileSync: (p) => { if (p.includes('.terminate')) writtenTerminate = true; } };
+    const originalWriteFileSync = fs.writeFileSync;
+    const origSubreaper = process.env.DARWIN_SUBREAPER_STATUS;
+    fs.writeFileSync = mockFs.writeFileSync;
+    
+    try {
+      process.env.DARWIN_SUBREAPER_STATUS = 'active';
+      state.markPoisoned('test');
+      
+      const req = { method: 'GET', url: '/health' };
+      let statusCode = 200;
+      let bodyData = '';
+      const res = {
+        writeHead: (code, headers) => { statusCode = code; },
+        end: (data) => { bodyData = data; }
+      };
+      
+      await httpHandler.handleRequest(req, res);
+      assert.equal(statusCode, 503);
+      const body = JSON.parse(bodyData);
+      assert.equal(body.status, 'poisoned');
+      assert.equal(body.subreaper, 'active');
+      assert.equal(writtenTerminate, false);
+      
+      if (state.resetForTests) state.resetForTests();
+      
+      await httpHandler.handleRequest(req, res);
+      assert.equal(statusCode, 200);
+      const bodyClean = JSON.parse(bodyData);
+      assert.equal(bodyClean.status, 'healthy');
+      assert.equal(bodyClean.subreaper, 'active');
+      
+    } finally {
+      fs.writeFileSync = originalWriteFileSync;
+      if (origSubreaper === undefined) delete process.env.DARWIN_SUBREAPER_STATUS;
+      else process.env.DARWIN_SUBREAPER_STATUS = origSubreaper;
+      if (state.resetForTests) state.resetForTests();
+      delete require.cache[require.resolve('../http-handler.js')];
+      restore();
+    }
   });
 });

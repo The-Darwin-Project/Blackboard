@@ -46,13 +46,13 @@ class TaskBridge:
         queue.put_nowait(message)
         logger.debug("TaskBridge: put message type=%s for task_id=%s", message.get("type"), task_id)
 
-    def put_error(self, task_id: str, error_msg: str = "Agent disconnected") -> None:
+    def put_error(self, task_id: str, error_msg: str = "Agent disconnected", *, retryable: bool = False) -> None:
         """Inject an error sentinel so the dispatch coroutine unblocks."""
         queue = self._queues.get(task_id)
         if queue is None:
             logger.debug("TaskBridge: put_error skipped -- task_id=%s already cleaned up", task_id)
             return
-        queue.put_nowait({"type": ERROR_SENTINEL_TYPE, "message": error_msg})
+        queue.put_nowait({"type": ERROR_SENTINEL_TYPE, "message": error_msg, "retryable": bool(retryable)})
         logger.debug("TaskBridge: injected error sentinel for task_id=%s", task_id)
 
     def delete_queue(self, task_id: str) -> None:

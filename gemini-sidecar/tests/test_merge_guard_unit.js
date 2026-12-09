@@ -518,3 +518,96 @@ describe('operational classifier: argocd / kargo / tkn positional mutating-verb 
     }
   });
 });
+
+
+
+
+
+describe('P-1 tokenizer tests for parseShell & shellNeedsGuard', () => {
+  it('double-quoted continuation join', () => {
+    // Strips backslash-newline inside double quotes
+    assert.equal(mg.parseShell('"git \\\npush"').cmds[0][0], 'git push');
+    assert.equal(mg.parseShell('"c\\\nu"').cmds[0][0], 'cu');
+  });
+  it('clobber redirects are preserved intact without splitting', () => {
+    const r1 = mg.parseShell('git push >| /dev/null origin HEAD:main');
+    assert.equal(r1.cmds.length, 1);
+    assert.deepEqual(Array.from(r1.cmds[0]), ['git', 'push', 'origin', 'HEAD:main']);
+    assert.deepEqual(r1.cmds[0].redirs, ['/dev/null']);
+    assert.equal(mg.shellNeedsGuard('git push >| /dev/null origin HEAD:main'), true);
+    
+    const r2 = mg.parseShell('echo x 2>| .git/config');
+    assert.equal(r2.cmds.length, 1);
+    assert.deepEqual(r2.cmds[0].redirs, ['.git/config']);
+    assert.equal(mg.shellNeedsGuard('echo x 2>| .git/config'), true);
+  });
+  it('glued redirects flush tokens properly so shellNeedsGuard catches them', () => {
+    assert.equal(mg.shellNeedsGuard('git push>/tmp/x origin main'), true);
+    assert.equal(mg.shellNeedsGuard('git push&>/tmp/x origin main'), true);
+    assert.equal(mg.shellNeedsGuard('git merge>/tmp/o main'), true);
+    assert.equal(mg.shellNeedsGuard('git merge<in'), true);
+  });
+  it('git commit-tree is flagged / guarded', () => {
+    assert.equal(mg.shellNeedsGuard('git commit-tree HEAD^{tree} -m x'), true);
+  });
+});
+
+describe('hasReadOnlyHttpMutation', () => {
+  let spawnSyncSpyCount = 0;
+  const cp = require('node:child_process');
+  const originalSpawnSync = cp.spawnSync;
+  // Node's before/after from node:test are imported in the file
+  before(() => {
+    cp.spawnSync = (...args) => { spawnSyncSpyCount++; return originalSpawnSync(...args); };
+  });
+  after(() => { cp.spawnSync = originalSpawnSync; });
+  // since beforeEach wasn't imported, just manually reset inside it() blocks, or before() each? Wait, I can just reset it manually in it().
+
+  it('allowed', () => {
+    spawnSyncSpyCount = 0;
+    const allowed = [
+      'curl -k https://example.com',
+      'curl -D - https://example.com',
+      'curl -sSL -H Content-Type https://example.com',
+      'wget -qO- https://example.com',
+      'HOME=/tmp/fake pytest tests/test_x.py'
+    ];
+    for (const cmd of allowed) {
+      assert.equal(mg.hasReadOnlyHttpMutation(cmd), false, cmd);
+      assert.equal(spawnSyncSpyCount, 0);
+    }
+  });
+
+  it('denied', () => {
+    spawnSyncSpyCount = 0;
+    const denied = [
+      'curl "https://api/x?a=1&b=2" -X DELETE',
+      "curl -H 'X: a;b' -d @p u",
+      "curl -H 'a|b' -XPUT u",
+      'curl --request=DELETE u',
+      'curl --upl /dev/null u',
+      'curl --conf /tmp/cfg u',
+      'curl -sXPOST u',
+      'curl -skK cfg u',
+      'wget --config=/tmp/cfg u',
+      'wget --post-d=x u',
+      'wget -qe cmd u',
+      'wget -e post_data=x u',
+      'WGETRC=/tmp/x curl u',
+      'CURL_HOME=/tmp/x curl u',
+      'HOME=/tmp/x curl u',
+      'XDG_CONFIG_HOME=/tmp/x wget u',
+      'HOME=/tmp/x; curl u',
+      'env FOO=1 curl -X POST u',
+      '$(curl -X POST u)',
+      'bash -c "curl -d x u"',
+      "$'\\x63url' -X POST u",
+      'curl \\\n-X DELETE u',
+      "wget -e 'method = POST' u"
+    ];
+    for (const cmd of denied) {
+      assert.equal(mg.hasReadOnlyHttpMutation(cmd), true, cmd);
+      assert.equal(spawnSyncSpyCount, 0);
+    }
+  });
+});

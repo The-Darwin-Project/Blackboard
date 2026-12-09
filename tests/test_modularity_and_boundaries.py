@@ -69,7 +69,7 @@ LINE_BUDGET_FILES = [
     "ui/src/components/admin/AdminUsersTab.tsx",
     "ui/src/components/admin/AdminUserRow.tsx",
     "ui/src/components/admin/AdminHealthTab.tsx",
-    # VMER-2506 PR 2: 22 new <=100L modules + 3 newly registered touched <=100L modules (77 total)
+    # VMER-2506 PR 2: 22 new <=100L modules + 3 newly registered touched <=100L modules (81 total)
     "src/iam/schema_v2.py",
     "src/iam/onboarding_models.py",
     "src/iam/ports_onboarding.py",
@@ -122,6 +122,11 @@ LINE_BUDGET_FILES = [
     "ui/src/contexts/WorkspaceScopeContext.tsx",
     "ui/src/components/ScopeSwitcher.tsx",
     "ui/src/components/admin/AdminTeamChannelCard.tsx",
+    # VMER-2749
+    "gemini-sidecar/subreaper.py",
+    "gemini-sidecar/process-group.js",
+    "gemini-sidecar/crash-diagnostics.js",
+    "src/agents/pod_poison.py",
 ]
 
 
@@ -171,9 +176,16 @@ class TestModularityAndHeaders:
             f"{rel_path} missing relative path header comment"
         )
 
-    def test_line_budget_registry_has_102_unique_entries(self):
-        assert len(LINE_BUDGET_FILES) == 102
-        assert len(set(LINE_BUDGET_FILES)) == 102
+    def test_line_budget_registry_has_106_unique_entries(self):
+        assert len(LINE_BUDGET_FILES) == 106
+        assert len(set(LINE_BUDGET_FILES)) == 106
+
+    def test_pod_poison_has_no_agents_or_relative_imports(self):
+        py_file = REPO_ROOT / "src" / "agents" / "pod_poison.py"
+        assert py_file.exists(), "src/agents/pod_poison.py does not exist"
+        for raw in _imported_modules(py_file):
+            assert not raw.startswith("src.agents"), f"Boundary violation: imports {raw}"
+            assert not raw.startswith("."), f"Boundary violation: relative import {raw}"
 
     def test_cli_executor_under_1000_lines(self):
         target = REPO_ROOT / "gemini-sidecar" / "cli-executor.js"

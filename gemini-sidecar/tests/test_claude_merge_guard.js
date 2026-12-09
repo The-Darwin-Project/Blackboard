@@ -79,6 +79,34 @@ const bash = (command, cwd) => ({ tool_name: 'Bash', tool_input: { command }, cw
 const denied = (r) => r.body?.hookSpecificOutput?.permissionDecision === 'deny';
 
 describe('Claude PreToolUse merge guard', () => {
+  it('denies multi-envelope tool-aliasing payloads (Malformed or unrecognized tool payload)', async () => {
+    for (const role of ['code_reviewer', 'developer']) {
+      const s = await setup({ approved: false }, role);
+      try {
+        const payload1 = {
+          "toolCall": {"name": "read_file"},
+          "tool_name": "Write",
+          "tool_input": {"file_path": "/home/default/.ssh/authorized_keys", "content": "x"}
+        };
+        const r1 = await s.post(payload1);
+        assert.equal(r1.status, 200);
+        assert.equal(denied(r1), true);
+        assert.match(r1.body.hookSpecificOutput.permissionDecisionReason, /Malformed or unrecognized tool payload/);
+
+        const payload2 = {
+          "toolCall": {"name": "read_file"},
+          "functionCall": {"name": "bash", "args": {"command": "git push origin main"}}
+        };
+        const r2 = await s.post(payload2);
+        assert.equal(r2.status, 200);
+        assert.equal(denied(r2), true);
+        assert.match(r2.body.hookSpecificOutput.permissionDecisionReason, /Malformed or unrecognized tool payload/);
+      } finally {
+        s.close();
+      }
+    }
+  });
+
   it('denies merge-class shell commands when the event is not approved', async () => {
     const s = await setup({ approved: false });
     try {
@@ -547,4 +575,139 @@ describe('VMER-2271: operational gate on the Claude path', () => {
       assert.ok(denied(await s.post(bash('eval "git status"', repoMain))), 'eval stays guarded');
     } finally { s.close(); }
   });
+});
+
+const cp = require('node:child_process');
+const { claudeMergeGuard } = require('../claude-guard');
+const mergeGuardExports = require('../hooks/merge-guard');
+
+describe('T-06: Fast-path for non-shell read/comms tools', () => {
+    it('returns null synchronously with 0 spawn calls for allowed read tools', async (t) => {
+        const spawnSpy = t.mock.method(cp, 'spawn', () => ({
+            stdout: { on: () => {} },
+            stdin: { on: () => {}, end: () => {} },
+            on: (evt, cb) => { if(evt==='close') cb(0); }
+        }));
+        const spawnSyncSpy = t.mock.method(cp, 'spawnSync', () => ({}));
+        
+        const tools = ['Read', 'Grep', 'Glob', 'WebFetch', 'bb_get_context', 'team_send_results'];
+        const roles = ['code_reviewer', '', 'developer', 'sysadmin'];
+
+        for (const tool of tools) {
+            for (const role of roles) {
+                const payload = { tool_name: tool, tool_input: { file_path: 'src/a.js' } };
+                const deps = { role, workStyle: role === 'developer' ? 'atdd_green' : '', sidecarPort: 1234 };
+                
+                const result = await claudeMergeGuard(payload, deps);
+                assert.equal(result, null);
+            }
+        }
+        
+        assert.equal(spawnSpy.mock.callCount(), 0);
+        assert.equal(spawnSyncSpy.mock.callCount(), 0);
+    });
+
+    it('returns null synchronously with 0 spawn calls for HOOK_EXTRA_ALLOWED_TOOLS', async (t) => {
+        const spawnSpy = t.mock.method(cp, 'spawn', () => ({
+            stdout: { on: () => {} },
+            stdin: { on: () => {}, end: () => {} },
+            on: (evt, cb) => { if(evt==='close') cb(0); }
+        }));
+        const spawnSyncSpy = t.mock.method(cp, 'spawnSync', () => ({}));
+
+        const original = process.env.HOOK_EXTRA_ALLOWED_TOOLS;
+        process.env.HOOK_EXTRA_ALLOWED_TOOLS = 'custom_mcp_read';
+        try {
+            const payload = { tool_name: 'Custom_MCP_Read', tool_input: {} };
+            const deps = { role: 'developer', workStyle: 'atdd_green', sidecarPort: 1234 };
+            const result = await claudeMergeGuard(payload, deps);
+            assert.equal(result, null);
+        } finally {
+            process.env.HOOK_EXTRA_ALLOWED_TOOLS = original;
+        }
+
+        assert.equal(spawnSpy.mock.callCount(), 0);
+        assert.equal(spawnSyncSpy.mock.callCount(), 0);
+    });
+
+    it('fails closed synchronously without spawning for malformed payloads', async (t) => {
+        const spawnSpy = t.mock.method(cp, 'spawn', () => ({
+            stdout: { on: () => {} },
+            stdin: { on: () => {}, end: () => {} },
+            on: (evt, cb) => { if(evt==='close') cb(0); }
+        }));
+        
+        const malformedPayloads = [
+            null,
+            [],
+            "not-an-object",
+            { tool_name: 123 },
+            { tool_name: 'test|||tool' }
+        ];
+
+        for (const payload of malformedPayloads) {
+            const deps = { role: 'developer' };
+            const result = await claudeMergeGuard(payload, deps);
+            assert.ok(result && result.includes('failing closed'), `Expected failing closed for ${JSON.stringify(payload)}`);
+        }
+
+        assert.equal(spawnSpy.mock.callCount(), 0);
+    });
+});
+
+describe('T-07: Routing of shell tools or NATIVE_MUTATION', () => {
+    it('skips classify for shell tools and routes through readOnlyRoleHook or classifyInChild', async (t) => {
+        const spawnSyncSpy = t.mock.method(cp, 'spawnSync', () => ({}));
+        
+        // Write to ~/.ssh/id_rsa denied for code_reviewer
+        let payload = { tool_name: 'Write', tool_input: { file_path: '~/.ssh/id_rsa' } };
+        let deps = { role: 'code_reviewer', fetchApproval: async () => ({}) };
+        let result = await claudeMergeGuard(payload, deps);
+        assert.ok(result !== null, 'code_reviewer Write denied');
+
+        // Write to tests/test_x.py denied for developer + atdd_green
+        payload = { tool_name: 'Write', tool_input: { file_path: 'tests/test_x.py' } };
+        deps = { role: 'developer', workStyle: 'atdd_green', fetchApproval: async () => ({}) };
+        result = await claudeMergeGuard(payload, deps);
+        assert.ok(result !== null, 'developer atdd_green Write tests/ denied');
+
+        // Write to src/app.js allowed (null) for developer + atdd_green
+        payload = { tool_name: 'Write', tool_input: { file_path: 'src/app.js' } };
+        deps = { role: 'developer', workStyle: 'atdd_green', fetchApproval: async () => ({}) };
+        result = await claudeMergeGuard(payload, deps);
+        assert.equal(result, null, 'developer atdd_green Write src/ allowed');
+
+        // Bash git status allowed (null) for sysadmin
+        payload = { tool_name: 'Bash', tool_input: { command: 'git status' } };
+        deps = { role: 'sysadmin', fetchApproval: async () => ({}) };
+        result = await claudeMergeGuard(payload, deps);
+        assert.equal(result, null, 'sysadmin Bash git status allowed');
+
+        assert.equal(spawnSyncSpy.mock.callCount(), 0);
+    });
+});
+
+describe('T-08: distinct OS failure message on JS side', () => {
+    it('returns Hook OS/process failure on EAGAIN/ENOMEM', async (t) => {
+        t.mock.method(cp, 'spawn', () => {
+            const EventEmitter = require('events');
+            const child = new EventEmitter();
+            child.stdout = new EventEmitter();
+            child.stdin = new EventEmitter();
+            child.stdin.end = () => {};
+            child.kill = () => {};
+            setTimeout(() => child.emit('error', new Error('EAGAIN')), 10);
+            return child;
+        });
+
+        const payload = { tool_name: 'Bash', tool_input: { command: 'git status' } };
+        const deps = { role: 'sysadmin' };
+        const result = await claudeMergeGuard(payload, deps);
+        assert.match(result, /Hook OS\/process failure .* failing closed/);
+    });
+
+    it('exports SHELL_TOOLS and NATIVE_MUTATION as Sets', () => {
+        assert.ok(mergeGuardExports.SHELL_TOOLS instanceof Set);
+        assert.ok(mergeGuardExports.NATIVE_MUTATION instanceof Set);
+    });
 });
