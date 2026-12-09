@@ -43,6 +43,7 @@ from ..utils.attachments import (
     validate_image_attachment,
     validate_turn_attachments,
 )
+from ..utils.attachment_limits import enforce_event_attachment_budget
 from ..utils.prompt_sanitize import fallback_title
 from ..utils.vcs_approval import check_approval_sha_drift, resolve_live_head_sha
 
@@ -319,6 +320,12 @@ class DashboardWSAdapter:
         )
         raw_atts = data.get("attachments")
         image = data.get("image")
+        if image is not None and not isinstance(image, str):
+            await ws.send_json({"type": "error", "kind": "invalid_payload", "event_id": "", "message": "image must be a string"})
+            return
+        if raw_atts is not None and not isinstance(raw_atts, list):
+            await ws.send_json({"type": "error", "kind": "invalid_payload", "event_id": "", "message": "attachments must be a list"})
+            return
         scrubbed_atts: list[TurnAttachment] = []
         first_image: str | None = None
         image_rejected = False
@@ -346,6 +353,15 @@ class DashboardWSAdapter:
                     "event_id": "", "message": "Message or attachment required",
                 })
                 return
+
+        try:
+            enforce_event_attachment_budget([], scrubbed_atts, legacy_image=image)
+        except AttachmentValidationError as exc:
+            await ws.send_json({
+                "type": "error", "kind": "payload_too_large",
+                "event_id": "", "message": str(exc),
+            })
+            return
 
         seed_text = (
             message
@@ -407,6 +423,12 @@ class DashboardWSAdapter:
         message = raw_msg if isinstance(raw_msg, str) else str(raw_msg or "")
         raw_atts = data.get("attachments")
         image = data.get("image")
+        if image is not None and not isinstance(image, str):
+            await ws.send_json({"type": "error", "kind": "invalid_payload", "event_id": event_id, "message": "image must be a string"})
+            return
+        if raw_atts is not None and not isinstance(raw_atts, list):
+            await ws.send_json({"type": "error", "kind": "invalid_payload", "event_id": event_id, "message": "attachments must be a list"})
+            return
         scrubbed_atts: list[TurnAttachment] = []
         first_image: str | None = None
         if raw_atts is not None and raw_atts != []:
@@ -448,6 +470,16 @@ class DashboardWSAdapter:
                 "event_id": event_id, "message": "Not authorized to post to this event",
             })
             return
+        
+        try:
+            enforce_event_attachment_budget(event.conversation, scrubbed_atts, legacy_image=image)
+        except AttachmentValidationError as exc:
+            await ws.send_json({
+                "type": "error", "kind": "payload_too_large",
+                "event_id": event_id, "message": str(exc),
+            })
+            return
+        
         logger.info(
             "[Audit] Allowed WS append: event_id=%s caller_email=%s owner_email=%s",
             event_id, user.email, event.created_by_email,
@@ -461,7 +493,11 @@ class DashboardWSAdapter:
             attachments=scrubbed_atts or None,
             user_name=prompt_display_name(user),
         )
-        await self._blackboard.append_turn(event_id, turn)
+        try:
+            await self._blackboard.append_turn(event_id, turn)
+        except AttachmentValidationError as exc:
+            await ws.send_json({"type": "error", "kind": "payload_too_large", "event_id": event_id, "message": str(exc)})
+            return
         self._brain.clear_waiting(event_id)
         await self._brain.resume_if_parked(event_id)
         self._brain.enqueue_for_processing(event_id)
@@ -605,7 +641,11 @@ class DashboardWSAdapter:
             approved_mr_id=mr_id,
             approved_mr_sha=mr_sha,
         )
-        await self._blackboard.append_turn(event_id, turn)
+        try:
+            await self._blackboard.append_turn(event_id, turn)
+        except AttachmentValidationError as exc:
+            await ws.send_json({"type": "error", "kind": "payload_too_large", "event_id": event_id, "message": str(exc)})
+            return
         self._brain.clear_waiting(event_id)
         await self._brain.resume_if_parked(event_id)
         self._brain.enqueue_for_processing(event_id)

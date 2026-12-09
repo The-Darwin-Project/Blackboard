@@ -968,6 +968,29 @@ describe('TurnBubble & TurnAttachments safe viewer (T-6)', () => {
     expect(imgs[0].alt).toBe('screenshot.png');
   });
 
+  it('M4: Given turn.attachments with a text item AND legacy turn.image, When rendered, Then BOTH the text chip and the image preview render', () => {
+    const { container } = renderTurnBubble({
+      actor: 'user',
+      action: 'message',
+      thoughts: 'text and legacy image',
+      image: TINY_PNG_DATA_URL,
+      attachments: [
+        {
+          name: 'notes.txt',
+          mime_type: 'text/plain',
+          kind: 'text',
+          size_bytes: 5,
+          text_content: 'hello',
+        },
+      ],
+    });
+
+    const imgs = container.querySelectorAll('img');
+    expect(imgs).toHaveLength(1);
+    expect(imgs[0].alt).toBe('User attachment');
+    expect(screen.getByText('notes.txt')).toBeInTheDocument();
+  });
+
   it('T-6b: Given image and PDF attachments, When clicked, Then they open via Blob + URL.createObjectURL (not data: URI) and unmount revokes object URLs', () => {
     const { unmount } = renderTurnBubble({
       actor: 'user',

@@ -95,7 +95,8 @@ LINE_BUDGET_FILES = [
     "ui/src/components/onboarding/OnboardingTeamSection.tsx",
     "ui/src/components/onboarding/ProfilePreferencesModal.tsx",
     "ui/src/components/Header.tsx",
-    # Workspace composer & attachments: 12 new/refactored <=100L modules (89 total)
+    # Workspace composer & attachments: 12 new/refactored <=100L modules (90 total)
+    "src/utils/attachment_limits.py",
     "src/utils/attachments.py",
     "src/routes/approval_decision_helpers.py",
     "ui/src/utils/imageResize.ts",
@@ -157,9 +158,9 @@ class TestModularityAndHeaders:
             f"{rel_path} missing relative path header comment"
         )
 
-    def test_line_budget_registry_has_89_unique_entries(self):
-        assert len(LINE_BUDGET_FILES) == 89
-        assert len(set(LINE_BUDGET_FILES)) == 89
+    def test_line_budget_registry_has_90_unique_entries(self):
+        assert len(LINE_BUDGET_FILES) == 90
+        assert len(set(LINE_BUDGET_FILES)) == 90
 
     def test_cli_executor_under_1000_lines(self):
         target = REPO_ROOT / "gemini-sidecar" / "cli-executor.js"

@@ -58,20 +58,21 @@ export default function TurnAttachments({ attachments, legacyImage }: { attachme
     timersRef.current.add(tid);
   };
 
+  const showLegacy = Boolean(legacyImage && !attachments?.some((a) => a.kind === 'image'));
   const hasAtts = Boolean(attachments && attachments.length > 0);
-  if (!hasAtts && !legacyImage) return null;
+  if (!hasAtts && !showLegacy) return null;
 
   return (
     <div style={{ marginTop: 6, display: 'flex', flexWrap: 'wrap', gap: 8, alignItems: 'center' }}>
-      {!hasAtts && legacyImage ? (
+      {showLegacy && (
         <img
-          src={legacyImage}
+          src={legacyImage!}
           alt="User attachment"
-          onClick={() => openSafeBlob(legacyImage)}
+          onClick={() => openSafeBlob(legacyImage!)}
           style={{ maxWidth: 400, maxHeight: 300, borderRadius: 8, border: '1px solid #334155', cursor: 'pointer', marginLeft: 0, display: 'block' }}
         />
-      ) : (
-        attachments!.map((att, idx) =>
+      )}
+      {hasAtts && attachments!.map((att, idx) =>
           att.kind === 'image' && att.data_url ? (
             <img
               key={`${att.name}-${idx}`}
@@ -92,7 +93,6 @@ export default function TurnAttachments({ attachments, legacyImage }: { attachme
               <span style={{ fontSize: 10, color: '#94a3b8' }}>{formatBytes(att.size_bytes)}</span>
             </button>
           )
-        )
       )}
       {viewer && <MarkdownViewer filename={viewer.filename} content={viewer.content} onClose={() => setViewer(null)} />}
     </div>

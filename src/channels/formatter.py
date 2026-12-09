@@ -255,11 +255,14 @@ def _format_attachments_summary(turn: "ConversationTurn") -> str:
     if not isinstance(raw_atts, (list, tuple)) or not raw_atts:
         return ""
     items: list[str] = []
+    from ..utils.attachment_limits import strip_bidi_and_control
+    import html
     for att in raw_atts:
         raw_name = getattr(att, "name", "") or "attachment"
         safe_name = re.sub(r"[\r\n\t]+", " ", str(raw_name)).replace("`", "'").strip()
+        safe_name = html.escape(strip_bidi_and_control(safe_name), quote=False)
         raw_mime = getattr(att, "mime_type", "") or ""
-        safe_mime = re.sub(r"[\r\n\t]+", " ", str(raw_mime)).strip()
+        safe_mime = html.escape(strip_bidi_and_control(re.sub(r"[\r\n\t]+", " ", str(raw_mime)).strip()), quote=False)
         size_bytes = int(getattr(att, "size_bytes", 0) or 0)
         items.append(f"`{safe_name}` ({safe_mime}, {size_bytes} bytes)")
     return "Attached: " + ", ".join(items)

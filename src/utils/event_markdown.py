@@ -301,8 +301,21 @@ def event_to_markdown(event: EventDocument, service_meta=None, mermaid: str = ""
                     lines.append(f"- **Attached:** `{safe_name}` ({safe_mime}, {size_bytes} bytes):")
                     lines.append("")
                     escaped_body = _esc(text_body).replace("\r\n", "\n").replace("\r", "\n")
+                    if len(escaped_body) > 20_000:
+                        escaped_body = escaped_body[:20_000] + "\n... [truncated]"
+                    max_b = 0
+                    current_b = 0
+                    for c in escaped_body:
+                        if c == "`":
+                            current_b += 1
+                            if current_b > max_b: max_b = current_b
+                        else:
+                            current_b = 0
+                    fence = "`" * max(4, max_b + 1)
+                    lines.append(f"    {fence}text")
                     for body_line in escaped_body.split("\n"):
                         lines.append(f"    {body_line}")
+                    lines.append(f"    {fence}")
                 else:
                     lines.append(f"- **Attached:** `{safe_name}` ({safe_mime}, {size_bytes} bytes)")
         if turn.plan:

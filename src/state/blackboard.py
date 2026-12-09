@@ -38,6 +38,7 @@ import math
 import os
 import random
 import re
+from ..utils.attachment_limits import enforce_event_attachment_budget, AttachmentValidationError
 import time
 import uuid
 from datetime import datetime
@@ -1267,6 +1268,10 @@ return 1
                         logger.warning(f"Event {event_id} not found for append_turn")
                         return 0
                     event = EventDocument(**json.loads(data))
+                    has_atts = bool(isinstance(getattr(turn, "attachments", None), (list, tuple)) and turn.attachments)
+                    has_img = isinstance(getattr(turn, "image", None), str) and bool(turn.image)
+                    if has_atts or has_img:
+                        enforce_event_attachment_budget(event.conversation, getattr(turn, "attachments", []) or [], legacy_image=turn.image if has_img else None)
                     turn.turn = len(event.conversation) + 1
                     event.conversation.append(turn)
                     pipe.multi()
@@ -1303,6 +1308,14 @@ return 1
                         await pipe.unwatch()
                         return []
                     event = EventDocument(**json.loads(data))
+                    has_atts = any(bool(isinstance(getattr(t, "attachments", None), (list, tuple)) and t.attachments) for t in turns)
+                    has_img = any(isinstance(getattr(t, "image", None), str) and bool(t.image) for t in turns)
+                    if has_atts or has_img:
+                        all_atts = []
+                        for t in turns:
+                            if getattr(t, "attachments", None):
+                                all_atts.extend(t.attachments)
+                        enforce_event_attachment_budget(event.conversation, all_atts, legacy_image=next((t.image for t in turns if getattr(t, "image", None)), None))
                     start_turn = len(event.conversation) + 1
                     assigned = []
                     for i, t in enumerate(turns):

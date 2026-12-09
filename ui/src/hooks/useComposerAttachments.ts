@@ -44,9 +44,9 @@ export function useComposerAttachments() {
   }, [commit]);
 
   const removeAttachment = useCallback((index: number) => {
-    setAttachments((prev) => prev.filter((_, idx) => idx !== index));
+    commit(attachmentsRef.current.filter((_, idx) => idx !== index));
     setError(null);
-  }, [setAttachments]);
+  }, [commit]);
 
   const clearAttachments = useCallback(() => {
     setAttachments([]);
@@ -69,11 +69,11 @@ export function useComposerAttachments() {
       const { attachment, error: snippetErr } = buildPastedSnippetAttachment(text, attachmentsRef.current);
       if (snippetErr) { setError(snippetErr); return; }
       if (attachment) {
-        setAttachments((prev) => [...prev, attachment]);
+        commit([...attachmentsRef.current, attachment]);
         setError(null);
       }
     }
-  }, [addFiles, setAttachments]);
+  }, [addFiles, commit]);
 
   const dragHandlers = {
     onDragEnter: (e: DragEvent) => {

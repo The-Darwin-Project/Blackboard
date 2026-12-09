@@ -37,6 +37,7 @@ from ..iam.authz_identity import resolve_principal_from_user
 from ..iam.authz_onboarding import assert_onboarded, is_onboarding_enforced
 from ..models import ConversationTurn, EventEvidence, TurnAttachment
 from ..state.blackboard import BlackboardState
+from ..utils.attachment_limits import enforce_event_attachment_budget
 from ..utils.attachments import (
     AttachmentValidationError,
     synthesize_attachment_seed_text,
@@ -109,6 +110,10 @@ async def create_chat_event(
                     raise HTTPException(
                         status_code=403, detail="Not authorized to post to this event"
                     )
+                try:
+                    enforce_event_attachment_budget(existing.conversation, scrubbed_atts, legacy_image=request.image)
+                except AttachmentValidationError as exc:
+                    raise HTTPException(status_code=exc.status_code, detail=str(exc))
                 if auth_enabled and not user.email:
                     raise HTTPException(status_code=401, detail="Authentication required")
                 if is_onboarding_enforced():
@@ -127,7 +132,10 @@ async def create_chat_event(
                     attachments=scrubbed_atts or None,
                     user_name=prompt_display_name(user),
                 )
-                await blackboard.append_turn(request.event_id, turn)
+                try:
+                    await blackboard.append_turn(request.event_id, turn)
+                except AttachmentValidationError as exc:
+                    raise HTTPException(status_code=exc.status_code, detail=str(exc))
                 try:
                     brain = await get_brain()
                     brain.clear_waiting(request.event_id)

@@ -216,6 +216,52 @@ async def test_chat_append_allowed_when_no_recorded_owner():
     assert resp.status_code == 200
     assert resp.json()["status"] == "appended"
 
+
+@pytest.mark.asyncio
+async def test_authz_before_budget_oracle_probe(monkeypatch):
+    """
+    AuthZ before budget oracle check (POST /chat/)
+    Assert HTTP status is 403 (NOT 413) to prevent cross-user budget probing.
+    """
+    monkeypatch.setattr("src.auth.DEX_ENABLED", True)
+    monkeypatch.setattr("src.auth.TRUSTED_PROXY_ENABLED", False)
+    monkeypatch.setattr("src.auth._validate_jwt", lambda token: {"sub": "u1", "email": "other@example.com", "name": "Other"})
+    
+    event = _make_event_document("evt-authz-budget01", created_by_email="owner@example.com")
+    from src.models import ConversationTurn, TurnAttachment
+    turn = ConversationTurn(
+        turn=1, actor="user", action="message", thoughts="old",
+        attachments=[TurnAttachment(name="a.txt", mime_type="text/plain", kind="text", size_bytes=9 * 1024 * 1024)]
+    )
+    event.conversation = [turn]
+
+    mock_bb = AsyncMock()
+    mock_bb.get_event = AsyncMock(return_value=event)
+
+    atts = [
+        _ChatRouteAttachmentDriver.png_attachment(f"n{i}.png", extra=b"A" * 750_000)
+        for i in range(2)
+    ]
+    
+    with patch("src.main.lifespan") as mock_lifespan:
+        mock_lifespan.return_value.__aenter__ = AsyncMock()
+        mock_lifespan.return_value.__aexit__ = AsyncMock()
+        from src import dependencies
+        from src.main import app
+        
+        app.dependency_overrides[dependencies.get_blackboard] = lambda: mock_bb
+        
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            resp = await client.post(
+                "/chat/",
+                json={"message": "reply", "event_id": "evt-authz-budget01", "attachments": atts},
+                headers={"Authorization": "Bearer valid-jwt"}
+            )
+            
+    assert resp.status_code == 403
+    mock_bb.append_turn.assert_not_called()
+
+
 @pytest.mark.asyncio
 async def test_chat_append_unowned_event_with_authenticated_operator(monkeypatch):
     """An authenticated operator posting to /chat/ with event_id pointing to an unowned event succeeds."""
@@ -544,3 +590,44 @@ class TestChatRouteAttachments:
         assert resp.status_code == 422
         mock_bb.create_event.assert_not_called()
         mock_bb.append_turn.assert_not_called()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("count,expected_status", [
+        (1, 200),  # 9MB existing + ~1MB data URI = ~10.18MB < 10.48MB limit
+        (2, 413)   # 9MB existing + 2x ~1MB data URI = ~10.9MB > 10.48MB limit
+    ])
+    async def test_post_chat_event_budget_boundary(self, count, expected_status):
+        """H2: HTTP 413 when existing + new attachments exceed 10MiB."""
+        event = _make_event_document("evt-budget01")
+        from src.models import ConversationTurn, TurnAttachment
+        turn = ConversationTurn(
+            turn=1, actor="user", action="message", thoughts="old",
+            attachments=[TurnAttachment(name="a.txt", mime_type="text/plain", kind="text", size_bytes=9 * 1024 * 1024)]
+        )
+        event.conversation = [turn]
+
+        # Use PNG attachments instead of text to avoid MAX_TEXT_BYTES limit
+        atts = [
+            _ChatRouteAttachmentDriver.png_attachment(f"n{i}.png", extra=b"A" * 750_000)
+            for i in range(count)
+        ]
+        
+        mock_bb = AsyncMock()
+        mock_bb.get_event = AsyncMock(return_value=event)
+        mock_bb.append_turn = AsyncMock(return_value=2)
+        mock_brain = MagicMock()
+        mock_brain.resume_if_parked = AsyncMock(return_value=True)
+
+        resp = await _ChatRouteAttachmentDSL.post_chat(
+            message="inspect",
+            attachments=atts,
+            event_id="evt-budget01",
+            mock_bb=mock_bb,
+            mock_brain=mock_brain,
+        )
+
+        assert resp.status_code == expected_status
+        if expected_status == 413:
+            mock_bb.append_turn.assert_not_called()
+        else:
+            mock_bb.append_turn.assert_called()

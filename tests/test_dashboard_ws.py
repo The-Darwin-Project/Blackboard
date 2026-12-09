@@ -386,7 +386,7 @@ class _WsAttachmentDSL:
     """Layer 2 Domain DSL for WS chat create and user_message reply flows."""
 
     @staticmethod
-    def make_reply_adapter(event_id: str = "evt-wsrep01"):
+    def make_reply_adapter(event_id: str = "evt-wsrep01", conversation: list | None = None):
         event = EventDocument(
             id=event_id,
             source="chat",
@@ -402,6 +402,8 @@ class _WsAttachmentDSL:
             ),
             created_by_email=None,
         )
+        if conversation:
+            event.conversation = conversation
         bb = MagicMock()
         bb.get_event = AsyncMock(return_value=event)
         bb.append_turn = AsyncMock(return_value=2)
@@ -602,24 +604,55 @@ class TestDashboardWsAttachments:
         assert frames[0]["kind"] == "invalid_payload"
         assert frames[0]["event_id"] == "evt-wsrep02"
 
+
     @pytest.mark.asyncio
-    async def test_r3_3_ws_user_message_rejects_falsy_attachments(self):
-        """
-        [R3-3]: _handle_user_message with "attachments": {} rejects with invalid_payload error.
-        """
-        adapter, bb, _ = _WsAttachmentDSL.make_reply_adapter("evt-wsrep03")
+    async def test_ws_chat_and_user_message_reject_malformed_image_and_attachments(self):
+        """M2: Reject non-string image and non-list attachments."""
+        adapter, bb, _ = _WsAttachmentDSL.make_reply_adapter("evt-wsrep-malformed")
         ws = AsyncMock()
         user = auth.UserContext(user_id="u1", display_name="dev@example.com", email="dev@example.com")
 
-        await adapter._handle_user_message(
-            ws,
-            {"event_id": "evt-wsrep03", "message": "see attached", "attachments": {}},
-            user,
-        )
-
-        bb.append_turn.assert_not_called()
+        # user_message bad image
+        await adapter._handle_user_message(ws, {"event_id": "evt-wsrep-malformed", "message": "msg", "image": 123}, user)
         frames = _WsAttachmentDriver.sent_frames(ws)
-        assert len(frames) == 1
-        assert frames[0]["type"] == "error"
-        assert frames[0]["kind"] == "invalid_payload"
-        assert frames[0]["message"] == "attachments must be a list"
+        assert frames[-1]["type"] == "error"
+        assert frames[-1]["kind"] == "invalid_payload"
+
+        # chat bad attachments
+        await adapter._handle_chat(ws, {"message": "msg", "attachments": "bad"}, user)
+        frames2 = _WsAttachmentDriver.sent_frames(ws)
+        assert frames2[-1]["type"] == "error"
+        assert frames2[-1]["kind"] == "invalid_payload"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("count,expected_error", [
+        (1, False),  # 9MB existing + ~1MB data URI = ~10.18MB < 10.48MB limit
+        (2, True)    # 9MB existing + 2x ~1MB data URI = ~10.9MB > 10.48MB limit
+    ])
+    async def test_ws_user_message_enforce_event_budget(self, count, expected_error):
+        """H2, M15: Reject when event attachments exceed 10 MiB."""
+        from src.models import ConversationTurn, TurnAttachment
+        turn = ConversationTurn(
+            turn=1, actor="user", action="message", thoughts="old",
+            attachments=[TurnAttachment(name="a.txt", mime_type="text/plain", kind="text", size_bytes=9 * 1024 * 1024)]
+        )
+        adapter, bb, _ = _WsAttachmentDSL.make_reply_adapter("evt-budget02", conversation=[turn])
+        ws = AsyncMock()
+        user = auth.UserContext(user_id="u1", display_name="dev@example.com", email="dev@example.com")
+
+        # Use PNG attachments instead of text to avoid MAX_TEXT_BYTES limit
+        atts = [
+            _WsAttachmentDriver.png_attachment(f"n{i}.png", extra=b"A" * 750_000)
+            for i in range(count)
+        ]
+        
+        payload = {"event_id": "evt-budget02", "message": "msg", "attachments": atts}
+        await adapter._handle_user_message(ws, payload, user)
+        
+        if expected_error:
+            bb.append_turn.assert_not_called()
+            frames = _WsAttachmentDriver.sent_frames(ws)
+            assert frames[-1]["type"] == "error"
+            assert frames[-1]["kind"] == "payload_too_large"
+        else:
+            bb.append_turn.assert_called()

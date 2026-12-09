@@ -10,9 +10,9 @@
 #    _apply_sibling_signature propagates standalone carrier signatures onto unsigned FCs or the last thought=True part
 #    without mutating caller dicts or emitting empty {} dicts; turn_to_parts filters thought=True and empty "" text.
 # 7. [Budget]: Default _CONTENT_BUDGET=60000, _TAIL_BUDGET=40000 tokens (env-configurable, clamped [2000, 1000000]).
-# 8. [Decay]: Tool turns older than DEFAULT_TURN_DECAY_DISTANCE (10, src/utils/turn_decay.py) turns whose payload is
-#    > DECAY_MIN_CHARS (400) decay into XML-fenced reference tags (<blackboard_evidence_reference>) to shed context
-#    while preserving skill prefixes and recall pointers. Callers decide `decay`; recall_pruned_turns results are
+# 8. [Decay]: Tool turns and user attachment payloads (text > DECAY_MIN_CHARS or images) decay into XML-fenced reference tags
+#    (<blackboard_evidence_reference>) to shed context while preserving skill prefixes and recall pointers.
+#    Callers decide `decay`/`decay_evidence`; recall_pruned_turns results are
 #    exempted by brain.py (they must not ping-pong back into decay).
 # 9. [Security]: ALL untrusted turn text goes through prompt_sanitize.strip_xml_fences (looped, full tag union).
 #    Do NOT reintroduce a local fence list. contents_have_pruned_or_decayed relies on that: a decay tag outside the
@@ -911,7 +911,9 @@ def turn_to_parts(
 
     if has_atts:
         parts.extend(media_parts)
-    elif turn.image:
+        
+    has_image_att = has_atts and any(getattr(a, "kind", None) == "image" for a in raw_atts)
+    if turn.image and not has_image_att:
         if decay_evidence:
             turn_idx = turn_index or getattr(turn, "turn", 0)
             ref = format_evidence_decay_reference(turn_idx, "attachment:image", len(turn.image))

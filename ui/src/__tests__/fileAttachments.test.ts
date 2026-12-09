@@ -525,6 +525,54 @@ describe('Given useComposerAttachments hook', () => {
     expect(result.current.attachments).toEqual([]);
   });
 
+  it('L4: removeAttachment() and handlePaste() during in-flight addFiles do NOT drop the incoming files', async () => {
+    const { result } = renderHook(() => useComposerAttachments());
+    
+    // First, add an initial attachment so we can remove it
+    await act(async () => {
+      await result.current.addFiles([makeTextFile('initial.txt', 'init')]);
+    });
+    expect(result.current.attachments).toHaveLength(1);
+
+    const originalArrayBuffer = File.prototype.arrayBuffer;
+    let resolveFlight: () => void;
+    const flightPromise = new Promise<void>(r => { resolveFlight = r; });
+    
+    vi.spyOn(File.prototype, 'arrayBuffer').mockImplementation(async function(this: File) {
+      if (this.name === 'slow.txt') {
+        await flightPromise;
+      }
+      return originalArrayBuffer.call(this);
+    });
+
+    let p: Promise<void>;
+    act(() => {
+      p = result.current.addFiles([makeTextFile('slow.txt', 'slow')]);
+    });
+
+    // While slow.txt is in-flight, remove the initial attachment
+    act(() => {
+      result.current.removeAttachment(0);
+    });
+
+    // Also paste a large snippet (should auto-attach as text file)
+    const longText = Array.from({ length: 200 }).map((_, i) => `Line ${i}`).join('\n');
+    await act(async () => {
+      await result.current.handlePaste(makePasteEvent(longText).event);
+    });
+
+    // Resolve the in-flight slow.txt
+    await act(async () => {
+      resolveFlight();
+      await p;
+    });
+
+    expect(result.current.attachments.map(a => a.name)).toEqual([
+      'pasted-snippet-1.txt',
+      'slow.txt'
+    ]);
+  });
+
   it('C9-6: dragend event on window resets isDragging to false', async () => {
     const { result } = renderHook(() => useComposerAttachments());
     act(() => {

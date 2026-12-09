@@ -550,3 +550,33 @@ class TestRecallAndChannelFormatterAttachments:
         report_md = build_event_report_md(ev)
         assert "trace.log" in report_md
         assert "report.pdf" in report_md
+
+    def test_m4_turn_to_parts_preserves_image_and_text_attachments(self):
+        dsl = BrainContextDSL()
+        img_url = MultimodalFixtureDriver.make_image_attachment().data_url
+        # Create a turn with BOTH legacy image AND a text attachment
+        turn = ConversationTurn(
+            turn=1, actor="user", action="message", thoughts="look", image=img_url,
+            attachments=[MultimodalFixtureDriver.make_text_attachment("log.txt", "some logs")]
+        )
+        parts = dsl.assemble_turn(turn)
+        
+        has_binary = any(isinstance(p, dict) and "bytes" in p for p in parts)
+        has_text_attachment = any(isinstance(p, dict) and "some logs" in p.get("text", "") for p in parts)
+        
+        assert has_binary, "turn.image binary part was incorrectly dropped"
+        assert has_text_attachment, "text attachment was incorrectly dropped"
+
+    def test_m11_slack_formatter_escapes_html_and_strips_bidi_chars(self):
+        from src.channels.formatter import _format_attachments_summary
+        
+        turn = ConversationTurn(
+            turn=1, actor="user", action="message", thoughts="test",
+            attachments=[TurnAttachment(name="script<tag>&.log\u202e", mime_type="text/plain", kind="text", size_bytes=100)]
+        )
+        summary = _format_attachments_summary(turn)
+        
+        assert "<" not in summary
+        assert "&lt;" in summary
+        assert "&amp;" in summary
+        assert "\u202e" not in summary

@@ -690,6 +690,282 @@ class TestATDDAttachmentValidationAndHygiene:
         # Caller dict should not have its binary fields silently clobbered if helper returns a copy
         assert snapshot["image"] == png_url
 
+    def test_m1_rejects_crafted_mime_types(self):
+        try:
+            from src.utils.attachments import AttachmentValidationError
+        except ImportError:
+            AttachmentValidationError = ValueError
+        dsl = AttachmentContractDSL()
+        
+        err1 = dsl.validate_legacy_image("data:image/png/evil;base64,AAAA")
+        assert err1 is not None, "Expected an error string for crafted mime type"
+        
+        err2 = dsl.validate_legacy_image("data:" + "a" * 129 + ";base64,AAAA")
+        assert err2 is not None, "Expected an error string for oversized mime type"
+            
+        att = AttachmentFixtureDriver.make_attachment(
+            name="evil.png", mime_type="image/png/evil", kind="image", data_url="data:image/png/evil;base64,AAAA"
+        )
+        with pytest.raises((ValueError, AttachmentValidationError)):
+            dsl.validate_submission([att])
+
+    def test_m2_rejects_malformed_inputs(self):
+        dsl = AttachmentContractDSL()
+        with pytest.raises(ValueError):
+            dsl.validate_submission(attachments=None, legacy_image=123)
+        with pytest.raises(ValueError):
+            dsl.validate_submission(attachments=None, legacy_image=["bad"])
+        with pytest.raises(ValueError):
+            dsl.validate_submission(attachments="not-a-list")
+        with pytest.raises(ValueError):
+            dsl.validate_submission(attachments=[{"bad": "format"}])
+
+    def test_m3_legacy_image_capacity_and_conflict(self):
+        try:
+            from src.utils.attachments import AttachmentValidationError
+        except ImportError:
+            AttachmentValidationError = ValueError
+        dsl = AttachmentContractDSL()
+        
+        # Total decoded bytes exceed 3.5 MB (p1 + p2 + legacy_image)
+        p1 = AttachmentFixtureDriver.make_attachment(
+            name="p1.pdf", mime_type="application/pdf", kind="pdf", data_url=AttachmentFixtureDriver.pdf_data_url(b"a" * 1_300_000)
+        )
+        p2 = AttachmentFixtureDriver.make_attachment(
+            name="p2.pdf", mime_type="application/pdf", kind="pdf", data_url=AttachmentFixtureDriver.pdf_data_url(b"a" * 1_300_000)
+        )
+        legacy_image = AttachmentFixtureDriver.png_data_url(b"b" * 950_000)
+        
+        # Two PDFs alone = 3,000,000 decoded bytes, which is < 3,500,000, so it succeeds
+        dsl.validate_submission([p1, p2])
+        
+        # Check that legacy_image alone is well within MAX_IMAGE_BYTES (1.4MB)
+        assert len(legacy_image) <= 1_400_000
+        
+        # But combined with legacy_image (900,000 decoded bytes), the total is 3,900,000 > 3,500,000 -> 413
+        with pytest.raises((ValueError, AttachmentValidationError)):
+            dsl.validate_submission([p1, p2], legacy_image=legacy_image)
+            
+        # Item count exceeds 5
+        atts = [
+            AttachmentFixtureDriver.make_attachment(
+                name=f"t{i}.txt", mime_type="text/plain", kind="text", text_content="a"
+            ) for i in range(5)
+        ]
+        with pytest.raises(ValueError):
+            dsl.validate_submission(atts, legacy_image=AttachmentFixtureDriver.png_data_url())
+
+        # Conflict: legacy_image and attachments[0].data_url differ
+        conflict_image = AttachmentFixtureDriver.make_attachment(
+            name="conflict.png", mime_type="image/png", kind="image", data_url=AttachmentFixtureDriver.png_data_url(b"abc")
+        )
+        with pytest.raises(ValueError):
+            dsl.validate_submission([conflict_image], legacy_image=AttachmentFixtureDriver.png_data_url(b"def"))
+
+    def test_m11_overwrites_untrusted_size_and_sanitizes_name(self):
+        dsl = AttachmentContractDSL()
+        att = AttachmentFixtureDriver.make_attachment(
+            name="report\u202epdf.txt", mime_type="text/plain", kind="text", text_content="abc", size_bytes=999999
+        )
+        validated, _ = dsl.validate_submission([att])
+        assert validated[0].size_bytes == 3
+        assert "\u202e" not in validated[0].name
+        
+        long_name = "a" * 300 + ".txt"
+        att2 = AttachmentFixtureDriver.make_attachment(
+            name=long_name, mime_type="text/plain", kind="text", text_content="abc"
+        )
+        validated2, _ = dsl.validate_submission([att2])
+        assert len(validated2[0].name) <= 255
+
+    def test_m1_m11_validate_turn_attachments_mime_type_bypass(self):
+        """
+        Declared att.mime_type bypass (M1/M11)
+        - Rejects image/png/evil (invalid mime structure)
+        - Rejects mismatched MIME: image/jpeg with PNG data_url
+        - Rejects text/plain/evil and text/ + a*130
+        """
+        dsl = AttachmentContractDSL()
+        try:
+            from src.utils.attachments import AttachmentValidationError
+        except ImportError:
+            AttachmentValidationError = ValueError
+        
+        png_url = AttachmentFixtureDriver.png_data_url()
+        
+        # 1. Rejects invalid mime structure (image/png/evil)
+        att_invalid_mime = {
+            "name": "ok.png", "mime_type": "image/png/evil", "kind": "image", "data_url": png_url
+        }
+        with pytest.raises(AttachmentValidationError) as exc:
+            dsl.validate_submission([att_invalid_mime])
+        assert exc.value.status_code == 422
+        
+        # 2. Rejects mismatched MIME (image/jpeg for PNG data_url)
+        att_mismatched = {
+            "name": "ok.png", "mime_type": "image/jpeg", "kind": "image", "data_url": png_url
+        }
+        with pytest.raises(AttachmentValidationError) as exc:
+            dsl.validate_submission([att_mismatched])
+        assert exc.value.status_code == 422
+        
+        # 3. Rejects text/plain/evil and huge MIME
+        att_text_evil = {
+            "name": "ok.txt", "mime_type": "text/plain/evil", "kind": "text", "text_content": "hi"
+        }
+        with pytest.raises(AttachmentValidationError) as exc:
+            dsl.validate_submission([att_text_evil])
+        assert exc.value.status_code == 422
+        
+        att_text_huge = {
+            "name": "ok.txt", "mime_type": "text/" + "a" * 130, "kind": "text", "text_content": "hi"
+        }
+        with pytest.raises(AttachmentValidationError) as exc:
+            dsl.validate_submission([att_text_huge])
+        assert exc.value.status_code == 422
+
+    @pytest.mark.parametrize("bad_name", [
+        ".env.production", "app.env.production", ".aws/credentials", 
+        "id_ed25519", "id_rsa", "credentials.json", ".npmrc", ".pypirc", "service-account.json"
+    ])
+    def test_m14_rejects_common_credential_files(self, bad_name: str):
+        dsl = AttachmentContractDSL()
+        att = AttachmentFixtureDriver.make_attachment(
+            name=bad_name, mime_type="text/plain", kind="text", text_content="secret"
+        )
+        from src.utils.attachments import AttachmentValidationError
+        with pytest.raises((ValueError, AttachmentValidationError)):
+            dsl.validate_submission([att])
+
+    def test_h2_enforce_event_attachment_budget(self):
+        try:
+            from src.utils.attachment_limits import enforce_event_attachment_budget
+        except ImportError:
+            from src.utils.attachments import enforce_event_attachment_budget
+
+        existing_turns = [
+            {"attachments": [{"size_bytes": 5 * 1024 * 1024}]}
+        ]
+        # Should allow 4 MB more
+        new_atts = [
+            AttachmentFixtureDriver.make_attachment(
+                name="new.txt", mime_type="text/plain", kind="text", text_content="a" * (4 * 1024 * 1024)
+            )
+        ]
+        # Total 9MB < 10MB -> ok
+        enforce_event_attachment_budget(existing_turns, new_atts)
+
+        # Exceeds 10MB
+        too_big = [
+            AttachmentFixtureDriver.make_attachment(
+                name="new2.txt", mime_type="text/plain", kind="text", text_content="a" * (6 * 1024 * 1024)
+            )
+        ]
+        with pytest.raises(ValueError):
+            enforce_event_attachment_budget(existing_turns, too_big)
+
+    @pytest.mark.asyncio
+    async def test_h2_append_turn_enforces_budget_atomically(self):
+        """
+        TOCTOU atomic BlackboardState.append_turn budget check (H2)
+        Test A: append_turn with 1.5MB attachment -> raises AttachmentValidationError with status_code == 413 BEFORE pipe.set or pipe.execute
+        Test B: append_turn text-only turn on 11MB event -> SUCCEEDS
+        """
+        from src.state.blackboard import BlackboardState
+        from src.models import EventDocument, ConversationTurn, TurnAttachment
+        try:
+            from src.utils.attachments import AttachmentValidationError
+        except ImportError:
+            AttachmentValidationError = ValueError
+        from unittest.mock import AsyncMock, MagicMock
+        import json
+
+        bb = BlackboardState.__new__(BlackboardState)
+        bb.EVENT_PREFIX = "darwin:event:"
+        bb.SLACK_THREAD_PREFIX = "darwin:slack:"
+        bb.SLACK_MAPPING_TTL = 86400
+        
+        event_9mb = EventDocument(
+            id="evt-9mb",
+            source="chat",
+            service="test-svc",
+            status="active",
+            event={"reason": "test", "evidence": "test"},
+            conversation=[
+                ConversationTurn(
+                    turn=1, actor="user", action="message", thoughts="hi",
+                    attachments=[TurnAttachment(name="a.txt", mime_type="text/plain", kind="text", size_bytes=9 * 1024 * 1024)]
+                )
+            ]
+        )
+        
+        event_11mb = EventDocument(
+            id="evt-11mb",
+            source="chat",
+            service="test-svc",
+            status="active",
+            event={"reason": "test", "evidence": "test"},
+            conversation=[
+                ConversationTurn(
+                    turn=1, actor="user", action="message", thoughts="hi",
+                    attachments=[TurnAttachment(name="a.txt", mime_type="text/plain", kind="text", size_bytes=11 * 1024 * 1024)]
+                )
+            ]
+        )
+
+        class MockPipeline:
+            def __init__(self, doc_to_return):
+                self.doc_to_return = doc_to_return
+                self.watch = AsyncMock()
+                self.get = AsyncMock(return_value=json.dumps(self.doc_to_return.model_dump()))
+                self.multi = MagicMock()
+                self.set = MagicMock()
+                self.execute = AsyncMock()
+                self.expire = MagicMock()
+                self.unwatch = AsyncMock()
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, exc_type, exc_val, exc_tb):
+                pass
+        
+        # Test A: 9MB event + 1.5MB turn -> 413 before set/execute
+        turn_with_1_5MB = ConversationTurn(
+            turn=2, actor="user", action="message", thoughts="here",
+            attachments=[TurnAttachment(
+                name="b.png", mime_type="image/png", kind="image",
+                size_bytes=1572864, data_url=AttachmentFixtureDriver.png_data_url(b"a"*1572864)
+            )]
+        )
+        
+        mock_pipe_A = MockPipeline(event_9mb)
+        bb.redis = MagicMock()
+        bb.redis.pipeline.return_value = mock_pipe_A
+        
+        with pytest.raises(AttachmentValidationError) as exc_info:
+            await bb.append_turn("evt-9mb", turn_with_1_5MB)
+            
+        assert exc_info.value.status_code == 413
+        mock_pipe_A.set.assert_not_called()
+        mock_pipe_A.execute.assert_not_called()
+        
+        # Test B: 11MB event + text-only turn -> SUCCEEDS
+        text_only_turn = ConversationTurn(
+            turn=2, actor="user", action="message", thoughts="text only",
+            attachments=[], image=None
+        )
+        
+        mock_pipe_B = MockPipeline(event_11mb)
+        bb.redis = MagicMock()
+        bb.redis.pipeline.return_value = mock_pipe_B
+        
+        assigned_turn = await bb.append_turn("evt-11mb", text_only_turn)
+        
+        assert assigned_turn == 2
+        mock_pipe_B.set.assert_called_once()
+        mock_pipe_B.execute.assert_called_once()
+
 
 class TestATDDPromptFenceUserAttachment:
     """Prompt-fence hardening for <user_attachment> in src/utils/prompt_sanitize.py."""

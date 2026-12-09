@@ -37,12 +37,12 @@ import re
 # alphanumeric run with no '@' (e.g. a base64 blob) cost O(n^2): 4s at 30k chars, 16s at 60k.
 _EMAIL_RE = re.compile(r"[\w.+-]{1,64}@[\w-]{1,255}\.[\w.-]{1,255}")
 _IPV4_RE = re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}\b")
-_JWT_RE = re.compile(r"\beyJ[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]{5,}\b")
+_JWT_RE = re.compile(r"(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]{5,2048}\.[A-Za-z0-9_-]{5,2048}\.[A-Za-z0-9_-]{5,2048}(?![A-Za-z0-9_-])")
 _AWS_ACCESS_KEY_RE = re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b")
 _GOOGLE_API_KEY_RE = re.compile(r"\bAIza[0-9A-Za-z_-]{35}\b")
-_GITHUB_TOKEN_RE = re.compile(r"\bgh[pousr]_[A-Za-z0-9]{36,}\b")
-_SLACK_TOKEN_RE = re.compile(r"\bxox[baprs]-[A-Za-z0-9-]{10,}\b")
-_BEARER_TOKEN_RE = re.compile(r"\bBearer\s+[A-Za-z0-9\-._~+/!@#$%^&*]{8,}=*", re.IGNORECASE)
+_GITHUB_TOKEN_RE = re.compile(r"\bgh[pousr]_[A-Za-z0-9]{36,2048}\b")
+_SLACK_TOKEN_RE = re.compile(r"\bxox[baprs]-[A-Za-z0-9-]{10,2048}\b")
+_BEARER_TOKEN_RE = re.compile(r"\bBearer\s+[A-Za-z0-9\-._~+/!@#$%^&*]{8,2048}=*", re.IGNORECASE)
 # Catch-all for "key=value"/"key: value" secrets (api_key, token, secret, password, ...).
 # Codereview finding: `\b` before the keyword failed on SCREAMING_SNAKE_CASE names
 # (DB_PASSWORD=, AWS_SECRET_ACCESS_KEY=) because '_' and the keyword's first letter are
@@ -54,7 +54,7 @@ _BEARER_TOKEN_RE = re.compile(r"\bBearer\s+[A-Za-z0-9\-._~+/!@#$%^&*]{8,}=*", re
 # but common password punctuation included) per codereview finding on charset coverage.
 _KEYED_SECRET_RE = re.compile(
     r"(?<![A-Za-z0-9])(api[_-]?key|access[_-]?key|secret|password|passwd|token|authorization)"
-    r"\s*([:=])\s*(['\"]?)[A-Za-z0-9\-._~+/!@#$%^&*]{8,}=*\3",
+    r"\s*([:=])\s*(['\"]?)[A-Za-z0-9\-._~+/!@#$%^&*]{8,2048}=*\3",
     re.IGNORECASE,
 )
 # URL basic-auth credentials (scheme://user:password@host). The whole userinfo is dropped
@@ -95,13 +95,7 @@ def _redact_pem_private_keys(text: str) -> str:
     return "".join(out)
 
 
-def redact_secrets_only(text: str) -> str:
-    """Strip PEM keys, URL credentials, JWTs, and named-prefix/keyed secrets while preserving IPv4s and emails."""
-    if not text:
-        return text
-    # PEM and URL credentials run before email matching so userinfo@host isn't partially obscured.
-    text = _redact_pem_private_keys(text)
-    text = _URL_CREDENTIALS_RE.sub("://[REDACTED]@", text)
+def _redact_token_secrets(text: str) -> str:
     text = _JWT_RE.sub("[redacted-jwt]", text)
     text = _AWS_ACCESS_KEY_RE.sub("[redacted-aws-key]", text)
     text = _GOOGLE_API_KEY_RE.sub("[redacted-google-api-key]", text)
@@ -113,6 +107,16 @@ def redact_secrets_only(text: str) -> str:
     return text
 
 
+def redact_secrets_only(text: str) -> str:
+    """Strip PEM keys, URL credentials, JWTs, and named-prefix/keyed secrets while preserving IPv4s and emails."""
+    if not text:
+        return text
+    # PEM and URL credentials run before email matching so userinfo@host isn't partially obscured.
+    text = _redact_pem_private_keys(text)
+    text = _URL_CREDENTIALS_RE.sub("://[REDACTED]@", text)
+    return _redact_token_secrets(text)
+
+
 def redact_pii(text: str) -> str:
     """Strip email addresses, IPv4 addresses, JWTs, and common named-prefix/keyed secret
     patterns before text becomes eligible for durable external storage. See module
@@ -120,7 +124,9 @@ def redact_pii(text: str) -> str:
     """
     if not text:
         return text
-    text = redact_secrets_only(text)
+    text = _redact_pem_private_keys(text)
+    text = _URL_CREDENTIALS_RE.sub("://[REDACTED]@", text)
     text = _EMAIL_RE.sub("[redacted-email]", text)
+    text = _redact_token_secrets(text)
     text = _IPV4_RE.sub("[redacted-ip]", text)
     return text
