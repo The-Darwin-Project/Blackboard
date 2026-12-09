@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 import time
 from typing import Callable, TYPE_CHECKING
 
@@ -36,6 +37,8 @@ _ALLOWED_PROVIDERS = frozenset({"vertex_gemini", "vertex_claude", "enmaas"})
 # pong must not trip the watchdog; counting missed ping cycles (not elapsed
 # wall time) keeps the close on the 30s grid regardless of RTT.
 _PONG_MISS_THRESHOLD = 3
+
+_POD_NAME_RE = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
 
 
 async def _heartbeat(
@@ -98,19 +101,31 @@ async def agent_websocket_handler(
             await websocket.close(code=1008, reason="Expected register message")
             return
 
-        agent_id = raw["agent_id"]
+        candidate_id = raw["agent_id"]
         is_ephemeral = raw.get("ephemeral", False)
         event_id = raw.get("event_id")
         raw_provider = raw.get("provider")
         provider = raw_provider if isinstance(raw_provider, str) and raw_provider in _ALLOWED_PROVIDERS else ""
+        raw_pod = raw.get("pod_name")
+        pod_name = raw_pod.strip() if isinstance(raw_pod, str) and _POD_NAME_RE.fullmatch(raw_pod.strip()) else ""
+
+        if raw.get("poisoned") is True or (event_id and pod_name and await registry.is_pod_poisoned(event_id, pod_name)):
+            try:
+                await websocket.send_json({"type": "terminate", "event_id": event_id or "", "reason": "Poisoned pod"})
+                await websocket.close(code=1008, reason="Poisoned pod or orphaned connection")
+            except Exception:
+                pass
+            return
 
         await registry.register(
-            agent_id, raw.get("role", "unknown"), websocket,
+            candidate_id, raw.get("role", "unknown"), websocket,
             raw.get("capabilities", []), raw.get("cli", ""), raw.get("model", ""),
             ephemeral=is_ephemeral,
             event_id=event_id,
             provider=provider,
+            pod_name=pod_name,
         )
+        agent_id = candidate_id
         last_pong = [time.monotonic()]
         missed_pings = [0]
 
@@ -135,13 +150,27 @@ async def agent_websocket_handler(
             if msg_type in _ROUTED_TYPES:
                 tid = data.get("task_id")
                 if isinstance(tid, str) and tid:
+                    conn = None
+                    if data.get("poisoned") is True and agent_id:
+                        conn = await registry.mark_agent_poisoned(agent_id)
                     bridge.put(tid, data)
+                    if data.get("poisoned") is True and conn and not getattr(conn, "ephemeral", False):
+                        try:
+                            await websocket.send_json({"type": "terminate", "event_id": ""})
+                            await websocket.close(code=1011, reason="Poisoned result frame from non-ephemeral sidecar")
+                        except Exception:
+                            pass
+                        break
             elif msg_type == "pong":
                 logger.debug("Heartbeat pong from %s", agent_id)
                 last_pong[0] = time.monotonic()
                 missed_pings[0] = 0
             elif msg_type == "wake_register":
                 wake_task_id = data.get("task_id")
+                conn = await registry.get_by_id(agent_id, include_poisoned=True)
+                if not conn or getattr(conn, "poisoned", False) or (getattr(conn, "bound_event_id", None) and getattr(conn, "pod_name", None) and await registry.is_pod_poisoned(conn.bound_event_id, conn.pod_name)):
+                    logger.info("wake_register ignored for poisoned agent %s", agent_id)
+                    continue
                 if not isinstance(wake_task_id, str) or not wake_task_id:
                     logger.warning("wake_register missing valid task_id from %s", agent_id)
                     continue

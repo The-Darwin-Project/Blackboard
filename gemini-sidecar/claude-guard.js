@@ -19,7 +19,7 @@
 //    ourselves before that.
 // 4. [Gotcha]: The Claude payload carries `cwd`; git lookups (bare `git push`, HEAD SHA) MUST run there,
 //    not in the sidecar's own cwd.
-const { execFile, spawn } = require('child_process');
+const cp = require('child_process');
 const path = require('path');
 const { isReadOnlyRoleName, isMutatingRoleName, normalizeRole } = require('./roles');
 const mergeGuard = require('./hooks/merge-guard.js'); // approvalVerdict only; classification runs in a child process
@@ -32,9 +32,16 @@ const READONLY_HOOK_TIMEOUT_MS = 9000; // validate-mutations.sh enforces its own
 const CLASSIFY_TIMEOUT_MS = 2500; // child kill deadline; the child enforces its own 1.5s git budget
 
 function gitHead(cwd) {
-  return new Promise((resolve) => {
-    execFile('git', ['rev-parse', 'HEAD'], { cwd: cwd || undefined, timeout: GIT_TIMEOUT_MS, killSignal: 'SIGKILL' },
-      (err, out) => resolve(err ? '' : String(out).trim()));
+  return new Promise((resolve, reject) => {
+    cp.execFile('git', ['rev-parse', 'HEAD'], { cwd: cwd || undefined, timeout: GIT_TIMEOUT_MS, killSignal: 'SIGKILL' },
+      (err, out) => {
+        if (err && typeof err.code === 'string') {
+          // true OS/spawn failure
+          reject(err);
+        } else {
+          resolve(err ? '' : String(out).trim());
+        }
+      });
   });
 }
 
@@ -50,7 +57,7 @@ function withTimeout(promise, ms) {
 function classifyInChild(payload) {
   return new Promise((resolve, reject) => {
     const cwd = typeof payload?.cwd === 'string' ? payload.cwd : '';
-    const child = spawn(process.execPath, [GUARD_SCRIPT, '--json'], {
+    const child = cp.spawn(process.execPath, [GUARD_SCRIPT, '--json'], {
       env: { ...process.env, MERGE_GUARD_CWD: cwd }, stdio: ['pipe', 'pipe', 'ignore'],
     });
     let out = '';
@@ -73,7 +80,7 @@ function classifyInChild(payload) {
 function readOnlyRoleHook(payload, role, sidecarPort, workStyle) {
   return new Promise((resolve) => {
     const cwd = typeof payload?.cwd === 'string' && payload.cwd ? payload.cwd : undefined;
-    const child = spawn('bash', [VALIDATE_SCRIPT], {
+    const child = cp.spawn('bash', [VALIDATE_SCRIPT], {
       cwd,
       env: {
         ...process.env,
@@ -90,7 +97,7 @@ function readOnlyRoleHook(payload, role, sidecarPort, workStyle) {
       : `Unresolved or empty agent role: tool call could not be validated (${why}); failing closed.`);
     const killer = setTimeout(() => { child.kill('SIGKILL'); fail('timeout'); }, READONLY_HOOK_TIMEOUT_MS);
     child.stdout.on('data', (c) => { out += c; });
-    child.on('error', () => { clearTimeout(killer); fail('spawn error'); });
+    child.on('error', (err) => { clearTimeout(killer); fail(`Hook OS/process failure (${err.code || err.message})`); });
     child.on('close', () => {
       clearTimeout(killer);
       try {
@@ -104,6 +111,11 @@ function readOnlyRoleHook(payload, role, sidecarPort, workStyle) {
   });
 }
 
+function inHookExtraAllowed(lname, envVar) {
+  if (!envVar) return false;
+  return envVar.split(',').map(s => s.trim().toLowerCase()).includes(lname);
+}
+
 /**
  * @param {object} payload   Claude PreToolUse payload ({tool_name, tool_input, cwd, ...})
  * @param {{fetchApproval: () => Promise<object>, role?: string, sidecarPort?: number, workStyle?: string}} deps  fetchApproval
@@ -112,22 +124,70 @@ function readOnlyRoleHook(payload, role, sidecarPort, workStyle) {
  * @returns {Promise<string|null>} denial reason, or null to allow
  */
 async function claudeMergeGuard(payload, deps) {
+  // Row 1 - Envelope Validation
+  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+    return 'Malformed or unrecognized tool payload (failing closed).';
+  }
+  if (mergeGuard.hasConflictingEnvelopes(payload)) return 'Malformed or unrecognized tool payload (failing closed).';
+  
+  const rawName = (payload.toolCall?.name || payload.tool_name || payload.functionCall?.name || '');
+  const args = payload.toolCall?.args ?? payload.tool_input ?? payload.functionCall?.args ?? {};
+  const rawCmd = payload.toolCall?.args?.CommandLine ?? payload.toolCall?.args?.command ?? (payload.tool_input && payload.tool_input.command) ?? payload.functionCall?.args?.command ?? '';
+
+  if (!rawName || typeof rawName !== 'string' || !rawName.trim() || (rawCmd !== null && rawCmd !== undefined && typeof rawCmd !== 'string') || rawName.includes('|||')) {
+    return 'Malformed or unrecognized tool payload (failing closed).';
+  }
+
+  const lname = rawName.trim().toLowerCase();
+  const cmd = (rawCmd || '').trim();
+  const isShell = mergeGuard.SHELL_TOOLS.has(lname);
+  if (isShell && !cmd) return 'Shell tool call with empty or unextractable command (failing closed).';
+
+  // Row 2 - Shell vs Non-Shell
+  let classified;
+  if (!isShell) {
+    try {
+      classified = mergeGuard.classifyTool(rawName.trim(), args);
+    } catch {
+      return 'Malformed or unrecognized tool payload (failing closed).';
+    }
+    if (!classified) return 'Malformed or unrecognized tool payload (failing closed).';
+  }
+
+  // Row 3 - Zero-Fork Fast Allow
+  if (!isShell && !cmd && !mergeGuard.NATIVE_MUTATION.has(lname) && !classified.guard) {
+    if (classified.readok || inHookExtraAllowed(lname, process.env.HOOK_EXTRA_ALLOWED_TOOLS)) {
+      return null;
+    }
+  }
+
+  // Row 4 - Read-Only Roles & atdd_green Gate
   const role = normalizeRole(deps.role);
   if (!isMutatingRoleName(role)) return readOnlyRoleHook(payload, role, deps.sidecarPort);
-  // ATDD Farley anti-tampering lock: developer + atdd_green runs the shared hook first (test/spec files are read-only).
-  // A denial is final; an allow still falls through to the merge guard below, which stays intact.
   if (role === 'developer' && deps.workStyle === 'atdd_green') {
     const tamperDenial = await readOnlyRoleHook(payload, role, deps.sidecarPort, deps.workStyle);
     if (tamperDenial) return tamperDenial;
   }
+
+  // Row 5 - Mutating Role Shell & Approval Gate
   let result;
-  try {
-    result = await classifyInChild(payload);
-  } catch {
-    return 'Merge REFUSED: guard analysis failed (failing closed).';
+  if (isShell) {
+    try {
+      result = await classifyInChild(payload);
+    } catch (err) {
+      return `Hook OS/process failure (${err.code || err.message}) — failing closed`;
+    }
+    if (!result) return 'Malformed or unrecognized tool payload (failing closed).';
+    if (!result.cmd) return 'Shell tool call with empty or unextractable command (failing closed).';
+  } else {
+    result = { 
+      guard: classified.guard, 
+      guardCategory: classified.guardCategory ?? (classified.guard ? 'git_merge' : null), 
+      isShell: false, 
+      cmd 
+    };
   }
-  if (!result) return 'Malformed or unrecognized tool payload (failing closed).';
-  if (result.isShell && !result.cmd) return 'Shell tool call with empty or unextractable command (failing closed).';
+
   if (!result.guard) return null;
   if (result.guardCategory === 'operational' && role !== 'sysadmin') {
     return `Operational mutation REFUSED: Role '${role}' is not authorized for operational mutations; sysadmin required.`;
@@ -135,7 +195,16 @@ async function claudeMergeGuard(payload, deps) {
 
   let approval = null;
   try { approval = await withTimeout(deps.fetchApproval(), APPROVAL_TIMEOUT_MS); } catch { approval = null; }
-  const sha = result.guardCategory === 'operational' ? null : await gitHead(payload.cwd);
+  
+  let sha = null;
+  if (result.guardCategory !== 'operational') {
+    try {
+      sha = await gitHead(payload.cwd);
+    } catch (err) {
+      return `Hook OS/process failure (${err.code || err.message}) — failing closed`;
+    }
+  }
+  
   const verdict = mergeGuard.approvalVerdict(approval, sha, result.guardCategory || 'git_merge');
   return verdict.allow ? null : verdict.reason;
 }

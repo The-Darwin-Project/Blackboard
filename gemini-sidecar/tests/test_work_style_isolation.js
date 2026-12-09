@@ -80,7 +80,7 @@ describe('cli-executor reads options.workStyle end to end (A1)', () => {
   it('executeCLIStreaming / executeCLI / requestFindings forward workStyle into buildCLICommand and the child env (source contract)', () => {
     const src = fs.readFileSync(path.resolve(__dirname, '..', 'cli-executor.js'), 'utf8');
     assert.equal((src.match(/workStyle: options\.workStyle/g) || []).length, 2, 'executeCLI + executeCLIStreaming');
-    assert.match(src, /buildCLICommand\(prompt, \{ autoApprove, model, role, workStyle \}\)/);
+    assert.match(src, /buildCLICommand\(prompt, \{ autoApprove, (?:localSessionId, |sessionId, )?model, role, workStyle \}\)/);
     assert.equal((src.match(/env: spawnEnv\(/g) || []).length, 3);
     assert.doesNotMatch(src, /env: process\.env/);
   });

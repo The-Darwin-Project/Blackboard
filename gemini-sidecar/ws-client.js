@@ -40,8 +40,10 @@ const { wsSend } = require('./ws-utils');
 const { inferProvider } = require('./usage-tracker');
 const { filterSkillsByRole, filterSkillsByMode, swapActiveRules, restoreAllSkills } = require('./cli-setup');
 const { ensureEventDocument } = require('./event-transport');
+const { hasValidPgid, signalChildTree } = require('./process-group');
 
 const { startCatalogSync } = require('./catalog-skills');
+const { isPoisonedProcessFailure } = require('./crash-diagnostics');
 
 const BACKOFF_MIN = 1000;
 const BACKOFF_MAX = 30000;
@@ -85,15 +87,27 @@ function resetIdleTimer() {
 }
 
 function killChild(child) {
-  if (!child || child.exitCode !== null || child.signalCode !== null) return;
-  try { child.kill('SIGTERM'); } catch (_) {}
-  const t = setTimeout(() => {
-    if (child.exitCode === null && child.signalCode === null) {
-      try { child.kill('SIGKILL'); } catch (_) {}
-    }
-  }, 5000);
-  if (t.unref) t.unref();
-  child.once('exit', () => clearTimeout(t));
+  if (!child) return;
+  if (hasValidPgid(child)) {
+    signalChildTree(child, 'SIGTERM');
+    const t = setTimeout(() => {
+      if (child.exitCode === null && child.signalCode === null) {
+        signalChildTree(child, 'SIGKILL');
+      }
+    }, 5000);
+    if (t.unref) t.unref();
+    child.once('exit', () => clearTimeout(t));
+  } else {
+    if (child.exitCode !== null || child.signalCode !== null) return;
+    try { child.kill('SIGTERM'); } catch (_) {}
+    const t = setTimeout(() => {
+      if (child.exitCode === null && child.signalCode === null) {
+        try { child.kill('SIGKILL'); } catch (_) {}
+      }
+    }, 5000);
+    if (t.unref) t.unref();
+    child.once('exit', () => clearTimeout(t));
+  }
 }
 
 function sendMsg(ws, taskId, data) {
@@ -119,6 +133,7 @@ function buildRegisterPayload(agentId = null) {
     event_id: EVENT_ID || null, ephemeral: EPHEMERAL,
     capabilities: [], cli: AGENT_CLI, model: AGENT_MODEL,
     provider: inferProvider(AGENT_CLI, process.env),
+    pod_name: os.hostname(), poisoned: state.isPoisoned(),
   };
 }
 
@@ -228,6 +243,10 @@ function startWSClient(brainUrl) {
 
 // Pauses the ephemeral idle-exit timer for the whole handling window (setup + CLI run) and re-arms it afterwards.
 async function handleTask(ws, msg) {
+  if (state.isPoisoned()) {
+    wsSend(ws, { type: 'result', task_id: msg.task_id || '', event_id: msg.event_id || 'unknown', status: 'failed', poisoned: true, output: state.getPoisonReason() || 'Sidecar poisoned', source: 'poisoned' });
+    return;
+  }
   _activeTasks++;
   clearIdleTimer();
   try {
@@ -437,7 +456,13 @@ async function runTask(ws, msg) {
         });
         mergeUsageFrom(result);
       } catch (spawnErr) {
-        if (attempt < CLI_429_MAX_RETRIES) {
+        if (state.isPoisoned() || isPoisonedProcessFailure({ errorCode: spawnErr.code, errorMessage: spawnErr.message })) {
+          state.markPoisoned(spawnErr.message || String(spawnErr));
+          const errText = spawnErr.message || String(spawnErr);
+          result = { status: 'failed', poisoned: true, stderr: errText, output: errText, stdout: '' };
+          break;
+        }
+        if (attempt < CLI_429_MAX_RETRIES && is429Error(spawnErr.message)) {
           console.log(`[429-RETRY] spawn error on attempt ${attempt + 1}, will retry: ${spawnErr.message}`);
           result = { status: 'failed', stderr: spawnErr.message, stdout: '' };
           continue;
@@ -447,6 +472,7 @@ async function runTask(ws, msg) {
 
       if (result.status !== 'failed') break;
       if (result.timedOut) break;
+      if (result.poisoned || state.isPoisoned()) break;
       if (!is429Error(result.stderr)) break;
       if (state.getCallbackResult()) {
         result = { ...result, status: 'success', output: state.getCallbackResult(), source: 'callback' };
@@ -467,8 +493,10 @@ async function runTask(ws, msg) {
       const hasByProv = Object.keys(aggUsage.usage_by_provider).length > 0;
       sendMsg(ws, taskId, {
         type: 'result', event_id: eventId, session_id: result.sessionId || null,
-        status: result.status, output: result.output || result.stdout || '',
+        status: result.status, output: result.output || result.stdout || (result.status === 'failed' ? result.stderr : '') || '',
         source: result.source || 'stdout',
+        poisoned: Boolean(result.poisoned || state.isPoisoned()),
+        callback_result: result.callback_result ?? state.getCallbackResult() ?? null,
         used_model: aggUsage.used_model,
         provider: aggUsage.provider,
         usage: aggUsage.usage,
@@ -483,6 +511,8 @@ async function runTask(ws, msg) {
     if (cur?.taskId === taskId) {
       sendMsg(ws, taskId, {
         type: 'error', event_id: eventId, message: err.message,
+        poisoned: state.isPoisoned(),
+        callback_result: state.getCallbackResult() || null,
         provider: inferProvider(AGENT_CLI, process.env),
         ...(aggUsage.usage ? { usage: aggUsage.usage, usage_by_provider: aggUsage.usage_by_provider } : {}),
       });
@@ -509,6 +539,7 @@ function handleCancel(msg) {
 }
 
 function tryWake(from, content, eventId) {
+  if (state.isPoisoned()) return;
   if (state.getCurrentTask()) return;
   if (_isWaking) return;
   if (!_activeWs) return;

@@ -78,6 +78,10 @@ def _make_provisioner(
     """Create provisioner with mocked registry and httpx."""
     registry = AsyncMock()
     registry.get_ephemeral = AsyncMock(return_value=None)
+    registry.get_all_by_event = AsyncMock(return_value=[])
+    registry.get_known_pods = AsyncMock(return_value=set())
+    registry.clear_known_pods = AsyncMock()
+    registry.clear_poisoned_pods = AsyncMock()
     prov = EphemeralProvisioner(
         registry=registry,
         event_listener_url="http://fake:8080",
@@ -1104,3 +1108,95 @@ class TestSquadHealthProbing:
         r3 = adapter._poll_sync("evt-s3")
         assert r3.status == SpawnStatus.FAILED
         assert "sidecar_crashed" in r3.reason
+
+
+class TestPoisonInvariants:
+    def test_t17_helm_timeout_invariant(self):
+        import re
+        from pathlib import Path
+        helm_path = Path(__file__).resolve().parents[1] / "helm" / "templates" / "tekton-eventlistener.yaml"
+        content = helm_path.read_text()
+        assert re.search(r'timeout:\s*"120s"', content), "Helm timeout invariant not found"
+        from src.agents.pod_poison import POISON_PRUNE_FALLBACK_DELAY_S
+        assert 120 < POISON_PRUNE_FALLBACK_DELAY_S
+
+    @pytest.mark.asyncio
+    async def test_t17_retired_pods_and_squad_spawn(self):
+        prov, registry = _make_provisioner()
+        prov._retired_pods = {"evt-1": {"pod-retired"}}
+        prov._squad_spawn_started = {"evt-1": 1.0}
+        prov._cancel_taskrun = AsyncMock()
+        await prov.terminate_agent("evt-1")
+        assert "evt-1" not in prov._squad_spawn_started
+        
+        prov._retired_pods = {"evt-1": {"pod-retired"}}
+        prov._health_port = AsyncMock()
+        prov._health_port.poll_spawn_status = AsyncMock(side_effect=[
+            SpawnPollResult(SpawnStatus.FAILED, "Succeeded", "pod-retired"),
+            SpawnPollResult(SpawnStatus.PENDING, "", "pod-new")
+        ])
+        new_conn = MagicMock()
+        registry.get_ephemeral = AsyncMock(side_effect=[None, None, new_conn])
+        
+        c = await prov._wait_for_registration("evt-1", deadline_sec=5, poll_interval_sec=0.01, stall_timeout_sec=5, role="test-role")
+        assert c is new_conn
+        assert prov._health_port.poll_spawn_status.await_count >= 1
+
+    @pytest.mark.asyncio
+    async def test_t17c_ensure_agent_scans_poisoned(self):
+        prov, registry = _make_provisioner()
+        mock_conn = MagicMock(ws=AsyncMock(), ephemeral=True, bound_event_id="evt-1", poisoned=True, pod_name="pod-poison", agent_id="agent-1")
+        registry.get_all_by_event.return_value = [mock_conn]
+        prov._trigger_taskrun = AsyncMock()
+        prov._wait_for_registration = AsyncMock()
+        
+        await prov.ensure_agent("evt-1")
+        
+        mock_conn.ws.send_json.assert_awaited_with({"type": "terminate", "event_id": "evt-1"})
+        mock_conn.ws.close.assert_awaited_once()
+        registry.unregister.assert_awaited_with("agent-1", retryable=True)
+        assert "pod-poison" in prov._retired_pods["evt-1"]
+
+    @pytest.mark.asyncio
+    async def test_ensure_agent_scans_poisoned_continues_cleanup_on_broken_pipe(self):
+        prov, registry = _make_provisioner()
+        ws_mock = AsyncMock()
+        ws_mock.send_json.side_effect = RuntimeError("broken pipe")
+        mock_conn = MagicMock(ws=ws_mock, ephemeral=True, bound_event_id="evt-2", poisoned=True, pod_name="pod-poison2", agent_id="agent-2")
+        registry.get_all_by_event.return_value = [mock_conn]
+        prov._trigger_taskrun = AsyncMock()
+        prov._wait_for_registration = AsyncMock()
+        
+        await prov.ensure_agent("evt-2")
+        
+        ws_mock.send_json.assert_awaited_with({"type": "terminate", "event_id": "evt-2"})
+        ws_mock.close.assert_awaited_once()
+        registry.unregister.assert_awaited_with("agent-2", retryable=True)
+        assert "pod-poison2" in prov._retired_pods["evt-2"]
+
+    @pytest.mark.asyncio
+    async def test_t17d_all_siblings_poisoned_recycle(self):
+        prov, registry = _make_provisioner()
+        mock_conn = MagicMock(agent_id="agent-1", pod_name="pod-x", bound_event_id="evt-1", ephemeral=True, poisoned=True, ws=AsyncMock())
+        registry.get_all_by_event.return_value = [mock_conn]
+        
+        prov._cancel_taskrun = AsyncMock()
+        await prov.terminate_agent("evt-1", for_recycle=True)
+        mock_conn.ws.send_json.assert_awaited()
+        prov._cancel_taskrun.assert_not_awaited()
+        
+        mock_conn.ws.send_json.side_effect = RuntimeError("closed")
+        await prov.terminate_agent("evt-1", for_recycle=True)
+        prov._cancel_taskrun.assert_awaited()
+        
+        prov._cancel_taskrun.reset_mock()
+        mock_conn.ws.send_json.side_effect = None
+        registry.get_all_by_event.return_value = []
+        registry.get_known_pods = AsyncMock(return_value={"pod-x"})
+        registry.clear_poisoned_pods = AsyncMock()
+        registry.clear_known_pods = AsyncMock()
+        
+        await prov.terminate_agent("evt-1", for_recycle=False, clear_tracking=True)
+        prov._cancel_taskrun.assert_awaited_once()
+        registry.clear_poisoned_pods.assert_awaited_once_with("evt-1")
+        registry.clear_known_pods.assert_awaited_once_with("evt-1")

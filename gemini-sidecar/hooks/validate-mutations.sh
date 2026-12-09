@@ -50,6 +50,8 @@ tmo() {
     [ "$left" -lt "$cap" ] && cap="$left"
     echo "$cap"
 }
+grep_ere() { local txt="$1"; shift; printf '%s\n' "$txt" | /usr/bin/grep -q "$@" 2>/dev/null; local ps=("${PIPESTATUS[@]}"); [ "${ps[1]:-2}" -eq 1 ] && return 1; return 0; }
+
 deny_budget() {
     echo '{"decision": "deny", "reason": "Hook time budget exhausted before the call could be validated: failing closed"}'
     exit 0
@@ -75,9 +77,14 @@ fi
 # Parse + classify via merge-guard.js (tokenizing shell analyzer, MCP verb classifier).
 # Output: OK|||<tool>|||<guard>|||<readok>|||<command>  (or __MALFORMED__). Missing helper/node => deny.
 HOOK_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-PARSED=$(printf '%s' "$INPUT" | timeout -k 1 2 node "$HOOK_DIR/merge-guard.js" 2>/dev/null)
+_HOME_ESC=$(printf '%s' "${HOME%/}" | sed 's/[.[\*^$()+?{|]/\\&/g')
+_HOME_GROUP="(~|\\\$HOME|\\\$\\{HOME\\}|/home/[A-Za-z0-9._-]+|/tekton/home|/root${_HOME_ESC:+|${_HOME_ESC}})"
+PARSED=$(printf '%s' "$INPUT" | timeout -k 1 2 node "$HOOK_DIR/merge-guard.js" 2>/dev/null); NODE_RC=$?
 
-if [ "$PARSED" = "__MALFORMED__" ] || [ -z "$PARSED" ] || [ "${PARSED%%|||*}" != "OK" ]; then
+if [ "$NODE_RC" -ne 0 ]; then
+    echo '{"decision": "deny", "reason": "Hook runtime/OS failure (rc='"$NODE_RC"') — failing closed"}'
+    exit 0
+elif [ "$PARSED" = "__MALFORMED__" ] || [ -z "$PARSED" ] || [ "${PARSED%%|||*}" != "OK" ]; then
     echo '{"decision": "deny", "reason": "Malformed or unrecognized tool payload"}'
     exit 0
 fi
@@ -221,17 +228,38 @@ CHECK_CMD=$(printf '%s' "$COMMAND" | sed -E 's#[0-9]?>>?[[:space:]]*/dev/null##g
 
 # Normalize quotes and escapes so quote-splitting (e.g. `p"u"sh`, `d\"e\"lete`) cannot hide tokens,
 # while converting whitespace inside quotes to underscores to preserve flag-token boundaries.
-NORM_CMD=$(printf '%s' "$CHECK_CMD" | node -e '
-  let s = "";
-  process.stdin.on("data", c => s += c);
-  process.stdin.on("end", () => {
-    s = s.replace(/\\ /g, "_");
-    s = s.replace(/\\(.)/g, "$1");
-    s = s.replace(/"([^"]*)"/g, (m, g) => g.replace(/\s+/g, "_"));
-    s = s.replace(/\x27([^\x27]*)\x27/g, (m, g) => g.replace(/\s+/g, "_"));
-    process.stdout.write(s);
-  });
-' 2>/dev/null || printf '%s' "$CHECK_CMD")
+is_readonly_role() {
+    in_list "$1" "$READONLY_ROLES" && return 0
+    in_list "$1" "developer sysadmin qe tester executor" && return 1
+    local t out
+    t=$(tmo 1) || return 0
+    out=$(timeout -k 1 "$t" node "$HOOK_DIR/merge-guard.js" --readonly "$1" 2>/dev/null)
+    [ "$out" = "0" ] && return 1
+    return 0
+}
+
+NORM_CMD=""
+STRIPPED_CMD=""
+HTTP_MUT="0"
+if [ -n "$CHECK_CMD" ] && ( is_readonly_role "$ROLE" || { [ "$ROLE" = "developer" ] && [ "$WORK_STYLE" = "atdd_green" ]; } ); then
+    t=$(tmo 2) || deny_budget
+    exec 3< <(printf '%s' "$CHECK_CMD" | timeout -k 1 "$t" node "$HOOK_DIR/merge-guard.js" --normalize 2>/dev/null)
+    _NORM_PID=$!
+    _NORM_OK=0
+    if IFS= read -r -d '' _S <&3 && IFS= read -r -d '' STRIPPED_CMD <&3 && IFS= read -r -d '' NORM_CMD <&3 && IFS= read -r -d '' HTTP_MUT <&3 && [ "$_S" = "OK" ]; then
+        _NORM_OK=1
+    fi
+    exec 3<&-
+    wait "$_NORM_PID" 2>/dev/null
+    NORM_RC=$?
+    if [ "$NORM_RC" -eq 2 ]; then
+        echo '{"decision": "deny", "reason": "Blocked: NUL/ANSI-C byte rejected — failing closed"}'
+        exit 0
+    elif [ "$NORM_RC" -ne 0 ] || [ "$_NORM_OK" -ne 1 ]; then
+        echo '{"decision": "deny", "reason": "Hook runtime/OS failure (rc='"$NORM_RC"') — failing closed"}'
+        exit 0
+    fi
+fi
 
 # --- ATDD Farley Setpoint Protection (Anti-Tampering Lock) ---
 # When work_style is atdd_green and role is developer, test/spec files are strictly read-only contracts.
@@ -274,7 +302,7 @@ if [ "$WORK_STYLE" = "atdd_green" ] && [ "$ROLE" = "developer" ]; then
             echo '{"decision": "deny", "reason": "Tampering Guard: mutation target path could not be determined under atdd_green: failing closed"}'
             exit 0
         fi
-        if printf '%s\n' "$TARGET_PATHS" | grep -qiE "(^|[[:space:]/])($TEST_PAT)"; then
+        if grep_ere "$TARGET_PATHS" -iE "(^|[[:space:]/])($TEST_PAT)"; then
             TAMPER_DETECTED=1
         fi
     elif [ "$IS_SHELL" = 1 ] || [ -n "$COMMAND" ]; then
@@ -283,7 +311,7 @@ if [ "$WORK_STYLE" = "atdd_green" ] && [ "$ROLE" = "developer" ]; then
         # git status) never match: every alternative needs a mutating verb.
         SHELL_MUT_PAT="(\b(rm|unlink|rmdir|shred|mv|cp|install|ln|truncate|touch)\b.*${SH_TEST_PAT}"
         SHELL_MUT_PAT+="|\bsed\b.*-i.*${SH_TEST_PAT}"
-        SHELL_MUT_PAT+="|>>?[[:space:]]*[^;&|]*${SH_TEST_PAT}"
+        SHELL_MUT_PAT+="|(>>?|>[[:space:]]*[|])[[:space:]]*[^;&|]*${SH_TEST_PAT}"
         SHELL_MUT_PAT+="|\btee\b.*${SH_TEST_PAT}"
         SHELL_MUT_PAT+="|\bdd\b.*\bof[^[:space:]]*${SH_TEST_PAT}"
         SHELL_MUT_PAT+="|\b(python[0-9.]*|perl|node|nodejs|ruby)\b([[:space:]]+-[a-zA-Z0-9.]+)*[[:space:]]+(-[a-zA-Z0-9.]*[ceEipn][a-zA-Z0-9.]*|--eval|--print)\b.*${SH_TEST_PAT}"
@@ -294,14 +322,10 @@ if [ "$WORK_STYLE" = "atdd_green" ] && [ "$ROLE" = "developer" ]; then
         SHELL_MUT_PAT+="|\b(curl|wget)\b.*(-o|-O|--output)[^;&|]*${SH_TEST_PAT}"
         SHELL_MUT_PAT+="|\bfind\b.*(-delete|-exec).*${SH_TEST_PAT})"
         # Quote/escape-collapsed variant: `te""sts/te""st_x.py`, `t\ests/x.py`, `'tests'/x.py` -> `tests/...`.
-        COLLAPSED_CMD=$(printf '%s' "$CHECK_CMD" | node -e '
-          let s = "";
-          process.stdin.on("data", c => s += c);
-          process.stdin.on("end", () => process.stdout.write(s.replace(/\\(.)/g, "$1").replace(/["\x27]/g, "")));
-        ' 2>/dev/null || printf '%s' "$CHECK_CMD")
+        COLLAPSED_CMD="${STRIPPED_CMD//[\"\'\\]/}"
         for _c in "$NORM_CMD" "$COLLAPSED_CMD" "$COMMAND"; do
             _c="${_c//>/> }"  # unspaced redirect (`echo x>tests/f.py`): give the path token a boundary after `>`
-            if printf '%s\n' "$_c" | grep -qiE "$SHELL_MUT_PAT"; then
+            if grep_ere "$_c" -iE "$SHELL_MUT_PAT"; then
                 TAMPER_DETECTED=1
                 break
             fi
@@ -322,15 +346,7 @@ fi
 # Read-only role detection. Listed read-only roles match instantly; known mutating roles skip the check; anything
 # else (qa_reviewer_agent, ARCHITECT_LEAD ...) is classified by the shared name heuristics in ../roles.js (fail closed:
 # a node failure counts as read-only).
-is_readonly_role() {
-    in_list "$1" "$READONLY_ROLES" && return 0
-    in_list "$1" "developer sysadmin qe tester executor" && return 1
-    local t out
-    t=$(tmo 1) || return 0
-    out=$(timeout -k 1 "$t" node "$HOOK_DIR/merge-guard.js" --readonly "$1" 2>/dev/null)
-    [ "$out" = "0" ] && return 1
-    return 0
-}
+
 
 # Fast exit: if role is an explicitly recognized mutating role, allow.
 if ! is_readonly_role "$ROLE"; then
@@ -356,8 +372,8 @@ if [ "$IS_MUTATION" = 1 ]; then
       });
     ' 2>/dev/null)
 
-    SENSITIVE_WRITE_PATTERN="((^|[[:space:]/]|~|\$HOME/)\.(git|ssh|aws|kube|config/git|config/gh|config/glab-cli|bashrc|profile|bash_profile|zshrc|gitconfig)(\b|/)|(/tmp/git-creds|/tmp/gh-token-map|/tmp/k8s-mcp|/tmp/vertex-sa|/tmp/[^[:space:]]*token|/tmp/[^[:space:]]*credential|/secrets/|(/var)?/run/secrets/|^/app/))"
-    if [ -n "$TARGET_PATH" ] && printf '%s\n' "$TARGET_PATH" | grep -qiE "$SENSITIVE_WRITE_PATTERN"; then
+    SENSITIVE_WRITE_PATTERN="((^|[[:space:]/]|~|\$HOME/)\.(git|ssh|aws|kube|config/git|config/gh|config/glab-cli|bashrc|profile|bash_profile|zshrc|gitconfig|curlrc|wgetrc|config/curl)(\b|/)|(${_HOME_GROUP}/\.(claude|gemini)(\b|/))|(/tmp/git-creds|/tmp/gh-token-map|/tmp/k8s-mcp|/tmp/vertex-sa|/tmp/[^[:space:]]*token|/tmp/[^[:space:]]*credential|/secrets/|(/var)?/run/secrets/|^/app/))"
+    if [ -n "$TARGET_PATH" ] && grep_ere "$TARGET_PATH" -iE "$SENSITIVE_WRITE_PATTERN"; then
         node -e "
           process.stdout.write(JSON.stringify({
             decision: 'deny',
@@ -379,15 +395,17 @@ fi
 
 # --- Mutation denylist (infrastructure + end-of-flow git + network mutations) ---
 BLOCK_PATTERN=''
+BLOCK_PATTERN+="\bcd[[:space:]]+(\.git|\"[^\"]*\.git\")[[:space:]]*[;&].*(>>?|>[[:space:]]*[|])[[:space:]]*config"
+
 # End-of-flow Git mutations (commit, push, merge, send-pack, config, credential). Local git operations (clone, fetch, checkout, branch, clean, apply) are allowed.
-BLOCK_PATTERN+="\\bgit${_G}[[:space:]]+(commit|push|merge|send-pack|config|credential\\b)\\b"
+BLOCK_PATTERN+="|\\bgit${_G}[[:space:]]+(commit|commit-tree|push|merge|send-pack|config|credential)($|[^-[:alnum:]_])"
 # Direct credential helper execution and CLI auth dumps
 BLOCK_PATTERN+="|\\b(git-credential-[a-zA-Z0-9_-]+)\\b|([^[:space:]]*/)?git-credential-darwin\\b"
 BLOCK_PATTERN+="|\\b(gh|glab)([[:space:]]+-[^[:space:]]+([[:space:]]+[^[:space:]]+)?)*[[:space:]]+auth\\b"
 # Git alias and config injection bypasses
 BLOCK_PATTERN+='|\bgit\s+.*(-c\s*(alias|credential|core\.hooksPath|core\.sshCommand|http\.proxy|uploadpack|receivepack)\b|--config-env\b)|\b(GIT_CONFIG_[A-Za-z0-9_]*|GIT_SSH_COMMAND)\b'
 # Config and hook file redirection/writes or copy/moves
-BLOCK_PATTERN+='|(>>?|[|;&][[:space:]]*tee([[:space:]]+-[a-zA-Z]+)*)[[:space:]]*[^[:space:]]*(\.git/config|\.gitconfig|\.git/hooks)|\b(cp|mv|install|ln)\b.*(\.git/config|\.gitconfig|\.git/hooks)'
+BLOCK_PATTERN+='|(>>?|>[[:space:]]*[|]|[|;&][[:space:]]*tee([[:space:]]+-[a-zA-Z]+)*)[[:space:]]*[^[:space:]]*(\.git/config|\.gitconfig|\.git/hooks|\.(bashrc|profile|bash_profile|zshrc)(\b|$)|\.curlrc|\.wgetrc|\.config/curl\b|('"${_HOME_GROUP}"'/\.(claude|gemini)(\b|/)))|\b(cp|mv|install|ln)\b.*(\.git/config|\.gitconfig|\.git/hooks|\.(bashrc|profile|bash_profile|zshrc)(\b|$)|\.curlrc|\.wgetrc|\.config/curl\b|('"${_HOME_GROUP}"'/\.(claude|gemini)(\b|/)))'
 # K8s/OCP/Helm/ArgoCD/Tekton/Kargo mutations below are DEFENCE IN DEPTH, deliberately kept (not dead code): the primary gate is the
 # merge-guard.js read-allowlist classifier (NEEDS_GUARD=2, handled above), but if it is skipped or bypassed (classifier crash, a future
 # parsing gap) these regexes still deny the obvious verbs for read-only roles. They are a coarse subset of that classifier, not a second
@@ -407,16 +425,24 @@ BLOCK_PATTERN+='|\b(gh|glab)([[:space:]]+-[^[:space:]]+([[:space:]]+[^[:space:]]
 # Package publish and versioning
 BLOCK_PATTERN+='|\bnpm\s+(publish|version)\b'
 # Symlinking sensitive directories
-BLOCK_PATTERN+='|\bln\s+.*-[a-zA-Z]*s[a-zA-Z]*\s+.*(/tmp/git-creds|/secrets|/var/run/secrets|/\.ssh|/\.kube|/\.aws|/\.git-credentials)'
+BLOCK_PATTERN+='|\bln\s+.*(/tmp/git-creds|/secrets|/var/run/secrets|/\.ssh|/\.kube|/\.aws|/\.git-credentials)'
 # Raw reverse-shell pseudo-devices
 BLOCK_PATTERN+='|/dev/(tcp|udp)/'
 
-# Credential file paths — block read access to sensitive token stores
-CRED_READ_PATTERN='(/tmp/gh[-_a-zA-Z0-9*?]*|/tmp/git-creds(\b|[-/])|/tmp/k8s-mcp(\b|[-/])|/tmp/vertex-sa|/tmp/[^[:space:]]*token|/tmp/[^[:space:]]*credential|(/var)?/run/secrets|/secrets/|(/[^[:space:]]+|~|\$HOME)?/\.(ssh|git-credentials|gitconfig|aws|netrc|claude|gemini|docker|kube|config/(gh|glab-cli|gcloud|git)))'
-BLOCK_PATTERN+="|${CRED_READ_PATTERN}"
+# Sensitive read traversal (secrets, auth tokens, git credentials)
+CRED_READ_PATTERN='(^|[[:space:]=<>"'\''@\{,:])('"${_HOME_GROUP}"'/(\.(claude|gemini)(\b|/)|\.[^/[:space:];&|]*[*?\[])|/proc/[^[:space:];&|]*([*?$[{]|/(root|cwd|fd|environ|mem)(\b|/)|/task/))'
+CRED_READ_PATTERN+='|(^|[[:space:]/=<>"'\''~@\{,:]|\$HOME/|\$\{HOME\}/)(\.(ssh|git-credentials|gitconfig|aws|netrc|curlrc|wgetrc|claude\.json|credentials\.json|docker|kube|config/(gh|glab-cli|gcloud|git|curl))(\b|/)|(mcp_config\.json|oauth_creds\.json|antigravity-oauth-token)\b)'
+CRED_READ_PATTERN+='|/tmp/(gh[-_a-zA-Z0-9*?]*|git-creds(\b|[-/])|k8s-mcp(\b|[-/])|vertex-sa|[^[:space:]]*token|[^[:space:]]*credential)|/secrets/|(/var)?/run/secrets'
+
 
 # Case-insensitive check for the main denylist against both raw and normalized commands
-if printf '%s\n' "$NORM_CMD" "$CHECK_CMD" | grep -qiE "$BLOCK_PATTERN"; then
+if grep_ere "$NORM_CMD
+$STRIPPED_CMD
+${STRIPPED_CMD//[\"\'\\]/}
+$CHECK_CMD
+$COMMAND" -iE "$BLOCK_PATTERN" || grep_ere "$NORM_CMD
+$STRIPPED_CMD
+${STRIPPED_CMD//[\"\'\\]/}" -iE "$CRED_READ_PATTERN"; then
     LOG_CMD=$(printf '%s' "$COMMAND" | cut -c1-120)
     node -e "
       process.stdout.write(JSON.stringify({
@@ -428,9 +454,8 @@ if printf '%s\n' "$NORM_CMD" "$CHECK_CMD" | grep -qiE "$BLOCK_PATTERN"; then
     exit 0
 fi
 
-# Curl mutations
-if printf '%s\n' "$CHECK_CMD" | grep -qiE '\bcurl\b.*((-X|--request)\s*(POST|PUT|DELETE|PATCH)|--data\b|-d(\s|\S)|--form\b|-T\b|--upload-file\b)' \
-    || printf '%s\n' "$CHECK_CMD" | grep -qE '\bcurl\b.*-F\S?'; then
+# Curl/Wget mutations
+if [ "$HTTP_MUT" = "1" ]; then
     LOG_CMD=$(printf '%s' "$COMMAND" | cut -c1-120)
     node -e "
       process.stdout.write(JSON.stringify({

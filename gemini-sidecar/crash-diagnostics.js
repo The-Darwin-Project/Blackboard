@@ -1,0 +1,71 @@
+// gemini-sidecar/crash-diagnostics.js
+// @ai-rules:
+// 1. Crash diagnostic formatting.
+
+const fs = require('fs');
+
+function isPoisonedProcessFailure(opts = {}) {
+    if (!opts || typeof opts !== 'object') return false;
+    const { code, signal, stderr = '', errorMessage = '', errorCode = '', timedOut = false, cancelled = false, cgroupDir = '/sys/fs/cgroup' } = opts;
+    if (timedOut || cancelled || signal === 'SIGTERM' || signal === 'SIGKILL') return false;
+    if (errorCode === 'EAGAIN' || errorCode === 'ENOMEM' || /\bspawn\s+(EAGAIN|ENOMEM)\b/.test(errorMessage)) return true;
+
+    if (signal === 'SIGABRT' || (code != null && code !== 0)) {
+        let current = NaN, max = NaN;
+        let isMaxStr = false;
+        try {
+            current = Number(fs.readFileSync(`${cgroupDir}/pids.current`, 'utf8').trim());
+            const maxStr = fs.readFileSync(`${cgroupDir}/pids.max`, 'utf8').trim();
+            if (maxStr === 'max') isMaxStr = true;
+            else max = Number(maxStr);
+        } catch (e) { /* ignore */ }
+
+        const POISON_RE = /EAGAIN|ENOMEM|Resource temporarily unavailable|pthread_create|newosproc|fork:\s*retry|uv_thread_create|uv_spawn/i;
+        if (Number.isFinite(current) && Number.isFinite(max) && max > 0) {
+            return (current / max >= 0.85) && POISON_RE.test(stderr);
+        }
+        
+        if (isMaxStr || Number.isNaN(current) || Number.isNaN(max)) {
+            return (Number.isFinite(current) && current >= 3480 && POISON_RE.test(stderr)) ||
+                /\b(spawn|uv_spawn|uv_thread_create)\s+(EAGAIN|ENOMEM)\b|fork:\s*retry:\s*Resource temporarily unavailable|\bcannot fork\b|runtime:\s*failed to create new OS thread/i.test(stderr);
+        }
+    }
+    return false;
+}
+
+function formatCrashDiagnostic({ code, signal, stderr = '', stdout = '' }) {
+    const diag = `[CRASH] exit=${code ?? 'null'} signal=${signal ?? 'null'} stderr=${(stderr || '').trim() || '(none)'}`;
+    return stdout ? `${diag}\n\n${stdout}` : diag;
+}
+
+function buildFailedResult({ code, signal, stderr = '', stdout = '', usedModel, ...extra }) {
+    return {
+        status: 'failed',
+        exitCode: code,
+        signal,
+        stderr,
+        stdout,
+        output: formatCrashDiagnostic({ code, signal, stderr, stdout }),
+        source: 'stdout',
+        usedModel,
+        ...extra
+    };
+}
+
+function settlePoison(err, code, signal, stderr, extraOutput, usedModel, state, resolveFn) {
+    let poisoned = false, errText = '';
+    if (err && isPoisonedProcessFailure({ errorCode: err.code, errorMessage: err.message })) {
+        poisoned = true; errText = err.message || String(err);
+    } else if (!err && isPoisonedProcessFailure({ code, signal, stderr })) {
+        poisoned = true; errText = stderr || signal || 'Sidecar poisoned';
+    }
+    if (poisoned) {
+        state.markPoisoned(errText);
+        const cb = state.getCallbackResult();
+        resolveFn({ ...buildFailedResult({ code: err ? null : code, signal, stderr: err ? errText : stderr, stdout: extraOutput, usedModel }), poisoned: true, ...(cb ? { callback_result: cb } : {}) });
+        return true;
+    }
+    return false;
+}
+
+module.exports = { isPoisonedProcessFailure, formatCrashDiagnostic, buildFailedResult, settlePoison };

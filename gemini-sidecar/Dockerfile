@@ -185,6 +185,7 @@ RUN npm install --omit=dev
 
 # Copy server code (modular -- entrypoint + modules + MCP servers + storage recycler)
 COPY *.js ./
+COPY subreaper.py /app/subreaper.py
 
 # Verify jenkins-mcp.js's exported TOOLS array still matches the tool-name
 # contract that server.js/ws-*.js role gating depends on (jenkins_trigger_build,
@@ -399,8 +400,10 @@ RUN mkdir -p /home/default /data/gitops && \
 # /app/hooks also contains check-inbox.sh/cluster-context.sh (unrelated, non-
 # security-critical CLI hooks) -- hardening the whole directory after they're
 # already copied in is safe since neither needs further writes at runtime.
-RUN chown -R root:0 /app/hooks /app/claude-settings /home/default/.claude/agents && \
-    chmod -R 0550 /app/hooks /app/claude-settings /home/default/.claude/agents
+RUN chown -R root:0 /app/hooks /app/claude-settings /home/default/.claude/agents /app/subreaper.py && \
+    chmod -R 0550 /app/hooks /app/claude-settings /home/default/.claude/agents /app/subreaper.py
+
+RUN /usr/local/bin/python3 -I -S /app/subreaper.py node -e "process.exit(3)"; test $? -eq 3
 
 # Switch to non-root user
 USER 1001
@@ -410,4 +413,4 @@ ENV HOME=/home/default
 EXPOSE 9090
 
 # Run the HTTP wrapper server
-CMD ["node", "server.js"]
+CMD ["/usr/local/bin/python3", "-I", "-S", "/app/subreaper.py", "node", "server.js"]
