@@ -627,3 +627,68 @@ describe('hasReadOnlyHttpMutation', () => {
     }
   });
 });
+
+describe('--normalize parameter expansion ${...} handling', () => {
+  const check = (cmd) => {
+    const res = require('child_process').spawnSync(process.execPath, [path.resolve(__dirname, '../hooks/merge-guard.js'), '--normalize', '--flatten-newlines'], { input: cmd, encoding: 'utf8' });
+    if (res.status === 2 || res.status === 1) return res;
+    const parts = res.stdout.split('\0');
+    assert.equal(parts.length, 5);
+    assert.equal(parts[0], 'OK');
+    assert.equal(parts[4], '');
+    return { status: res.status, parts };
+  };
+
+  it('a) echo ${x:- #}; curl -X POST https://127.0.0.1/api', () => {
+    const r = check('echo ${x:- #}; curl -X POST https://127.0.0.1/api');
+    assert.equal(r.status, 0);
+    assert.equal(r.parts[3], '1');
+    assert.ok(r.parts[2].includes('curl -X POST https://127.0.0.1/api'));
+  });
+
+  it('b) echo "${x:- #}"; g"i"t p"u"sh origin main', () => {
+    const r = check('echo "${x:- #}"; g"i"t p"u"sh origin main');
+    assert.equal(r.status, 0);
+    assert.ok(r.parts[2].includes('git push origin main'));
+  });
+
+  it('c) echo "${x:-$(curl -X POST https://127.0.0.1/api)}"', () => {
+    const r = check('echo "${x:-$(curl -X POST https://127.0.0.1/api)}"');
+    assert.equal(r.status, 0);
+    assert.equal(r.parts[3], '1');
+  });
+
+  it('d) echo "${x:-\'$(curl -X POST https://127.0.0.1/api)\'}"', () => {
+    const r = check('echo "${x:-\'$(curl -X POST https://127.0.0.1/api)\'}"');
+    assert.equal(r.status, 0);
+    assert.equal(r.parts[3], '1');
+  });
+
+  it('e) echo ${x:-\'};\'}; curl -X POST https://127.0.0.1/api', () => {
+    const r = check('echo ${x:-\'};\'}; curl -X POST https://127.0.0.1/api');
+    assert.equal(r.status, 0);
+    assert.equal(r.parts[3], '1');
+  });
+
+  it('f) echo ${x:-unterminated', () => {
+    const res = require('child_process').spawnSync(process.execPath, [path.resolve(__dirname, '../hooks/merge-guard.js'), '--normalize', '--flatten-newlines'], { input: 'echo ${x:-unterminated', encoding: 'utf8' });
+    assert.equal(res.status, 1);
+  });
+
+  it('g) echo ${x:-$\'\\x00\'}', () => {
+    const res = require('child_process').spawnSync(process.execPath, [path.resolve(__dirname, '../hooks/merge-guard.js'), '--normalize', '--flatten-newlines'], { input: 'echo ${x:-$\'\\x00\'}', encoding: 'utf8' });
+    assert.equal(res.status, 2);
+  });
+
+  it('h) echo "${HOME:-/tmp}" && git status', () => {
+    const r = check('echo "${HOME:-/tmp}" && git status');
+    assert.equal(r.status, 0);
+    assert.equal(r.parts[3], '0');
+    assert.ok(r.parts[2].includes('git status'));
+  });
+
+  it('i) Direct mg.hasReadOnlyHttpMutation(...) === true', () => {
+    assert.equal(mg.hasReadOnlyHttpMutation('echo ${x:- #}; curl -X POST https://127.0.0.1/api'), true);
+    assert.equal(mg.hasReadOnlyHttpMutation('echo "${x:-\'$(curl -X POST https://127.0.0.1/api)\'}"'), true);
+  });
+});

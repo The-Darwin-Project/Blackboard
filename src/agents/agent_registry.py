@@ -291,6 +291,7 @@ class AgentRegistry:
                 for sib in self._agents.values():
                     if sib.bound_event_id == conn.bound_event_id and sib.pod_name == conn.pod_name:
                         sib.poisoned = True
+            logger.warning("Marked agent %s (pod=%s, event=%s) poisoned", agent_id, conn.pod_name, conn.bound_event_id)
             return conn
 
     async def is_pod_poisoned(self, event_id: str, pod_name: str) -> bool:

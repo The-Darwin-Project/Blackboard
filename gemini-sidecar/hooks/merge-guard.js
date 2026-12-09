@@ -150,11 +150,88 @@ function skipHeredocBodies(str, i, pending) {
   return { next: i, bodies, ok };
 }
 
+function matchBrace(str, start, depth = 0) {
+  if (depth > 32) return str.length + 1;
+  const n = str.length;
+  const UNTERM = n + 1;
+  let j = start;
+  while (j < n) {
+    const c = str[j];
+    if (c === '}') return j + 1;
+    if (c === '\\') {
+      if (j + 1 >= n) return UNTERM;
+      j += 2;
+      continue;
+    }
+    if (c === '$' && str[j + 1] === "'") {
+      const r = scanAnsiC(str, j + 2);
+      if (!r.closed) return UNTERM;
+      j = r.end;
+      continue;
+    }
+    if (c === "'") {
+      const k = str.indexOf("'", j + 1);
+      if (k === -1) return UNTERM;
+      j = k + 1;
+      continue;
+    }
+    if (c === '"') {
+      j++;
+      while (j < n && str[j] !== '"') {
+        if (str[j] === '\\') {
+          if (j + 1 >= n) return UNTERM;
+          j += 2;
+          continue;
+        }
+        if (str[j] === '$' && str[j + 1] === '(') {
+          j = matchParen(str, j + 2, depth + 1);
+          if (j > n) return UNTERM;
+          continue;
+        }
+        if (str[j] === '$' && str[j + 1] === '{') {
+          j = matchBrace(str, j + 2, depth + 1);
+          if (j > n) return UNTERM;
+          continue;
+        }
+        if (str[j] === '`') {
+          const k = matchBacktick(str, j + 1);
+          if (k >= n) return UNTERM;
+          j = k + 1;
+          continue;
+        }
+        j++;
+      }
+      if (j >= n) return UNTERM;
+      j++;
+      continue;
+    }
+    if (c === '$' && str[j + 1] === '(') {
+      j = matchParen(str, j + 2, depth + 1);
+      if (j > n) return UNTERM;
+      continue;
+    }
+    if (c === '$' && str[j + 1] === '{') {
+      j = matchBrace(str, j + 2, depth + 1);
+      if (j > n) return UNTERM;
+      continue;
+    }
+    if (c === '`') {
+      const k = matchBacktick(str, j + 1);
+      if (k >= n) return UNTERM;
+      j = k + 1;
+      continue;
+    }
+    j++;
+  }
+  return UNTERM;
+}
+
 // Quote-, comment-, heredoc- and nesting-aware: returns the index just past the ')' matching the '(' before `start`,
 // or n + 1 when the construct is UNTERMINATED (callers must fail closed). Quotes ('..', "..", $'..'), backticks,
 // ${..}, `# comments`, heredoc bodies and nested $( ) must not close the substitution early; otherwise the remainder
 // of the command is re-parsed with the wrong state and a trailing `git push origin main` hides.
-function matchParen(str, start) {
+function matchParen(str, start, rdepth = 0) {
+  if (rdepth > 32) return str.length + 1;
   const n = str.length;
   const UNTERM = n + 1;
   let depth = 1;
@@ -169,7 +246,8 @@ function matchParen(str, start) {
       j++;
       while (j < n && str[j] !== '"') {
         if (str[j] === '\\') { j += 2; continue; }
-        if (str[j] === '$' && str[j + 1] === '(') { j = matchParen(str, j + 2); if (j > n) return UNTERM; continue; }
+        if (str[j] === '$' && str[j + 1] === '(') { j = matchParen(str, j + 2, rdepth + 1); if (j > n) return UNTERM; continue; }
+        if (str[j] === '$' && str[j + 1] === '{') { j = matchBrace(str, j + 2, rdepth + 1); if (j > n) return UNTERM; continue; }
         if (str[j] === '`') { const k = matchBacktick(str, j + 1); if (k >= n) return UNTERM; j = k + 1; continue; }
         j++;
       }
@@ -177,7 +255,7 @@ function matchParen(str, start) {
       j++; continue;
     }
     if (c === '`') { const k = matchBacktick(str, j + 1); if (k >= n) return UNTERM; j = k + 1; continue; }
-    if (c === '$' && str[j + 1] === '{') { const k = str.indexOf('}', j + 2); if (k === -1) return UNTERM; j = k + 1; continue; }
+    if (c === '$' && str[j + 1] === '{') { j = matchBrace(str, j + 2, rdepth + 1); if (j > n) return UNTERM; continue; }
     if (c === '#' && isWordStart(str, j, start)) { const k = str.indexOf('\n', j); j = k === -1 ? n : k; continue; }
     if (c === '<' && str[j + 1] === '<' && str[j + 2] !== '<') {
       const hd = readHeredocStart(str, j);
@@ -223,6 +301,11 @@ function bodySubstitutions(body, nested, quoteAware = false) {
       const end = matchParen(body, i + 2);
       if (end > body.length) { unsafe = true; nested.push(body.slice(i + 2)); break; }
       nested.push(body.slice(i + 2, Math.max(i + 2, end - 1)));
+      i = end - 1;
+    } else if (body[i] === '$' && body[i + 1] === '{') {
+      const end = matchBrace(body, i + 2);
+      if (end > body.length) { unsafe = true; nested.push(body.slice(i + 2)); break; }
+      if (bodySubstitutions(body.slice(i + 2, Math.max(i + 2, end - 1)), nested, false)) unsafe = true;
       i = end - 1;
     } else if (body[i] === '`') {
       const end = matchBacktick(body, i + 1);
@@ -270,6 +353,15 @@ function parseShell(str) {
     nested.push(str.slice(start, end));
     return end + 1;
   };
+  const grabBrace = (start) => {
+    const end = matchBrace(str, start);
+    const closed = end <= n;
+    if (!closed) unsafe = true;
+    const body = str.slice(start, closed ? end - 1 : n);
+    if (bodySubstitutions(body, nested, false)) unsafe = true;
+    cur += '${' + body.replace(/\s+/g, '_') + '}';
+    return Math.min(end, n);
+  };
   const readHeredocBodies = () => {
     const r = skipHeredocBodies(str, i, pending);
     i = r.next;
@@ -299,6 +391,7 @@ function parseShell(str) {
       while (i < n && str[i] !== '"') {
         if (str[i] === '\\' && i + 1 < n) { if (str[i + 1] === '\n') { i += 2; continue; } cur += str[i + 1]; i += 2; continue; }
         if (str[i] === '$' && str[i + 1] === '(') { i = grabParen(i + 2); cur += '$SUBST'; continue; }
+        if (str[i] === '$' && str[i + 1] === '{') { i = grabBrace(i + 2); continue; }
         if (str[i] === '`') { i = grabTick(i + 1); cur += '$SUBST'; continue; }
         cur += str[i]; i++;
       }
@@ -306,6 +399,7 @@ function parseShell(str) {
       i++; continue;
     }
     if (c === '$' && str[i + 1] === '(') { i = grabParen(i + 2); cur += '$SUBST'; has = true; continue; }
+    if (c === '$' && str[i + 1] === '{') { i = grabBrace(i + 2); has = true; continue; }
     if ((c === '<' || c === '>') && str[i + 1] === '(') { i = grabParen(i + 2); cur += '$SUBST'; has = true; continue; }
     if (c === '`') { i = grabTick(i + 1); cur += '$SUBST'; has = true; continue; }
     if (c === '#' && !has) { const e = str.indexOf('\n', i); i = e === -1 ? n : e; continue; } // comment to end of line
@@ -1327,6 +1421,103 @@ function canonicalizePaths(cmdStr) {
 }
 
 function joinContinuationsAndValidate(str) {
+  function cleanBraceJoined(inner, depth = 0) {
+    if (depth > 32) throw new Error('unclosed');
+    let res = '';
+    const n = inner.length;
+    for (let i = 0; i < n; ) {
+      const c = inner[i];
+      if (c === '\\') {
+        if (inner[i + 1] === '\n' || (inner[i + 1] === '\r' && inner[i + 2] === '\n')) {
+          i += inner[i + 1] === '\r' ? 3 : 2;
+          continue;
+        }
+        res += inner.slice(i, i + 2);
+        i += i + 1 < n ? 2 : 1;
+        continue;
+      }
+      if (c === '$' && inner[i + 1] === "'") {
+        const r = scanAnsiC(inner, i + 2);
+        if (!r.closed) throw new Error('unclosed');
+        if (r.text.includes('\0')) throw new Error('NUL');
+        res += inner.slice(i, r.end);
+        i = r.end;
+        continue;
+      }
+      if (c === "'") {
+        const k = inner.indexOf("'", i + 1);
+        if (k === -1) throw new Error('unclosed');
+        res += inner.slice(i, k + 1);
+        i = k + 1;
+        continue;
+      }
+      if (c === '"') {
+        res += '"';
+        i++;
+        while (i < n && inner[i] !== '"') {
+          if (inner[i] === '\\') {
+            if (inner[i + 1] === '\n' || (inner[i + 1] === '\r' && inner[i + 2] === '\n')) {
+              i += inner[i + 1] === '\r' ? 3 : 2;
+              continue;
+            }
+            res += inner.slice(i, i + 2);
+            i += i + 1 < n ? 2 : 1;
+            continue;
+          }
+          if (inner[i] === '$' && inner[i + 1] === '(') {
+            const end = matchParen(inner, i + 2);
+            if (end > n) throw new Error('unclosed');
+            res += inner.slice(i, end);
+            i = end;
+            continue;
+          }
+          if (inner[i] === '$' && inner[i + 1] === '{') {
+            const end = matchBrace(inner, i + 2);
+            if (end > n) throw new Error('unclosed');
+            res += '${' + cleanBraceJoined(inner.slice(i + 2, end - 1), depth + 1) + '}';
+            i = end;
+            continue;
+          }
+          if (inner[i] === '`') {
+            const end = matchBacktick(inner, i + 1);
+            if (end >= n) throw new Error('unclosed');
+            res += inner.slice(i, end + 1);
+            i = end + 1;
+            continue;
+          }
+          res += inner[i++];
+        }
+        if (i >= n) throw new Error('unclosed');
+        res += '"';
+        i++;
+        continue;
+      }
+      if (c === '$' && inner[i + 1] === '(') {
+        const end = matchParen(inner, i + 2);
+        if (end > n) throw new Error('unclosed');
+        res += inner.slice(i, end);
+        i = end;
+        continue;
+      }
+      if (c === '$' && inner[i + 1] === '{') {
+        const end = matchBrace(inner, i + 2);
+        if (end > n) throw new Error('unclosed');
+        res += '${' + cleanBraceJoined(inner.slice(i + 2, end - 1), depth + 1) + '}';
+        i = end;
+        continue;
+      }
+      if (c === '`') {
+        const end = matchBacktick(inner, i + 1);
+        if (end >= n) throw new Error('unclosed');
+        res += inner.slice(i, end + 1);
+        i = end + 1;
+        continue;
+      }
+      res += inner[i++];
+    }
+    return res;
+  }
+
   let res = '';
   const n = str.length;
   const pending = [];
@@ -1376,6 +1567,13 @@ function joinContinuationsAndValidate(str) {
           i = end;
           continue;
         }
+        if (str[i] === '$' && str[i + 1] === '{') {
+          const end = matchBrace(str, i + 2);
+          if (end > n) throw new Error('unclosed');
+          res += '${' + cleanBraceJoined(str.slice(i + 2, end - 1)) + '}';
+          i = end;
+          continue;
+        }
         if (str[i] === '`') {
           const end = matchBacktick(str, i + 1);
           if (end >= n) throw new Error('unclosed');
@@ -1394,6 +1592,13 @@ function joinContinuationsAndValidate(str) {
       const end = matchParen(str, i + 2);
       if (end > n) throw new Error('unclosed');
       res += str.slice(i, end);
+      i = end;
+      continue;
+    }
+    if (c === '$' && str[i + 1] === '{') {
+      const end = matchBrace(str, i + 2);
+      if (end > n) throw new Error('unclosed');
+      res += '${' + cleanBraceJoined(str.slice(i + 2, end - 1)) + '}';
       i = end;
       continue;
     }
@@ -1435,6 +1640,93 @@ function joinContinuationsAndValidate(str) {
 }
 
 function maskQuotes(str, depth = 0) {
+  function maskBrace(inner, depth, inDouble) {
+    if (depth > 32) throw new Error('depth');
+    let res = '';
+    let n = inner.length;
+    for (let i = 0; i < n; ) {
+      if (inner[i] === '\\') {
+         if (inner[i+1] === '\n' || (inner[i+1] === '\r' && inner[i+2] === '\n')) { i += inner[i+1] === '\r' ? 3 : 2; continue; }
+         if (i+1 < n) { res += (inner[i+1] === ' ' ? '_' : (inner[i+1] === 'x' ? 'x' : inner[i+1])); i+=2; } else i++;
+         continue;
+      }
+      if (inner[i] === '$' && inner[i+1] === "'") {
+         let r = scanAnsiC(inner, i+2);
+         if (!r.closed) throw new Error('unclosed');
+         if (r.text.includes('\0')) throw new Error('NUL');
+         res += r.text.replace(/\s+/g, '_');
+         i = r.end;
+         continue;
+      }
+      if (inner[i] === "'") {
+         let k = inner.indexOf("'", i+1);
+         if (k === -1) throw new Error('unclosed');
+         let sqBody = inner.slice(i+1, k);
+         if (inDouble) {
+            let subs = [];
+            if (bodySubstitutions(sqBody, subs, false)) throw new Error('unclosed');
+            res += subs.map(s => '$(' + maskQuotes(s, depth + 1) + ')').join('_');
+         } else {
+            res += sqBody.replace(/\s+/g, '_');
+         }
+         i = k + 1;
+         continue;
+      }
+      if (inner[i] === '"') {
+         i++;
+         while(i < n && inner[i] !== '"') {
+           if (inner[i] === '\\') {
+             if (inner[i+1] === '\n' || (inner[i+1] === '\r' && inner[i+2] === '\n')) { i += inner[i+1] === '\r' ? 3 : 2; continue; }
+             res += inner[i+1] ?? ''; i+=2; continue;
+           }
+           if (inner[i] === '$' && inner[i+1] === '(') {
+             let end = matchParen(inner, i+2);
+             if (end > n) throw new Error('unclosed');
+             res += '$(' + maskQuotes(inner.slice(i+2, end-1), depth+1) + ')';
+             i = end; continue;
+           }
+           if (inner[i] === '$' && inner[i+1] === '{') {
+             let end = matchBrace(inner, i+2);
+             if (end > n) throw new Error('unclosed');
+             res += '${' + maskBrace(inner.slice(i+2, end-1), depth+1, true) + '}';
+             i = end; continue;
+           }
+           if (inner[i] === '`') {
+             let end = matchBacktick(inner, i+1);
+             if (end >= n) throw new Error('unclosed');
+             res += '`' + maskQuotes(inner.slice(i+1, end), depth+1) + '`';
+             i = end + 1; continue;
+           }
+           if (inner[i] === ' ' || inner[i] === '\t' || inner[i] === '\r' || inner[i] === '\n') { res += '_'; i++; continue; }
+           res += inner[i]; i++;
+         }
+         if (i >= n) throw new Error('unclosed');
+         i++; continue;
+      }
+      if (inner[i] === '$' && inner[i+1] === '(') {
+         let end = matchParen(inner, i+2);
+         if (end > n) throw new Error('unclosed');
+         res += '$(' + maskQuotes(inner.slice(i+2, end-1), depth+1) + ')';
+         i = end; continue;
+      }
+      if (inner[i] === '$' && inner[i+1] === '{') {
+         let end = matchBrace(inner, i+2);
+         if (end > n) throw new Error('unclosed');
+         res += '${' + maskBrace(inner.slice(i+2, end-1), depth+1, inDouble) + '}';
+         i = end; continue;
+      }
+      if (inner[i] === '`') {
+         let end = matchBacktick(inner, i+1);
+         if (end >= n) throw new Error('unclosed');
+         res += '`' + maskQuotes(inner.slice(i+1, end), depth+1) + '`';
+         i = end + 1; continue;
+      }
+      if (inner[i] === ' ' || inner[i] === '\t' || inner[i] === '\r' || inner[i] === '\n') { res += '_'; i++; continue; }
+      res += inner[i]; i++;
+    }
+    return res;
+  }
+
   if (depth > 32) throw new Error('depth');
   let res = '';
   let n = str.length;
@@ -1473,6 +1765,12 @@ function maskQuotes(str, depth = 0) {
            res += '$(' + maskQuotes(str.slice(i+2, end-1), depth+1) + ')';
            i = end; continue;
          }
+         if (str[i] === '$' && str[i+1] === '{') {
+           let end = matchBrace(str, i+2);
+           if (end > n) throw new Error('unclosed');
+           res += '${' + maskBrace(str.slice(i+2, end-1), depth+1, true) + '}';
+           i = end; continue;
+         }
          if (str[i] === '`') {
            let end = matchBacktick(str, i+1);
            if (end >= n) throw new Error('unclosed');
@@ -1489,6 +1787,12 @@ function maskQuotes(str, depth = 0) {
        let end = matchParen(str, i+2);
        if (end > n) throw new Error('unclosed');
        res += '$(' + maskQuotes(str.slice(i+2, end-1), depth+1) + ')';
+       i = end; continue;
+    }
+    if (str[i] === '$' && str[i+1] === '{') {
+       let end = matchBrace(str, i+2);
+       if (end > n) throw new Error('unclosed');
+       res += '${' + maskBrace(str.slice(i+2, end-1), depth+1, false) + '}';
        i = end; continue;
     }
     if (str[i] === '`') {

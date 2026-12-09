@@ -335,8 +335,8 @@ class EphemeralProvisioner:
                         await self._registry.unregister(agent.agent_id, retryable=retry)
                     else:
                         await self._registry.unregister(agent.agent_id)
-                except Exception:
-                    pass
+                except Exception as exc:
+                    logger.warning("Failed to unregister ephemeral agent %s for %s: %s", getattr(agent, "agent_id", "unknown"), event_id, exc)
                 ok = False
                 try:
                     await agent.ws.send_json({"type": "terminate", "event_id": event_id})
