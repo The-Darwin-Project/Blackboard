@@ -482,6 +482,7 @@ async def get_event_approval(
     }
 
 
+from ..utils.attachment_limits import enforce_event_attachment_budget, AttachmentValidationError
 from .approval_decision_helpers import ApprovalDecisionOutcome, DecisionRequest, validate_image_attachment
 from .approval_decision import execute_approval_decision
 
@@ -709,6 +710,10 @@ async def reject_event(
             raise HTTPException(status_code=413, detail="Image too large (max 1MB)")
         elif img_err:
             raise HTTPException(status_code=422, detail=f"invalid_image: {img_err}")
+        try:
+            enforce_event_attachment_budget(event.conversation, [], legacy_image=body.image)
+        except AttachmentValidationError as exc:
+            raise HTTPException(status_code=413, detail=str(exc))
 
     if isinstance(getattr(event, "pending_approval", None), PendingApproval):
         try:

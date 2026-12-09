@@ -14,6 +14,7 @@ MAX_TEXT_BYTES = 100_000
 MAX_FILENAME_CHARS = 255
 MAX_MIME_CHARS = 128
 MAX_EVENT_ATTACHMENT_BYTES = 10_485_760
+MAX_PDF_RAW_BYTES = 2_097_152
 
 MAX_IMAGE_DATA_URI_LEN = MAX_IMAGE_BYTES
 MAX_PDF_DATA_URI_LEN = MAX_PDF_BYTES
@@ -48,39 +49,44 @@ def sanitize_attachment_filename(name: str) -> str:
     return clean[:MAX_FILENAME_CHARS]
 
 def is_credential_file(name: str) -> bool:
-    base = name.lower()
-    if base in {".env", ".npmrc", ".netrc", ".pypirc", "kubeconfig", "sa.json", "credentials", "credentials.json", "service-account.json"}: return True
+    norm = name.replace("\\", "/").lower()
+    base = norm.rsplit("/", 1)[-1]
+    if base in {".env", ".npmrc", ".netrc", ".pypirc", ".git-credentials", ".htpasswd", ".dockercfg", "kubeconfig", "sa.json", "credentials", "credentials.json", "service-account.json", "terraform.tfstate"}: return True
     if base in {".env.example", ".env.sample", ".env.template"}: return False
     if base.startswith(".env.") or ".env." in base: return True
-    if base.endswith((".pem", ".key", ".p12", ".pfx")): return True
-    if base.startswith(("id_rsa", "id_ed25519")): return True
+    if base.endswith((".pem", ".key", ".p12", ".pfx", ".jks", ".kdbx", ".tfstate")): return True
+    if base.startswith(("id_rsa", "id_ed25519", "id_ecdsa", "id_dsa")): return True
+    if "/.aws/" in norm or norm.startswith(".aws/") or "/.docker/" in norm or norm.startswith(".docker/"): return True
     return False
 
-def _size(att: Any) -> int:
-    if hasattr(att, "size_bytes"): return att.size_bytes or 0
-    return att.get("size_bytes", 0) if isinstance(att, dict) else 0
+def _data_url(a: Any) -> str | None:
+    return getattr(a, "data_url", None) if not isinstance(a, dict) else a.get("data_url")
 
-def _get_image_size(url: str | None) -> int:
-    return len(url) if url else 0
+def _text_content(a: Any) -> str | None:
+    return getattr(a, "text_content", None) if not isinstance(a, dict) else a.get("text_content")
+
+def _kind(a: Any) -> str | None:
+    return getattr(a, "kind", None) if not isinstance(a, dict) else a.get("kind")
+
+def _size(att: Any) -> int:
+    if du := _data_url(att): return len(du)
+    if tc := _text_content(att): return len(tc.encode("utf-8"))
+    return (getattr(att, "size_bytes", 0) or 0) if not isinstance(att, dict) else int(att.get("size_bytes", 0) or 0)
 
 def enforce_event_attachment_budget(existing_turns: Sequence[Any], new_attachments: Sequence[Any], legacy_image: str | None = None) -> int:
     total = 0
     for t in existing_turns:
         atts = getattr(t, "attachments", None) if not isinstance(t, dict) else t.get("attachments")
         t_img = getattr(t, "image", None) if not isinstance(t, dict) else t.get("image")
-        has_img = False
         if atts:
-            for a in atts:
-                total += _size(a)
-                if (getattr(a, "kind", None) if not isinstance(a, dict) else a.get("kind")) == "image": has_img = True
-        if t_img and not has_img:
-            total += _get_image_size(t_img)
-    has_img = False
+            total += sum(_size(a) for a in atts)
+        if isinstance(t_img, str) and t_img:
+            total += len(t_img)
     for a in new_attachments:
         total += _size(a)
-        if (getattr(a, "kind", None) if not isinstance(a, dict) else a.get("kind")) == "image": has_img = True
-    if legacy_image and not has_img:
-        total += _get_image_size(legacy_image)
+    effective_img = legacy_image if (isinstance(legacy_image, str) and legacy_image) else next((_data_url(a) for a in new_attachments if _kind(a) == "image" and _data_url(a)), None)
+    if effective_img:
+        total += len(effective_img)
     if total > MAX_EVENT_ATTACHMENT_BYTES:
         raise AttachmentValidationError("Event attachments exceed 10 MiB limit", status_code=413)
     return total

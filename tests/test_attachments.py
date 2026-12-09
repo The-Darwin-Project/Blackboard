@@ -842,27 +842,118 @@ class TestATDDAttachmentValidationAndHygiene:
             from src.utils.attachment_limits import enforce_event_attachment_budget
         except ImportError:
             from src.utils.attachments import enforce_event_attachment_budget
+        from src.utils.attachments import AttachmentValidationError
 
         existing_turns = [
-            {"attachments": [{"size_bytes": 5 * 1024 * 1024}]}
+            {"attachments": [{"size_bytes": 9 * 1024 * 1024}]}
         ]
-        # Should allow 4 MB more
+        
+        # 800KB data URI
+        raw_image = b"a" * 600_000
+        data_uri = AttachmentFixtureDriver.png_data_url(raw_image)
+        # Should count the data_uri size (~800KB). With legacy_image same as data_uri, counts both!
+        # Total 9MiB + ~800KB + ~800KB > 10MB
         new_atts = [
             AttachmentFixtureDriver.make_attachment(
-                name="new.txt", mime_type="text/plain", kind="text", text_content="a" * (4 * 1024 * 1024)
+                name="new.png", mime_type="image/png", kind="image", size_bytes=0, data_url=data_uri
             )
         ]
-        # Total 9MB < 10MB -> ok
-        enforce_event_attachment_budget(existing_turns, new_atts)
+        with pytest.raises(AttachmentValidationError) as exc:
+            enforce_event_attachment_budget(existing_turns, new_atts, legacy_image=data_uri)
+        assert exc.value.status_code == 413
 
-        # Exceeds 10MB
-        too_big = [
+        # Should also check wire bytes for text without size_bytes
+        new_text_atts = [
             AttachmentFixtureDriver.make_attachment(
-                name="new2.txt", mime_type="text/plain", kind="text", text_content="a" * (6 * 1024 * 1024)
+                name="new.txt", mime_type="text/plain", kind="text", size_bytes=0, text_content="a" * (2 * 1024 * 1024)
             )
         ]
-        with pytest.raises(ValueError):
-            enforce_event_attachment_budget(existing_turns, too_big)
+        with pytest.raises(AttachmentValidationError) as exc2:
+            enforce_event_attachment_budget(existing_turns, new_text_atts)
+        assert exc2.value.status_code == 413
+
+
+    @pytest.mark.asyncio
+    async def test_h2_append_turns_enforces_budget_atomically(self):
+        from src.state.blackboard import BlackboardState
+        from src.models import EventDocument, ConversationTurn, TurnAttachment
+        try:
+            from src.utils.attachments import AttachmentValidationError
+        except ImportError:
+            AttachmentValidationError = ValueError
+        from unittest.mock import AsyncMock, MagicMock
+        import json
+
+        bb = BlackboardState.__new__(BlackboardState)
+        bb.EVENT_PREFIX = "darwin:event:"
+        
+        event_9mb = EventDocument(
+            id="evt-9mb",
+            source="chat",
+            service="test-svc",
+            status="active",
+            event={"reason": "test", "evidence": "test"},
+            conversation=[
+                ConversationTurn(
+                    turn=1, actor="user", action="message", thoughts="hi",
+                    attachments=[TurnAttachment(name="a.txt", mime_type="text/plain", kind="text", size_bytes=9 * 1024 * 1024)]
+                )
+            ]
+        )
+        
+        class MockPipeline:
+            def __init__(self, doc_to_return):
+                self.doc_to_return = doc_to_return
+                self.watch = AsyncMock()
+                self.get = AsyncMock(return_value=json.dumps(self.doc_to_return.model_dump()))
+                self.multi = MagicMock()
+                self.set = MagicMock()
+                self.execute = AsyncMock()
+                self.expire = MagicMock()
+                self.unwatch = AsyncMock()
+            async def __aenter__(self): return self
+            async def __aexit__(self, *args): pass
+            
+        turn_with_1_5MB = ConversationTurn(
+            turn=2, actor="user", action="message",
+            attachments=[TurnAttachment(name="b.txt", mime_type="text/plain", kind="text", size_bytes=1572864, text_content="a"*1572864)]
+        )
+        
+        bb.redis = MagicMock()
+        bb.redis.pipeline.return_value = MockPipeline(event_9mb)
+        
+        with pytest.raises(AttachmentValidationError) as exc:
+            await bb.append_turns("evt-9mb", [turn_with_1_5MB])
+        assert exc.value.status_code == 413
+
+    @pytest.mark.asyncio
+    async def test_h2_append_turn_aborts_after_retries(self):
+        from src.state.blackboard import BlackboardState
+        from src.models import EventDocument, ConversationTurn
+        from redis.exceptions import WatchError
+        from unittest.mock import AsyncMock, MagicMock
+
+        bb = BlackboardState.__new__(BlackboardState)
+        bb.EVENT_PREFIX = "darwin:event:"
+        
+        class FailingPipeline:
+            def __init__(self):
+                self.watch = AsyncMock()
+                self.get = AsyncMock(return_value='{"id": "evt-1", "source": "chat", "service": "test", "status": "active", "event": {"reason": "test", "evidence": "test"}, "conversation": []}')
+                self.multi = MagicMock()
+                self.set = MagicMock()
+                self.execute = AsyncMock(side_effect=WatchError("collision"))
+                self.unwatch = AsyncMock()
+            async def __aenter__(self): return self
+            async def __aexit__(self, *args): pass
+            
+        bb.redis = MagicMock()
+        bb.redis.pipeline.return_value = FailingPipeline()
+        
+        turn = ConversationTurn(turn=1, actor="user", action="message")
+        
+        with pytest.raises(RuntimeError, match=r"WATCH_MAX_RETRIES|exceeded"):
+            await bb.append_turn("evt-1", turn)
 
     @pytest.mark.asyncio
     async def test_h2_append_turn_enforces_budget_atomically(self):

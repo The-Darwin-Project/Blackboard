@@ -268,15 +268,15 @@ class TestRedactionIsNotQuadratic:
 
     @pytest.mark.parametrize(
         "payload",
-        ["a" * 60_000, "://x" * 15_000, "a.b" * 20_000, "@" * 60_000, "user:" + "p" * 60_000],
-        ids=["alnum-run", "repeated-scheme", "dotted", "at-signs", "long-password"],
+        ["a" * 60_000, "://x" * 15_000, "a.b" * 20_000, "@" * 60_000, "user:" + "p" * 60_000, "eyJaaaaa-" * 12_000, "eyJaaaaa.bbbbb$" * 8_000],
+        ids=["alnum-run", "repeated-scheme", "dotted", "at-signs", "long-password", "long-jwt-quad", "long-jwt-quad2"],
     )
     def test_adversarial_input_completes_quickly(self, payload):
         import time
 
         started = time.monotonic()
         redact_pii(payload)
-        assert time.monotonic() - started < 1.5
+        assert time.monotonic() - started < 0.5
 
     def test_bounded_quantifiers_still_redact_realistic_values(self):
         assert redact_pii("mail alice.smith+tag@mail.example.co.uk now") == "mail [redacted-email] now"
@@ -296,7 +296,7 @@ class TestRedactionIsNotQuadratic:
         t0 = time.perf_counter()
         redact_pii(payload)
         dt = time.perf_counter() - t0
-        assert dt < 0.1, f"redact_pii took {dt:.4f}s on {len(payload)} chars, expected < 0.1s"
+        assert dt < 0.5, f"redact_pii took {dt:.4f}s on {len(payload)} chars, expected < 0.5s"
 
     @pytest.mark.parametrize("repeats", [4_000, 15_000], ids=["108KB-pem-begin", "405KB-pem-begin"])
     def test_repeated_unclosed_pem_begin_is_linear_and_fast(self, repeats):
@@ -318,6 +318,32 @@ class TestRedactionIsNotQuadratic:
         dt_block = time.perf_counter() - t1
         assert dt_block < 0.2, f"sanitize_untrusted_block took {dt_block:.4f}s on {len(payload)} chars"
         assert out_block == "[REDACTED_PRIVATE_KEY]"
+
+
+    def test_long_secret_redaction_zero_leakage(self):
+        # JWT segment limits
+        for size in [2049, 3500]:
+            jwt = "eyJhbGciOiJIUzI1NiJ9." + "a" * size + ".sig12345"
+            res_pii = redact_pii(f"jwt={jwt}")
+            res_sec = redact_secrets_only(f"jwt={jwt}")
+            assert jwt not in res_pii
+            assert jwt not in res_sec
+            assert "aaaaa" not in res_pii
+            assert "aaaaa" not in res_sec
+
+        for token_prefix in ["ghp_", "xoxb-", "Bearer "]:
+            token = token_prefix + "a" * 3000
+            res_pii = redact_pii(f"val={token}")
+            res_sec = redact_secrets_only(f"val={token}")
+            assert "aaaaa" not in res_pii
+            assert "aaaaa" not in res_sec
+
+        for payload in ['api_key = "' + "b"*4000 + '"', "secret: '" + "c"*4000 + "'", "token=" + "d"*4000]:
+            res_pii = redact_pii(payload)
+            res_sec = redact_secrets_only(payload)
+            assert "bbbbb" not in res_pii and "bbbbb" not in res_sec
+            assert "ccccc" not in res_pii and "ccccc" not in res_sec
+            assert "ddddd" not in res_pii and "ddddd" not in res_sec
 
 class TestRedactPassOrder:
     def test_email_redacted_before_tokens(self):

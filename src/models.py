@@ -923,7 +923,7 @@ class ChatResponse(BaseModel):
 
 
 class ApprovalCommitResult(BaseModel):
-    code: Literal["ok", "not_found", "closed", "not_waiting", "stale_approval", "sha_conflict"]
+    code: Literal["ok", "not_found", "closed", "not_waiting", "stale_approval", "sha_conflict", "image_too_large"]
     request_turn: Optional[ConversationTurn] = None
     user_turn: Optional[ConversationTurn] = None
     event_doc: Optional[EventDocument] = None

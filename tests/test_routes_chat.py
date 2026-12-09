@@ -239,7 +239,7 @@ async def test_authz_before_budget_oracle_probe(monkeypatch):
     mock_bb.get_event = AsyncMock(return_value=event)
 
     atts = [
-        _ChatRouteAttachmentDriver.png_attachment(f"n{i}.png", extra=b"A" * 750_000)
+        _ChatRouteAttachmentDriver.png_attachment(f"n{i}.png", extra=b"A" * 350_000)
         for i in range(2)
     ]
     
@@ -608,7 +608,7 @@ class TestChatRouteAttachments:
 
         # Use PNG attachments instead of text to avoid MAX_TEXT_BYTES limit
         atts = [
-            _ChatRouteAttachmentDriver.png_attachment(f"n{i}.png", extra=b"A" * 750_000)
+            _ChatRouteAttachmentDriver.png_attachment(f"n{i}.png", extra=b"A" * 350_000)
             for i in range(count)
         ]
         

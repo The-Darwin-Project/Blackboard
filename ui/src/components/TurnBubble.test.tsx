@@ -1076,4 +1076,49 @@ describe('TurnBubble & TurnAttachments safe viewer (T-6)', () => {
     unmount();
     expect(revokeObjectUrlMock).toHaveBeenCalledWith('blob:http://localhost/mock-1');
   });
+
+  it('LOW #12: Given untrusted data URLs in legacy image or attachments, When rendered, Then no malicious <img> tags are mounted', () => {
+    const { container } = renderTurnBubble({
+      actor: 'user',
+      action: 'message',
+      thoughts: 'malicious screenshot',
+      image: 'javascript:alert(1)',
+      attachments: [
+        {
+          name: 'safe.png',
+          mime_type: 'image/png',
+          kind: 'image',
+          size_bytes: 96,
+          data_url: TINY_PNG_DATA_URL,
+        },
+        {
+          name: 'malicious.html',
+          mime_type: 'text/html',
+          kind: 'image',
+          size_bytes: 20,
+          data_url: 'data:text/html;base64,PHNjcmlwdD4=',
+        },
+        {
+          name: 'malicious.svg',
+          mime_type: 'image/svg+xml',
+          kind: 'image',
+          size_bytes: 20,
+          data_url: 'javascript:alert(2)',
+        }
+      ],
+    });
+
+    const imgs = Array.from(container.querySelectorAll('img'));
+    
+    // The safe image should render
+    const safeImages = imgs.filter(img => img.src === TINY_PNG_DATA_URL);
+    expect(safeImages).toHaveLength(1);
+
+    // No javascript: or data:text/html: should be rendered
+    const maliciousImages = imgs.filter(img => 
+      img.src.startsWith('javascript:') || 
+      img.src.startsWith('data:text/html')
+    );
+    expect(maliciousImages).toHaveLength(0);
+  });
 });

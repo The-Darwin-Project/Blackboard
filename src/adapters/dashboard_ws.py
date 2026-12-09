@@ -355,7 +355,7 @@ class DashboardWSAdapter:
                 return
 
         try:
-            enforce_event_attachment_budget([], scrubbed_atts, legacy_image=image)
+            enforce_event_attachment_budget([], scrubbed_atts, legacy_image=first_image)
         except AttachmentValidationError as exc:
             await ws.send_json({
                 "type": "error", "kind": "payload_too_large",
@@ -472,7 +472,7 @@ class DashboardWSAdapter:
             return
         
         try:
-            enforce_event_attachment_budget(event.conversation, scrubbed_atts, legacy_image=image)
+            enforce_event_attachment_budget(event.conversation, scrubbed_atts, legacy_image=first_image)
         except AttachmentValidationError as exc:
             await ws.send_json({
                 "type": "error", "kind": "payload_too_large",
@@ -493,11 +493,7 @@ class DashboardWSAdapter:
             attachments=scrubbed_atts or None,
             user_name=prompt_display_name(user),
         )
-        try:
-            await self._blackboard.append_turn(event_id, turn)
-        except AttachmentValidationError as exc:
-            await ws.send_json({"type": "error", "kind": "payload_too_large", "event_id": event_id, "message": str(exc)})
-            return
+        await self._blackboard.append_turn(event_id, turn)
         self._brain.clear_waiting(event_id)
         await self._brain.resume_if_parked(event_id)
         self._brain.enqueue_for_processing(event_id)
@@ -641,11 +637,7 @@ class DashboardWSAdapter:
             approved_mr_id=mr_id,
             approved_mr_sha=mr_sha,
         )
-        try:
-            await self._blackboard.append_turn(event_id, turn)
-        except AttachmentValidationError as exc:
-            await ws.send_json({"type": "error", "kind": "payload_too_large", "event_id": event_id, "message": str(exc)})
-            return
+        await self._blackboard.append_turn(event_id, turn)
         self._brain.clear_waiting(event_id)
         await self._brain.resume_if_parked(event_id)
         self._brain.enqueue_for_processing(event_id)

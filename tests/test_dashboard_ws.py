@@ -606,6 +606,35 @@ class TestDashboardWsAttachments:
 
 
     @pytest.mark.asyncio
+    async def test_ws_chat_creates_event_but_drops_oversized_legacy_image(self):
+        adapter, bb = _chat_adapter("evt-oversized")
+        ws = AsyncMock()
+        user = auth.UserContext(user_id="u1", display_name="dev@example.com", email="dev@example.com")
+        
+        # 2MB image data URI (exceeds 1MB legacy limit, but under 10MB event budget)
+        oversize_image = "data:image/png;base64," + ("x" * 2_000_000)
+        chat_payload = {"message": "hello", "image": oversize_image}
+        
+        await adapter._handle_chat(ws, chat_payload, user)
+        
+        # Check bb.create_event was called WITHOUT the image since it's oversized
+        bb.create_event.assert_called_once()
+        args, kwargs = bb.create_event.call_args
+        initial_turns = kwargs.get("initial_turns", [])
+        if initial_turns:
+            assert initial_turns[0].image is None
+        else:
+            args_evt = args[0] if args else None
+            if args_evt and getattr(args_evt, "conversation", None):
+                assert args_evt.conversation[0].image is None
+        
+        frames = _WsAttachmentDriver.sent_frames(ws)
+        # Should emit invalid_payload (for the oversized image) and event_created
+        types = [(f.get("type"), f.get("kind", "")) for f in frames]
+        assert ("error", "invalid_payload") in types
+        assert ("event_created", "") in types
+
+    @pytest.mark.asyncio
     async def test_ws_chat_and_user_message_reject_malformed_image_and_attachments(self):
         """M2: Reject non-string image and non-list attachments."""
         adapter, bb, _ = _WsAttachmentDSL.make_reply_adapter("evt-wsrep-malformed")
@@ -642,7 +671,7 @@ class TestDashboardWsAttachments:
 
         # Use PNG attachments instead of text to avoid MAX_TEXT_BYTES limit
         atts = [
-            _WsAttachmentDriver.png_attachment(f"n{i}.png", extra=b"A" * 750_000)
+            _WsAttachmentDriver.png_attachment(f"n{i}.png", extra=b"A" * 350_000)
             for i in range(count)
         ]
         

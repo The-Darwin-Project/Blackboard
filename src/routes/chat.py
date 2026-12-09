@@ -111,7 +111,7 @@ async def create_chat_event(
                         status_code=403, detail="Not authorized to post to this event"
                     )
                 try:
-                    enforce_event_attachment_budget(existing.conversation, scrubbed_atts, legacy_image=request.image)
+                    enforce_event_attachment_budget(existing.conversation, scrubbed_atts, legacy_image=first_image)
                 except AttachmentValidationError as exc:
                     raise HTTPException(status_code=exc.status_code, detail=str(exc))
                 if auth_enabled and not user.email:

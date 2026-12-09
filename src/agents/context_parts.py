@@ -184,11 +184,13 @@ def extract_model_parts(response_parts: list[dict] | None) -> list[dict]:
     return [p for p in signed if p.get("functionCall") or p.get("thought")]
 
 
-def format_evidence_decay_reference(turn_index: int, tool_name: str, char_count: int) -> str:
+def format_evidence_decay_reference(turn_index: int, tool_name: str, char_count: int, *, recoverable: bool = True) -> str:
     """Format XML-fenced reference for decayed historical tool evidence."""
     raw_tool = str(tool_name or "tool")
     safe_tool = html.escape(sanitize_prompt_text(raw_tool, max_len=PROMPT_NAME_MAX_LEN), quote=True)
-    if raw_tool.strip() == "recall_pruned_turns":
+    if not recoverable:
+        body = f"Binary media archived in Blackboard Turn {turn_index} (omitted due to context decay; binary payloads cannot be recalled)."
+    elif raw_tool.strip() == "recall_pruned_turns":
         body = (
             f"Prior recall output archived in Blackboard Turn {turn_index}. "
             f"Do NOT recall Turn {turn_index}; use recall_pruned_turns on the original source turn number only if an exact omitted detail is strictly required."
@@ -875,11 +877,13 @@ def turn_to_parts(
                 safe_att_name = html.escape(re.sub(r"[\r\n]+", " ", str(getattr(att, "name", ""))), quote=True)
                 safe_mime = html.escape(re.sub(r"[\r\n]+", " ", str(getattr(att, "mime_type", ""))), quote=True)
                 size_bytes = getattr(att, "size_bytes", 0)
-                body = redact_secrets_only(sanitize_user_input_text(att.text_content, max_len=None))
-                if decay_evidence and len(body) > DECAY_MIN_CHARS:
+                raw_body = sanitize_user_input_text(att.text_content, max_len=None)
+                if decay_evidence and len(raw_body) > DECAY_MIN_CHARS:
                     body = format_evidence_decay_reference(
-                        turn_idx, f"attachment:{getattr(att, 'name', '')}", len(body)
+                        turn_idx, f"attachment:{getattr(att, 'name', '')}", len(raw_body)
                     )
+                else:
+                    body = redact_secrets_only(raw_body)
                 att_blocks.append(
                     f'\n<user_attachment name="{safe_att_name}" mime="{safe_mime}" bytes="{size_bytes}">\n'
                     f"{body}\n"
@@ -890,7 +894,7 @@ def turn_to_parts(
                     safe_att_name = html.escape(re.sub(r"[\r\n]+", " ", str(getattr(att, "name", ""))), quote=True)
                     safe_mime = html.escape(re.sub(r"[\r\n]+", " ", str(getattr(att, "mime_type", ""))), quote=True)
                     size_bytes = getattr(att, "size_bytes", 0) or len(att.data_url)
-                    ref = format_evidence_decay_reference(turn_idx, f"attachment:{getattr(att, 'name', '') or kind}", size_bytes)
+                    ref = format_evidence_decay_reference(turn_idx, f"attachment:{getattr(att, 'name', '') or kind}", size_bytes, recoverable=False)
                     att_blocks.append(
                         f'\n<user_attachment name="{safe_att_name}" mime="{safe_mime}" bytes="{size_bytes}">\n'
                         f"{ref}\n"
@@ -916,7 +920,7 @@ def turn_to_parts(
     if turn.image and not has_image_att:
         if decay_evidence:
             turn_idx = turn_index or getattr(turn, "turn", 0)
-            ref = format_evidence_decay_reference(turn_idx, "attachment:image", len(turn.image))
+            ref = format_evidence_decay_reference(turn_idx, "attachment:image", len(turn.image), recoverable=False)
             if parts and "text" in parts[0]:
                 parts[0]["text"] = f"{parts[0]['text']}\n{ref}" if parts[0]["text"] else ref
         else:

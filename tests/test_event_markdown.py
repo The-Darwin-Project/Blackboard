@@ -684,6 +684,8 @@ def test_t6_event_markdown_renders_binary_attachment_metadata_without_raw_base64
     assert "data:application/pdf;base64" not in md
 
 
+
+
 def test_t6_event_markdown_renders_text_attachments_escaped_and_4_space_indented():
     """T-6: Text attachment bodies are HTML-escaped via _esc() and 4-space indented so
     <script> cannot execute in rehype-raw and column-0 `### Turn 2` cannot split parseReport.ts."""
@@ -714,7 +716,6 @@ def test_t6_event_markdown_renders_text_attachments_escaped_and_4_space_indented
     # Ensure no column-0 heading was injected from the attached log body
     assert "\n### Turn 2 - brain (response)" not in md
     assert "\n## Conversation\nline 4" not in md
-
 
 def test_m7_event_markdown_renders_text_attachments_in_indented_fenced_blocks():
     """M7: Text attachment bodies are rendered inside an indented dynamic fenced code block."""
@@ -747,3 +748,28 @@ def test_m7_event_markdown_renders_text_attachments_in_indented_fenced_blocks():
     assert "    ### Turn 2 - brain (response)" in md
     assert "    ````\n" in md
 
+def test_m7_event_markdown_upgrades_to_5_backticks_if_content_has_4():
+    """M7: Text attachment bodies upgrade the outer fence to 5 backticks if content has 4 backticks."""
+    from src.models import TurnAttachment
+
+    turn = _make_turn(
+        actor="user",
+        action="message",
+        thoughts="Inspect this log",
+        attachments=[
+            TurnAttachment(
+                name="pod.log",
+                mime_type="text/plain",
+                kind="text",
+                size_bytes=128,
+                text_content="````\nsome code\n````",
+            ),
+        ],
+    )
+    md = Brain._event_to_markdown(_make_event(turn))
+
+    # Must use 5 backticks for the outer fence since content has 4
+    assert "    `````text" in md
+    assert "    ````\n" in md
+    assert "    some code" in md
+    assert "    `````\n" in md

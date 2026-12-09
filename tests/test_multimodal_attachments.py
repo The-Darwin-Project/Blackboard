@@ -139,6 +139,58 @@ class BrainContextDSL:
 
 
 class TestTurnToPartsMultimodalAndSecurity:
+    def test_f9_f11_decayed_binary_attachments_omit_recall_instruction(self):
+        """F-9/F-11: Decayed binary and turn.image references omit recall_pruned_turns since they cannot be recalled,
+        while decayed text attachments still include it."""
+        dsl = BrainContextDSL()
+        
+        turn1 = ConversationTurn(
+            turn=1, actor="user", action="message", thoughts="hi",
+            attachments=[
+                MultimodalFixtureDriver.make_pdf_attachment("doc.pdf"),
+                MultimodalFixtureDriver.make_image_attachment("pic.png"),
+                MultimodalFixtureDriver.make_text_attachment("app.log", "log line\n" * 60),
+            ]
+        )
+        
+        turn2 = ConversationTurn(
+            turn=2, actor="user", action="message", thoughts="hi",
+            image="data:image/png;base64,aGVsbG8=",
+            attachments=[
+                MultimodalFixtureDriver.make_text_attachment("app2.log", "log line\n" * 60),
+            ]
+        )
+        
+        parts1 = dsl.assemble_turn(turn1, decay_evidence=True)
+        assert len(parts1) == 1
+        text1 = parts1[0]["text"]
+        
+        assert 'tool="attachment:doc.pdf"' in text1
+        assert 'tool="attachment:pic.png"' in text1
+        assert 'tool="attachment:app.log"' in text1
+        
+        import re
+        blocks1 = re.findall(r"<blackboard_evidence_reference.*?</blackboard_evidence_reference>", text1, re.DOTALL)
+        for b in blocks1:
+            if 'tool="attachment:app.log"' in b:
+                assert "recall_pruned_turns" in b
+            else:
+                assert "recall_pruned_turns" not in b
+                
+        parts2 = dsl.assemble_turn(turn2, decay_evidence=True)
+        assert len(parts2) == 1
+        text2 = parts2[0]["text"]
+        
+        assert 'tool="attachment:image"' in text2
+        assert 'tool="attachment:app2.log"' in text2
+        
+        blocks2 = re.findall(r"<blackboard_evidence_reference.*?</blackboard_evidence_reference>", text2, re.DOTALL)
+        for b in blocks2:
+            if 'tool="attachment:app2.log"' in b:
+                assert "recall_pruned_turns" in b
+            else:
+                assert "recall_pruned_turns" not in b
+
     """T-5: turn_to_parts sanitizes text attachments, escapes XML attrs, decays large bodies, and deduplicates image."""
 
     def test_t5_text_image_pdf_and_legacy_image_assembly(self):

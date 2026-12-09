@@ -1,17 +1,17 @@
 // ui/src/components/TurnAttachments.tsx
 // @ai-rules:
 // 1. [Constraint]: <= 100 lines. Deduplicates legacy image when attachments exist; opens binary via Blob URL (60s + unmount revoke).
-// 2. [Security]: Strictly allowlists data:image/(png|jpeg|jpg|webp|gif);base64, and data:application/pdf;base64,; wraps text in N+1 fences.
+// 2. [Security]: Strictly allowlists data:image/(png|jpeg|jpg|webp|gif);base64, and data:application/pdf;base64, for blobs & img src; wraps text.
 import { useEffect, useRef, useState } from 'react';
 import { FileCode, FileText } from 'lucide-react';
 import type { TurnAttachment } from '../api/types';
 import MarkdownViewer from './MarkdownViewer';
 
 const DATA_URL_RE = /^data:(image\/(?:png|jpeg|jpg|webp|gif)|application\/pdf);base64,([A-Za-z0-9+/=]+)$/i;
+const isSafeImageSrc = (u?: string | null): u is string => Boolean(u && (/^data:image\/(?:png|jpeg|jpg|webp|gif);base64,[A-Za-z0-9+/=]+$/i.test(u) || /^https?:\/\/|^blob:/i.test(u)));
 
 function formatBytes(bytes: number): string {
-  if (bytes < 1024) return `${bytes} B`;
-  return bytes < 1_048_576 ? `${(bytes / 1024).toFixed(1)} KB` : `${(bytes / 1_048_576).toFixed(1)} MB`;
+  return bytes < 1024 ? `${bytes} B` : bytes < 1_048_576 ? `${(bytes / 1024).toFixed(1)} KB` : `${(bytes / 1_048_576).toFixed(1)} MB`;
 }
 
 function fenceTextAttachment(name: string, text: string): string {
@@ -58,7 +58,7 @@ export default function TurnAttachments({ attachments, legacyImage }: { attachme
     timersRef.current.add(tid);
   };
 
-  const showLegacy = Boolean(legacyImage && !attachments?.some((a) => a.kind === 'image'));
+  const showLegacy = Boolean(legacyImage && isSafeImageSrc(legacyImage) && !attachments?.some((a) => a.kind === 'image'));
   const hasAtts = Boolean(attachments && attachments.length > 0);
   if (!hasAtts && !showLegacy) return null;
 
@@ -73,7 +73,7 @@ export default function TurnAttachments({ attachments, legacyImage }: { attachme
         />
       )}
       {hasAtts && attachments!.map((att, idx) =>
-          att.kind === 'image' && att.data_url ? (
+          att.kind === 'image' && isSafeImageSrc(att.data_url) ? (
             <img
               key={`${att.name}-${idx}`}
               src={att.data_url}

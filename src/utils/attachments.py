@@ -8,9 +8,9 @@ import base64, re
 from typing import Sequence
 from ..models import TurnAttachment
 from .pii_redaction import redact_secrets_only
-from .attachment_limits import (MAX_ATTACHMENTS_PER_TURN, MAX_IMAGE_BYTES, MAX_PDF_BYTES, MAX_TEXT_BYTES, MAX_TURN_TOTAL_BYTES, MAX_FILENAME_CHARS,
-    MAX_MIME_CHARS, MAX_EVENT_ATTACHMENT_BYTES, MAX_IMAGE_DATA_URI_LEN, MAX_PDF_DATA_URI_LEN, AttachmentValidationError, sanitize_attachment_filename,
-    is_credential_file, enforce_event_attachment_budget, sanitize_declared_mime)
+from .attachment_limits import (MAX_ATTACHMENTS_PER_TURN, MAX_TEXT_BYTES, MAX_TURN_TOTAL_BYTES, MAX_MIME_CHARS,
+    MAX_IMAGE_DATA_URI_LEN, MAX_PDF_DATA_URI_LEN, MAX_PDF_RAW_BYTES, AttachmentValidationError, sanitize_attachment_filename,
+    is_credential_file, sanitize_declared_mime)
 
 _BLOCKED_EXTS = (".svg", ".zip", ".tar", ".gz", ".tgz", ".7z", ".rar", ".doc", ".docx", ".xls", ".xlsx", ".ppt", ".pptx", ".exe", ".dll", ".so", ".dylib", ".bin", ".wasm", ".pyc", ".class", ".jar")
 _BLOCKED_MIMES = {"image/svg+xml", "application/zip", "application/gzip", "application/x-tar", "application/x-msdownload"}
@@ -40,7 +40,7 @@ def _validate_one(att: TurnAttachment) -> tuple[TurnAttachment, int]:
     clean_name = sanitize_attachment_filename(att.name)
     if not clean_name or clean_name in {".", ".."}: raise AttachmentValidationError("Invalid attachment filename", status_code=422)
     mime = sanitize_declared_mime(att.mime_type)
-    if is_credential_file(clean_name): raise AttachmentValidationError(f"Credential file rejected: {clean_name}", status_code=422)
+    if is_credential_file(att.name) or is_credential_file(clean_name): raise AttachmentValidationError(f"Credential file rejected: {clean_name}", status_code=422)
     if clean_name.lower().endswith(_BLOCKED_EXTS) or mime in _BLOCKED_MIMES or mime.startswith(("application/vnd.openxmlformats", "application/vnd.ms-", "application/msword")):
         raise AttachmentValidationError(f"Blocked file type: {clean_name or mime}", status_code=422)
     if att.kind == "image":
@@ -56,8 +56,8 @@ def _validate_one(att: TurnAttachment) -> tuple[TurnAttachment, int]:
         if len(url) > MAX_PDF_DATA_URI_LEN: raise AttachmentValidationError("PDF attachment too large", status_code=413)
         try: raw = base64.b64decode(url.split(",", 1)[1].strip(), validate=True)
         except Exception as exc: raise AttachmentValidationError("Invalid PDF base64 encoding", status_code=422) from exc
-        if len(raw) > 2_097_152 or not raw.startswith(b"%PDF-"):
-            raise AttachmentValidationError("Invalid or oversized PDF payload", status_code=413 if len(raw) > 2_097_152 else 422)
+        if len(raw) > MAX_PDF_RAW_BYTES or not raw.startswith(b"%PDF-"):
+            raise AttachmentValidationError("Invalid or oversized PDF payload", status_code=413 if len(raw) > MAX_PDF_RAW_BYTES else 422)
         return att.model_copy(update={"name": clean_name, "mime_type": "application/pdf", "text_content": None, "size_bytes": len(raw)}), len(url)
     raw_text = att.text_content or ""
     if "\x00" in raw_text or "PRIVATE KEY-----" in raw_text: raise AttachmentValidationError("Rejected NUL byte or private key in text attachment", status_code=422)
