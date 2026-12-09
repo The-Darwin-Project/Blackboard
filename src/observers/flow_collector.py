@@ -47,9 +47,9 @@ def _norm_wip_team(raw: str | None, *, workspace_scope: str | None = None, sourc
     if not raw or not isinstance(raw, str):
         return "private" if (workspace_scope is None and source in ("chat", "slack")) else "global"
     cleaned = raw.strip().lower()
-    if TEAM_SLUG_RE.match(cleaned): return cleaned
+    if TEAM_SLUG_RE.fullmatch(cleaned): return cleaned
     cleaned = _TEAM_KEY_RE.sub("-", cleaned).strip("-")[:64].strip("-")
-    return cleaned if (cleaned and TEAM_SLUG_RE.match(cleaned)) else "global"
+    return cleaned if (cleaned and TEAM_SLUG_RE.fullmatch(cleaned)) else "global"
 
 
 def _aggregate_wip_by_team(meta_map: dict) -> dict[str, int]:

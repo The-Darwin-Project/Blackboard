@@ -14,10 +14,10 @@ from ..iam.authz_tenancy import can_mutate_tenant_item, can_view_tenant_item, in
 from ..iam.authz_tenant_deps import extract_requested_scope, resolve_d8_optional_caller
 from ..iam.binding_resolver import resolve_automated_stamp
 from ..iam.models import PrincipalContext, TeamRole
-from ..iam.runtime import is_iam_enabled
+from ..iam.runtime import is_iam_enabled, is_tenancy_enforced
 T = TypeVar("T")
 _log = logging.getLogger("darwin.routes.tenant_http_helpers")
-def is_tenant_iam_active() -> bool: return is_iam_enabled() and auth.is_auth_enabled()
+def is_tenant_iam_active() -> bool: return is_tenancy_enforced()
 def _is_break_glass(principal: Any) -> bool:
     return bool(getattr(principal, "iam_degraded", False) is True and getattr(principal, "break_glass_eligible", False) is True)
 def is_bff_service_probe(request: Request) -> bool:
@@ -92,9 +92,9 @@ def assert_d8_item_access(request: Request, caller: Any, event: Any, *, mutate: 
     if event is None: raise HTTPException(404, detail=not_found_detail)
     if caller is not None:
         return (assert_can_mutate_item_or_403(caller, event, min_team_role="member", not_found_detail=not_found_detail) if mutate else assert_can_view_item_or_403(caller, event, not_found_detail=not_found_detail))
-    if is_iam_enabled() and infer_tenant_stamp(event).workspace_scope == "private":
+    if is_tenancy_enforced() and infer_tenant_stamp(event).workspace_scope == "private":
         reg, req_host = getattr(getattr(getattr(request, "app", None), "state", None), "agent_registry", None), (getattr(getattr(request, "client", None), "host", None) or "").strip()
         eid = getattr(event, "id", None) or getattr(event, "event_id", None)
-        if not reg or not any((getattr(c, "current_event_id", None) == eid or getattr(c, "bound_event_id", None) == eid) and req_host == (getattr(getattr(getattr(c, "ws", None), "client", None), "host", None) or req_host or "") for c in (getattr(reg, "_agents", None) or {}).values()):
+        if not reg or not any((getattr(c, "current_event_id", None) == eid or getattr(c, "bound_event_id", None) == eid) and req_host and (ws_h := (getattr(getattr(getattr(c, "ws", None), "client", None), "host", None) or "").strip()) and req_host == ws_h for c in (getattr(reg, "_agents", None) or {}).values()):
             raise HTTPException(403, detail="Forbidden")
     return event

@@ -19,6 +19,7 @@ from src.iam.runtime import is_iam_enabled
 logger = logging.getLogger("darwin.iam.authz_tenant_deps")
 _D8_AUTH_HEADERS = ("authorization", "x-bff-token", "x-forwarded-email")
 _D8_PROXY_HEADERS = ("x-forwarded-for", "x-forwarded-host", "x-forwarded-proto", "forwarded")
+_CGNAT_NET = ipaddress.ip_network("100.64.0.0/10")
 
 
 async def require_tenant_read(request: Request) -> PrincipalContext:
@@ -61,7 +62,7 @@ def _is_external_d8_request(request: Request) -> bool:
         return False
     try:
         ip = ipaddress.ip_address(host)
-        return not (ip.is_loopback or ip.is_private)
+        return not (ip.is_loopback or ip.is_private or (ip.version == 4 and ip in _CGNAT_NET))
     except ValueError:
         return True
 

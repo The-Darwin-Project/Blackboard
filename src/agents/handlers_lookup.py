@@ -21,7 +21,7 @@ import time
 from typing import TYPE_CHECKING, Any
 
 from ..iam.authz_tenancy import infer_tenant_stamp
-from ..iam.runtime import is_iam_enabled
+from ..iam.runtime import is_tenancy_enforced
 from ..models import ConversationTurn
 from ..utils.jarvis_ack import safe_score as _safe_score
 from ..utils.pii_redaction import redact_pii
@@ -264,7 +264,7 @@ async def handle_consult_deep_memory(
         except Exception as e:
             logger.warning(f"Deep memory event search failed: {e}")
             results = None
-        if results and is_iam_enabled():
+        if results and is_tenancy_enforced():
             results = [r for r in results if is_cross_event_visible(ev_for_ctx, r.get("payload") or {})]
         if results:
             has_results = True
@@ -384,7 +384,7 @@ _JOURNAL_EID_RE = re.compile(r"\[([A-Za-z0-9_-]+)\]")
 
 async def _filter_journal_entries_for_caller(bb: Any, caller_event: Any, entries: list[Any], *, service_name: str) -> list[Any]:
     """Hide private general and cross-tenant journal entries from unauthorized callers."""
-    if not entries or not is_iam_enabled(): return entries
+    if not entries or not is_tenancy_enforced(): return entries
     priv_ids: set[str] = set()
     priv_fn = getattr(bb, "_priv_journal_ids", None)
     if callable(priv_fn):
@@ -438,10 +438,10 @@ async def handle_lookup_journal(
         _safe_int(args.get("limit"), default=_JOURNAL_DEFAULT_LIMIT) or _JOURNAL_DEFAULT_LIMIT,
     )
     bb = ctx.get_blackboard()
-    caller_event = await bb.get_event(event_id) if is_iam_enabled() and callable(getattr(bb, "get_event", None)) else None
+    caller_event = await bb.get_event(event_id) if is_tenancy_enforced() and callable(getattr(bb, "get_event", None)) else None
     if service_name:
         entries = await ctx.get_cached_journal(service_name)
-        if entries and is_iam_enabled(): entries = await _filter_journal_entries_for_caller(bb, caller_event, list(entries), service_name=service_name)
+        if entries and is_tenancy_enforced(): entries = await _filter_journal_entries_for_caller(bb, caller_event, list(entries), service_name=service_name)
         if entries:
             total = len(entries)
             selected = list(reversed(entries[-limit:]))
@@ -452,7 +452,7 @@ async def handle_lookup_journal(
             journal_text = f"## Ops Journal: {service_name}\n\nNo entries found."
     else:
         recent_fn = getattr(bb, "get_recent_journal_entries", None)
-        if is_iam_enabled() and callable(recent_fn):
+        if is_tenancy_enforced() and callable(recent_fn):
             try: supports_kw = "include_private_general" in inspect.signature(recent_fn).parameters
             except (TypeError, ValueError): supports_kw = False
             entries = await (recent_fn(include_private_general=False) if supports_kw else recent_fn())

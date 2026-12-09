@@ -339,7 +339,7 @@ from ..models import (
     _resolve_phase,
 )
 from ..iam.authz_tenancy import infer_tenant_stamp
-from ..iam.runtime import is_iam_enabled
+from ..iam.runtime import is_tenancy_enforced
 from ..ports import BroadcastPort, JarvisPeerPort
 from ..utils.event_markdown import event_to_markdown
 from ..utils.jira_context import extract_jira_context
@@ -1605,7 +1605,7 @@ async def _build_event_state_tail_block(
     else:
         raw_rc = await _safe_bb_call(bb, "get_recent_closed_for_service", event.service, minutes=15)
         recent_closed_raw, rc_filtered = (raw_rc if isinstance(raw_rc, (list, tuple)) else []), False
-    if recent_closed_raw and is_iam_enabled() and not rc_filtered:
+    if recent_closed_raw and is_tenancy_enforced() and not rc_filtered:
         recent_closed_raw = [
             it for it in recent_closed_raw
             if isinstance((cid := it[0] if isinstance(it, (list, tuple)) and it else None), str)
@@ -1623,7 +1623,7 @@ async def _build_event_state_tail_block(
 
     # 8. Live service journal
     journal_lines: list[str] = []
-    is_priv_event = is_iam_enabled() and infer_tenant_stamp(event).workspace_scope == "private"
+    is_priv_event = is_tenancy_enforced() and infer_tenant_stamp(event).workspace_scope == "private"
     journal_fn = getattr(brain, "_get_journal_cached", None)
     if callable(journal_fn):
         try:
@@ -1635,7 +1635,7 @@ async def _build_event_state_tail_block(
             else:
                 raw_journal = journal_fn(event.service)
             if inspect.isawaitable(raw_journal): raw_journal = await raw_journal
-            if is_iam_enabled() and isinstance(raw_journal, (list, tuple)) and raw_journal:
+            if is_tenancy_enforced() and isinstance(raw_journal, (list, tuple)) and raw_journal:
                 from .handlers_lookup import _filter_journal_entries_for_caller
                 raw_journal = await _filter_journal_entries_for_caller(bb, event, list(raw_journal), service_name=event.service)
             if isinstance(raw_journal, (list, tuple)) and raw_journal:
@@ -1700,7 +1700,7 @@ async def _build_event_state_tail_block(
 
     # 11. Transient micro-overlays (plus tenant workspace overlay when IAM is enabled)
     transient_overlays = _build_transient_overlays(brain, context_cache)
-    if is_iam_enabled():
+    if is_tenancy_enforced():
         stamp = infer_tenant_stamp(event)
         transient_overlays = [format_tenant_overlay(workspace_scope=stamp.workspace_scope, team_id=stamp.team_id, workspace_id=stamp.workspace_id, created_by_email=stamp.created_by_email), *transient_overlays]
 
@@ -4555,7 +4555,7 @@ class Brain:
             flags["has_related"] = has_related
 
             recent_closed = await self.blackboard.get_recent_closed_for_service(event.service, minutes=15)
-            if recent_closed and is_iam_enabled():
+            if recent_closed and is_tenancy_enforced():
                 recent_closed = [it for it in recent_closed if isinstance((cid := it[0] if isinstance(it, (list, tuple)) and it else None), str) and (cand := await self.blackboard.get_event(cid)) is not None and is_cross_event_visible(event, cand)]
             flags["_cached_recent_closed"], flags["_cached_recent_closed_filtered"], flags["has_recent_closed"] = recent_closed, True, bool(recent_closed)
 
@@ -7352,7 +7352,7 @@ class Brain:
         # Append to service ops journal (temporal memory; skip private events)
         if event:
             turns = len(event.conversation)
-            if not (is_iam_enabled() and infer_tenant_stamp(event).workspace_scope == "private"):
+            if not (is_tenancy_enforced() and infer_tenant_stamp(event).workspace_scope == "private"):
                 await self.blackboard.append_journal(event.service, f"[{event_id}] {summary}")
                 # Invalidate journal cache for this service (immediate freshness)
                 self._journal_cache.pop(event.service, None)
@@ -7591,9 +7591,9 @@ class Brain:
             from ..iam.authz_tenancy import TenantStamp, can_mutate_tenant_item, resolve_interactive_scope
             from ..iam.binding_resolver import resolve_automated_stamp
             from ..iam.models import IAMForbiddenError, PrincipalContext
-            from ..iam.runtime import is_iam_enabled
+            from ..iam.runtime import is_tenancy_enforced
 
-            if is_iam_enabled():
+            if is_tenancy_enforced():
                 auto_stamp = await resolve_automated_stamp([("kargo_project", project), ("service", status["service"])])
                 if user is not None and isinstance(user, PrincipalContext):
                     if not can_mutate_tenant_item(user, auto_stamp, min_team_role="member"):
@@ -7916,7 +7916,7 @@ class Brain:
                         except Exception as e:
                             logger.warning(f"Report persistence failed for {eid} (non-fatal): {e}")
                         # Write to ops journal so Brain has temporal context for stale closures
-                        if not (is_iam_enabled() and infer_tenant_stamp(event).workspace_scope == "private"):
+                        if not (is_tenancy_enforced() and infer_tenant_stamp(event).workspace_scope == "private"):
                             try:
                                 await self.blackboard.append_journal(
                                     event.service,

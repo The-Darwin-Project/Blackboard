@@ -1594,8 +1594,8 @@ class GitHubPlatform:
     @staticmethod
     async def _resolve_github_stamp_kwargs(owner: str, repo: str, service: str) -> dict[str, Any]:
         from ..iam.binding_resolver import resolve_automated_stamp
-        from ..iam.runtime import is_iam_enabled
-        if not is_iam_enabled(): return {}
+        from ..iam.runtime import is_tenancy_enforced
+        if not is_tenancy_enforced(): return {}
         stamp = await resolve_automated_stamp([("github_repo", f"{owner}/{repo}"), ("service", service)])
         return {"workspace_scope": stamp.workspace_scope, "team_id": stamp.team_id, "workspace_id": stamp.workspace_id}
 

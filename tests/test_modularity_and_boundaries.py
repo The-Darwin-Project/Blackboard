@@ -372,6 +372,10 @@ class TestHexagonalBoundaries:
         if helm_bin or os.getenv("CI"):
             assert helm_bin, "helm CLI required to verify chart security guards"
             ok = subprocess.run([helm_bin, "template", "darwin-brain", "helm/"], cwd=str(REPO_ROOT), capture_output=True, text=True, timeout=20)
-            assert ok.returncode == 0 and "kind: NetworkPolicy" in ok.stdout and "darwin-brain-brain-ingress" in ok.stdout and "release-console-services" in ok.stdout
+            assert ok.returncode == 0 and "kind: NetworkPolicy" in ok.stdout and "darwin-brain-brain-ingress" in ok.stdout and "policy-group: ingress" in ok.stdout and "release-console-services" not in ok.stdout
+            bff = subprocess.run([helm_bin, "template", "darwin-brain", "helm/", "--set", "networkPolicy.brain.allowedNamespaces[0]=bff-ns"], cwd=str(REPO_ROOT), capture_output=True, text=True, timeout=20)
+            assert bff.returncode == 0 and "bff-ns" in bff.stdout
+            ing = subprocess.run([helm_bin, "template", "darwin-brain", "helm/", "-s", "templates/networkpolicy-brain.yaml", "--set", "route.enabled=false", "--set", "ingress.enabled=true"], cwd=str(REPO_ROOT), capture_output=True, text=True, timeout=20)
+            assert ing.returncode == 0 and "namespaceSelector: {}" in " ".join(ing.stdout.split()) and "policy-group: ingress" not in ing.stdout
             bad = subprocess.run([helm_bin, "template", "darwin-brain", "helm/", "--set", "route.tls.termination=passthrough"], cwd=str(REPO_ROOT), capture_output=True, text=True, timeout=20)
             assert bad.returncode != 0 and "passthrough" in bad.stderr

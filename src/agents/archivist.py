@@ -62,7 +62,7 @@ from datetime import datetime
 from typing import TYPE_CHECKING, Any
 
 from ..iam.authz_tenancy import infer_tenant_stamp, is_private_casual_general
-from ..iam.runtime import is_iam_enabled
+from ..iam.runtime import is_tenancy_enforced
 
 if TYPE_CHECKING:
     from ..models import EventDocument
@@ -390,7 +390,7 @@ class Archivist:
         for consistent schema and authorization boundary enforcement.
         """
         try:
-            if is_iam_enabled() and infer_tenant_stamp(event).workspace_scope == "private":
+            if is_tenancy_enforced() and infer_tenant_stamp(event).workspace_scope == "private":
                 logger.debug("Archivist skipping private event %s", getattr(event, "id", "?"))
                 return
             if not await self._ensure_initialized():
@@ -650,7 +650,7 @@ class Archivist:
                     continue
 
                 payload = memory.get("payload", {})
-                if is_iam_enabled() and infer_tenant_stamp(payload).workspace_scope == "private":
+                if is_tenancy_enforced() and infer_tenant_stamp(payload).workspace_scope == "private":
                     continue
                 service = payload.get("service")
                 await self._extract_and_store_graph(payload, service, eid)
@@ -687,7 +687,7 @@ class Archivist:
             backfilled = 0
             for eid, _ in missing:
                 event = await blackboard.get_event(eid)
-                if event and not (is_iam_enabled() and is_private_casual_general(event)):
+                if event and not (is_tenancy_enforced() and is_private_casual_general(event)):
                     logger.info(f"Backfill: archiving missed event {eid}")
                     await self.archive_event(event)
                     backfilled += 1

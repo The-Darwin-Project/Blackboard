@@ -11,9 +11,9 @@ import type { ActiveEvent, IamMeResponse, IamTeam } from '../api/types';
 
 const jsonResp = (data: unknown, status = 200) => new Response(JSON.stringify(data), { status, headers: { 'Content-Type': 'application/json' } });
 const makeMe = (over: Partial<IamMeResponse> = {}): IamMeResponse => ({
-  user_id: 'u1', email: 'ada@redhat.com', display_name: 'Ada', full_name: 'Ada Lovelace',
+  user_id: 'u1', email: 'ada@example.com', display_name: 'Ada', full_name: 'Ada Lovelace',
   iam_enabled: true, resolution: 'l1', iam_degraded: false, break_glass_eligible: false,
-  is_platform_admin: false, is_platform_admin_source: null, enforce_onboarding: true, contact_email: 'admin@redhat.com',
+  is_platform_admin: false, is_platform_admin_source: null, enforce_onboarding: true, contact_email: 'admin@example.com',
   onboarding_completed_at: '2026-12-06T00:00:00Z', ai_governance_ack_at: '2026-12-06T00:00:00Z',
   github_username: null, gitlab_username: null, default_view: 'workspace', default_scope: 'private',
   team_memberships: [{ team_slug: 'alpha', role: 'member', source: 'manual' }], managed_team_slugs: [], ...over,
@@ -24,7 +24,7 @@ const makeEvent = (id: string, over: Record<string, unknown> = {}): ActiveEvent 
 const createQc = () => new QueryClient({ defaultOptions: { queries: { retry: false } } });
 
 function mockAuthAndWs(wsSend = vi.fn(), iamEnabled = true) {
-  vi.doMock('../contexts/AuthContext', () => ({ useAuth: () => ({ user: { profile: { email: 'ada@redhat.com', name: 'Ada' } }, isAuthenticated: true, isLoading: false, isRenewing: false, authConfig: { enabled: true }, iamEnabled, trustedProxyEnabled: false, loginDisclaimer: '', postLoginRedirect: '/', login: vi.fn(), logout: vi.fn(), getAccessToken: () => 'tok', renewToken: vi.fn() }) }));
+  vi.doMock('../contexts/AuthContext', () => ({ useAuth: () => ({ user: { profile: { email: 'ada@example.com', name: 'Ada' } }, isAuthenticated: true, isLoading: false, isRenewing: false, authConfig: { enabled: true }, iamEnabled, trustedProxyEnabled: false, loginDisclaimer: '', postLoginRedirect: '/', login: vi.fn(), logout: vi.fn(), getAccessToken: () => 'tok', renewToken: vi.fn() }) }));
   vi.doMock('../contexts/WebSocketContext', () => ({ useWSConnection: () => ({ connected: true, reconnecting: false, connectionDegraded: false, send: wsSend, reconnect: vi.fn() }), useWSMessage: vi.fn(), useWSReconnect: vi.fn() }));
 }
 function stubIamFetch(getMe: () => IamMeResponse, extra?: (url: string, init?: RequestInit) => Response | null) {

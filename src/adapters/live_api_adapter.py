@@ -157,8 +157,8 @@ _STABILIZATION_WATCH_TIMEOUT_S = 30.0
 
 def _is_private_event(event: Any) -> bool:
     from ..iam.authz_tenancy import infer_tenant_stamp
-    from ..iam.runtime import is_iam_enabled
-    if not is_iam_enabled() or event is None:
+    from ..iam.runtime import is_tenancy_enforced
+    if not is_tenancy_enforced() or event is None:
         return False
     return getattr(event, "workspace_scope", None) == "private" or infer_tenant_stamp(event).workspace_scope == "private"
 
@@ -1158,9 +1158,9 @@ class LiveAPIAdapter:
     async def _tool_get_pulse_history(self, event_id: str, last_n_minutes: int = 10) -> str:
         if not event_id:
             return "Error: event_id required"
-        from ..iam.runtime import is_iam_enabled
+        from ..iam.runtime import is_tenancy_enforced
         prefetched_event = None
-        if is_iam_enabled():
+        if is_tenancy_enforced():
             if (prefetched_event := await self._blackboard.get_event(event_id)) is not None and _is_private_event(prefetched_event):
                 return f"No pulse batches for {event_id} in last {last_n_minutes} minutes."
         since_ts = time.time() - (last_n_minutes * 60)
@@ -1306,8 +1306,8 @@ class LiveAPIAdapter:
         # requires cross-service visibility to detect patterns spanning multiple services.
         knowledge = await self._archivist.search_knowledge(query, limit=3) if hasattr(self._archivist, "search_knowledge") else []
         from ..iam.authz_tenancy import infer_tenant_stamp
-        from ..iam.runtime import is_iam_enabled
-        iam_on = is_iam_enabled()
+        from ..iam.runtime import is_tenancy_enforced
+        iam_on = is_tenancy_enforced()
         memories = [
             m for m in (await self._archivist.search(query, limit=3) or [])
             if (infer_tenant_stamp(m.get("payload") or {}).workspace_scope == "global" if iam_on else not _is_private_event(m.get("payload") or {}))
@@ -1703,8 +1703,8 @@ class LiveAPIAdapter:
                 return None
 
         from ..iam.authz_tenancy import infer_tenant_stamp
-        from ..iam.runtime import is_iam_enabled
-        iam_on = is_iam_enabled()
+        from ..iam.runtime import is_tenancy_enforced
+        iam_on = is_tenancy_enforced()
         summary_lines, visible_active_ids = [], []
         for eid in active_ids:
             eid_str = eid.decode("utf-8", errors="replace") if isinstance(eid, bytes) else str(eid)

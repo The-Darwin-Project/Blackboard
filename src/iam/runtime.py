@@ -14,11 +14,15 @@ def is_iam_enabled() -> bool:
     """Return True when IAM_ENABLED=true (evaluated dynamically)."""
     return os.getenv("IAM_ENABLED", "false").lower() == "true"
 
+def is_tenancy_enforced() -> bool:
+    """Return True when IAM_ENABLED=true AND HTTP auth (Dex or TrustedProxy) is active."""
+    if not is_iam_enabled(): return False
+    from src import auth
+    return auth.is_auth_enabled()
 
 def is_enforce_onboarding() -> bool:
     """Return True when IAM_ENFORCE_ONBOARDING=true (PR 2 onboarding gate)."""
     return os.getenv("IAM_ENFORCE_ONBOARDING", "false").lower() == "true"
-
 
 def is_ocp_group_sync_enabled() -> bool:
     """Return True when IAM_OCP_GROUP_SYNC_ENABLED=true (default true)."""
@@ -27,16 +31,10 @@ def is_ocp_group_sync_enabled() -> bool:
 
 class _IamRuntime:
     def __init__(self) -> None:
-        self.pool: Any = None
-        self.repo: Any = None
-        self.cache: Any = None
-        self.ocp_group_gate: Any = None
-        self.reconnect_task: asyncio.Task | None = None
-        self.notifier: Any = None
+        self.pool: Any = None; self.repo: Any = None; self.cache: Any = None
+        self.ocp_group_gate: Any = None; self.reconnect_task: asyncio.Task | None = None; self.notifier: Any = None
 
-
-_RUNTIME = _IamRuntime()
-_UNSET = object()
+_RUNTIME, _UNSET = _IamRuntime(), object()
 
 
 def set_iam_runtime(

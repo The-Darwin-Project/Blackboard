@@ -1122,9 +1122,9 @@ class JenkinsObserver:
 
             try:
                 from ..iam.binding_resolver import resolve_automated_stamp
-                from ..iam.runtime import is_iam_enabled
+                from ..iam.runtime import is_tenancy_enforced
                 reason, create_kwargs = f"CI gating failure: {service_name}", {}
-                if is_iam_enabled():
+                if is_tenancy_enforced():
                     candidates = [p for _, m in signals for p in ((("ci_job", m["job_name"]),) if m.get("job_name") else ()) + ((("service", m["service"]),) if m.get("service") else ())] + [("service", service_name)]
                     stamp = await resolve_automated_stamp(candidates)
                     create_kwargs = {"workspace_scope": stamp.workspace_scope, "team_id": stamp.team_id, "workspace_id": stamp.workspace_id}

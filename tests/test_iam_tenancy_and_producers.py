@@ -128,7 +128,7 @@ class TestT1SchemaV3BindingResolverAndChannelConfig:
         assert normalize_resource_key("github_repo", "https://github.com/Org/Repo.git") == "org/repo"
         assert normalize_resource_key("jira_project", " VMER ") == "vmer" and normalize_resource_key("argocd_app", "prod/payments-api") == "prod/payments-api"
         assert canonical_workspace_id("team", team_id="sre_core") == "team:sre_core" and TEAM_SLUG_RE.match("sre_core") and TeamCreateRequest(slug="sre_core", name="SRE Core").slug == "sre_core"  # CR-03
-        assert infer_tenant_stamp({"source": "slack", "triggered_by": "Thomas Ason"}).workspace_id == "private:__legacy_unowned__"  # CR-03
+        assert infer_tenant_stamp({"source": "slack", "triggered_by": "Alex Example"}).workspace_id == "private:__legacy_unowned__"  # CR-03
         assert normalize_resource_key("gitlab_repo", "https://gitlab.example/group/alpha-gl/-/merge_requests/9") == "group/alpha-gl"  # CR-12
         async with _IamTenancyDriver() as drv:
             await _seed_tenancy_users(drv.repo); await _onboard_all(drv.repo, "pa@example.com", "ta@example.com", "alpha-member@example.com")
@@ -239,7 +239,7 @@ class TestT3All18ProducersAndOffModeZeroIO:
             await _seed_tenancy_users(drv.repo); await _onboard_all(drv.repo, "pa@example.com", "alpha-member@example.com")
             for rt, rk in (("argocd_app", "alpha-svc"), ("kargo_project", "proj-alpha"), ("ci_job", "alpha-ci"), ("github_repo", "org/alpha-repo"), ("gitlab_repo", "group/alpha-gl"), ("jira_project", "ALPH")):
                 await drv.repo.create_binding(team_slug="alpha", resource_type=rt, resource_key=rk, actor_email="pa@example.com")
-            monkeypatch.setenv("IAM_ENABLED", "true"); monkeypatch.setenv("IAM_ENFORCE_ONBOARDING", "true")
+            monkeypatch.setenv("IAM_ENABLED", "true"); monkeypatch.setenv("IAM_ENFORCE_ONBOARDING", "true"); monkeypatch.setattr(auth, "DEX_ENABLED", True)
             mock_brain, created_calls, orig_create = _mock_brain(), [], drv.bb.create_event
             async def _spy_create(*args, **kwargs):
                 eid = await orig_create(*args, **kwargs); ev = await drv.bb.get_event(eid)
@@ -295,7 +295,7 @@ class TestT4LegacyUnstampedRecordInference:
     @pytest.mark.asyncio
     async def test_t4_g3_four_case_legacy_inference_end_to_end(self, monkeypatch):
         from src.iam.authz_tenancy import infer_tenant_stamp
-        monkeypatch.setenv("IAM_ENABLED", "true"); monkeypatch.setenv("IAM_ENFORCE_ONBOARDING", "true")
+        monkeypatch.setenv("IAM_ENABLED", "true"); monkeypatch.setenv("IAM_ENFORCE_ONBOARDING", "true"); monkeypatch.setattr(auth, "DEX_ENABLED", True)
         ev_team = EventDocument(id="evt-leg-team", source="headhunter", service="s", team_id="alpha", event=_ev_in("team", "t", "headhunter", "disorder"))
         ev_priv = EventDocument(id="evt-leg-priv", source="chat", service="general", created_by_email="alpha-member@example.com", event=_ev_in("priv", "p"))
         ev_unowned = EventDocument(id="evt-leg-unowned", source="slack", service="general", created_by_email=None, event=_ev_in("unowned", "u", "slack"))

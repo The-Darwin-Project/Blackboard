@@ -30,9 +30,20 @@ spec:
         - podSelector:
             matchLabels:
               {{- include "darwin.dexLabels" . | nindent 14 }}
+        {{- if (.Values.route | default dict).enabled }}
         - namespaceSelector:
             matchLabels:
               network.openshift.io/policy-group: ingress
+        {{- end }}
+        {{- if (.Values.ingress | default dict).enabled }}
+        - namespaceSelector:
+            {{- with (get $np "ingressNamespaceLabels") }}
+            matchLabels:
+              {{- toYaml . | nindent 14 }}
+            {{- else }}
+            {}
+            {{- end }}
+        {{- end }}
         {{- range (get $np "allowedNamespaces" | default list) }}
         - namespaceSelector:
             matchLabels:

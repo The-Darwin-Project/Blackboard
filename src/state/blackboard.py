@@ -2653,7 +2653,7 @@ return 1
     JOURNAL_PRIVATE_IDS_KEY = "darwin:journal_private_ids"
     _JOURNAL_EID_RE = re.compile(r"\[([A-Za-z0-9_-]+)\]")
     _JOURNAL_EID_TAG_RE = re.compile(r"\[(evt-[A-Za-z0-9_-]+)\]")
-    _JOURNAL_WS_RE = re.compile(r"^(\[[^\]]+\]\s+)\[ws=([^\]]+)\]\s*(.*)$")
+    _JOURNAL_WS_RE = re.compile(r"^(\[[^\]]+\]\s+)\[ws=([^\]]+)\]\s*(.*)$", re.DOTALL)
 
     @staticmethod
     def _split_journal_ws(raw: Any) -> tuple[str | None, str]:
@@ -2696,8 +2696,8 @@ return 1
     @staticmethod
     def _include_priv_journal(include_private_general: bool | None) -> bool:
         if include_private_general is not None: return include_private_general
-        from ..iam.runtime import is_iam_enabled
-        return not is_iam_enabled()
+        from ..iam.runtime import is_tenancy_enforced
+        return not is_tenancy_enforced()
 
     async def _priv_journal_ids(self) -> set[str]:
         raw = await self.redis.zrange(self.JOURNAL_PRIVATE_IDS_KEY, 0, -1)
@@ -2705,8 +2705,8 @@ return 1
 
     async def _filter_journal_entry(self, raw: Any, *, service: str, include_priv: bool, priv_ids_box: list[set[str] | None], viewer_event: Any, caller: Any, ev_cache: dict[str, Any]) -> str | None:
         ws_id, clean = self._split_journal_ws(raw)
-        from ..iam.runtime import is_iam_enabled
-        iam_on = is_iam_enabled()
+        from ..iam.runtime import is_tenancy_enforced
+        iam_on = is_tenancy_enforced()
         if ws_id is not None:
             entry_stamp = self._stamp_from_ws_id(ws_id)
             if not include_priv and entry_stamp.workspace_scope == "private": return None
@@ -2743,10 +2743,7 @@ return 1
                 out.append(clean)
         return out
 
-    async def get_recent_journal_entries(
-        self, limit: int = 30, per_service: int = 3, *, include_private_general: bool | None = None,
-        caller: Any = None, general_global_only: bool = False,
-    ) -> list[str]:
+    async def get_recent_journal_entries(self, limit: int = 30, per_service: int = 3, *, include_private_general: bool | None = None, caller: Any = None, general_global_only: bool = False) -> list[str]:
         """Get recent journal entries across ALL services, sorted by timestamp descending."""
         from datetime import datetime as _dt
         from ..iam.authz_tenancy import TenantStamp
@@ -4113,9 +4110,9 @@ return 1
             service = getattr(event, "service", "") or ""
 
         from ..iam.authz_tenancy import infer_tenant_stamp
-        from ..iam.runtime import is_iam_enabled
+        from ..iam.runtime import is_tenancy_enforced
         stamp = infer_tenant_stamp(event) if event is not None else None
-        skip_global = is_iam_enabled() and (event is None or stamp.workspace_scope == "private")
+        skip_global = is_tenancy_enforced() and (event is None or stamp.workspace_scope == "private")
         ws_id = stamp.workspace_id if stamp is not None else "global"
         safe_unit, safe_phase = (unit or "").replace("|", "/"), (brain_phase or "").replace("|", "/")
         safe_eid, safe_svc = (event_id or "").replace("|", "/"), (service or "").replace("|", "/")

@@ -22,7 +22,7 @@ import time
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING
 
-from ..iam.runtime import is_iam_enabled
+from ..iam.runtime import is_tenancy_enforced
 from ..models import ConversationTurn, _resolve_phase
 from ..utils.pii_redaction import redact_pii
 from ..utils.prompt_sanitize import _CALL_TAG_RE, strip_xml_fences
@@ -64,7 +64,7 @@ async def handle_inspect_event(
         )
         await ctx.append_and_broadcast(event_id, turn)
         return True
-    if is_iam_enabled():
+    if is_tenancy_enforced():
         caller_event = await bb.get_event(event_id)
         if not is_cross_event_visible(caller_event, target_event):
             await ctx.append_and_broadcast(event_id, ConversationTurn(turn=(await ctx.next_turn_number(event_id)), actor="brain", action="tool_result", thoughts=f"Access denied: event {target_id} is outside the current workspace scope.", waitingFor="inspect_event", response_parts=response_parts))
@@ -135,7 +135,7 @@ async def handle_post_sticky_note(
         )
         await ctx.append_and_broadcast(event_id, turn)
         return True
-    if is_iam_enabled():
+    if is_tenancy_enforced():
         caller_event = await bb.get_event(event_id)
         if not can_cross_event_mutate(caller_event, target_event):
             await ctx.append_and_broadcast(event_id, ConversationTurn(turn=(await ctx.next_turn_number(event_id)), actor="brain", action="tool_result", waitingFor="post_sticky_note", thoughts=f"Access denied: event {target_id} is outside the current workspace scope.", response_parts=response_parts))
@@ -189,7 +189,7 @@ async def handle_read_sticky_notes(
         await ctx.append_and_broadcast(event_id, turn)
         return True
     caller_event = None
-    if is_iam_enabled():
+    if is_tenancy_enforced():
         caller_event = await bb.get_event(event_id)
         if not is_cross_event_visible(caller_event, target_event):
             await ctx.append_and_broadcast(event_id, ConversationTurn(turn=(await ctx.next_turn_number(event_id)), actor="brain", action="tool_result", waitingFor="read_sticky_notes", thoughts=f"Access denied: event {target_id} is outside the current workspace scope.", response_parts=response_parts))
@@ -210,7 +210,7 @@ async def handle_read_sticky_notes(
     for n in unread_notes:
         lines.append(f"**{n.get('timestamp', '?')}**: {n.get('content', '')}")
         n["read"] = True
-    if not is_iam_enabled() or can_cross_event_mutate(caller_event, target_event):
+    if not is_tenancy_enforced() or can_cross_event_mutate(caller_event, target_event):
         await bb.update_event_sticky_notes(target_id, notes, 0)
     formatted = "\n".join(lines)
     turn = ConversationTurn(

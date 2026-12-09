@@ -622,7 +622,7 @@ class Aligner:
             return "suppressed_escalation"
 
         from ..iam.binding_resolver import resolve_automated_stamp
-        from ..iam.runtime import is_iam_enabled
+        from ..iam.runtime import is_tenancy_enforced
         from ..models import EventEvidence
 
         evidence_obj = EventEvidence(
@@ -637,7 +637,7 @@ class Aligner:
         )
 
         create_kwargs: dict[str, Any] = {}
-        if is_iam_enabled():
+        if is_tenancy_enforced():
             candidates = ([("argocd_app", argocd_app)] if argocd_app else []) + [("argocd_app", service), ("service", service)]
             stamp = await resolve_automated_stamp(candidates)
             create_kwargs = {"workspace_scope": stamp.workspace_scope, "team_id": stamp.team_id, "workspace_id": stamp.workspace_id}
@@ -779,7 +779,7 @@ class Aligner:
             reason = f"kargo promotion failed: {safe_failed_step or safe_phase}"
 
         from ..iam.binding_resolver import resolve_automated_stamp
-        from ..iam.runtime import is_iam_enabled
+        from ..iam.runtime import is_tenancy_enforced
         from ..models import EventEvidence
         evidence = EventEvidence(
             display_text=display_text,
@@ -808,7 +808,7 @@ class Aligner:
         create_kwargs: dict[str, Any] = {}
         if workspace_scope is not None:
             create_kwargs = {"workspace_scope": workspace_scope, "team_id": team_id, "workspace_id": workspace_id, "created_by_email": created_by_email}
-        elif is_iam_enabled():
+        elif is_tenancy_enforced():
             cands = [("kargo_project", project)] + ([("gitlab_repo", mr_url)] if mr_url else []) + [("service", safe_service)]
             stamp = await resolve_automated_stamp(cands)
             create_kwargs = {"workspace_scope": stamp.workspace_scope, "team_id": stamp.team_id, "workspace_id": stamp.workspace_id}

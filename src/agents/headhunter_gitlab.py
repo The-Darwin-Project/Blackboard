@@ -1899,9 +1899,9 @@ class GitLabPlatform:
         if clean_plan.endswith("```"):
             clean_plan = clean_plan[:-3].rstrip()
         from ..iam.binding_resolver import resolve_automated_stamp
-        from ..iam.runtime import is_iam_enabled
+        from ..iam.runtime import is_tenancy_enforced
         create_kwargs: dict[str, Any] = {}
-        if is_iam_enabled():
+        if is_tenancy_enforced():
             stamp = await resolve_automated_stamp([("gitlab_repo", project_path), ("service", resolved_service)])
             create_kwargs = {"workspace_scope": stamp.workspace_scope, "team_id": stamp.team_id, "workspace_id": stamp.workspace_id}
         event_id = await self.blackboard.create_event(

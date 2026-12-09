@@ -262,8 +262,8 @@ route:
 networkPolicy:
   brain:
     enabled: true
-    allowedNamespaces:
-      - release-console-services
+    allowedNamespaces: [] # e.g. ["bff-namespace"]
+    ingressNamespaceLabels: {}
 # =============================================================================
 # Ingress Configuration (vanilla Kubernetes -- alternative to OpenShift Route)
 # =============================================================================

@@ -12,7 +12,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 from ..iam.authz_tenancy import infer_tenant_stamp, is_private_casual_general
-from ..iam.runtime import is_iam_enabled
+from ..iam.runtime import is_tenancy_enforced
 from ..models import ConversationTurn
 from .tenant_tail import is_cross_event_visible
 
@@ -63,10 +63,8 @@ async def handle_list_observations(
     from ..state.blackboard import BlackboardState
     bb = ctx.get_blackboard()
     ev = await bb.get_event(event_id)
-    if is_iam_enabled():
-        result = await bb.list_observations(
-            point_pred=lambda pt: is_cross_event_visible(ev, BlackboardState._stamp_from_ws_id(pt.get("workspace_id") or "global")),
-        )
+    if is_tenancy_enforced():
+        result = await bb.list_observations(point_pred=lambda pt: is_cross_event_visible(ev, BlackboardState._stamp_from_ws_id(pt.get("workspace_id") or "global")))
     else:
         result = await bb.list_observations()
     if not result["observations"]:
@@ -113,18 +111,10 @@ async def handle_take_note(
     bb = ctx.get_blackboard()
     if category not in bb.VALID_CATEGORIES:
         category = "convention"
-    if is_iam_enabled():
+    if is_tenancy_enforced():
         caller_event = await bb.get_event(event_id)
         if caller_event is not None and infer_tenant_stamp(caller_event).workspace_scope == "private":
-            turn = ConversationTurn(
-                turn=(await ctx.next_turn_number(event_id)),
-                actor="brain",
-                action="tool_result",
-                thoughts="Skipped shared FieldNote notebook write: private chats do not write to the shared FieldNote notebook.",
-                waitingFor="take_note",
-                response_parts=response_parts,
-            )
-            await ctx.append_and_broadcast(event_id, turn)
+            await ctx.append_and_broadcast(event_id, ConversationTurn(turn=(await ctx.next_turn_number(event_id)), actor="brain", action="tool_result", thoughts="Skipped shared FieldNote notebook write: private chats do not write to the shared FieldNote notebook.", waitingFor="take_note", response_parts=response_parts))
             return True
     result = await bb.take_note(event_id, content, category)
     turn = ConversationTurn(
@@ -144,7 +134,7 @@ async def handle_review_notes(
 ) -> bool:
     bb = ctx.get_blackboard()
     notes = await bb.get_notes()
-    if is_iam_enabled():
+    if is_tenancy_enforced():
         ev = await bb.get_event(event_id)
         notes = [n for n in notes if is_cross_event_visible(ev, n)]
     if not notes:

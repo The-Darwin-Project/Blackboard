@@ -9,7 +9,7 @@ from dataclasses import dataclass, replace
 from typing import Sequence
 from src.iam.authz_tenancy import LEGACY_UNOWNED_WORKSPACE_ID, TenantStamp, canonical_workspace_id
 from src.iam.models import ResourceType
-from src.iam.runtime import get_iam_cache, get_iam_pool, get_iam_repo, is_iam_enabled
+from src.iam.runtime import get_iam_cache, get_iam_pool, get_iam_repo, is_tenancy_enforced
 logger = logging.getLogger("darwin.iam.binding_resolver")
 _TTL_S, _FAIL_BACKOFF_S = 60.0, 2.0
 _REPO_PREFIX_RE = re.compile(r"^(?:https?://[^/]+/|ssh://[^/]+/|git@[^:]+:)")
@@ -48,7 +48,7 @@ def get_cached_bindings() -> dict[tuple[str, str], str]:
     return dict(_CACHE.bindings) if _CACHE is not None else {}
 async def _load_snapshot() -> _BindingSnapshot | None:
     global _CACHE, _FAIL_UNTIL, _FAIL_REPO_ID
-    if not is_iam_enabled() or (repo := get_iam_repo()) is None: return None
+    if not is_tenancy_enforced() or (repo := get_iam_repo()) is None: return None
     pool, rid, gen, now = get_iam_pool(), id(repo), _current_gen(), time.monotonic()
     lkg = _CACHE if (_CACHE is not None and _CACHE.repo_id == rid) else None
     if pool is not None and not getattr(pool, "is_healthy", True): return lkg
@@ -74,11 +74,11 @@ def _match_snap_team(snap: _BindingSnapshot, candidates: Sequence[tuple[Resource
     return None
 async def resolve_bound_team(candidates: Sequence[tuple[ResourceType | str, str]]) -> str | None:
     """Return the first matching bound team_slug for candidate (resource_type, raw_key) pairs."""
-    if not is_iam_enabled() or not (snap := await _load_snapshot()): return None
+    if not is_tenancy_enforced() or not (snap := await _load_snapshot()): return None
     return _match_snap_team(snap, candidates)
 async def resolve_automated_stamp(candidates: Sequence[tuple[ResourceType | str, str]]) -> TenantStamp:
     """Resolve TenantStamp for an automated observer; fail closed to private:__legacy_unowned__ on cold IAM outage."""
-    if not is_iam_enabled() or get_iam_repo() is None: return TenantStamp("global", None, "global", None)
+    if not is_tenancy_enforced() or get_iam_repo() is None: return TenantStamp("global", None, "global", None)
     if (snap := await _load_snapshot()) is None: return TenantStamp("private", None, LEGACY_UNOWNED_WORKSPACE_ID, None)
     if team := _match_snap_team(snap, candidates):
         try: return TenantStamp("team", team, canonical_workspace_id("team", team_id=team), None)
@@ -88,13 +88,13 @@ async def resolve_automated_stamp(candidates: Sequence[tuple[ResourceType | str,
     return TenantStamp("global", None, "global", None)
 async def resolve_team_by_slack_channel(channel_id: str | None) -> str | None:
     """Return bound team_slug for a Slack channel ID, or None if unbound."""
-    if not channel_id or not is_iam_enabled() or not (snap := await _load_snapshot()): return None
+    if not channel_id or not is_tenancy_enforced() or not (snap := await _load_snapshot()): return None
     return snap.channel_to_team.get(channel_id)
 async def resolve_team_slack_channel(team_slug: str | None) -> str | None:
     """Return configured Slack channel ID for team_slug, or None if unset."""
-    if not team_slug or not is_iam_enabled() or not (snap := await _load_snapshot()): return None
+    if not team_slug or not is_tenancy_enforced() or not (snap := await _load_snapshot()): return None
     return snap.team_to_channel.get(team_slug)
 async def get_all_team_slack_channels() -> dict[str, str]:
     """Return {channel_id: team_slug} map for all configured team Slack channels."""
-    if not is_iam_enabled() or not (snap := await _load_snapshot()): return {}
+    if not is_tenancy_enforced() or not (snap := await _load_snapshot()): return {}
     return dict(snap.channel_to_team)

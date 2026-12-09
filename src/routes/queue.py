@@ -75,7 +75,7 @@ from ..iam.authz_privilege import require_platform_admin_if_enabled
 from ..iam.authz_tenancy import can_mutate_tenant_item, infer_tenant_stamp, is_private_casual_general
 from ..iam.authz_tenant_deps import require_tenant_read
 from ..iam.models import PrincipalContext, normalize_email
-from ..iam.runtime import is_iam_enabled
+from ..iam.runtime import is_iam_enabled, is_tenancy_enforced
 from .tenant_http_helpers import (
     assert_can_mutate_item_or_403, assert_can_view_item_or_403, assert_d8_item_access,
     check_bound_item_mutate_or_403, filter_bound_records_for_request, filter_items_for_request,
@@ -235,7 +235,7 @@ async def list_active_events(request: Request, blackboard: BlackboardState = Dep
 async def list_active_events_sidecar(request: Request, blackboard: BlackboardState = Depends(get_blackboard)):
     """D8 dual-mode active queue endpoint for internal sidecars (excludes private when headerless)."""
     caller, live_events = await resolve_d8_caller(request), await _fetch_live_active_events(blackboard)
-    visible = ([e for e in live_events if not is_iam_enabled() or infer_tenant_stamp(e).workspace_scope != "private"] if caller is None else filter_items_for_request(request, caller, live_events))
+    visible = ([e for e in live_events if not is_tenancy_enforced() or infer_tenant_stamp(e).workspace_scope != "private"] if caller is None else filter_items_for_request(request, caller, live_events))
     return [await _build_active_row(blackboard, ev) for ev in visible]
 
 
@@ -780,7 +780,7 @@ async def close_event_by_user(
         norm_owner = normalize_email(getattr(event, "created_by_email", None))
         norm_caller = normalize_email(getattr(principal, "email", None))
         is_owner = norm_owner is not None and norm_owner == norm_caller
-        if is_iam_enabled():
+        if is_tenancy_enforced():
             min_role = "member" if (infer_tenant_stamp(event).workspace_scope == "team" and is_owner) else "maintainer"
             assert_can_mutate_item_or_403(principal, event, min_team_role=min_role, allow_stateless_approver=True, not_found_detail=f"Event {event_id} not found")
         else:
@@ -825,7 +825,7 @@ async def close_event_by_user(
     except Exception as e:
         logger.warning(f"Report persistence failed for {event_id} (non-fatal): {e}")
     # Write to ops journal so Brain has temporal context for this closure (skip private events)
-    if not (is_iam_enabled() and infer_tenant_stamp(event).workspace_scope == "private"):
+    if not (is_tenancy_enforced() and infer_tenant_stamp(event).workspace_scope == "private"):
         await blackboard.append_journal(event.service, f"[{event_id}] User force-closed: {body.reason}")
     # Archive to deep memory (fire-and-forget, same path as Brain._close_and_broadcast)
     try:

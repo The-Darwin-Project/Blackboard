@@ -16,11 +16,9 @@ class WSClientSession:
     """Per-connection WebSocket principal and active ScopeSwitcher state."""
     websocket: Any; principal: Any; active_scope: str | None = None; active_team: str | None = None
     bound_kargo_projects: frozenset[str] = frozenset(); jwt_exp: float | None = None
-
 class BoundedEventStampCache:
     """O(1) bounded LRU cache mapping event_id -> TenantStamp without Redis/PG I/O."""
-    def __init__(self, max_entries: int = 2048) -> None:
-        self._max = max(1, int(max_entries)); self._items: OrderedDict[str, TenantStamp] = OrderedDict()
+    def __init__(self, max_entries: int = 2048) -> None: self._max = max(1, int(max_entries)); self._items: OrderedDict[str, TenantStamp] = OrderedDict()
     def __len__(self) -> int: return len(self._items)
     def get(self, event_id: str) -> TenantStamp | None:
         if not event_id or event_id not in self._items: return None
@@ -34,16 +32,13 @@ class BoundedEventStampCache:
     def put_from_event(self, event: Any) -> None:
         eid = (event.get("id") or event.get("event_id")) if isinstance(event, dict) else (getattr(event, "id", None) or getattr(event, "event_id", None))
         if isinstance(eid, str) and eid: self.put(eid, event)
-
 def extract_event_id_from_frame(message: dict) -> str | None:
     """Extract event_id from top-level frames or nested pulse_batch payloads."""
     if not isinstance(message, dict): return None
     eid = message.get("event_id")
     if isinstance(eid, str) and eid: return eid
-    batch = message.get("batch")
-    beid = batch.get("event_id") if isinstance(batch, dict) else None
+    batch = message.get("batch"); beid = batch.get("event_id") if isinstance(batch, dict) else None
     return beid if isinstance(beid, str) and beid else None
-
 def _filter_kargo_stages(session: WSClientSession, message: dict, kargo_project_teams: Mapping[str, str] | None, *, service_teams: Mapping[str, str] | None = None) -> dict:
     stages = message.get("stages")
     if not isinstance(stages, list): return message
@@ -62,25 +57,21 @@ def _filter_kargo_stages(session: WSClientSession, message: dict, kargo_project_
             bound = (proj and proj in session.bound_kargo_projects) or (svc and svc in session.bound_kargo_projects)
             if is_pa or (bound and session.active_scope != "global"): filtered.append(stage)
     return {"type": "kargo_stages_update", "stages": filtered}
-
 def _filter_argocd_health(session: WSClientSession, message: dict, argocd_app_teams: Mapping[str, str] | None, *, service_teams: Mapping[str, str] | None = None) -> dict:
     apps = message.get("applications")
     if not isinstance(apps, list): return message
     is_pa = getattr(session.principal, "is_platform_admin", False) is True
     if is_pa and session.active_scope in (None, "global"): return {"type": "argocd_health_update", "applications": list(apps)}
     if session.active_scope == "private": return {"type": "argocd_health_update", "applications": []}
-    if argocd_app_teams is None and service_teams is None:
-        return {"type": "argocd_health_update", "applications": (list(apps) if is_pa else [])}
+    if argocd_app_teams is None and service_teams is None: return {"type": "argocd_health_update", "applications": (list(apps) if is_pa else [])}
     a_map, s_map, filtered = argocd_app_teams or {}, service_teams or {}, []
     for app in apps:
         if not isinstance(app, dict): continue
-        ak = normalize_resource_key("argocd_app", str(app.get("argocd_app") or app.get("name") or ""))
-        sk = normalize_resource_key("service", str(app.get("service") or ""))
+        ak, sk = normalize_resource_key("argocd_app", str(app.get("argocd_app") or app.get("name") or "")), normalize_resource_key("service", str(app.get("service") or ""))
         team = a_map.get(ak) or (a_map.get(ak.rsplit("/", 1)[-1]) if "/" in ak else None) or s_map.get(sk)
         stamp = TenantStamp("team", team, f"team:{team}", None) if team else _GLOBAL_STAMP
         if matches_active_scope_filter(session.principal, stamp, scope=session.active_scope, team_id=session.active_team): filtered.append(app)
     return {"type": "argocd_health_update", "applications": filtered}
-
 def filter_ws_frame_for_client(session: WSClientSession, message: dict, stamp_cache: BoundedEventStampCache, *, iam_enabled: bool = True, kargo_project_teams: Mapping[str, str] | None = None, service_teams: Mapping[str, str] | None = None, argocd_app_teams: Mapping[str, str] | None = None) -> dict | None:
     """Filter outbound WS broadcast frame in O(1) without I/O or input mutation."""
     if not iam_enabled: return message

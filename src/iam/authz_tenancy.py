@@ -18,7 +18,7 @@ def canonical_workspace_id(scope: WorkspaceScope, *, team_id: str | None = None,
     """Build canonical zero-whitespace workspace_id for a scope."""
     if scope == "global": return "global"
     if scope == "team":
-        if not team_id or not TEAM_SLUG_RE.match(team_id): raise ValueError(f"Invalid team_id: {team_id!r}")
+        if not team_id or not TEAM_SLUG_RE.fullmatch(team_id): raise ValueError(f"Invalid team_id: {team_id!r}")
         return f"team:{team_id}"
     if scope == "private":
         if owner_email == LEGACY_UNOWNED_OWNER: return LEGACY_UNOWNED_WORKSPACE_ID
@@ -34,7 +34,7 @@ class TenantStamp:
         if self.created_by_email is not None:
             if not (norm := normalize_email(self.created_by_email)): raise ValueError("Invalid created_by_email")
             object.__setattr__(self, "created_by_email", norm)
-        if self.workspace_scope == "team" and (not self.team_id or not TEAM_SLUG_RE.match(self.team_id) or self.workspace_id != f"team:{self.team_id}"): raise ValueError("Invalid team TenantStamp")
+        if self.workspace_scope == "team" and (not self.team_id or not TEAM_SLUG_RE.fullmatch(self.team_id) or self.workspace_id != f"team:{self.team_id}"): raise ValueError("Invalid team TenantStamp")
         elif self.workspace_scope == "private" and (self.team_id is not None or not self.workspace_id.startswith("private:") or len(self.workspace_id) <= 8 or any(c.isspace() for c in self.workspace_id)): raise ValueError("Invalid private TenantStamp")
         elif self.workspace_scope == "global" and (self.team_id is not None or self.workspace_id != "global"): raise ValueError("Invalid global TenantStamp")
 def _priv(owner: str | None, ws_id: str | None = None) -> TenantStamp: return TenantStamp("private", None, ws_id if isinstance(ws_id, str) and ws_id.startswith("private:") and len(ws_id) > 8 and not any(c.isspace() for c in ws_id) else canonical_workspace_id("private", owner_email=owner or LEGACY_UNOWNED_OWNER), owner)
@@ -44,11 +44,11 @@ def infer_tenant_stamp(item: Any) -> TenantStamp:
     try:
         scope, team_id, ws_id = _f(item, "workspace_scope"), _f(item, "team_id"), _f(item, "workspace_id")
         owner = _valid_email(_f(item, "created_by_email") or _f(item, "created_by") or _f(item, "triggered_by"))
-        if scope == "team": return TenantStamp("team", team_id, f"team:{team_id}", owner) if isinstance(team_id, str) and TEAM_SLUG_RE.match(team_id) else (logger.warning("infer_tenant_stamp: invalid team_id=%r; failing closed", team_id) or TenantStamp("private", None, LEGACY_UNOWNED_WORKSPACE_ID, owner))
+        if scope == "team": return TenantStamp("team", team_id, f"team:{team_id}", owner) if isinstance(team_id, str) and TEAM_SLUG_RE.fullmatch(team_id) else (logger.warning("infer_tenant_stamp: invalid team_id=%r; failing closed", team_id) or TenantStamp("private", None, LEGACY_UNOWNED_WORKSPACE_ID, owner))
         if scope == "private": return _priv(owner, ws_id)
         if scope == "global": return TenantStamp("global", None, "global", owner)
         if scope is not None and scope != "": return logger.warning("infer_tenant_stamp: unrecognized scope=%r; failing closed", scope) or TenantStamp("private", None, LEGACY_UNOWNED_WORKSPACE_ID, owner)
-        if isinstance(team_id, str) and TEAM_SLUG_RE.match(team_id): return TenantStamp("team", team_id, f"team:{team_id}", owner)
+        if isinstance(team_id, str) and TEAM_SLUG_RE.fullmatch(team_id): return TenantStamp("team", team_id, f"team:{team_id}", owner)
         return _priv(owner) if _f(item, "source") in _INTERACTIVE_SOURCES else TenantStamp("global", None, "global", owner)
     except Exception as exc:
         logger.warning("infer_tenant_stamp error (%s); failing closed", exc); return _priv(owner)
@@ -94,6 +94,6 @@ def resolve_interactive_scope(principal: Any, *, requested_scope: str | None = N
         slug = raw_team or next((m.team_slug for m in getattr(principal, "team_memberships", ()) if ROLE_RANK.get(m.role, 0) >= ROLE_RANK.get(min_team_role, 2)), "")
         if not slug and raw_scope == "team": raise IAMForbiddenError("No authorized team membership for team scope")
         if not slug: return _priv(owner)
-        if not TEAM_SLUG_RE.match(slug) or not (is_pa or _has_role(principal, slug, min_team_role)): raise IAMForbiddenError(f"Insufficient role for team: {slug}")
+        if not TEAM_SLUG_RE.fullmatch(slug) or not (is_pa or _has_role(principal, slug, min_team_role)): raise IAMForbiddenError(f"Insufficient role for team: {slug}")
         return TenantStamp("team", slug, f"team:{slug}", owner)
     return _priv(owner)

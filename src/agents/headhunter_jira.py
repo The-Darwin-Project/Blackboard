@@ -706,11 +706,11 @@ class HeadhunterJira:
             },
         )
         from ..iam.binding_resolver import resolve_automated_stamp
-        from ..iam.runtime import is_iam_enabled
+        from ..iam.runtime import is_tenancy_enforced
         service_name = key.split("-")[0].lower() if "-" in key else "unknown"
         proj_key = (fields.get("project") or {}).get("key") or (key.split("-")[0] if "-" in key else "")
         create_kwargs: dict[str, Any] = {}
-        if is_iam_enabled():
+        if is_tenancy_enforced():
             stamp = await resolve_automated_stamp(([("jira_project", proj_key)] if proj_key else []) + [("service", service_name)])
             create_kwargs = {"workspace_scope": stamp.workspace_scope, "team_id": stamp.team_id, "workspace_id": stamp.workspace_id}
         event_id = await self.blackboard.create_event(
