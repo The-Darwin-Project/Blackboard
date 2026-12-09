@@ -64,68 +64,43 @@ async def reports_spa_with_slash():
 
 
 def _report_predicate(request: Request, caller: PrincipalContext):
-    if not is_tenant_iam_active():
-        return None
+    if not is_tenant_iam_active(): return None
     from ..iam.authz_tenancy import matches_active_scope_filter
     from ..iam.authz_tenant_deps import extract_requested_scope
     from .tenant_http_helpers import _is_break_glass
-    if _is_break_glass(caller):
-        return None
+    if _is_break_glass(caller): return None
     scope, team_id = extract_requested_scope(request)
     return lambda item: matches_active_scope_filter(caller, item, scope=scope, team_id=team_id)
 
 
 @router.get("/list")
 async def list_reports(
-    request: Request,
-    limit: int = Query(50, ge=1, le=200),
-    offset: int = Query(0, ge=0),
+    request: Request, limit: int = Query(50, ge=1, le=200), offset: int = Query(0, ge=0),
     service: Optional[str] = Query(None, description="Filter by service name"),
-    blackboard: BlackboardState = Depends(get_blackboard),
-    caller: PrincipalContext = Depends(require_tenant_read),
+    blackboard: BlackboardState = Depends(get_blackboard), caller: PrincipalContext = Depends(require_tenant_read),
 ):
     """Get all persisted report metadata, sorted newest first."""
     pred = _report_predicate(request, caller)
-    if pred is not None:
-        return await blackboard.list_reports(limit=limit, offset=offset, service=service, predicate=pred)
-    return await blackboard.list_reports(limit=limit, offset=offset, service=service)
+    return await blackboard.list_reports(limit=limit, offset=offset, service=service, **({"predicate": pred} if pred is not None else {}))
 
 
 @router.get("/search")
 async def search_reports(
-    request: Request,
-    cursor: Optional[str] = Query(None, description="Compound cursor: {score}:{event_id}"),
-    limit: int = Query(50, ge=1, le=200),
-    start_time: Optional[float] = Query(None, description="Unix epoch start (ZSET indexed_at)"),
+    request: Request, cursor: Optional[str] = Query(None, description="Compound cursor: {score}:{event_id}"),
+    limit: int = Query(50, ge=1, le=200), start_time: Optional[float] = Query(None, description="Unix epoch start (ZSET indexed_at)"),
     end_time: Optional[float] = Query(None, description="Unix epoch end (ZSET indexed_at)"),
-    service: Optional[str] = Query(None),
-    source: Optional[str] = Query(None),
-    domain: Optional[str] = Query(None),
-    severity: Optional[str] = Query(None),
-    q: Optional[str] = Query(None, description="Substring search on event_id, service, reason"),
-    blackboard: BlackboardState = Depends(get_blackboard),
-    caller: PrincipalContext = Depends(require_tenant_read),
+    service: Optional[str] = Query(None), source: Optional[str] = Query(None), domain: Optional[str] = Query(None),
+    severity: Optional[str] = Query(None), q: Optional[str] = Query(None, description="Substring search on event_id, service, reason"),
+    blackboard: BlackboardState = Depends(get_blackboard), caller: PrincipalContext = Depends(require_tenant_read),
 ):
     """Search reports with compound cursor pagination and facet filters."""
     pred = _report_predicate(request, caller)
-    kwargs = dict(
-        limit=limit, cursor=cursor, start_time=start_time, end_time=end_time,
-        service=service, source=source, domain=domain, severity=severity, q=q,
-    )
-    if pred is not None:
-        kwargs["predicate"] = pred
+    kwargs = dict(limit=limit, cursor=cursor, start_time=start_time, end_time=end_time, service=service, source=source, domain=domain, severity=severity, q=q)
+    if pred is not None: kwargs["predicate"] = pred
     return await blackboard.search_reports(**kwargs)
 
 
 @router.get("/{event_id}")
-async def get_report(
-    event_id: str,
-    blackboard: BlackboardState = Depends(get_blackboard),
-    caller: PrincipalContext = Depends(require_tenant_read),
-):
+async def get_report(event_id: str, blackboard: BlackboardState = Depends(get_blackboard), caller: PrincipalContext = Depends(require_tenant_read)):
     """Get a persisted report by event ID (full markdown content)."""
-    report = await blackboard.get_report(event_id)
-    assert_can_view_item_or_403(
-        caller, report, not_found_detail=f"Report for {event_id} not found or expired",
-    )
-    return report
+    return assert_can_view_item_or_403(caller, await blackboard.get_report(event_id), not_found_detail=f"Report for {event_id} not found or expired")

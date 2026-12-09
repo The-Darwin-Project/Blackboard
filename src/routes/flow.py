@@ -207,30 +207,17 @@ async def get_flow_history(
     blackboard = dependencies._blackboard
     if blackboard is None:
         return []
-    snapshots = await blackboard.get_flow_history(range_seconds=range_seconds)
-    allowed = authorized_team_slugs(caller)
-    if allowed is None:
-        return snapshots
-    return [
-        s.model_copy(update={"wip_by_team": {k: v for k, v in s.wip_by_team.items() if k in allowed}})
-        if getattr(s, "wip_by_team", None)
-        else s
-        for s in snapshots
-    ]
+    snapshots, allowed = await blackboard.get_flow_history(range_seconds=range_seconds), authorized_team_slugs(caller)
+    if allowed is None: return snapshots
+    return [s.model_copy(update={"wip_by_team": {k: v for k, v in s.wip_by_team.items() if k in allowed}}) if getattr(s, "wip_by_team", None) else s for s in snapshots]
 
 
 @router.get("/flow/{event_id}")
-async def get_event_flow(
-    event_id: str,
-    caller: PrincipalContext = Depends(require_tenant_read),
-) -> dict:
+async def get_event_flow(event_id: str, caller: PrincipalContext = Depends(require_tenant_read)) -> dict:
     """Value stream breakdown for a single event (404-then-403)."""
     blackboard = dependencies._blackboard
-    if blackboard is None:
-        raise HTTPException(status_code=503, detail="Blackboard not initialized")
-
-    event = await blackboard.get_event(event_id)
-    assert_can_view_item_or_403(caller, event, not_found_detail=f"Event {event_id} not found")
+    if blackboard is None: raise HTTPException(status_code=503, detail="Blackboard not initialized")
+    event = assert_can_view_item_or_403(caller, await blackboard.get_event(event_id), not_found_detail=f"Event {event_id} not found")
 
     t = {
         "queued_at": event.queued_at,

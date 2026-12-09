@@ -18,8 +18,7 @@ from ..models import ArchitectureEvent
 from ..state.blackboard import BlackboardState
 from ..utils.event_markdown import event_to_markdown
 from .tenant_http_helpers import (
-    assert_can_mutate_item_or_403, assert_can_view_item_or_403, filter_items_for_request,
-    is_tenant_iam_active, resolve_d8_caller,
+    assert_d8_item_access, filter_items_for_request, is_tenant_iam_active, resolve_d8_caller,
 )
 
 logger = logging.getLogger(__name__)
@@ -50,47 +49,25 @@ async def list_events(
         eid = (item.details or {}).get("event_id") if isinstance(item.details, dict) else None
         target: Any = item
         if isinstance(eid, str) and eid:
-            if eid not in ev_cache:
-                ev_cache[eid] = await blackboard.get_event(eid)
-            if ev_cache[eid] is not None:
-                target = ev_cache[eid]
-        if filter_items_for_request(request, caller, [target]):
-            visible.append(item)
+            if eid not in ev_cache: ev_cache[eid] = await blackboard.get_event(eid)
+            if ev_cache[eid] is not None: target = ev_cache[eid]
+        if filter_items_for_request(request, caller, [target]): visible.append(item)
     return visible
 
 
 @router.get("/{event_id}/document", response_class=PlainTextResponse)
-async def get_event_document(
-    event_id: str,
-    request: Request,
-    blackboard: BlackboardState = Depends(get_blackboard),
-):
+async def get_event_document(event_id: str, request: Request, blackboard: BlackboardState = Depends(get_blackboard)):
     """Return event markdown document for ephemeral agent bootstrap (D8 dual-mode)."""
     caller = await resolve_d8_caller(request)
-    event = await blackboard.get_event(event_id)
-    if not event:
-        raise HTTPException(404, f"Event {event_id} not found")
-    if caller is not None:
-        assert_can_view_item_or_403(caller, event, not_found_detail=f"Event {event_id} not found")
-    service_meta = await blackboard.get_service(event.service)
-    content = event_to_markdown(event, service_meta, "")
-    return PlainTextResponse(content=content, media_type="text/markdown")
+    event = assert_d8_item_access(request, caller, await blackboard.get_event(event_id), not_found_detail=f"Event {event_id} not found")
+    return PlainTextResponse(content=event_to_markdown(event, await blackboard.get_service(event.service), ""), media_type="text/markdown")
 
 
 @router.post("/{event_id}/tamper")
-async def report_tampering(
-    event_id: str,
-    request: Request,
-    blackboard: BlackboardState = Depends(get_blackboard),
-    redis = Depends(get_redis),
-):
+async def report_tampering(event_id: str, request: Request, blackboard: BlackboardState = Depends(get_blackboard), redis = Depends(get_redis)):
     """Record a test specification tampering attempt reported by the sidecar guard (D8 dual-mode)."""
     caller = await resolve_d8_caller(request)
-    event = await blackboard.get_event(event_id)
-    if not event:
-        raise HTTPException(404, f"Event {event_id} not found")
-    if caller is not None:
-        assert_can_mutate_item_or_403(caller, event, min_team_role="member", not_found_detail=f"Event {event_id} not found")
+    assert_d8_item_access(request, caller, await blackboard.get_event(event_id), mutate=True, not_found_detail=f"Event {event_id} not found")
     await redis.incr("darwin:flow:tampering_strikes")
     new_count = await redis.incr(f"darwin:flow:tampering_strikes:{event_id}")
     return {"ok": True, "strikes": new_count}

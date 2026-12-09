@@ -363,14 +363,15 @@ class TestHexagonalBoundaries:
         assert not missing, f"F-19: 11-auth-identity.mdc globs missing {missing}"
 
     def test_t16_helm_values_preserve_g6_phased_rollout_defaults(self):
-        """G-6: helm/values.yaml keeps iam.enabled=true and iam.enforceOnboarding=false."""
-        import yaml
-
-        values_path = REPO_ROOT / "helm" / "values.yaml"
-        assert values_path.exists(), "Missing helm/values.yaml"
-        data = yaml.safe_load(values_path.read_text(encoding="utf-8"))
+        """G-6: helm/values.yaml keeps iam.enabled=true/enforceOnboarding=false, NetworkPolicy renders, & passthrough fails."""
+        import os, shutil, yaml
+        data = yaml.safe_load((REPO_ROOT / "helm" / "values.yaml").read_text(encoding="utf-8"))
         iam_cfg = data.get("iam", {})
-        assert iam_cfg.get("enabled") is True, f"Expected iam.enabled=true, got {iam_cfg.get('enabled')!r}"
-        assert iam_cfg.get("enforceOnboarding") is False, (
-            f"Expected iam.enforceOnboarding=false (G-6), got {iam_cfg.get('enforceOnboarding')!r}"
-        )
+        assert iam_cfg.get("enabled") is True and iam_cfg.get("enforceOnboarding") is False
+        helm_bin = shutil.which("helm")
+        if helm_bin or os.getenv("CI"):
+            assert helm_bin, "helm CLI required to verify chart security guards"
+            ok = subprocess.run([helm_bin, "template", "darwin-brain", "helm/"], cwd=str(REPO_ROOT), capture_output=True, text=True, timeout=20)
+            assert ok.returncode == 0 and "kind: NetworkPolicy" in ok.stdout and "darwin-brain-brain-ingress" in ok.stdout and "release-console-services" in ok.stdout
+            bad = subprocess.run([helm_bin, "template", "darwin-brain", "helm/", "--set", "route.tls.termination=passthrough"], cwd=str(REPO_ROOT), capture_output=True, text=True, timeout=20)
+            assert bad.returncode != 0 and "passthrough" in bad.stderr

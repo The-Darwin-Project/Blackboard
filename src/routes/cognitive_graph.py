@@ -125,23 +125,18 @@ async def get_cognitive_graph(
 
 
 async def _filter_pulse_batches(request: Request, caller: object, batches: list) -> list:
-    try:
-        bb = await get_blackboard()
+    try: bb = await get_blackboard()
     except RuntimeError:
+        if is_tenant_iam_active(): raise HTTPException(503, "Blackboard not available")
         return batches
-    ev_cache: dict[str, object] = {}
-    visible = []
+    ev_cache: dict[str, object] = {}; visible = []
     for b in batches:
         bid = b.get("event_id") if isinstance(b, dict) else getattr(b, "event_id", None)
         if not bid:
-            if filter_items_for_request(request, caller, [b]):
-                visible.append(b)
+            if filter_items_for_request(request, caller, [b]): visible.append(b)
             continue
-        if bid not in ev_cache:
-            ev_cache[bid] = await bb.get_event(bid)
-        ev = ev_cache[bid]
-        if ev is not None and filter_items_for_request(request, caller, [ev]):
-            visible.append(b)
+        if bid not in ev_cache: ev_cache[bid] = await bb.get_event(bid)
+        if (ev := ev_cache[bid]) is not None and filter_items_for_request(request, caller, [ev]): visible.append(b)
     return visible
 
 
@@ -190,18 +185,11 @@ async def get_cortex_activity(
 ):
     """Return recent pulse batches for UI backfill on mount/reconnect."""
     if is_tenant_iam_active():
-        if getattr(_user, "iam_degraded", False) and not (
-            getattr(_user, "is_platform_admin", False) is True
-            or getattr(_user, "break_glass_eligible", False) is True
-        ):
+        if getattr(_user, "iam_degraded", False) and not (getattr(_user, "is_platform_admin", False) is True or getattr(_user, "break_glass_eligible", False) is True):
             return {"batches": [], "count": 0}
         if event_id:
-            try:
-                bb = await get_blackboard()
-                ev = await bb.get_event(event_id)
-                assert_can_view_item_or_403(_user, ev, not_found_detail=f"Event {event_id} not found")
-            except RuntimeError:
-                raise HTTPException(503, "Blackboard not available")
+            try: bb = await get_blackboard(); assert_can_view_item_or_403(_user, await bb.get_event(event_id), not_found_detail=f"Event {event_id} not found")
+            except RuntimeError: raise HTTPException(503, "Blackboard not available")
 
     pulse_tracker = await get_pulse_tracker()
     if not pulse_tracker:
@@ -277,8 +265,7 @@ async def get_event_shadow_interventions(
     except RuntimeError:
         raise HTTPException(503, "Blackboard not available")
     if is_tenant_iam_active():
-        ev = await blackboard.get_event(event_id)
-        assert_can_view_item_or_403(caller, ev, not_found_detail=f"Event {event_id} not found")
+        assert_can_view_item_or_403(caller, await blackboard.get_event(event_id), not_found_detail=f"Event {event_id} not found")
 
     entries = await blackboard.get_shadow_interventions(event_id, limit)
     return {"interventions": entries, "count": len(entries)}

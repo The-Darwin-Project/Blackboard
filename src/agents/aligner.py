@@ -638,16 +638,9 @@ class Aligner:
 
         create_kwargs: dict[str, Any] = {}
         if is_iam_enabled():
-            candidates: list[tuple[str, str]] = []
-            if argocd_app:
-                candidates.append(("argocd_app", argocd_app))
-            candidates.extend([("argocd_app", service), ("service", service)])
+            candidates = ([("argocd_app", argocd_app)] if argocd_app else []) + [("argocd_app", service), ("service", service)]
             stamp = await resolve_automated_stamp(candidates)
-            create_kwargs = {
-                "workspace_scope": stamp.workspace_scope,
-                "team_id": stamp.team_id,
-                "workspace_id": stamp.workspace_id,
-            }
+            create_kwargs = {"workspace_scope": stamp.workspace_scope, "team_id": stamp.team_id, "workspace_id": stamp.workspace_id}
 
         await self.blackboard.create_event(
             source="aligner",
@@ -664,18 +657,9 @@ class Aligner:
         logger.info(f"Created event for {service} ({anomaly_type})")
         return "created"
 
-    async def _trigger_event(
-        self, service: str, anomaly_type: str, display_text: str,
-        domain: str = "complicated", severity_level: str = "warning",
-        subject_type: str = "service", argocd_app: str = "",
-    ) -> str:
+    async def _trigger_event(self, service: str, anomaly_type: str, display_text: str, domain: str = "complicated", severity_level: str = "warning", subject_type: str = "service", argocd_app: str = "") -> str:
         """Alias for _trigger_architect."""
-        eff_subject = "service" if subject_type == "argocd_app" else subject_type
-        return await self._trigger_architect(
-            service, anomaly_type, display_text,
-            domain=domain, severity_level=severity_level,
-            subject_type=eff_subject, argocd_app=argocd_app,
-        )
+        return await self._trigger_architect(service, anomaly_type, display_text, domain=domain, severity_level=severity_level, subject_type=("service" if subject_type == "argocd_app" else subject_type), argocd_app=argocd_app)
 
     async def _notify_active_events(self, service: str, message: str) -> None:
         """Append an aligner.confirm turn to any active events for this service.
@@ -746,28 +730,20 @@ class Aligner:
         return not await self._check_escalation_gate(safe_service, "kargo")
 
     async def handle_failed_promotion(
-        self, *, service: str, project: str, stage: str, promotion: str,
-        freight: str, phase: str, message: str, failed_step: str,
-        mr_url: str = "", started_at: str = "", finished_at: str = "",
-        failure_type: str = "promotion", verification_id: str = "",
-        analysis_run: str = "",
+        self, *, service: str, project: str, stage: str, promotion: str, freight: str, phase: str, message: str, failed_step: str,
+        mr_url: str = "", started_at: str = "", finished_at: str = "", failure_type: str = "promotion", verification_id: str = "", analysis_run: str = "",
     ) -> Optional[str]:
         """Create an event for a failed Kargo promotion or verification (called by KargoObserver)."""
         if not await self._passes_kargo_gate(sanitize_untrusted_line(service, max_len=120, redact=False)): return None
         return await self.trigger_kargo_event(
-            service=service, project=project, stage=stage, promotion=promotion, freight=freight, phase=phase,
-            message=message, failed_step=failed_step, mr_url=mr_url, started_at=started_at, finished_at=finished_at,
-            failure_type=failure_type, verification_id=verification_id, analysis_run=analysis_run,
+            service=service, project=project, stage=stage, promotion=promotion, freight=freight, phase=phase, message=message, failed_step=failed_step,
+            mr_url=mr_url, started_at=started_at, finished_at=finished_at, failure_type=failure_type, verification_id=verification_id, analysis_run=analysis_run,
         )
 
     async def trigger_kargo_event(
-        self, *, service: str, project: str, stage: str, promotion: str = "",
-        freight: str = "", phase: str = "", message: str = "", failed_step: str = "",
-        mr_url: str = "", started_at: str = "", finished_at: str = "",
-        failure_type: str = "promotion", verification_id: str = "", analysis_run: str = "",
-        workspace_scope: Optional[str] = None, team_id: Optional[str] = None,
-        workspace_id: Optional[str] = None, created_by_email: Optional[str] = None,
-        enforce_dedup: bool = False,
+        self, *, service: str, project: str, stage: str, promotion: str = "", freight: str = "", phase: str = "", message: str = "", failed_step: str = "",
+        mr_url: str = "", started_at: str = "", finished_at: str = "", failure_type: str = "promotion", verification_id: str = "", analysis_run: str = "",
+        workspace_scope: Optional[str] = None, team_id: Optional[str] = None, workspace_id: Optional[str] = None, created_by_email: Optional[str] = None, enforce_dedup: bool = False,
     ) -> Optional[str]:
         """Build Kargo evidence, stamp tenant scope, and create the event."""
         COOLDOWN_SECONDS, now = 300, time.time()
@@ -833,10 +809,8 @@ class Aligner:
         if workspace_scope is not None:
             create_kwargs = {"workspace_scope": workspace_scope, "team_id": team_id, "workspace_id": workspace_id, "created_by_email": created_by_email}
         elif is_iam_enabled():
-            candidates: list[tuple[str, str]] = [("kargo_project", project)]
-            if mr_url: candidates.append(("gitlab_repo", mr_url))
-            candidates.append(("service", safe_service))
-            stamp = await resolve_automated_stamp(candidates)
+            cands = [("kargo_project", project)] + ([("gitlab_repo", mr_url)] if mr_url else []) + [("service", safe_service)]
+            stamp = await resolve_automated_stamp(cands)
             create_kwargs = {"workspace_scope": stamp.workspace_scope, "team_id": stamp.team_id, "workspace_id": stamp.workspace_id}
         event_id = await self.blackboard.create_event(
             source="aligner",

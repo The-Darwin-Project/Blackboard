@@ -40,30 +40,16 @@ class KargoStageSnapshot(BaseModel):
 
 
 def _kargo_candidates(stage: dict) -> list[tuple[str, str]]:
-    cands: list[tuple[str, str]] = []
-    if proj := str(stage.get("project") or "").strip():
-        cands.append(("kargo_project", proj))
-    if svc := str(stage.get("service") or "").strip():
-        cands.append(("service", svc))
-    return cands
+    return ([("kargo_project", p)] if (p := str(stage.get("project") or "").strip()) else []) + ([("service", s)] if (s := str(stage.get("service") or "").strip()) else [])
 
 
 @router.get("/api/kargo/stages", response_model=list[KargoStageSnapshot])
-async def list_failed_stages(
-    request: Request,
-    caller: PrincipalContext = Depends(require_tenant_read),
-) -> list[KargoStageSnapshot]:
+async def list_failed_stages(request: Request, caller: PrincipalContext = Depends(require_tenant_read)) -> list[KargoStageSnapshot]:
     """Return current failed Kargo stage snapshots from the observer cache."""
-    try:
-        brain = await get_brain()
-    except RuntimeError:
-        return []
+    try: brain = await get_brain()
+    except RuntimeError: return []
     observer = brain.agents.get("_kargo_observer")
-    if not observer:
-        return []
-    visible = await filter_bound_records_for_request(
-        request, caller, observer.get_failed_stages(), _kargo_candidates,
-    )
-    return [KargoStageSnapshot(**s) for s in visible]
+    if not observer: return []
+    return [KargoStageSnapshot(**s) for s in await filter_bound_records_for_request(request, caller, observer.get_failed_stages(), _kargo_candidates)]
 
 

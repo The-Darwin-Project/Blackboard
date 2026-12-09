@@ -36,24 +36,12 @@ async def receive_telemetry() -> JSONResponse:
 
 
 @router.get("/llm")
-async def llm_stats(
-    caller: PrincipalContext = Depends(require_tenant_read),
-) -> JSONResponse:
+async def llm_stats(caller: PrincipalContext = Depends(require_tenant_read)) -> JSONResponse:
     """LLM quota rate limiter stats (multi-pool rolling 60s window + callers/teams breakdown)."""
     from ..agents.llm import get_quota_registry, get_token_meter
-
-    all_stats = get_quota_registry().get_all_stats()
-    meter = get_token_meter()
-    teams = meter.get_team_totals()
-    allowed = authorized_team_slugs(caller)
-    if allowed is not None:
-        teams = {k: v for k, v in teams.items() if k in allowed}
+    all_stats, meter = get_quota_registry().get_all_stats(), get_token_meter()
+    teams, allowed = meter.get_team_totals(), authorized_team_slugs(caller)
+    if allowed is not None: teams = {k: v for k, v in teams.items() if k in allowed}
     global_stats = all_stats["global"]
-    payload = {
-        **global_stats,
-        "global": global_stats,
-        "pools": all_stats["pools"],
-        "callers": meter.get_caller_totals(),
-        "teams": teams,
-    }
+    payload = {**global_stats, "global": global_stats, "pools": all_stats["pools"], "callers": meter.get_caller_totals(), "teams": teams}
     return JSONResponse(status_code=200, content=payload)

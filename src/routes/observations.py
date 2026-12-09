@@ -9,14 +9,14 @@ from __future__ import annotations
 import logging
 from typing import Optional
 
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, Query, Request
 
 from ..auth import require_authenticated_if_enabled
 from ..dependencies import get_blackboard
 from ..iam.authz_tenant_deps import require_tenant_read
 from ..iam.models import PrincipalContext
 from ..state.blackboard import BlackboardState
-from .tenant_http_helpers import assert_can_view_item_or_403
+from .tenant_http_helpers import _is_break_glass, assert_can_view_item_or_403, filter_items_for_request, is_tenant_iam_active
 
 logger = logging.getLogger(__name__)
 
@@ -26,12 +26,20 @@ global_router = APIRouter(prefix="/api/observations", tags=["observations"])
 
 @global_router.get("")
 async def get_global_observations(
+    request: Request,
     name: Optional[str] = Query(None, description="Filter by observation name"),
     service: Optional[str] = Query(None, description="Filter by service"),
     blackboard: BlackboardState = Depends(get_blackboard),
     _user=Depends(require_authenticated_if_enabled),
 ):
     """Return all observation series across all events (global 7-day timeline)."""
+    if is_tenant_iam_active():
+        if getattr(_user, "iam_degraded", False) and not (getattr(_user, "is_platform_admin", False) is True or _is_break_glass(_user)):
+            return await blackboard.list_observations(service=service, name=name, point_pred=lambda _pt: False)
+        return await blackboard.list_observations(
+            service=service, name=name,
+            point_pred=lambda pt: bool(filter_items_for_request(request, _user, [BlackboardState._stamp_from_ws_id(pt.get("workspace_id") or "global")])),
+        )
     return await blackboard.list_observations(service=service, name=name)
 
 

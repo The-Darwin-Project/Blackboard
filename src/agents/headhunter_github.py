@@ -1587,12 +1587,7 @@ class GitHubPlatform:
             clean_plan = clean_plan[:-3].rstrip()
         return clean_plan
 
-    async def create_event(
-        self,
-        work_item: dict,
-        plan_text: str,
-        context: dict,
-    ) -> str:
+    async def create_event(self, work_item: dict, plan_text: str, context: dict) -> str:
         """Alias for create_platform_event."""
         return await self.create_platform_event(work_item, plan_text, context)
 
@@ -1600,15 +1595,9 @@ class GitHubPlatform:
     async def _resolve_github_stamp_kwargs(owner: str, repo: str, service: str) -> dict[str, Any]:
         from ..iam.binding_resolver import resolve_automated_stamp
         from ..iam.runtime import is_iam_enabled
-
-        if not is_iam_enabled():
-            return {}
+        if not is_iam_enabled(): return {}
         stamp = await resolve_automated_stamp([("github_repo", f"{owner}/{repo}"), ("service", service)])
-        return {
-            "workspace_scope": stamp.workspace_scope,
-            "team_id": stamp.team_id,
-            "workspace_id": stamp.workspace_id,
-        }
+        return {"workspace_scope": stamp.workspace_scope, "team_id": stamp.team_id, "workspace_id": stamp.workspace_id}
 
     async def create_platform_event(
         self,

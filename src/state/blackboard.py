@@ -1272,17 +1272,14 @@ return 1
         self._notify_stamp_listeners(event)
         return event
 
-    async def update_event_tenant(
-        self, event_id: str, *, workspace_scope: str, team_id: Optional[str], workspace_id: str,
-    ) -> Optional[EventDocument]:
+    async def update_event_tenant(self, event_id: str, *, workspace_scope: str, team_id: Optional[str], workspace_id: str) -> Optional[EventDocument]:
         """Atomically update tenant ownership fields on an EventDocument (WATCH/MULTI)."""
         key, retries = f"{self.EVENT_PREFIX}{event_id}", max(10, _WATCH_MAX_RETRIES)
         async with self.redis.pipeline(transaction=True) as pipe:
             for attempt in range(retries):
                 try:
                     await pipe.watch(key)
-                    if not (data := await pipe.get(key)):
-                        await pipe.unwatch(); return None
+                    if not (data := await pipe.get(key)): await pipe.unwatch(); return None
                     event = EventDocument(**json.loads(data))
                     event.workspace_scope, event.team_id, event.workspace_id = workspace_scope, team_id, workspace_id
                     pipe.multi(); pipe.set(key, json.dumps(event.model_dump())); await pipe.execute()
@@ -2655,9 +2652,26 @@ return 1
 
     JOURNAL_PRIVATE_IDS_KEY = "darwin:journal_private_ids"
     _JOURNAL_EID_RE = re.compile(r"\[([A-Za-z0-9_-]+)\]")
+    _JOURNAL_EID_TAG_RE = re.compile(r"\[(evt-[A-Za-z0-9_-]+)\]")
+    _JOURNAL_WS_RE = re.compile(r"^(\[[^\]]+\]\s+)\[ws=([^\]]+)\]\s*(.*)$")
+
+    @staticmethod
+    def _split_journal_ws(raw: Any) -> tuple[str | None, str]:
+        s = raw if isinstance(raw, str) else raw.decode()
+        return (m.group(2), f"{m.group(1)}{m.group(3)}") if (m := BlackboardState._JOURNAL_WS_RE.match(s)) else (None, s)
+
+    @staticmethod
+    def _stamp_from_ws_id(ws_id: str):
+        from ..iam.authz_tenancy import LEGACY_UNOWNED_WORKSPACE_ID, TEAM_SLUG_RE, TenantStamp
+        if ws_id == "global": return TenantStamp("global", None, "global", None)
+        if ws_id.startswith("team:") and TEAM_SLUG_RE.match(slug := ws_id[5:]): return TenantStamp("team", slug, ws_id, None)
+        if ws_id.startswith("private:") and len(ws_id) > 8 and not any(c.isspace() for c in ws_id):
+            return TenantStamp("private", None, ws_id, None if ws_id == LEGACY_UNOWNED_WORKSPACE_ID else ws_id[8:])
+        return TenantStamp("private", None, LEGACY_UNOWNED_WORKSPACE_ID, None)
 
     async def append_journal(
-        self, *args: Any, service: str | None = None, entry: str | None = None, workspace_scope: str | None = None,
+        self, *args: Any, service: str | None = None, entry: str | None = None,
+        workspace_scope: str | None = None, workspace_id: str | None = None,
     ) -> None:
         """Append a one-line ops journal entry for a service."""
         from datetime import datetime, timezone
@@ -2669,20 +2683,20 @@ return 1
         else:
             text = str(args[1]) if len(args) == 2 else (entry or "")
         if eid is None and (m := self._JOURNAL_EID_RE.search(text)): eid = m.group(1)
-        if eid:
-            is_priv = workspace_scope == "private"
-            if not is_priv and (ev := await self.get_event(eid)) is not None:
-                from ..iam.authz_tenancy import infer_tenant_stamp
-                is_priv = infer_tenant_stamp(ev).workspace_scope == "private"
-            if is_priv:
-                await self.redis.zadd(self.JOURNAL_PRIVATE_IDS_KEY, {eid: time.time()})
-                await self.redis.expire(self.JOURNAL_PRIVATE_IDS_KEY, 30 * 86400)
-                if await self.redis.zcard(self.JOURNAL_PRIVATE_IDS_KEY) > 4096:
-                    await self.redis.zremrangebyrank(self.JOURNAL_PRIVATE_IDS_KEY, 0, -4097)
-        key = f"{self.JOURNAL_PREFIX}{svc}"
+        is_priv, ws_id = False, "global"
+        if eid and (ev := await self.get_event(eid)) is not None:
+            from ..iam.authz_tenancy import infer_tenant_stamp
+            stamp = infer_tenant_stamp(ev)
+            ws_id, is_priv = stamp.workspace_id, stamp.workspace_scope == "private"
+        elif workspace_scope == "private" or str(workspace_id or "").startswith("private:"): ws_id, is_priv = (workspace_id or "private:__legacy_unowned__"), True
+        elif workspace_id: ws_id = workspace_id
+        if eid and is_priv:
+            await self.redis.zadd(self.JOURNAL_PRIVATE_IDS_KEY, {eid: time.time()})
+            await self.redis.expire(self.JOURNAL_PRIVATE_IDS_KEY, 30 * 86400)
+            if await self.redis.zcard(self.JOURNAL_PRIVATE_IDS_KEY) > 4096: await self.redis.zremrangebyrank(self.JOURNAL_PRIVATE_IDS_KEY, 0, -4097)
         timestamp = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M")
-        await self.redis.rpush(key, f"[{timestamp}] {text}")
-        await self.redis.ltrim(key, -self.JOURNAL_MAX_ENTRIES, -1)
+        await self.redis.rpush(f"{self.JOURNAL_PREFIX}{svc}", f"[{timestamp}] [ws={ws_id}] {text}")
+        await self.redis.ltrim(f"{self.JOURNAL_PREFIX}{svc}", -self.JOURNAL_MAX_ENTRIES, -1)
 
     @staticmethod
     def _include_priv_journal(include_private_general: bool | None) -> bool:
@@ -2694,32 +2708,67 @@ return 1
         raw = await self.redis.zrange(self.JOURNAL_PRIVATE_IDS_KEY, 0, -1)
         return {p if isinstance(p, str) else p.decode() for p in raw} if raw else set()
 
-    async def get_journal(self, service: str, *, include_private_general: bool | None = None) -> list[str]:
+    async def _filter_journal_entry(
+        self, raw: Any, *, service: str, include_priv: bool, priv_ids_box: list[set[str] | None],
+        viewer_event: Any, caller: Any, ev_cache: dict[str, Any],
+    ) -> str | None:
+        ws_id, clean = self._split_journal_ws(raw)
+        from ..iam.runtime import is_iam_enabled
+        iam_on = is_iam_enabled()
+        if ws_id is not None:
+            entry_stamp = self._stamp_from_ws_id(ws_id)
+            if not include_priv and entry_stamp.workspace_scope == "private": return None
+            if iam_on and caller is not None:
+                from ..iam.authz_tenancy import can_view_tenant_item
+                if not can_view_tenant_item(caller, entry_stamp): return None
+            if iam_on and viewer_event is not None:
+                from ..agents.tenant_tail import is_cross_event_visible
+                from ..iam.authz_tenancy import infer_tenant_stamp
+                if not is_cross_event_visible(viewer_event, entry_stamp) or (infer_tenant_stamp(viewer_event).workspace_scope == "global" and entry_stamp.workspace_scope != "global"): return None
+            return clean
+        if not include_priv:
+            if priv_ids_box[0] is None: priv_ids_box[0] = await self._priv_journal_ids()
+            if priv_ids_box[0] and any(f"[{pid}]" in clean for pid in priv_ids_box[0]): return None
+        if iam_on and (viewer_event is not None or caller is not None):
+            from ..agents.tenant_tail import is_cross_event_visible
+            from ..iam.authz_tenancy import can_view_tenant_item, infer_tenant_stamp
+            v_scope = infer_tenant_stamp(viewer_event).workspace_scope if viewer_event is not None else None
+            is_pa = bool(caller is not None and getattr(caller, "is_platform_admin", False) is True)
+            for eid in self._JOURNAL_EID_TAG_RE.findall(clean):
+                if eid not in ev_cache: ev_cache[eid] = await self.get_event(eid)
+                if (ev := ev_cache[eid]) is None:
+                    if (caller is not None and not is_pa) or (viewer_event is not None and not include_priv and (service == "general" or v_scope in ("team", "private"))): return None
+                    continue
+                if (not include_priv and infer_tenant_stamp(ev).workspace_scope == "private") or (caller is not None and not can_view_tenant_item(caller, ev)): return None
+                if viewer_event is not None and (not is_cross_event_visible(viewer_event, ev) or (v_scope == "global" and infer_tenant_stamp(ev).workspace_scope != "global")): return None
+        return clean
+
+    async def get_journal(self, service: str, *, include_private_general: bool | None = None, viewer_event: Any = None, caller: Any = None) -> list[str]:
         """Get all ops journal entries for a service (newest last)."""
-        entries = await self.redis.lrange(f"{self.JOURNAL_PREFIX}{service}", 0, -1)
-        if self._include_priv_journal(include_private_general) or not (priv_ids := await self._priv_journal_ids()):
-            return entries
-        return [s for s in (e if isinstance(e, str) else e.decode() for e in entries) if not any(f"[{pid}]" in s for pid in priv_ids)]
+        include_priv, priv_ids_box, ev_cache, out = self._include_priv_journal(include_private_general), [None], {}, []
+        for raw in await self.redis.lrange(f"{self.JOURNAL_PREFIX}{service}", 0, -1):
+            if (clean := await self._filter_journal_entry(raw, service=service, include_priv=include_priv, priv_ids_box=priv_ids_box, viewer_event=viewer_event, caller=caller, ev_cache=ev_cache)) is not None:
+                out.append(clean)
+        return out
 
     async def get_recent_journal_entries(
         self, limit: int = 30, per_service: int = 3, *, include_private_general: bool | None = None,
+        caller: Any = None, general_global_only: bool = False,
     ) -> list[str]:
         """Get recent journal entries across ALL services, sorted by timestamp descending."""
         from datetime import datetime as _dt
-        priv_ids = set() if self._include_priv_journal(include_private_general) else await self._priv_journal_ids()
+        from ..iam.authz_tenancy import TenantStamp
+        include_priv, priv_ids_box, ev_cache = self._include_priv_journal(include_private_general), [None], {}
+        global_sentinel = TenantStamp("global", None, "global", None) if general_global_only else None
         entries: list[tuple[_dt, str, str]] = []
         async for key in self.redis.scan_iter(match=f"{self.JOURNAL_PREFIX}*"):
             service = key.removeprefix(self.JOURNAL_PREFIX) if isinstance(key, str) else key.decode().removeprefix(self.JOURNAL_PREFIX)
-            raw = await self.redis.lrange(key, -per_service, -1)
-            for entry in raw:
-                entry_str = entry if isinstance(entry, str) else entry.decode()
-                if priv_ids and any(f"[{pid}]" in entry_str for pid in priv_ids): continue
-                try:
-                    ts_str = entry_str.split("]")[0].lstrip("[")
-                    ts = _dt.strptime(ts_str, "%Y-%m-%d %H:%M")
-                except (ValueError, IndexError):
-                    ts = _dt.min
-                entries.append((ts, service, entry_str))
+            viewer_ev = global_sentinel if (global_sentinel is not None and service == "general") else None
+            for raw in await self.redis.lrange(key, -per_service, -1):
+                if (clean := await self._filter_journal_entry(raw, service=service, include_priv=include_priv, priv_ids_box=priv_ids_box, viewer_event=viewer_ev, caller=caller, ev_cache=ev_cache)) is None: continue
+                try: ts = _dt.strptime(clean.split("]")[0].lstrip("["), "%Y-%m-%d %H:%M")
+                except (ValueError, IndexError): ts = _dt.min
+                entries.append((ts, service, clean))
         entries.sort(key=lambda x: x[0], reverse=True)
         return [f"[{svc}] {text}" for _, svc, text in entries[:limit]]
 
@@ -3383,7 +3432,7 @@ return 1
             markdown = event_to_markdown(event, service_meta, mermaid)
 
             # Add journal context
-            journal = await self.get_journal(event.service, include_private_general=False)
+            journal = await self.get_journal(event.service, include_private_general=False, viewer_event=event)
             if journal:
                 markdown += "\n\n## Service Ops Journal\n\n"
                 for entry in journal:
@@ -4071,18 +4120,27 @@ return 1
         if event:
             service = getattr(event, "service", "") or ""
 
+        from ..iam.authz_tenancy import infer_tenant_stamp
+        from ..iam.runtime import is_iam_enabled
+
+        stamp = infer_tenant_stamp(event) if event is not None else None
+        skip_global = is_iam_enabled() and (event is None or stamp.workspace_scope == "private")
+        ws_id = stamp.workspace_id if stamp is not None else "global"
         reason_encoded = url_quote(reason, safe="") if reason else ""
         iso = datetime.utcfromtimestamp(now).strftime("%Y-%m-%dT%H:%M:%SZ")
         member = f"{iso}|{value}|{unit}|{brain_phase}|{event_id}|{service}|{reason_encoded}"
+        if not skip_global:
+            member = f"{member}|{ws_id}"
 
         event_key = f"{self.OBS_KEY_PREFIX}{event_id}{self.OBS_KEY_INFIX}{name}"
         global_key = f"{self.OBS_GLOBAL_PREFIX}{name}"
 
         pipe = self.redis.pipeline(transaction=False)
         pipe.zadd(event_key, {member: now})
-        pipe.zadd(global_key, {member: now})
-        pipe.sadd(self.OBS_INDEX_KEY, name)
-        pipe.zremrangebyscore(global_key, "-inf", now - self.OBS_RETENTION_SECONDS)
+        if not skip_global:
+            pipe.zadd(global_key, {member: now})
+            pipe.sadd(self.OBS_INDEX_KEY, name)
+            pipe.zremrangebyscore(global_key, "-inf", now - self.OBS_RETENTION_SECONDS)
         results = await pipe.execute()
         count = await self.redis.zcard(event_key)
 
@@ -4099,21 +4157,20 @@ return 1
                 except (ValueError, TypeError, AttributeError):
                     pass
 
-        return {
-            "recorded": True,
-            "name": name,
-            "value": value,
-            "unit": unit or "",
-            "count": count,
-            "recorded_at": iso,
-            "event_age_minutes": event_age_minutes,
+        res = {
+            "recorded": True, "name": name, "value": value, "unit": unit or "",
+            "count": count, "recorded_at": iso, "event_age_minutes": event_age_minutes,
         }
+        if skip_global: res["skipped_global"] = True
+        return res
 
     async def list_observations(
         self,
         event_id: str | None = None,
         service: str | None = None,
         name: str | None = None,
+        *,
+        point_pred: Callable[[dict], bool] | None = None,
     ) -> dict:
         """List observation series with temporal stats.
 
@@ -4157,6 +4214,8 @@ return 1
                 m = raw_member if isinstance(raw_member, str) else raw_member.decode()
                 pt = self._parse_obs_member(m, score)
                 if service and pt.get("service", "") != service:
+                    continue
+                if not event_id and point_pred is not None and not point_pred(pt):
                     continue
                 if event_id and not pt.get("event_id"):
                     pt["event_id"] = event_id
@@ -4292,6 +4351,7 @@ return 1
             svc = segs[5] if len(segs) > 5 else ""
             reason_enc = segs[6] if len(segs) > 6 else ""
             reason = url_unquote(reason_enc) if reason_enc else ""
+            ws_id = segs[7] if len(segs) > 7 and segs[7] else "global"
         else:
             # Legacy colon format. Count colons to determine field count:
             # 4-field (legacy): {iso}:{val}:{unit}:{phase} — 5 colons (2 in timestamp + 3 separators)
@@ -4311,6 +4371,7 @@ return 1
                 ts_str, val_str, u, ph = m, "0", "", ""
                 eid, svc = "", ""
             reason = ""
+            ws_id = "global"
 
         try:
             v = float(val_str)
@@ -4318,7 +4379,7 @@ return 1
             v = 0.0
         result = {
             "timestamp": ts_str, "epoch": score, "value": v,
-            "unit": u, "phase": ph, "event_id": eid, "service": svc,
+            "unit": u, "phase": ph, "event_id": eid, "service": svc, "workspace_id": ws_id,
         }
         if reason:
             result["reason"] = reason
@@ -4378,11 +4439,12 @@ return 1
         """Record a qualitative field note. Returns {note_id, count}."""
         content = content[:5000]
         note_id = str(uuid.uuid4())
+        from ..iam.authz_tenancy import TenantStamp, infer_tenant_stamp
+        ev = await self.get_event(event_id)
+        stamp = infer_tenant_stamp(ev) if ev is not None else TenantStamp("global", None, "global", None)
         note = json.dumps({
-            "note_id": note_id,
-            "content": content,
-            "category": category,
-            "event_id": event_id,
+            "note_id": note_id, "content": content, "category": category, "event_id": event_id,
+            "workspace_scope": stamp.workspace_scope, "team_id": stamp.team_id, "workspace_id": stamp.workspace_id,
             "timestamp": datetime.utcnow().isoformat() + "Z",
         })
         pipe = self.redis.pipeline()

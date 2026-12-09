@@ -20,12 +20,7 @@ from ..iam.authz_tenancy import resolve_interactive_scope
 from ..iam.authz_tenant_deps import extract_requested_scope, require_tenant_read
 from ..iam.models import IAMForbiddenError, PrincipalContext
 from ..iam.runtime import is_iam_enabled
-from .tenant_http_helpers import (
-    assert_can_mutate_item_or_403,
-    assert_can_view_item_or_403,
-    filter_items_for_request,
-    is_tenant_iam_active,
-)
+from .tenant_http_helpers import assert_can_mutate_item_or_403, assert_can_view_item_or_403, filter_items_for_request, is_tenant_iam_active
 from ..models import (
     RefineRequest,
     RefineResponse,
@@ -111,20 +106,9 @@ async def create_schedule(
     stamp_kwargs: dict = {"created_by_email": user.email}
     if is_iam_enabled() and auth.is_auth_enabled() and isinstance(user, PrincipalContext):
         req_scope, req_team = extract_requested_scope(request)
-        try:
-            stamp = resolve_interactive_scope(
-                user,
-                requested_scope=req_scope or req.workspace_scope,
-                requested_team=req_team or req.team_id,
-            )
-        except IAMForbiddenError as exc:
-            raise HTTPException(status_code=403, detail=str(exc)) from exc
-        stamp_kwargs = {
-            "workspace_scope": stamp.workspace_scope,
-            "team_id": stamp.team_id,
-            "workspace_id": stamp.workspace_id,
-            "created_by_email": stamp.created_by_email or user.email,
-        }
+        try: stamp = resolve_interactive_scope(user, requested_scope=req_scope or req.workspace_scope, requested_team=req_team or req.team_id)
+        except IAMForbiddenError as exc: raise HTTPException(status_code=403, detail=str(exc)) from exc
+        stamp_kwargs = {"workspace_scope": stamp.workspace_scope, "team_id": stamp.team_id, "workspace_id": stamp.workspace_id, "created_by_email": stamp.created_by_email or user.email}
 
     sched = req.to_scheduled_event(created_by=user.email, **stamp_kwargs)
     sched_id = await blackboard.create_schedule(sched)
@@ -157,14 +141,9 @@ async def get_schedule(
 
 def _assert_schedule_mutate(user: UserContext, existing: ScheduledEvent) -> None:
     if is_tenant_iam_active() and isinstance(user, PrincipalContext):
-        min_role = (
-            "member"
-            if getattr(existing, "workspace_scope", None) == "team" and existing.created_by == user.email
-            else "maintainer"
-        )
+        min_role = "member" if getattr(existing, "workspace_scope", None) == "team" and existing.created_by == user.email else "maintainer"
         assert_can_mutate_item_or_403(user, existing, min_team_role=min_role, not_found_detail="Schedule not found")
-    elif existing.created_by != user.email:
-        raise HTTPException(403, "Not the schedule owner")
+    elif existing.created_by != user.email: raise HTTPException(403, "Not the schedule owner")
 
 
 @router.put("/{sched_id}")
@@ -181,11 +160,8 @@ async def update_schedule(
     _assert_schedule_mutate(user, existing)
 
     updated = req.to_scheduled_event(
-        created_by=user.email,
-        workspace_scope=getattr(existing, "workspace_scope", None),
-        team_id=getattr(existing, "team_id", None),
-        workspace_id=getattr(existing, "workspace_id", None),
-        created_by_email=getattr(existing, "created_by_email", None),
+        created_by=user.email, workspace_scope=getattr(existing, "workspace_scope", None),
+        team_id=getattr(existing, "team_id", None), workspace_id=getattr(existing, "workspace_id", None), created_by_email=getattr(existing, "created_by_email", None),
     )
     updates = updated.model_dump(exclude={"id", "created_by", "last_fired"})
     await blackboard.update_schedule(sched_id, updates)

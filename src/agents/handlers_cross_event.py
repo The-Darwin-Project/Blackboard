@@ -66,16 +66,8 @@ async def handle_inspect_event(
         return True
     if is_iam_enabled():
         caller_event = await bb.get_event(event_id)
-        if caller_event is not None and not is_cross_event_visible(caller_event, target_event):
-            turn = ConversationTurn(
-                turn=(await ctx.next_turn_number(event_id)),
-                actor="brain",
-                action="tool_result",
-                thoughts=f"Access denied: event {target_id} is outside the current workspace scope.",
-                waitingFor="inspect_event",
-                response_parts=response_parts,
-            )
-            await ctx.append_and_broadcast(event_id, turn)
+        if not is_cross_event_visible(caller_event, target_event):
+            await ctx.append_and_broadcast(event_id, ConversationTurn(turn=(await ctx.next_turn_number(event_id)), actor="brain", action="tool_result", thoughts=f"Access denied: event {target_id} is outside the current workspace scope.", waitingFor="inspect_event", response_parts=response_parts))
             return True
     age_seconds = time.time() - (target_event.queued_at or target_event.processing_started_at or time.time())
     age_h = int(age_seconds // 3600)
@@ -145,16 +137,8 @@ async def handle_post_sticky_note(
         return True
     if is_iam_enabled():
         caller_event = await bb.get_event(event_id)
-        if caller_event is not None and not can_cross_event_mutate(caller_event, target_event):
-            turn = ConversationTurn(
-                turn=(await ctx.next_turn_number(event_id)),
-                actor="brain",
-                action="tool_result",
-                waitingFor="post_sticky_note",
-                thoughts=f"Access denied: event {target_id} is outside the current workspace scope.",
-                response_parts=response_parts,
-            )
-            await ctx.append_and_broadcast(event_id, turn)
+        if not can_cross_event_mutate(caller_event, target_event):
+            await ctx.append_and_broadcast(event_id, ConversationTurn(turn=(await ctx.next_turn_number(event_id)), actor="brain", action="tool_result", waitingFor="post_sticky_note", thoughts=f"Access denied: event {target_id} is outside the current workspace scope.", response_parts=response_parts))
             return True
     notes = list(getattr(target_event, "sticky_notes", None) or [])
     notes.append({
@@ -207,16 +191,8 @@ async def handle_read_sticky_notes(
     caller_event = None
     if is_iam_enabled():
         caller_event = await bb.get_event(event_id)
-        if caller_event is not None and not is_cross_event_visible(caller_event, target_event):
-            turn = ConversationTurn(
-                turn=(await ctx.next_turn_number(event_id)),
-                actor="brain",
-                action="tool_result",
-                waitingFor="read_sticky_notes",
-                thoughts=f"Access denied: event {target_id} is outside the current workspace scope.",
-                response_parts=response_parts,
-            )
-            await ctx.append_and_broadcast(event_id, turn)
+        if not is_cross_event_visible(caller_event, target_event):
+            await ctx.append_and_broadcast(event_id, ConversationTurn(turn=(await ctx.next_turn_number(event_id)), actor="brain", action="tool_result", waitingFor="read_sticky_notes", thoughts=f"Access denied: event {target_id} is outside the current workspace scope.", response_parts=response_parts))
             return True
     notes = list(getattr(target_event, "sticky_notes", None) or [])
     unread_notes = [n for n in notes if not n.get("read", False)]
@@ -234,7 +210,7 @@ async def handle_read_sticky_notes(
     for n in unread_notes:
         lines.append(f"**{n.get('timestamp', '?')}**: {n.get('content', '')}")
         n["read"] = True
-    if not is_iam_enabled() or caller_event is None or can_cross_event_mutate(caller_event, target_event):
+    if not is_iam_enabled() or can_cross_event_mutate(caller_event, target_event):
         await bb.update_event_sticky_notes(target_id, notes, 0)
     formatted = "\n".join(lines)
     turn = ConversationTurn(

@@ -739,6 +739,7 @@ async def list_agents(
     if not registry:
         return []
     agents = await registry.list_agents()
+    from .dependencies import _blackboard
     from .routes.tenant_http_helpers import filter_items_for_request, is_tenant_iam_active
     if not is_tenant_iam_active() or _blackboard is None:
         return agents

@@ -15,7 +15,6 @@ from ..iam.authz_tenant_deps import extract_requested_scope, resolve_d8_optional
 from ..iam.binding_resolver import resolve_automated_stamp
 from ..iam.models import PrincipalContext, TeamRole
 from ..iam.runtime import is_iam_enabled
-
 T = TypeVar("T")
 _log = logging.getLogger("darwin.routes.tenant_http_helpers")
 def is_tenant_iam_active() -> bool: return is_iam_enabled() and auth.is_auth_enabled()
@@ -88,3 +87,14 @@ async def check_bound_item_mutate_or_403(principal: Any, candidates: Sequence[tu
     _reject_unwrapped_depends(principal)
     if not is_tenant_iam_active(): return
     assert_can_mutate_item_or_403(principal, await resolve_automated_stamp(candidates), min_team_role=min_team_role, allow_stateless_approver=allow_stateless_approver)
+def assert_d8_item_access(request: Request, caller: Any, event: Any, *, mutate: bool = False, not_found_detail: str = "Event not found") -> Any:
+    """Enforce 404-first, authenticated D8 RBAC, and active-agent binding on headerless private callbacks."""
+    if event is None: raise HTTPException(404, detail=not_found_detail)
+    if caller is not None:
+        return (assert_can_mutate_item_or_403(caller, event, min_team_role="member", not_found_detail=not_found_detail) if mutate else assert_can_view_item_or_403(caller, event, not_found_detail=not_found_detail))
+    if is_iam_enabled() and infer_tenant_stamp(event).workspace_scope == "private":
+        reg, req_host = getattr(getattr(getattr(request, "app", None), "state", None), "agent_registry", None), (getattr(getattr(request, "client", None), "host", None) or "").strip()
+        eid = getattr(event, "id", None) or getattr(event, "event_id", None)
+        if not reg or not any((getattr(c, "current_event_id", None) == eid or getattr(c, "bound_event_id", None) == eid) and req_host == (getattr(getattr(getattr(c, "ws", None), "client", None), "host", None) or req_host or "") for c in (getattr(reg, "_agents", None) or {}).values()):
+            raise HTTPException(403, detail="Forbidden")
+    return event

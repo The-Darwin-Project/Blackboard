@@ -189,16 +189,20 @@ class DashboardWSAdapter:
         raw_team = (q.get("team_id") or "").strip() or None
         return scope, (raw_team if scope == "team" and raw_team else None)
 
-    def _current_binding_maps(self) -> tuple[dict[str, str], dict[str, str], dict[str, str]]:
-        get_cached = getattr(_binding_resolver, "get_cached_bindings", None)
-        if callable(get_cached) and isinstance((cached := get_cached()), dict): return _split_bindings(cached)
+    def _current_binding_maps(self) -> tuple[dict[str, str] | None, dict[str, str] | None, dict[str, str] | None]:
         snap = getattr(_binding_resolver, "_CACHE", None)
-        return _split_bindings(snap.bindings) if snap is not None else (self._argocd_app_teams, self._kargo_project_teams, self._service_teams)
+        if snap is not None: return _split_bindings(snap.bindings)
+        get_cached = getattr(_binding_resolver, "get_cached_bindings", None)
+        if callable(get_cached) and (cached := get_cached()): return _split_bindings(cached)
+        if self._argocd_app_teams or self._kargo_project_teams or self._service_teams:
+            return self._argocd_app_teams, self._kargo_project_teams, self._service_teams
+        return None, None, None
 
-    async def _refresh_kargo_bindings(self, session: WSClientSession | None = None) -> tuple[dict[str, str], dict[str, str]]:
+    async def _refresh_kargo_bindings(self, session: WSClientSession | None = None) -> tuple[dict[str, str] | None, dict[str, str] | None]:
         if not (is_iam_enabled() and self._auth_enabled): return {}, {}
         snap = await _binding_resolver._load_snapshot()
         if snap is not None: self._argocd_app_teams, self._kargo_project_teams, self._service_teams = _split_bindings(snap.bindings)
+        elif not (self._argocd_app_teams or self._kargo_project_teams or self._service_teams): return None, None
         kargo_teams, svc_teams = self._kargo_project_teams, self._service_teams
         if session is not None:
             p, is_pa = session.principal, getattr(session.principal, "is_platform_admin", False) is True
@@ -228,37 +232,30 @@ class DashboardWSAdapter:
             for eid in dict.fromkeys(all_eids):
                 if self._stamp_cache.get(eid) is None:
                     ev_res = get_event(eid)
-                    ev = await ev_res if inspect.isawaitable(ev_res) else ev_res
-                    if ev is not None: self._stamp_cache.put_from_event(ev)
+                    if (ev := await ev_res if inspect.isawaitable(ev_res) else ev_res) is not None: self._stamp_cache.put_from_event(ev)
             self._stamp_cache_warmed = True
-        except Exception as exc:
-            logger.warning("WS stamp cache warm-up failed: %s", exc)
+        except Exception as exc: logger.warning("WS stamp cache warm-up failed: %s", exc)
 
     async def _hydrate_stamp(self, eid: str) -> None:
         try:
-            get_event = getattr(self._blackboard, "get_event", None)
-            if callable(get_event):
+            if callable(get_event := getattr(self._blackboard, "get_event", None)):
                 res = get_event(eid)
-                ev = await res if inspect.isawaitable(res) else res
-                if ev is not None: self._stamp_cache.put_from_event(ev)
-        except Exception as exc:
-            logger.warning("WS stamp hydration failed for %s: %s", eid, exc)
-        finally:
-            self._hydrating_eids.discard(eid)
+                if (ev := await res if inspect.isawaitable(res) else res) is not None: self._stamp_cache.put_from_event(ev)
+        except Exception as exc: logger.warning("WS stamp hydration failed for %s: %s", eid, exc)
+        finally: self._hydrating_eids.discard(eid)
 
     async def _refresh_session(self, ws: WebSocket) -> None:
+        meta = self._session_meta.get(ws)
         try:
-            meta, session = self._session_meta.get(ws), self._sessions.get(ws)
+            session = self._sessions.get(ws)
             if meta is None or session is None or ws not in self._clients or (raw_user := meta.get("raw_user")) is None: return
             live_user = await self._resolve_live_user(raw_user)
             if ws not in self._clients or ws not in self._sessions: return
-            if _is_jwt_expired(live_user) or not getattr(live_user, "email", None):
-                await self._close_ws(ws, 4001); self._drop_ws_state(ws); return
-            if getattr(live_user, "iam_degraded", False) is not True:
-                await self._refresh_kargo_bindings(self._apply_verified_user(ws, live_user))
-        except Exception as exc:
-            logger.warning("WS session refresh failed: %s", exc)
+            if _is_jwt_expired(live_user) or not getattr(live_user, "email", None): await self._close_ws(ws, 4001); self._drop_ws_state(ws); return
+            if getattr(live_user, "iam_degraded", False) is not True: await self._refresh_kargo_bindings(self._apply_verified_user(ws, live_user))
+        except Exception as exc: logger.warning("WS session refresh failed: %s", exc)
         finally:
+            if meta is not None and ws in self._session_meta: meta["resolved_at"] = time.monotonic()
             self._refreshing_ws.discard(ws)
 
     async def __call__(self, message: dict) -> None:
@@ -429,12 +426,8 @@ class DashboardWSAdapter:
         if not self._auth_enabled:
             return user
         if not is_onboarding_enforced():
-            if require_email:
-                live_user = await self._require_live_ws_email(ws, user, event_id=event_id, auth_msg=auth_msg)
-            else:
-                live_user = await self._resolve_live_user(user)
-            if live_user is not None and ws in self._sessions:
-                self._sessions[ws].principal = live_user
+            live_user = await (self._require_live_ws_email(ws, user, event_id=event_id, auth_msg=auth_msg) if require_email else self._resolve_live_user(user))
+            if live_user is not None and ws in self._sessions: self._sessions[ws].principal = live_user
             return live_user
         live_user = await self._resolve_live_user(user)
         outcome = classify_onboarding(live_user, stateless_break_glass=stateless_break_glass)
@@ -480,8 +473,7 @@ class DashboardWSAdapter:
                 return
         stamp = None
         if self._auth_enabled and is_iam_enabled():
-            if getattr(user, "iam_degraded", False) is True:
-                await self._ws_err(ws, "iam_unavailable", "", "IAM service temporarily unavailable"); return
+            if getattr(user, "iam_degraded", False) is True: await self._ws_err(ws, "iam_unavailable", "", "IAM service temporarily unavailable"); return
             session, raw_scope, raw_team = self._sessions.get(ws), data.get("scope"), data.get("team_id")
             req_scope = raw_scope if isinstance(raw_scope, str) and raw_scope.strip() else (session.active_scope if session else None)
             req_team = raw_team if isinstance(raw_team, str) and raw_team.strip() else (session.active_team if session else None)
@@ -562,8 +554,7 @@ class DashboardWSAdapter:
         if not event_id or not message:
             return
         if self._auth_enabled and is_iam_enabled():
-            if getattr(user, "iam_degraded", False) is True:
-                await self._ws_err(ws, "iam_unavailable", event_id, "IAM service temporarily unavailable"); return
+            if getattr(user, "iam_degraded", False) is True: await self._ws_err(ws, "iam_unavailable", event_id, "IAM service temporarily unavailable"); return
             cached_stamp = self._stamp_cache.get(event_id)
             if cached_stamp is not None and not can_mutate_tenant_item(user, cached_stamp, min_team_role="member"):
                 logger.warning("[Audit] Denied WS append (cached stamp): event_id=%s caller_email=%s workspace_id=%s", event_id, user.email, cached_stamp.workspace_id)
@@ -572,8 +563,7 @@ class DashboardWSAdapter:
         if not event:
             await self._ws_err(ws, "not_found", event_id, f"Event {event_id} not found"); return
         if self._auth_enabled and is_iam_enabled():
-            if getattr(user, "iam_degraded", False) is True:
-                await self._ws_err(ws, "iam_unavailable", event_id, "IAM service temporarily unavailable"); return
+            if getattr(user, "iam_degraded", False) is True: await self._ws_err(ws, "iam_unavailable", event_id, "IAM service temporarily unavailable"); return
             allowed = can_mutate_tenant_item(user, event, min_team_role="member")
         else:
             allowed = can_append_message(event.created_by_email, user.email, auth_enabled=self._auth_enabled)
@@ -901,8 +891,7 @@ class DashboardWSAdapter:
             if live_user is not None:
                 try:
                     sig = inspect.signature(self._brain.create_kargo_event)
-                    if "user" in sig.parameters or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()):
-                        kwargs["user"] = live_user
+                    if "user" in sig.parameters or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()): kwargs["user"] = live_user
                 except (TypeError, ValueError): pass
             await ws.send_json({"type": "kargo_event_result", **await self._brain.create_kargo_event(project, stage, **kwargs)})
         except Exception as e:

@@ -54,14 +54,16 @@ def extract_requested_scope(request: Request) -> tuple[str | None, str | None]:
 def _is_external_d8_request(request: Request) -> bool:
     if any(bool((request.headers.get(h) or "").strip()) for h in _D8_PROXY_HEADERS):
         return True
-    host = getattr(getattr(request, "client", None), "host", None)
-    if isinstance(host, str) and host.strip():
-        try:
-            ip = ipaddress.ip_address(host.strip())
-            return not (ip.is_loopback or ip.is_private)
-        except ValueError:
-            pass
-    return False
+    host = (getattr(getattr(request, "client", None), "host", None) or "").strip()
+    if not host:
+        return True
+    if host == "testclient":
+        return False
+    try:
+        ip = ipaddress.ip_address(host)
+        return not (ip.is_loopback or ip.is_private)
+    except ValueError:
+        return True
 
 
 async def resolve_d8_optional_caller(

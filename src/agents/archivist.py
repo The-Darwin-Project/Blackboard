@@ -481,12 +481,7 @@ class Archivist:
 
             point_id = str(uuid.uuid5(uuid.NAMESPACE_URL, f"darwin:{event.id}"))
             stamp = infer_tenant_stamp(event)
-            summary["event_id"] = event.id
-            summary["closed_at"] = time.time()
-            summary["workspace_scope"] = stamp.workspace_scope
-            summary["team_id"] = stamp.team_id
-            summary["workspace_id"] = stamp.workspace_id
-            summary["created_by_email"] = stamp.created_by_email
+            summary.update({"event_id": event.id, "closed_at": time.time(), "workspace_scope": stamp.workspace_scope, "team_id": stamp.team_id, "workspace_id": stamp.workspace_id, "created_by_email": stamp.created_by_email})
 
             await self._vector_store.upsert(
                 collection=COLLECTION_NAME,
@@ -582,12 +577,7 @@ class Archivist:
 
         point_id = str(uuid.uuid5(uuid.NAMESPACE_URL, f"darwin:{event.id}"))
         stamp = infer_tenant_stamp(event)
-        summary["event_id"] = event.id
-        summary["closed_at"] = time.time()
-        summary["workspace_scope"] = stamp.workspace_scope
-        summary["team_id"] = stamp.team_id
-        summary["workspace_id"] = stamp.workspace_id
-        summary["created_by_email"] = stamp.created_by_email
+        summary.update({"event_id": event.id, "closed_at": time.time(), "workspace_scope": stamp.workspace_scope, "team_id": stamp.team_id, "workspace_id": stamp.workspace_id, "created_by_email": stamp.created_by_email})
 
         await self._vector_store.upsert(
             collection=COLLECTION_NAME,
@@ -660,6 +650,8 @@ class Archivist:
                     continue
 
                 payload = memory.get("payload", {})
+                if is_iam_enabled() and infer_tenant_stamp(payload).workspace_scope == "private":
+                    continue
                 service = payload.get("service")
                 await self._extract_and_store_graph(payload, service, eid)
                 backfilled += 1

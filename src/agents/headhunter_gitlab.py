@@ -1900,15 +1900,10 @@ class GitLabPlatform:
             clean_plan = clean_plan[:-3].rstrip()
         from ..iam.binding_resolver import resolve_automated_stamp
         from ..iam.runtime import is_iam_enabled
-
         create_kwargs: dict[str, Any] = {}
         if is_iam_enabled():
             stamp = await resolve_automated_stamp([("gitlab_repo", project_path), ("service", resolved_service)])
-            create_kwargs = {
-                "workspace_scope": stamp.workspace_scope,
-                "team_id": stamp.team_id,
-                "workspace_id": stamp.workspace_id,
-            }
+            create_kwargs = {"workspace_scope": stamp.workspace_scope, "team_id": stamp.team_id, "workspace_id": stamp.workspace_id}
         event_id = await self.blackboard.create_event(
             source="headhunter",
             service=resolved_service,
@@ -1938,8 +1933,7 @@ class GitLabPlatform:
         """Accept either (work_item, plan_text, context) or (project, target, todo, plan_text, context)."""
         if len(args) == 5:
             project, target, todo, plan_text, context = args
-            work_item = {**todo, "project": project, "target": target}
-            return await self.create_platform_event(work_item, plan_text, context)
+            return await self.create_platform_event({**todo, "project": project, "target": target}, plan_text, context)
         return await self.create_platform_event(*args, **kwargs)
 
     async def post_feedback(self, event: object) -> None:

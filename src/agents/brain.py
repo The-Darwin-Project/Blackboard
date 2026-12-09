@@ -1601,23 +1601,18 @@ async def _build_event_state_tail_block(
 
     # 7. Live recent_closed
     if context_cache is not None and "_cached_recent_closed" in context_cache:
-        recent_closed_raw = context_cache["_cached_recent_closed"]
-        rc_filtered = bool(context_cache.get("_cached_recent_closed_filtered"))
+        recent_closed_raw, rc_filtered = context_cache["_cached_recent_closed"], bool(context_cache.get("_cached_recent_closed_filtered"))
     else:
         raw_rc = await _safe_bb_call(bb, "get_recent_closed_for_service", event.service, minutes=15)
-        recent_closed_raw = raw_rc if isinstance(raw_rc, (list, tuple)) else []
-        rc_filtered = False
+        recent_closed_raw, rc_filtered = (raw_rc if isinstance(raw_rc, (list, tuple)) else []), False
     if recent_closed_raw and is_iam_enabled() and not rc_filtered:
-        visible_rc = []
-        for item in recent_closed_raw:
-            cid = item[0] if isinstance(item, (list, tuple)) and item else None
-            cand = await _safe_bb_call(bb, "get_event", cid) if isinstance(cid, str) else None
-            if cand is not None and is_cross_event_visible(event, cand):
-                visible_rc.append(item)
-        recent_closed_raw = visible_rc
+        recent_closed_raw = [
+            it for it in recent_closed_raw
+            if isinstance((cid := it[0] if isinstance(it, (list, tuple)) and it else None), str)
+            and (cand := await _safe_bb_call(bb, "get_event", cid)) is not None and is_cross_event_visible(event, cand)
+        ]
     if context_cache is not None:
-        context_cache["_cached_recent_closed"] = recent_closed_raw
-        context_cache["_cached_recent_closed_filtered"] = True
+        context_cache["_cached_recent_closed"], context_cache["_cached_recent_closed_filtered"] = recent_closed_raw, True
     recent_closed_lines: list[str] = []
     now_ts = time.time()
     for item in recent_closed_raw:
@@ -1634,23 +1629,15 @@ async def _build_event_state_tail_block(
         try:
             raw_journal = None
             if is_priv_event:
-                try:
-                    supports_kw = "include_private_general" in inspect.signature(journal_fn).parameters
-                except (TypeError, ValueError):
-                    supports_kw = False
-                if supports_kw:
-                    raw_journal = journal_fn(event.service, include_private_general=False)
-                else:
-                    raw_journal = await _safe_bb_call(bb, "get_journal", event.service, include_private_general=False)
+                try: supports_kw = "include_private_general" in inspect.signature(journal_fn).parameters
+                except (TypeError, ValueError): supports_kw = False
+                raw_journal = journal_fn(event.service, include_private_general=False) if supports_kw else await _safe_bb_call(bb, "get_journal", event.service, include_private_general=False)
             else:
                 raw_journal = journal_fn(event.service)
-            if inspect.isawaitable(raw_journal):
-                raw_journal = await raw_journal
+            if inspect.isawaitable(raw_journal): raw_journal = await raw_journal
             if is_iam_enabled() and isinstance(raw_journal, (list, tuple)) and raw_journal:
                 from .handlers_lookup import _filter_journal_entries_for_caller
-                raw_journal = await _filter_journal_entries_for_caller(
-                    bb, event, list(raw_journal), service_name=event.service,
-                )
+                raw_journal = await _filter_journal_entries_for_caller(bb, event, list(raw_journal), service_name=event.service)
             if isinstance(raw_journal, (list, tuple)) and raw_journal:
                 journal_lines.append(
                     f"Service ops journal available ({len(raw_journal)} entries). Last: {raw_journal[-1]}"
@@ -1715,13 +1702,10 @@ async def _build_event_state_tail_block(
     transient_overlays = _build_transient_overlays(brain, context_cache)
     if is_iam_enabled():
         stamp = infer_tenant_stamp(event)
-        tenant_overlay = format_tenant_overlay(
-            workspace_scope=stamp.workspace_scope,
-            team_id=stamp.team_id,
-            workspace_id=stamp.workspace_id,
-            created_by_email=stamp.created_by_email,
-        )
-        transient_overlays = [tenant_overlay, *transient_overlays]
+        transient_overlays = [
+            format_tenant_overlay(workspace_scope=stamp.workspace_scope, team_id=stamp.team_id, workspace_id=stamp.workspace_id, created_by_email=stamp.created_by_email),
+            *transient_overlays,
+        ]
 
     return format_event_state_tail(
         compass=compass,
@@ -2148,15 +2132,10 @@ class Brain:
 
     async def _get_journal_cached(self, service: str, *, include_private_general: bool = True) -> list[str]:
         """Get journal with 60s in-memory cache. Invalidated on close_event."""
-        cache_key = service if include_private_general else f"{service}:no_priv"
-        now = time.time()
+        cache_key, now = (service if include_private_general else f"{service}:no_priv"), time.time()
         cached = self._journal_cache.get(cache_key)
-        if cached and (now - cached[0]) < self.JOURNAL_CACHE_TTL:
-            return cached[1]
-        if not include_private_general:
-            entries = await self.blackboard.get_journal(service, include_private_general=False)
-        else:
-            entries = await self.blackboard.get_journal(service)
+        if cached and (now - cached[0]) < self.JOURNAL_CACHE_TTL: return cached[1]
+        entries = await (self.blackboard.get_journal(service) if include_private_general else self.blackboard.get_journal(service, include_private_general=False))
         self._journal_cache[cache_key] = (now, entries)
         return entries
 
@@ -4582,13 +4561,11 @@ class Brain:
                 event.service, minutes=15
             )
             if recent_closed and is_iam_enabled():
-                visible_closed = []
-                for item in recent_closed:
-                    cid = item[0] if isinstance(item, (list, tuple)) and item else None
-                    cand = await self.blackboard.get_event(cid) if isinstance(cid, str) else None
-                    if cand is not None and is_cross_event_visible(event, cand):
-                        visible_closed.append(item)
-                recent_closed = visible_closed
+                recent_closed = [
+                    it for it in recent_closed
+                    if isinstance((cid := it[0] if isinstance(it, (list, tuple)) and it else None), str)
+                    and (cand := await self.blackboard.get_event(cid)) is not None and is_cross_event_visible(event, cand)
+                ]
             flags["_cached_recent_closed"] = recent_closed
             flags["_cached_recent_closed_filtered"] = True
             flags["has_recent_closed"] = bool(recent_closed)
@@ -7610,14 +7587,7 @@ class Brain:
         logger.critical(f"EMERGENCY STOP: {cancelled} tasks cancelled")
         return cancelled
 
-    async def create_kargo_event(
-        self,
-        project: str,
-        stage: str,
-        *,
-        directive: str = "",
-        user: Any = None,
-    ) -> dict:
+    async def create_kargo_event(self, project: str, stage: str, *, directive: str = "", user: Any = None) -> dict:
         """Create a Kargo event from the dashboard (user right-click -> Create Event)."""
         observer = self.agents.get("_kargo_observer")
         if observer is None:
@@ -7645,24 +7615,15 @@ class Brain:
                     if auto_stamp.workspace_scope == "team":
                         stamp = TenantStamp("team", auto_stamp.team_id, auto_stamp.workspace_id, getattr(user, "email", None))
                     else:
-                        try:
-                            stamp = resolve_interactive_scope(user, requested_scope=getattr(user, "default_scope", None))
-                        except IAMForbiddenError as exc:
-                            return {"status": "forbidden", "detail": str(exc)}
+                        try: stamp = resolve_interactive_scope(user, requested_scope=getattr(user, "default_scope", None))
+                        except IAMForbiddenError as exc: return {"status": "forbidden", "detail": str(exc)}
                 else:
                     stamp = auto_stamp
-                aligner_kwargs.update({
-                    "workspace_scope": stamp.workspace_scope,
-                    "team_id": stamp.team_id,
-                    "workspace_id": stamp.workspace_id,
-                    "created_by_email": stamp.created_by_email,
-                })
-
+                aligner_kwargs.update({"workspace_scope": stamp.workspace_scope, "team_id": stamp.team_id, "workspace_id": stamp.workspace_id, "created_by_email": stamp.created_by_email})
             if hasattr(aligner, "trigger_kargo_event"):
                 event_id = await aligner.trigger_kargo_event(**aligner_kwargs, enforce_dedup=True)
             else:
-                for _k in ("workspace_scope", "team_id", "workspace_id", "created_by_email"):
-                    aligner_kwargs.pop(_k, None)
+                for _k in ("workspace_scope", "team_id", "workspace_id", "created_by_email"): aligner_kwargs.pop(_k, None)
                 event_id = await aligner.handle_failed_promotion(**aligner_kwargs)
             if event_id and directive:
                 from ..auth import prompt_display_name

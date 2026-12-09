@@ -57,8 +57,7 @@ async def generate_event_title(
                 ev = blackboard.get_event(event_id)
                 ev = await ev if hasattr(ev, "__await__") else ev
                 raw_tid = cand if isinstance((cand := getattr(ev, "team_id", None)), str) else None
-            except Exception:
-                raw_tid = None
+            except Exception: raw_tid = None
         clean_input = sanitize_prompt_text(text[:NAMER_MAX_INPUT_CHARS], max_len=300)
         while (stripped := _USER_REQUEST_TAG.sub("", clean_input)) != clean_input:
             clean_input = stripped  # loop: removal must not splice a new tag together

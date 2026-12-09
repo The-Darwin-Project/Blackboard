@@ -650,13 +650,8 @@ class ScheduleCreateRequest(BaseModel):
         return v
 
     def to_scheduled_event(
-        self,
-        created_by: str,
-        *,
-        workspace_scope: Optional[Literal["private", "team", "global"]] = None,
-        team_id: Optional[str] = None,
-        workspace_id: Optional[str] = None,
-        created_by_email: Optional[str] = None,
+        self, created_by: str, *, workspace_scope: Optional[Literal["private", "team", "global"]] = None,
+        team_id: Optional[str] = None, workspace_id: Optional[str] = None, created_by_email: Optional[str] = None,
     ) -> "ScheduledEvent":
         """Convert validated request to a ScheduledEvent for Redis storage."""
         fire_at = self.fire_at
@@ -679,13 +674,8 @@ class ScheduleCreateRequest(BaseModel):
             approval_mode=self.approval_mode,
             on_failure=self.on_failure,
             notify_emails=self.notify_emails,
-            domain=self.domain,
-            severity=self.severity,
-            created_by=created_by,
-            workspace_scope=workspace_scope,
-            team_id=team_id,
-            workspace_id=workspace_id,
-            created_by_email=created_by_email,
+            domain=self.domain, severity=self.severity, created_by=created_by,
+            workspace_scope=workspace_scope, team_id=team_id, workspace_id=workspace_id, created_by_email=created_by_email,
         )
 
 

@@ -43,15 +43,11 @@ _MAX_WIP_TEAMS = 256
 
 
 def _norm_wip_team(raw: str | None, *, workspace_scope: str | None = None, source: str = "") -> str:
-    if workspace_scope == "private":
-        return "private"
+    if workspace_scope == "private": return "private"
     if not raw or not isinstance(raw, str):
-        if workspace_scope is None and source in ("chat", "slack"):
-            return "private"
-        return "global"
+        return "private" if (workspace_scope is None and source in ("chat", "slack")) else "global"
     cleaned = raw.strip().lower()
-    if TEAM_SLUG_RE.match(cleaned):
-        return cleaned
+    if TEAM_SLUG_RE.match(cleaned): return cleaned
     cleaned = _TEAM_KEY_RE.sub("-", cleaned).strip("-")[:64].strip("-")
     return cleaned if (cleaned and TEAM_SLUG_RE.match(cleaned)) else "global"
 
@@ -59,17 +55,10 @@ def _norm_wip_team(raw: str | None, *, workspace_scope: str | None = None, sourc
 def _aggregate_wip_by_team(meta_map: dict) -> dict[str, int]:
     counts: dict[str, int] = {}
     for m in meta_map.values():
-        if getattr(m, "status", "active") not in ("new", "active", "deferred", "waiting_approval"):
-            continue
-        key = _norm_wip_team(
-            getattr(m, "team_id", None),
-            workspace_scope=getattr(m, "workspace_scope", None),
-            source=str(getattr(m, "source", "") or ""),
-        )
-        if key in counts or key in ("global", "private") or len(counts) < _MAX_WIP_TEAMS:
-            counts[key] = counts.get(key, 0) + 1
-        else:
-            counts["_other"] = counts.get("_other", 0) + 1
+        if getattr(m, "status", "active") not in ("new", "active", "deferred", "waiting_approval"): continue
+        key = _norm_wip_team(getattr(m, "team_id", None), workspace_scope=getattr(m, "workspace_scope", None), source=str(getattr(m, "source", "") or ""))
+        if key in counts or key in ("global", "private") or len(counts) < _MAX_WIP_TEAMS: counts[key] = counts.get(key, 0) + 1
+        else: counts["_other"] = counts.get("_other", 0) + 1
     return counts
 
 

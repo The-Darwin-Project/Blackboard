@@ -1123,23 +1123,11 @@ class JenkinsObserver:
             try:
                 from ..iam.binding_resolver import resolve_automated_stamp
                 from ..iam.runtime import is_iam_enabled
-
-                reason = f"CI gating failure: {service_name}"
-                create_kwargs: dict[str, Any] = {}
+                reason, create_kwargs = f"CI gating failure: {service_name}", {}
                 if is_iam_enabled():
-                    candidates: list[tuple[str, str]] = []
-                    for _, meta in signals:
-                        if jn := meta.get("job_name"):
-                            candidates.append(("ci_job", jn))
-                        if svc := meta.get("service"):
-                            candidates.append(("service", svc))
-                    candidates.append(("service", service_name))
+                    candidates = [p for _, m in signals for p in ((("ci_job", m["job_name"]),) if m.get("job_name") else ()) + ((("service", m["service"]),) if m.get("service") else ())] + [("service", service_name)]
                     stamp = await resolve_automated_stamp(candidates)
-                    create_kwargs = {
-                        "workspace_scope": stamp.workspace_scope,
-                        "team_id": stamp.team_id,
-                        "workspace_id": stamp.workspace_id,
-                    }
+                    create_kwargs = {"workspace_scope": stamp.workspace_scope, "team_id": stamp.team_id, "workspace_id": stamp.workspace_id}
                 await self.blackboard.create_event(
                     source="aligner",
                     service=service_name,
@@ -1177,10 +1165,8 @@ class JenkinsObserver:
 
     async def _process_grouped_signals(self, signals_or_groups: list[Any]) -> None:
         """Process a flat signal list or list of signal groups directly (bypasses dry-run for direct callers)."""
-        if not signals_or_groups:
-            return
-        groups = [signals_or_groups] if isinstance(signals_or_groups[0], tuple) else signals_or_groups
-        await self._process_candidates(groups, ignore_dry_run=True)
+        if signals_or_groups:
+            await self._process_candidates([signals_or_groups] if isinstance(signals_or_groups[0], tuple) else signals_or_groups, ignore_dry_run=True)
 
     async def _triage_and_build_evidence(
         self, signals: list[tuple[str, dict]]

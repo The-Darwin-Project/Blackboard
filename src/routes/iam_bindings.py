@@ -22,8 +22,7 @@ bindings_router = APIRouter(prefix="/api/iam/bindings", tags=["iam"])
 
 async def _invalidate_bindings() -> None:
     invalidate_binding_cache()
-    if (cache := get_iam_cache()) is not None:
-        await cache.invalidate_global()
+    if (cache := get_iam_cache()) is not None: await cache.invalidate_global()
 
 @bindings_router.get("")
 async def list_bindings(

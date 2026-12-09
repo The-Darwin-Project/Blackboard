@@ -87,10 +87,7 @@ def _jira_candidates(row_or_key: Any) -> list[tuple[str, str]]:
 
 
 @router.get("/missions")
-async def list_missions(
-    request: Request = None,
-    caller: Any = Depends(require_tenant_read),
-):
+async def list_missions(request: Request = None, caller: Any = Depends(require_tenant_read)):
     """List all Jira issues tracked by Darwin (Planning/To Do/In Progress with darwin label)."""
     cfg = _jira_config()
     if not cfg:
@@ -145,10 +142,8 @@ async def list_missions(
             logger.exception("Failed to process Jira issue %s", issue.get("key", "<unknown>"))
 
     if is_tenant_iam_active():
-        if isinstance(caller, fastapi_params.Depends):
-            raise HTTPException(401, "Authentication required")
-        if request is not None:
-            return await filter_bound_records_for_request(request, caller, results, _jira_candidates)
+        if isinstance(caller, fastapi_params.Depends): raise HTTPException(401, "Authentication required")
+        if request is not None: return await filter_bound_records_for_request(request, caller, results, _jira_candidates)
     return results
 
 

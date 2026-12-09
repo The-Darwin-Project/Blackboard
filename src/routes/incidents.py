@@ -30,10 +30,7 @@ def _incident_candidates(row: dict) -> list[tuple[str, str]]:
 
 
 @router.get("/list")
-async def list_incidents(
-    request: Request,
-    caller: Any = Depends(require_tenant_read),
-) -> list[dict]:
+async def list_incidents(request: Request, caller: Any = Depends(require_tenant_read)) -> list[dict]:
     """List Darwin-created incidents from Jira, filtered by configured label."""
     adapter = getattr(request.app.state, "incident_adapter", None)
     if not adapter:

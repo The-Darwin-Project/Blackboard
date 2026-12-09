@@ -21,40 +21,30 @@ def row_to_team(row: Any) -> TeamRecord:
     return TeamRecord(row["slug"], row["name"], row["description"], tuple(row["idp_groups"] or ()), row["created_at"], row["slack_channel_id"] if "slack_channel_id" in row else None)
 
 def _raise_team_unique(exc: asyncpg.UniqueViolationError, slug: str, cid: Any) -> None:
-    if getattr(exc, "constraint_name", "") == "uq_teams_slack_channel_id" or "slack_channel_id" in str(exc):
-        raise ResourceAlreadyBoundError(f"Slack channel already bound: {cid}") from exc
+    if getattr(exc, "constraint_name", "") == "uq_teams_slack_channel_id" or "slack_channel_id" in str(exc): raise ResourceAlreadyBoundError(f"Slack channel already bound: {cid}") from exc
     raise IAMError(f"Team conflict: {slug}") from exc
 
 async def create_team(pool: IAMDatabasePool, *, slug: str, name: str, description: str = "", idp_groups: Sequence[str] = (), slack_channel_id: str | None = None, actor_email: str = "system") -> TeamRecord:
     """Create a new team and team workspace; raises IAMError or ResourceAlreadyBoundError on conflict."""
     cid = slack_channel_id or None
     try:
-        async with pool.acquire() as conn:
-            async with conn.transaction():
-                row = await conn.fetchrow("INSERT INTO teams (slug, name, description, idp_groups, slack_channel_id) VALUES ($1, $2, $3, $4, $5) RETURNING *", slug, name, description, list(idp_groups), cid)
-                await conn.execute("INSERT INTO workspaces (id, scope, team_slug, name) VALUES ($1, 'team', $2, $3) ON CONFLICT (id) DO NOTHING", f"team:{slug}", slug, name)
-                await append_audit_log(conn, actor_email=actor_email, action="create_team", target_type="team", target_id=slug, detail={"slack_channel_id": cid} if cid else None)
-    except asyncpg.UniqueViolationError as exc:
-        _raise_team_unique(exc, slug, cid)
+        async with pool.acquire() as conn, conn.transaction():
+            row = await conn.fetchrow("INSERT INTO teams (slug, name, description, idp_groups, slack_channel_id) VALUES ($1, $2, $3, $4, $5) RETURNING *", slug, name, description, list(idp_groups), cid)
+            await conn.execute("INSERT INTO workspaces (id, scope, team_slug, name) VALUES ($1, 'team', $2, $3) ON CONFLICT (id) DO NOTHING", f"team:{slug}", slug, name)
+            await append_audit_log(conn, actor_email=actor_email, action="create_team", target_type="team", target_id=slug, detail={"slack_channel_id": cid} if cid else None)
+    except asyncpg.UniqueViolationError as exc: _raise_team_unique(exc, slug, cid)
     return row_to_team(row)
 
 
 async def update_team(pool: IAMDatabasePool, *, slug: str, name: str | None = None, description: str | None = None, idp_groups: Sequence[str] | None = None, slack_channel_id: Any = _UNSET, actor_email: str = "system") -> TeamRecord:
     try:
-        async with pool.acquire() as conn:
-            async with conn.transaction():
-                cur = await conn.fetchrow("SELECT * FROM teams WHERE slug = $1 FOR UPDATE", slug)
-                if cur is None: raise IAMNotFoundError(f"Team not found: {slug}")
-                new_cid = cur["slack_channel_id"] if slack_channel_id is _UNSET else (slack_channel_id or None)
-                row = await conn.fetchrow(
-                    "UPDATE teams SET name = $2, description = $3, idp_groups = $4, slack_channel_id = $5 WHERE slug = $1 RETURNING *",
-                    slug, name if name is not None else cur["name"], description if description is not None else cur["description"],
-                    list(idp_groups) if idp_groups is not None else list(cur["idp_groups"] or ()), new_cid,
-                )
-                detail = {"slack_channel_id": {"old": cur["slack_channel_id"], "new": new_cid}} if new_cid != cur["slack_channel_id"] else None
-                await append_audit_log(conn, actor_email=actor_email, action="update_team", target_type="team", target_id=slug, detail=detail)
-    except asyncpg.UniqueViolationError as exc:
-        _raise_team_unique(exc, slug, slack_channel_id)
+        async with pool.acquire() as conn, conn.transaction():
+            cur = await conn.fetchrow("SELECT * FROM teams WHERE slug = $1 FOR UPDATE", slug)
+            if cur is None: raise IAMNotFoundError(f"Team not found: {slug}")
+            new_cid = cur["slack_channel_id"] if slack_channel_id is _UNSET else (slack_channel_id or None)
+            row = await conn.fetchrow("UPDATE teams SET name = $2, description = $3, idp_groups = $4, slack_channel_id = $5 WHERE slug = $1 RETURNING *", slug, name if name is not None else cur["name"], description if description is not None else cur["description"], list(idp_groups) if idp_groups is not None else list(cur["idp_groups"] or ()), new_cid)
+            await append_audit_log(conn, actor_email=actor_email, action="update_team", target_type="team", target_id=slug, detail=({"slack_channel_id": {"old": cur["slack_channel_id"], "new": new_cid}} if new_cid != cur["slack_channel_id"] else None))
+    except asyncpg.UniqueViolationError as exc: _raise_team_unique(exc, slug, slack_channel_id)
     return row_to_team(row)
 
 

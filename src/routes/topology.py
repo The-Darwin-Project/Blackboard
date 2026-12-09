@@ -25,25 +25,14 @@ router = APIRouter(prefix="/topology", tags=["topology"])
 
 
 @router.get("/")
-async def get_topology(
-    blackboard: BlackboardState = Depends(get_blackboard),
-    _user=Depends(require_authenticated_if_enabled),
-) -> dict:
+async def get_topology(blackboard: BlackboardState = Depends(get_blackboard), _user=Depends(require_authenticated_if_enabled)) -> dict:
     """Get current topology with full service details (D7 shared)."""
-    topology = await blackboard.get_topology()
-    services = await blackboard.get_all_services()
-    return {
-        "services": {name: svc.model_dump() for name, svc in services.items()},
-        "edges": topology.edges,
-        "service_names": topology.services,
-    }
+    topology, services = await blackboard.get_topology(), await blackboard.get_all_services()
+    return {"services": {name: svc.model_dump() for name, svc in services.items()}, "edges": topology.edges, "service_names": topology.services}
 
 
 @router.get("/services")
-async def list_services(
-    blackboard: BlackboardState = Depends(get_blackboard),
-    _user=Depends(require_authenticated_if_enabled),
-) -> list[str]:
+async def list_services(blackboard: BlackboardState = Depends(get_blackboard), _user=Depends(require_authenticated_if_enabled)) -> list[str]:
     """Get list of all registered service names (D7 shared)."""
     services = await blackboard.get_services()
     logger.debug(f"/topology/services returning: {sorted(services)}")
@@ -51,10 +40,7 @@ async def list_services(
 
 
 @router.get("/mermaid")
-async def get_mermaid_diagram(
-    request: Request,
-    blackboard: BlackboardState = Depends(get_blackboard),
-) -> dict:
+async def get_mermaid_diagram(request: Request, blackboard: BlackboardState = Depends(get_blackboard)) -> dict:
     """Get topology as Mermaid diagram (D8 dual-mode: excludes private tickets for sidecars)."""
     caller = await resolve_d8_caller(request, allow_degraded_read=False)
     if caller is None:
@@ -67,27 +53,16 @@ async def get_mermaid_diagram(
 
 
 @router.get("/graph", response_model=GraphResponse)
-async def get_graph_data(
-    request: Request,
-    blackboard: BlackboardState = Depends(get_blackboard),
-    caller: PrincipalContext = Depends(require_tenant_read),
-) -> GraphResponse:
+async def get_graph_data(request: Request, blackboard: BlackboardState = Depends(get_blackboard), caller: PrincipalContext = Depends(require_tenant_read)) -> GraphResponse:
     """Get topology graph data with tenant-scoped TicketNodes."""
     graph = await blackboard.get_graph_data()
-    if is_tenant_iam_active():
-        graph.tickets = filter_items_for_request(request, caller, graph.tickets)
+    if is_tenant_iam_active(): graph.tickets = filter_items_for_request(request, caller, graph.tickets)
     return graph
 
 
 @router.get("/service/{service_name}")
-async def get_service_details(
-    service_name: str,
-    request: Request,
-    blackboard: BlackboardState = Depends(get_blackboard),
-) -> dict:
+async def get_service_details(service_name: str, request: Request, blackboard: BlackboardState = Depends(get_blackboard)) -> dict:
     """Get detailed information for a specific service (D8 dual-mode, D7 degraded read)."""
     await resolve_d8_caller(request, allow_degraded_read=True)
-    service = await blackboard.get_service(service_name)
-    if service is None:
-        raise HTTPException(status_code=404, detail=f"Service '{service_name}' not found")
+    if (service := await blackboard.get_service(service_name)) is None: raise HTTPException(status_code=404, detail=f"Service '{service_name}' not found")
     return service.model_dump()

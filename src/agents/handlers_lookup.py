@@ -264,7 +264,7 @@ async def handle_consult_deep_memory(
         except Exception as e:
             logger.warning(f"Deep memory event search failed: {e}")
             results = None
-        if results and ev_for_ctx and is_iam_enabled():
+        if results and is_iam_enabled():
             results = [r for r in results if is_cross_event_visible(ev_for_ctx, r.get("payload") or {})]
         if results:
             has_results = True
@@ -382,62 +382,44 @@ def _format_bounded_journal(
 _JOURNAL_EID_RE = re.compile(r"\[([A-Za-z0-9_-]+)\]")
 
 
-async def _filter_journal_entries_for_caller(
-    bb: Any,
-    caller_event: Any,
-    entries: list[Any],
-    *,
-    service_name: str,
-) -> list[Any]:
+async def _filter_journal_entries_for_caller(bb: Any, caller_event: Any, entries: list[Any], *, service_name: str) -> list[Any]:
     """Hide private general and cross-tenant journal entries from unauthorized callers."""
-    if not entries or not is_iam_enabled():
-        return entries
+    if not entries or not is_iam_enabled(): return entries
     priv_ids: set[str] = set()
     priv_fn = getattr(bb, "_priv_journal_ids", None)
     if callable(priv_fn):
-        try:
-            priv_ids = await priv_fn()
-        except Exception:
-            priv_ids = set()
-    else:
-        redis_client = getattr(bb, "redis", None)
-        priv_key = getattr(bb, "JOURNAL_PRIVATE_IDS_KEY", None)
-        if redis_client is not None and priv_key:
-            try:
-                raw_priv = await redis_client.zrange(priv_key, 0, -1)
-                priv_ids = {p.decode() if isinstance(p, bytes) else str(p) for p in (raw_priv or ())}
-            except Exception:
-                priv_ids = set()
-    caller_is_private = (
-        caller_event is not None and infer_tenant_stamp(caller_event).workspace_scope == "private"
-    )
+        try: priv_ids = await priv_fn()
+        except Exception: priv_ids = set()
+    elif (rc := getattr(bb, "redis", None)) is not None and (pk := getattr(bb, "JOURNAL_PRIVATE_IDS_KEY", None)):
+        try: priv_ids = {p.decode() if isinstance(p, bytes) else str(p) for p in ((await rc.zrange(pk, 0, -1)) or ())}
+        except Exception: priv_ids = set()
+    caller_is_private = caller_event is not None and infer_tenant_stamp(caller_event).workspace_scope == "private"
     get_event_fn = getattr(bb, "get_event", None)
+    from ..state.blackboard import BlackboardState
     filtered: list[Any] = []
     for entry in entries:
+        out_entry = entry
         if isinstance(entry, dict):
             raw_eid = entry.get("event_id")
             cand_ids = [str(raw_eid)] if raw_eid else []
         else:
-            cand_ids = _JOURNAL_EID_RE.findall(str(entry))
+            ws_id, clean_entry = BlackboardState._split_journal_ws(entry)
+            out_entry = clean_entry
+            if ws_id is not None:
+                entry_stamp = BlackboardState._stamp_from_ws_id(ws_id)
+                if (caller_is_private and service_name == "general" and entry_stamp.workspace_scope == "private") or caller_event is None or not is_cross_event_visible(caller_event, entry_stamp): continue
+                filtered.append(out_entry); continue
+            cand_ids = _JOURNAL_EID_RE.findall(clean_entry)
         hidden = False
         for eid in cand_ids:
             if eid in priv_ids:
-                if caller_is_private and service_name == "general":
-                    hidden = True
-                    break
+                if caller_is_private and service_name == "general": hidden = True; break
                 target_ev = await get_event_fn(eid) if callable(get_event_fn) else None
-                if target_ev is None or caller_event is None or not is_cross_event_visible(caller_event, target_ev):
-                    hidden = True
-                    break
-            elif caller_event is not None and callable(get_event_fn) and (
-                isinstance(entry, dict) or eid.startswith("evt-")
-            ):
+                if target_ev is None or caller_event is None or not is_cross_event_visible(caller_event, target_ev): hidden = True; break
+            elif callable(get_event_fn) and (isinstance(entry, dict) or eid.startswith("evt-")):
                 target_ev = await get_event_fn(eid)
-                if target_ev is not None and not is_cross_event_visible(caller_event, target_ev):
-                    hidden = True
-                    break
-        if not hidden:
-            filtered.append(entry)
+                if target_ev is None or caller_event is None or not is_cross_event_visible(caller_event, target_ev): hidden = True; break
+        if not hidden: filtered.append(out_entry)
     return filtered
 
 

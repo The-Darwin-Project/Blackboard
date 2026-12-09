@@ -1161,8 +1161,7 @@ class LiveAPIAdapter:
         from ..iam.runtime import is_iam_enabled
         prefetched_event = None
         if is_iam_enabled():
-            prefetched_event = await self._blackboard.get_event(event_id)
-            if prefetched_event is not None and _is_private_event(prefetched_event):
+            if (prefetched_event := await self._blackboard.get_event(event_id)) is not None and _is_private_event(prefetched_event):
                 return f"No pulse batches for {event_id} in last {last_n_minutes} minutes."
         since_ts = time.time() - (last_n_minutes * 60)
         since_ms = int(since_ts * 1000)
@@ -1306,9 +1305,12 @@ class LiveAPIAdapter:
         # Intentionally unscoped (no service_filter): JARVIS's meta-cognitive role
         # requires cross-service visibility to detect patterns spanning multiple services.
         knowledge = await self._archivist.search_knowledge(query, limit=3) if hasattr(self._archivist, "search_knowledge") else []
+        from ..iam.authz_tenancy import infer_tenant_stamp
+        from ..iam.runtime import is_iam_enabled
+        iam_on = is_iam_enabled()
         memories = [
             m for m in (await self._archivist.search(query, limit=3) or [])
-            if not _is_private_event(m.get("payload") or {})
+            if (infer_tenant_stamp(m.get("payload") or {}).workspace_scope == "global" if iam_on else not _is_private_event(m.get("payload") or {}))
         ]
         lessons = await self._archivist.search_lessons(query, limit=3)
         lines = [f"## Deep Memory Search: '{query}'"]
@@ -1541,14 +1543,8 @@ class LiveAPIAdapter:
                 "Enhancement proposal stored: %s (severity=%s, event=%s)",
                 title, severity, event_id,
             )
-            broadcast_msg: dict[str, Any] = {
-                "type": "cortex_proposal",
-                "title": title,
-                "severity": severity,
-                "timestamp": time.time(),
-            }
-            if event_id:
-                broadcast_msg["event_id"] = event_id
+            broadcast_msg: dict[str, Any] = {"type": "cortex_proposal", "title": title, "severity": severity, "timestamp": time.time()}
+            if event_id: broadcast_msg["event_id"] = event_id
             await self._broadcast(broadcast_msg)
             return f"Proposal '{title}' stored for operator review."
         except Exception as e:
@@ -1708,23 +1704,15 @@ class LiveAPIAdapter:
 
         from ..iam.authz_tenancy import infer_tenant_stamp
         from ..iam.runtime import is_iam_enabled
-
         iam_on = is_iam_enabled()
-        summary_lines = []
-        visible_active_ids: list[str] = []
+        summary_lines, visible_active_ids = [], []
         for eid in active_ids:
             eid_str = eid.decode("utf-8", errors="replace") if isinstance(eid, bytes) else str(eid)
             event = await self._blackboard.get_event(eid_str)
-            if not event:
-                continue
-            if iam_on:
-                if infer_tenant_stamp(event).workspace_scope != "global":
-                    continue
-            elif getattr(event, "workspace_scope", None) in ("private", "team"):
-                continue
+            if not event: continue
+            if (infer_tenant_stamp(event).workspace_scope != "global") if iam_on else (getattr(event, "workspace_scope", None) in ("private", "team")): continue
             visible_active_ids.append(eid_str)
-            if len(summary_lines) >= 10:
-                continue
+            if len(summary_lines) >= 10: continue
             defer_count = 0
             defer_total_s = 0
             last_defer_turn = None

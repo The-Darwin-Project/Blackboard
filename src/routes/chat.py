@@ -90,34 +90,20 @@ async def create_chat_event(
             if existing:
                 if iam_active:
                     if not user.email:
-                        logger.warning(
-                            "[Audit] Denied chat append: event_id=%s caller_email=%s owner_email=%s",
-                            request.event_id, user.email, existing.created_by_email,
-                        )
+                        logger.warning("[Audit] Denied chat append: event_id=%s caller_email=%s owner_email=%s", request.event_id, user.email, existing.created_by_email)
                         raise HTTPException(status_code=403, detail="Not authorized to post to this event")
                     principal = await resolve_principal_from_user(user)
-                    if getattr(principal, "iam_degraded", False) and not has_stateless_admin(user):
-                        raise HTTPException(status_code=503, detail="iam_unavailable")
-                    if is_onboarding_enforced():
-                        assert_onboarded(principal)
+                    if getattr(principal, "iam_degraded", False) and not has_stateless_admin(user): raise HTTPException(status_code=503, detail="iam_unavailable")
+                    if is_onboarding_enforced(): assert_onboarded(principal)
                     if not can_mutate_tenant_item(principal, existing, min_team_role="member"):
-                        logger.warning(
-                            "[Audit] Denied chat append: event_id=%s caller_email=%s owner_email=%s",
-                            request.event_id, principal.email, existing.created_by_email,
-                        )
+                        logger.warning("[Audit] Denied chat append: event_id=%s caller_email=%s owner_email=%s", request.event_id, principal.email, existing.created_by_email)
                         raise HTTPException(status_code=403, detail="Not authorized to post to this event")
                     user = principal
                 else:
                     if not can_append_message(existing.created_by_email, user.email, auth_enabled=auth_enabled):
-                        logger.warning(
-                            "[Audit] Denied chat append: event_id=%s caller_email=%s owner_email=%s",
-                            request.event_id, user.email, existing.created_by_email,
-                        )
-                        raise HTTPException(
-                            status_code=403, detail="Not authorized to post to this event"
-                        )
-                    if auth_enabled and not user.email:
-                        raise HTTPException(status_code=401, detail="Authentication required")
+                        logger.warning("[Audit] Denied chat append: event_id=%s caller_email=%s owner_email=%s", request.event_id, user.email, existing.created_by_email)
+                        raise HTTPException(status_code=403, detail="Not authorized to post to this event")
+                    if auth_enabled and not user.email: raise HTTPException(status_code=401, detail="Authentication required")
                 logger.info(
                     "[Audit] Allowed chat append: event_id=%s caller_email=%s owner_email=%s",
                     request.event_id, user.email, existing.created_by_email,
@@ -151,15 +137,11 @@ async def create_chat_event(
         stamp = None
         if iam_active:
             user = await resolve_principal_from_user(user)
-            if getattr(user, "iam_degraded", False):
-                raise HTTPException(status_code=503, detail="iam_unavailable")
-            if is_onboarding_enforced():
-                assert_onboarded(user)
+            if getattr(user, "iam_degraded", False): raise HTTPException(status_code=503, detail="iam_unavailable")
+            if is_onboarding_enforced(): assert_onboarded(user)
             req_scope, req_team = extract_requested_scope(http_request)
-            try:
-                stamp = resolve_interactive_scope(user, requested_scope=req_scope, requested_team=req_team)
-            except IAMForbiddenError as exc:
-                raise HTTPException(status_code=403, detail=str(exc)) from exc
+            try: stamp = resolve_interactive_scope(user, requested_scope=req_scope, requested_team=req_team)
+            except IAMForbiddenError as exc: raise HTTPException(status_code=403, detail=str(exc)) from exc
 
         display_label = (
             user.label.split("@")[0]
@@ -176,13 +158,7 @@ async def create_chat_event(
             user_name=prompt_display_name(user),
         )
         fallback = fallback_title(request.message)
-        create_kwargs = {}
-        if stamp is not None:
-            create_kwargs = {
-                "workspace_scope": stamp.workspace_scope,
-                "team_id": stamp.team_id,
-                "workspace_id": stamp.workspace_id,
-            }
+        create_kwargs = {"workspace_scope": stamp.workspace_scope, "team_id": stamp.team_id, "workspace_id": stamp.workspace_id} if stamp is not None else {}
         event_id = await blackboard.create_event(
             source="chat",
             service=request.service,

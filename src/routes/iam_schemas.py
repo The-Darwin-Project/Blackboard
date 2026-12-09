@@ -42,12 +42,7 @@ class TeamCreateRequest(SafeBaseModel):
     idp_groups: list[Annotated[str, Field(min_length=1, max_length=256)]] = Field(default_factory=list, max_length=50)
     slack_channel_id: Optional[str] = None
     _check_ch = field_validator("slack_channel_id")(_validate_slack_channel_id)
-class TeamUpdateRequest(SafeBaseModel):
-    name: Optional[str] = Field(default=None, min_length=1, max_length=120)
-    description: Optional[str] = Field(default=None, max_length=500)
-    idp_groups: Optional[list[Annotated[str, Field(min_length=1, max_length=256)]]] = Field(default=None, max_length=50)
-    slack_channel_id: Optional[str] = None
-    _check_ch = field_validator("slack_channel_id")(_validate_slack_channel_id)
+class TeamUpdateRequest(SafeBaseModel): name: Optional[str] = Field(default=None, min_length=1, max_length=120); description: Optional[str] = Field(default=None, max_length=500); idp_groups: Optional[list[Annotated[str, Field(min_length=1, max_length=256)]]] = Field(default=None, max_length=50); slack_channel_id: Optional[str] = None; _check_ch = field_validator("slack_channel_id")(_validate_slack_channel_id)
 class MembershipUpsertRequest(SafeBaseModel):
     role: TeamRole
 class JoinRequestCreate(SafeBaseModel): team_slug: str = Field(..., min_length=1, max_length=64); requested_role: TeamRole = "member"; message: str = Field(default="", max_length=1000)
