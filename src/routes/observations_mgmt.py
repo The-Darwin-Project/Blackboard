@@ -13,7 +13,6 @@
 from __future__ import annotations
 
 import csv
-import inspect
 import io
 import logging
 import os
@@ -172,10 +171,9 @@ async def generate_observations_report(request: Request, body: ReportRequest, _u
     from fastapi.responses import Response
     model = os.getenv("LLM_MODEL_OBSERVATIONS_REPORT", "gemini-4-hydrogen")
     pred = build_obs_point_pred(request, _user)
-    extra: dict[str, Any] = {"point_pred": pred} if pred is not None and "point_pred" in inspect.signature(generate_report).parameters else {}
     try:
         async with asyncio.timeout(REPORT_TIMEOUT_SECONDS):
-            result = await generate_report(blackboard, client, model, body.series_names, body.context, **extra)
+            result = await generate_report(blackboard, client, model, body.series_names, body.context, point_pred=pred)
     except TimeoutError:
         logger.warning(
             "Observations report generation exceeded %ss timeout (series=%s)",

@@ -23,15 +23,11 @@ logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api/queue", tags=["observations"])
 global_router = APIRouter(prefix="/api/observations", tags=["observations"])
 
-
 def build_obs_point_pred(request: Request, user: Any) -> Callable[[dict], bool] | None:
     """Return a point-level tenant visibility predicate for global observation reads, or None when IAM inactive."""
-    if not is_tenant_iam_active():
-        return None
-    if getattr(user, "iam_degraded", False) and not (getattr(user, "is_platform_admin", False) is True or _is_break_glass(user)):
-        return lambda _pt: False
+    if not is_tenant_iam_active(): return None
+    if getattr(user, "iam_degraded", False) and not (getattr(user, "is_platform_admin", False) is True or _is_break_glass(user)): return lambda _pt: False
     return lambda pt: bool(filter_items_for_request(request, user, [BlackboardState._stamp_from_ws_id(pt.get("workspace_id") or "global")]))
-
 
 @global_router.get("")
 async def get_global_observations(

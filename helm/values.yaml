@@ -262,8 +262,11 @@ route:
 networkPolicy:
   brain:
     enabled: true
+    # Required at render time whenever trustedProxy.existingSecret is set (unless sameNamespaceTrustedProxy=true)
     allowedNamespaces: [] # e.g. ["bff-namespace"]
+    # Required at render time when ingress.enabled=true
     ingressNamespaceLabels: {}
+    sameNamespaceTrustedProxy: false
 # =============================================================================
 # Ingress Configuration (vanilla Kubernetes -- alternative to OpenShift Route)
 # =============================================================================

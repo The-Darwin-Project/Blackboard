@@ -2664,7 +2664,7 @@ return 1
     def _stamp_from_ws_id(ws_id: str):
         from ..iam.authz_tenancy import LEGACY_UNOWNED_WORKSPACE_ID, TEAM_SLUG_RE, TenantStamp
         if ws_id == "global": return TenantStamp("global", None, "global", None)
-        if ws_id.startswith("team:") and TEAM_SLUG_RE.match(slug := ws_id[5:]): return TenantStamp("team", slug, ws_id, None)
+        if ws_id.startswith("team:") and TEAM_SLUG_RE.fullmatch(slug := ws_id[5:]): return TenantStamp("team", slug, ws_id, None)
         if ws_id.startswith("private:") and len(ws_id) > 8 and not any(c.isspace() for c in ws_id):
             return TenantStamp("private", None, ws_id, None if ws_id == LEGACY_UNOWNED_WORKSPACE_ID else ws_id[8:])
         return TenantStamp("private", None, LEGACY_UNOWNED_WORKSPACE_ID, None)

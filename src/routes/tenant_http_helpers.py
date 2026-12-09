@@ -14,7 +14,7 @@ from ..iam.authz_tenancy import can_mutate_tenant_item, can_view_tenant_item, in
 from ..iam.authz_tenant_deps import extract_requested_scope, resolve_d8_optional_caller
 from ..iam.binding_resolver import resolve_automated_stamp
 from ..iam.models import PrincipalContext, TeamRole
-from ..iam.runtime import is_iam_enabled, is_tenancy_enforced
+from ..iam.runtime import is_tenancy_enforced
 T = TypeVar("T")
 _log = logging.getLogger("darwin.routes.tenant_http_helpers")
 def is_tenant_iam_active() -> bool: return is_tenancy_enforced()
@@ -30,18 +30,16 @@ async def resolve_active_queue_caller(request: Request) -> PrincipalContext | No
     if is_bff_service_probe(request): return None
     user = auth.get_user_from_request(request)
     has_bff_tok = bool((auth._get_header(request.headers, "x-bff-token") or "").strip())
-    if auth.is_auth_enabled() and (is_iam_enabled() or has_bff_tok) and not getattr(user, "email", None):
+    if auth.is_auth_enabled() and (is_tenancy_enforced() or has_bff_tok) and not getattr(user, "email", None):
         raise HTTPException(status_code=401, detail="Authentication required")
     principal = await resolve_principal_from_user(user)
     if is_tenant_iam_active() and getattr(principal, "iam_degraded", False) and not has_stateless_admin(user):
         raise HTTPException(status_code=503, detail="iam_unavailable")
     return principal
 async def resolve_d8_caller(request: Request, *, allow_degraded_read: bool = False) -> PrincipalContext | None:
-    """D8 dual-mode wrapper ensuring [Audit] logging and 401 on invalid auth headers when IAM active."""
+    """D8 dual-mode wrapper ensuring [Audit] logging and 401 on invalid auth headers when tenancy enforced."""
     caller = await resolve_d8_optional_caller(request, allow_degraded_read=allow_degraded_read)
-    if caller is None and is_iam_enabled() and not auth.is_auth_enabled():
-        _log.info("[Audit] D8 unauthenticated callback: %s %s", request.method, request.url.path)
-    if caller is not None and not getattr(caller, "email", None) and (auth.is_auth_enabled() or is_iam_enabled()):
+    if caller is not None and not getattr(caller, "email", None) and is_tenancy_enforced():
         raise HTTPException(status_code=401, detail="Authentication required")
     return caller
 def _reject_unwrapped_depends(principal: Any) -> None:

@@ -4,6 +4,12 @@
 # 2. [Pattern]: Enabled by default when networkPolicy.brain.enabled != false.
 {{- $np := ((.Values.networkPolicy | default dict).brain | default dict) }}
 {{- if ne (toString (get $np "enabled")) "false" }}
+{{- if and (ne (((.Values.trustedProxy | default dict).existingSecret) | default "") "") (empty (get $np "allowedNamespaces")) (not (get $np "sameNamespaceTrustedProxy")) }}
+{{- fail "networkPolicy.brain.allowedNamespaces must list the TrustedProxy/BFF namespace when trustedProxy.existingSecret is set (or set networkPolicy.brain.sameNamespaceTrustedProxy=true / enabled=false)" -}}
+{{- end }}
+{{- if and (.Values.ingress | default dict).enabled (empty (get $np "ingressNamespaceLabels")) }}
+{{- fail "networkPolicy.brain.ingressNamespaceLabels must be set when ingress.enabled=true (or set networkPolicy.brain.enabled=false)" -}}
+{{- end }}
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -37,12 +43,8 @@ spec:
         {{- end }}
         {{- if (.Values.ingress | default dict).enabled }}
         - namespaceSelector:
-            {{- with (get $np "ingressNamespaceLabels") }}
             matchLabels:
-              {{- toYaml . | nindent 14 }}
-            {{- else }}
-            {}
-            {{- end }}
+              {{- toYaml (get $np "ingressNamespaceLabels") | nindent 14 }}
         {{- end }}
         {{- range (get $np "allowedNamespaces" | default list) }}
         - namespaceSelector:

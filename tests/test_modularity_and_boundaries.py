@@ -371,11 +371,10 @@ class TestHexagonalBoundaries:
         helm_bin = shutil.which("helm")
         if helm_bin or os.getenv("CI"):
             assert helm_bin, "helm CLI required to verify chart security guards"
-            ok = subprocess.run([helm_bin, "template", "darwin-brain", "helm/"], cwd=str(REPO_ROOT), capture_output=True, text=True, timeout=20)
+            _ht = lambda *a: subprocess.run([helm_bin, "template", "darwin-brain", "helm/", *a], cwd=str(REPO_ROOT), capture_output=True, text=True, timeout=20)
+            ok, bff_bad, bff_ok = _ht(), _ht("--set", "trustedProxy.existingSecret=bff-sec"), _ht("--set", "trustedProxy.existingSecret=bff-sec", "--set", "networkPolicy.brain.allowedNamespaces[0]=bff-ns")
             assert ok.returncode == 0 and "kind: NetworkPolicy" in ok.stdout and "darwin-brain-brain-ingress" in ok.stdout and "policy-group: ingress" in ok.stdout and "release-console-services" not in ok.stdout
-            bff = subprocess.run([helm_bin, "template", "darwin-brain", "helm/", "--set", "networkPolicy.brain.allowedNamespaces[0]=bff-ns"], cwd=str(REPO_ROOT), capture_output=True, text=True, timeout=20)
-            assert bff.returncode == 0 and "bff-ns" in bff.stdout
-            ing = subprocess.run([helm_bin, "template", "darwin-brain", "helm/", "-s", "templates/networkpolicy-brain.yaml", "--set", "route.enabled=false", "--set", "ingress.enabled=true"], cwd=str(REPO_ROOT), capture_output=True, text=True, timeout=20)
-            assert ing.returncode == 0 and "namespaceSelector: {}" in " ".join(ing.stdout.split()) and "policy-group: ingress" not in ing.stdout
-            bad = subprocess.run([helm_bin, "template", "darwin-brain", "helm/", "--set", "route.tls.termination=passthrough"], cwd=str(REPO_ROOT), capture_output=True, text=True, timeout=20)
-            assert bad.returncode != 0 and "passthrough" in bad.stderr
+            assert bff_bad.returncode != 0 and "allowedNamespaces" in bff_bad.stderr and bff_ok.returncode == 0 and "bff-ns" in bff_ok.stdout
+            ing_bad, ing_ok = _ht("--set", "route.enabled=false", "--set", "ingress.enabled=true"), _ht("-s", "templates/networkpolicy-brain.yaml", "--set", "route.enabled=false", "--set", "ingress.enabled=true", "--set", "networkPolicy.brain.ingressNamespaceLabels.app=ingress-nginx")
+            assert ing_bad.returncode != 0 and "ingressNamespaceLabels" in ing_bad.stderr and ing_ok.returncode == 0 and "ingress-nginx" in ing_ok.stdout and "policy-group: ingress" not in ing_ok.stdout and "namespaceSelector: {}" not in " ".join(ing_ok.stdout.split())
+            bad = _ht("--set", "route.tls.termination=passthrough"); assert bad.returncode != 0 and "passthrough" in bad.stderr
