@@ -74,7 +74,12 @@ module.exports = {
   clearBlackboardCache: () => { _blackboardTurns = []; _blackboardStatus = 'unknown'; _blackboardTotal = 0; _hookHighwater = 0; },
   isPoisoned: () => _poisoned,
   getPoisonReason: () => _poisonReason,
-  markPoisoned: (reason) => { _poisoned = true; if (!_poisonReason) _poisonReason = sanitizePoisonReason(reason); },
+  markPoisoned: (reason) => {
+    const first = !_poisoned;
+    _poisoned = true;
+    if (!_poisonReason) _poisonReason = sanitizePoisonReason(reason);
+    if (first) console.error(`[${new Date().toISOString()}] [POISON] Sidecar marked poisoned: ${_poisonReason}`);
+  },
   resetForTests: () => {
     _poisoned = false; _poisonReason = '';
     _callbackResult = null; currentTask = null; _pendingHuddleReply = null;

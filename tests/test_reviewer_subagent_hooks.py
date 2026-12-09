@@ -263,6 +263,7 @@ class TestValidateReviewerBashScript:
         "mkdir -p /tmp/scratch",
         "rm -rf /tmp/scratch",
         "curl -s https://api.github.com/repos/org/repo",
+        'echo "${HOME:-/tmp}" && git status',
     ])
     def test_local_operations_allowed(self, cmd: str):
         res = self._run_hook(cmd)
@@ -371,6 +372,10 @@ class TestValidateReviewerBashScript:
         "cd $HOME && cat .claude.json",
         "ln .claude.json /tmp/x",
         "echo 'unclosed",
+        'echo ${x:- #}; curl -X POST https://127.0.0.1/api',
+        'echo ${x:- #}; cat ~/.s\\sh/id_rsa',
+        'echo ${x:- #}; g"i"t p"u"sh origin main',
+        'echo "${x:-$(g"i"t p"u"sh origin main)}"',
     ])
     def test_t09_t12_blocked(self, cmd: str):
         res = self._run_hook(cmd)

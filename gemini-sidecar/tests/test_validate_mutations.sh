@@ -1113,6 +1113,17 @@ run_test_deny_with_reason "T-12c: proc traversal" '{"toolCall":{"name":"run_comm
 run_test_deny_with_reason "T-12d: cd && cat" '{"toolCall":{"name":"run_command","args":{"CommandLine":"cd $HOME && cat .claude.json"}}}' "explorer"
 run_test_deny_with_reason "T-12e: ln config" '{"toolCall":{"name":"run_command","args":{"CommandLine":"ln .claude.json /tmp/x"}}}' "explorer"
 
+run_test_deny_with_reason "T-13a: parameter expansion comment bypass (curl)" \
+  "$(jq -cn --arg c 'echo ${x:- #}; curl -X POST https://127.0.0.1/api' '{"toolCall":{"name":"run_command","args":{"CommandLine":$c}}}')" "explorer"
+run_test_deny_with_reason "T-13b: parameter expansion comment bypass (cat ssh)" \
+  "$(jq -cn --arg c 'echo ${x:- #}; cat ~/.s\sh/id_rsa' '{"toolCall":{"name":"run_command","args":{"CommandLine":$c}}}')" "explorer"
+run_test_deny_with_reason "T-13c: parameter expansion comment bypass (git push)" \
+  "$(jq -cn --arg c 'echo ${x:- #}; g"i"t p"u"sh origin main' '{"toolCall":{"name":"run_command","args":{"CommandLine":$c}}}')" "explorer"
+run_test_deny_with_reason "T-13d: parameter expansion subshell (git push)" \
+  "$(jq -cn --arg c 'echo "${x:-$(g"i"t p"u"sh origin main)}"' '{"toolCall":{"name":"run_command","args":{"CommandLine":$c}}}')" "explorer"
+run_test "T-13e: parameter expansion benign" \
+  "$(jq -cn --arg c 'echo "${HOME:-/tmp}" && git status' '{"toolCall":{"name":"run_command","args":{"CommandLine":$c}}}')" "explorer" "allow"
+
 echo ""
 echo "=== Results ==="
 echo "Passed: $PASS"

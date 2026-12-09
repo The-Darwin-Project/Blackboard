@@ -2054,6 +2054,23 @@ describe('T-13 and T-14: requestFindings sessionId and short-circuits', () => {
             restore();
         }
     });
+
+    it('T-13b: requestFindings under agy passes --conversation without duplicate --resume', async (t) => {
+        const { mod, restore } = freshExecutor({ AGENT_CLI: 'agy' });
+        try {
+            const calls = mockSpawn(t, (args, idx) => {
+                if (idx === 0) return { code: 0, stdout: 'plain stdout\n{"session_id": "agy-conv-123"}' };
+                return { code: 0, stdout: '{"result": "done"}' };
+            });
+            await mod.executeCLI('test', { role: 'developer', workDir: SCRATCH_CWD });
+            assert.equal(calls.length, 2);
+            assert.ok(calls[1].includes('--conversation'));
+            assert.ok(calls[1].includes('agy-conv-123'));
+            assert.ok(!calls[1].includes('--resume'));
+        } finally {
+            restore();
+        }
+    });
 });
 
 describe('T-15: crash-diagnostics isPoisonedProcessFailure', () => {

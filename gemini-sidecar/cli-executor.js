@@ -325,7 +325,7 @@ async function requestFindings(workDir, autoApprove, model, role, workStyle, usa
         const sessionId = (typeof rawSid === 'string' && /^[A-Za-z0-9_-]{2,64}$/.test(rawSid)) ? rawSid : null;
         if (!sessionId) return null;
         ({ binary, args } = buildCLICommand(prompt, { autoApprove, sessionId, model, role, workStyle }));
-        if (sessionId && !args.includes('--resume')) args.push('--resume', sessionId);
+        if (sessionId && !args.includes('--resume') && !args.includes('--conversation')) args.push('--resume', sessionId);
     } catch (e) {
         console.log(`[${new Date().toISOString()}] Retry findings buildCLICommand failed: ${e.message}`);
         return null;
