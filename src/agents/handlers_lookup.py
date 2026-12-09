@@ -438,15 +438,10 @@ async def handle_lookup_journal(
         _safe_int(args.get("limit"), default=_JOURNAL_DEFAULT_LIMIT) or _JOURNAL_DEFAULT_LIMIT,
     )
     bb = ctx.get_blackboard()
-    caller_event = None
-    if is_iam_enabled() and callable(getattr(bb, "get_event", None)):
-        caller_event = await bb.get_event(event_id)
+    caller_event = await bb.get_event(event_id) if is_iam_enabled() and callable(getattr(bb, "get_event", None)) else None
     if service_name:
         entries = await ctx.get_cached_journal(service_name)
-        if entries and is_iam_enabled():
-            entries = await _filter_journal_entries_for_caller(
-                bb, caller_event, list(entries), service_name=service_name,
-            )
+        if entries and is_iam_enabled(): entries = await _filter_journal_entries_for_caller(bb, caller_event, list(entries), service_name=service_name)
         if entries:
             total = len(entries)
             selected = list(reversed(entries[-limit:]))
@@ -458,19 +453,10 @@ async def handle_lookup_journal(
     else:
         recent_fn = getattr(bb, "get_recent_journal_entries", None)
         if is_iam_enabled() and callable(recent_fn):
-            try:
-                supports_kw = "include_private_general" in inspect.signature(recent_fn).parameters
-            except (TypeError, ValueError):
-                supports_kw = False
-            entries = (
-                await recent_fn(include_private_general=False)
-                if supports_kw
-                else await recent_fn()
-            )
-            if entries:
-                entries = await _filter_journal_entries_for_caller(
-                    bb, caller_event, list(entries), service_name="",
-                )
+            try: supports_kw = "include_private_general" in inspect.signature(recent_fn).parameters
+            except (TypeError, ValueError): supports_kw = False
+            entries = await (recent_fn(include_private_general=False) if supports_kw else recent_fn())
+            if entries: entries = await _filter_journal_entries_for_caller(bb, caller_event, list(entries), service_name="")
         else:
             entries = await bb.get_recent_journal_entries()
         if entries:

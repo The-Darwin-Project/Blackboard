@@ -1,7 +1,7 @@
 # BlackBoard/src/routes/observations_mgmt.py
 # @ai-rules:
 # 1. [Pattern]: Management endpoints for observation CRUD — separate from read-only observations.py.
-# 2. [Constraint]: Export is open; POST /report enforces Depends(require_onboarded_mutation);
+# 2. [Constraint]: Export uses D7 require_authenticated_if_enabled + tenant point_pred; POST /report enforces require_onboarded_mutation + tenant point_pred;
 #    destructive endpoints (delete/rename/bulk-delete) require Depends(require_obs_admin) -- see auth.py.
 # 3. [Pattern]: DELETE does NOT validate name regex — allows cleanup of legacy names.
 # 4. [Pattern]: Report endpoint returns JSON {markdown, filename} — frontend creates blob download.
@@ -13,18 +13,21 @@
 from __future__ import annotations
 
 import csv
+import inspect
 import io
 import logging
 import os
 from datetime import datetime, timezone
+from typing import Any
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel, Field
 
 from ..auth import require_authenticated_if_enabled, require_obs_admin
 from ..dependencies import get_blackboard, get_report_client
 from ..iam.authz_identity import require_onboarded_mutation
 from ..state.blackboard import BlackboardState
+from .observations import build_obs_point_pred
 
 logger = logging.getLogger(__name__)
 
@@ -104,13 +107,9 @@ MAX_EXPORT_NAMES = 100
 
 
 @mgmt_router.get("/export")
-async def export_observations(
-    format: str = "json",
-    names: str | None = None,
-    blackboard: BlackboardState = Depends(get_blackboard),
-    _user=Depends(require_authenticated_if_enabled),
-):
-    obs_data = await blackboard.list_observations()
+async def export_observations(request: Request, format: str = "json", names: str | None = None, blackboard: BlackboardState = Depends(get_blackboard), _user=Depends(require_authenticated_if_enabled)):
+    pred = build_obs_point_pred(request, _user)
+    obs_data = await (blackboard.list_observations(point_pred=pred) if pred is not None else blackboard.list_observations())
     all_series = obs_data.get("observations", [])
 
     if names:
@@ -167,20 +166,16 @@ REPORT_TIMEOUT_SECONDS = 90
 
 
 @mgmt_router.post("/report")
-async def generate_observations_report(
-    body: ReportRequest,
-    _user=Depends(require_onboarded_mutation),
-    blackboard: BlackboardState = Depends(get_blackboard),
-    client=Depends(get_report_client),
-):
+async def generate_observations_report(request: Request, body: ReportRequest, _user=Depends(require_onboarded_mutation), blackboard: BlackboardState = Depends(get_blackboard), client=Depends(get_report_client)):
     import asyncio
     from ..reports.observations_reporter import generate_report, render_pdf
     from fastapi.responses import Response
-
     model = os.getenv("LLM_MODEL_OBSERVATIONS_REPORT", "gemini-4-hydrogen")
+    pred = build_obs_point_pred(request, _user)
+    extra: dict[str, Any] = {"point_pred": pred} if pred is not None and "point_pred" in inspect.signature(generate_report).parameters else {}
     try:
         async with asyncio.timeout(REPORT_TIMEOUT_SECONDS):
-            result = await generate_report(blackboard, client, model, body.series_names, body.context)
+            result = await generate_report(blackboard, client, model, body.series_names, body.context, **extra)
     except TimeoutError:
         logger.warning(
             "Observations report generation exceeded %ss timeout (series=%s)",

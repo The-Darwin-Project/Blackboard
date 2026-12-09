@@ -134,17 +134,19 @@ class TestT1SchemaV3BindingResolverAndChannelConfig:
             await _seed_tenancy_users(drv.repo); await _onboard_all(drv.repo, "pa@example.com", "ta@example.com", "alpha-member@example.com")
             _resp = lambda m: AsyncSlackResponse(client=None, http_verb="POST", api_url="", req_args={}, data={"ok": True, "channel": {"id": "C01ALPHA1", "is_member": m}}, headers={}, status_code=200)
             ok_resp = _resp(True); assert isinstance(ok_resp, dict) is False  # CR-01 real AsyncSlackResponse
-            mock_slack_client = SimpleNamespace(conversations_info=AsyncMock(return_value=ok_resp))
+            uid_box, mem_calls = ["U_NONE"], []
+            async def _conv_members(**kw): mem_calls.append(kw); return {"members": ["U_OTHER"], "response_metadata": {"next_cursor": "p2"}} if not kw.get("cursor") else {"members": ["U_TA"]}
+            mock_slack_client = SimpleNamespace(conversations_info=AsyncMock(return_value=ok_resp), users_lookupByEmail=AsyncMock(side_effect=lambda **_kw: {"user": {"id": uid_box[0]}}), conversations_members=AsyncMock(side_effect=_conv_members))
             with _override_app(drv, slack=SimpleNamespace(_app=SimpleNamespace(client=mock_slack_client))):
                 async with drv.client() as client:
                     hdr_ta, hdr_pa, hdr_mem = _jwt_headers(monkeypatch, "ta@example.com", name="TA"), _jwt_headers(monkeypatch, "pa@example.com", name="PA"), _jwt_headers(monkeypatch, "alpha-member@example.com", name="Mem")
-                    for h, body, code in ((hdr_mem, {"slack_channel_id": "C01ALPHA1"}, 403), (hdr_ta, {"name": "Hijack"}, 403), (hdr_ta, {"idp_groups": ["evil"]}, 403), (hdr_ta, {"slack_channel_id": "C00INFRA1"}, 400), (hdr_ta, {"slack_channel_id": "D01PRIVATE"}, 422)):
+                    for h, body, code in ((hdr_mem, {"slack_channel_id": "C01ALPHA1"}, 403), (hdr_ta, {"name": "Hijack"}, 403), (hdr_ta, {"idp_groups": ["evil"]}, 403), (hdr_ta, {"slack_channel_id": "C00INFRA1"}, 400), (hdr_ta, {"slack_channel_id": "D01PRIVATE"}, 422), (hdr_ta, {"slack_channel_id": "C01ALPHA1"}, 403)):
                         assert (await client.patch("/api/iam/teams/alpha", headers=h, json=body)).status_code == code
                     mock_slack_client.conversations_info.return_value = _resp(False)
                     assert (await client.patch("/api/iam/teams/alpha", headers=hdr_ta, json={"slack_channel_id": "C01ALPHA1"})).status_code in (400, 422)
-                    mock_slack_client.conversations_info.return_value = ok_resp
+                    mock_slack_client.conversations_info.return_value = ok_resp; uid_box[0] = "U_TA"; mem_calls.clear()
                     r_ok = await client.patch("/api/iam/teams/alpha", headers=hdr_ta, json={"slack_channel_id": "C01ALPHA1", "description": "Updated"})
-                    assert r_ok.status_code == 200 and r_ok.json()["slack_channel_id"] == "C01ALPHA1"
+                    assert r_ok.status_code == 200 and r_ok.json()["slack_channel_id"] == "C01ALPHA1" and [(c.get("limit"), c.get("cursor")) for c in mem_calls] == [(1000, None), (1000, "p2")]
                     assert await resolve_team_by_slack_channel("C01ALPHA1") == "alpha" and await resolve_team_slack_channel("alpha") == "C01ALPHA1"
                     assert (await client.patch("/api/iam/teams/beta", headers=hdr_pa, json={"slack_channel_id": "C01ALPHA1"})).status_code == 409
                     assert any(a.target_id == "alpha" and "C01ALPHA1" in str(a.detail) for a in await drv.repo.list_audit_log(limit=20))

@@ -42,22 +42,14 @@ async def filter_slack_events_for_user(principal: PrincipalContext | None, event
     """Filter Slack event docs/dicts using D5/D6 tenancy rules (fail-closed on degraded non-break-glass)."""
     if not is_iam_enabled(): return list(events)
     if principal is None: return []
-    if getattr(principal, "iam_degraded", False) and getattr(principal, "is_platform_admin", False) is not True and not getattr(principal, "break_glass_eligible", False):
-        return []
+    if getattr(principal, "iam_degraded", False) and getattr(principal, "is_platform_admin", False) is not True and not getattr(principal, "break_glass_eligible", False): return []
     return [ev for ev in events if can_view_tenant_item(principal, ev)]
-
-async def resolve_slack_intake_stamp(
-    principal: PrincipalContext, *, channel_id: str | None = None, channel_type: str | None = None,
-    parent_event: Any = None, infra_channel: str | None = None,
-) -> TenantStamp:
+async def resolve_slack_intake_stamp(principal: PrincipalContext, *, channel_id: str | None = None, channel_type: str | None = None, parent_event: Any = None, infra_channel: str | None = None) -> TenantStamp:
     """Resolve G-4 channel-first TenantStamp for Slack event creation."""
     owner = normalize_email(getattr(principal, "email", None))
     if parent_event is not None:
         ps = infer_tenant_stamp(parent_event)
-        if getattr(principal, "iam_degraded", False):
-            allowed = can_view_tenant_item(principal, parent_event) if ps.workspace_scope == "private" else bool(getattr(principal, "is_platform_admin", False) is True or getattr(principal, "break_glass_eligible", False))
-        else:
-            allowed = can_mutate_tenant_item(principal, parent_event, min_team_role="member")
+        allowed = can_view_tenant_item(principal, parent_event) if getattr(principal, "iam_degraded", False) and ps.workspace_scope == "private" else (bool(getattr(principal, "is_platform_admin", False) is True or getattr(principal, "break_glass_eligible", False)) if getattr(principal, "iam_degraded", False) else can_mutate_tenant_item(principal, parent_event, min_team_role="member"))
         if not allowed: raise IAMForbiddenError("Not authorized to follow up on this event")
         return TenantStamp(ps.workspace_scope, ps.team_id, ps.workspace_id, owner or ps.created_by_email)
     if channel_type in ("im", "modal") or (channel_id or "").startswith("D"):
@@ -77,14 +69,9 @@ async def resolve_slack_target_channel(event_doc: Any, default_infra_channel: st
     if not is_iam_enabled(): return default_infra_channel or None
     stamp = infer_tenant_stamp(event_doc)
     if stamp.workspace_scope == "private": return None
-    if stamp.workspace_scope == "team" and stamp.team_id:
-        return (await resolve_team_slack_channel(stamp.team_id)) or default_infra_channel or None
+    if stamp.workspace_scope == "team" and stamp.team_id: return (await resolve_team_slack_channel(stamp.team_id)) or default_infra_channel or None
     return default_infra_channel or None
-
-async def can_slack_user_mutate_event(
-    slack_channel: Any, user_id: str, event_doc: Any, *, min_team_role: TeamRole = "member",
-    client: Any = None, principal: PrincipalContext | None = None,
-) -> bool:
+async def can_slack_user_mutate_event(slack_channel: Any, user_id: str, event_doc: Any, *, min_team_role: TeamRole = "member", client: Any = None, principal: PrincipalContext | None = None) -> bool:
     """Enforce Slack thread reply (member+) and plan approval (maintainer+) RBAC with degraded break-glass."""
     if not is_iam_enabled(): return True
     p = principal or await resolve_slack_principal(slack_channel, user_id, client=client)

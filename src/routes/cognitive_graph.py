@@ -150,12 +150,8 @@ async def get_pulses(
 ):
     """Query pulse log history, optionally filtered by event or time window."""
     if event_id and is_tenant_iam_active():
-        try:
-            bb = await get_blackboard()
-            ev = await bb.get_event(event_id)
-            assert_can_view_item_or_403(caller, ev, not_found_detail=f"Event {event_id} not found")
-        except RuntimeError:
-            raise HTTPException(503, "Blackboard not available")
+        try: bb = await get_blackboard(); assert_can_view_item_or_403(caller, await bb.get_event(event_id), not_found_detail=f"Event {event_id} not found")
+        except RuntimeError: raise HTTPException(503, "Blackboard not available")
 
     pulse_tracker = await get_pulse_tracker()
     if not pulse_tracker:
@@ -171,8 +167,7 @@ async def get_pulses(
         since=since_id,
         count=limit,
     )
-    if not event_id and is_tenant_iam_active() and batches:
-        batches = await _filter_pulse_batches(request, caller, batches)
+    if not event_id and is_tenant_iam_active() and batches: batches = await _filter_pulse_batches(request, caller, batches)
     return {"batches": batches, "count": len(batches)}
 
 
@@ -200,8 +195,7 @@ async def get_cortex_activity(
         count=limit,
         latest=True,
     )
-    if not event_id and is_tenant_iam_active() and batches:
-        batches = await _filter_pulse_batches(request, _user, batches)
+    if not event_id and is_tenant_iam_active() and batches: batches = await _filter_pulse_batches(request, _user, batches)
     return {"batches": batches, "count": len(batches)}
 
 
@@ -244,8 +238,7 @@ async def get_all_shadow_interventions(
     for eid in event_ids:
         if is_tenant_iam_active():
             ev = await blackboard.get_event(eid)
-            if ev is None or not filter_items_for_request(request, caller, [ev]):
-                continue
+            if ev is None or not filter_items_for_request(request, caller, [ev]): continue
         entries = await blackboard.get_shadow_interventions(eid, limit)
         all_entries.extend(entries)
 

@@ -214,9 +214,11 @@ async def generate_report(
     model: str,
     series_names: list[str],
     context: str = "",
+    *,
+    point_pred=None,
 ) -> dict:
     """Generate an LLM-powered analysis report for selected observation series."""
-    obs_data = await blackboard.list_observations()
+    obs_data = await (blackboard.list_observations(point_pred=point_pred) if point_pred is not None else blackboard.list_observations())
     name_set = set(series_names)
     selected = [s for s in obs_data.get("observations", []) if s["name"] in name_set][
         :BlackboardState.OBS_MAX_REPORT_SERIES

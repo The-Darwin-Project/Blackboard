@@ -102,40 +102,30 @@ class DashboardWSAdapter:
         self._argocd_observer = None
         self._iam_resolver = None
         self._stamp_cache, self._stamp_cache_warmed = BoundedEventStampCache(max_entries=2048), False
-        self._sessions: dict[WebSocket, WSClientSession] = {}
-        self._session_meta: dict[WebSocket, dict[str, Any]] = {}
-        self._hydrating_eids: set[str] = set()
-        self._refreshing_ws: set[WebSocket] = set()
+        self._sessions: dict[WebSocket, WSClientSession] = {}; self._session_meta: dict[WebSocket, dict[str, Any]] = {}
+        self._hydrating_eids: set[str] = set(); self._refreshing_ws: set[WebSocket] = set()
         self._reverify_cooldowns: dict[WebSocket, float] = {}
-        self._argocd_app_teams: dict[str, str] = {}
-        self._kargo_project_teams: dict[str, str] = {}
-        self._service_teams: dict[str, str] = {}
+        self._argocd_app_teams: dict[str, str] = {}; self._kargo_project_teams: dict[str, str] = {}; self._service_teams: dict[str, str] = {}
         reg = getattr(blackboard, "register_stamp_listener", None)
         if callable(reg) and not inspect.iscoroutinefunction(reg): reg(self._stamp_cache.put_from_event)
-
     def _on_bg_task_done(self, task: asyncio.Task[Any]) -> None:
         self._bg_tasks.discard(task)
         if not task.cancelled() and (exc := task.exception()) is not None: logger.warning("WS background task failed: %s", exc)
-
     def _spawn_bg(self, coro) -> asyncio.Task[Any]:
         task = asyncio.create_task(coro); self._bg_tasks.add(task); task.add_done_callback(self._on_bg_task_done); return task
-
     async def stop(self) -> None:
         """Cancel any pending background WS tasks on shutdown."""
         tasks = list(self._bg_tasks)
         for t in tasks: t.cancel()
         if tasks: await asyncio.gather(*tasks, return_exceptions=True)
         self._bg_tasks.clear()
-
     @staticmethod
     async def _close_ws(ws: WebSocket, code: int = 4001) -> None:
         try: await ws.close(code=code)
         except Exception: pass
-
     @staticmethod
     async def _ws_err(ws: WebSocket, kind: str, event_id: str, message: str) -> None:
         await ws.send_json({"type": "error", "kind": kind, "event_id": event_id, "message": message})
-
     def _drop_ws_state(self, ws: WebSocket) -> None:
         for s in (self._clients, self._unonboarded_clients, self._refreshing_ws): s.discard(ws)
         for m in (self._degraded_clients, self._sessions, self._session_meta, self._reverify_cooldowns): m.pop(ws, None)
@@ -188,16 +178,13 @@ class DashboardWSAdapter:
         scope = raw_scope if raw_scope in ("private", "team", "global") else None
         raw_team = (q.get("team_id") or "").strip() or None
         return scope, (raw_team if scope == "team" and raw_team else None)
-
     def _current_binding_maps(self) -> tuple[dict[str, str] | None, dict[str, str] | None, dict[str, str] | None]:
         snap = getattr(_binding_resolver, "_CACHE", None)
         if snap is not None: return _split_bindings(snap.bindings)
         get_cached = getattr(_binding_resolver, "get_cached_bindings", None)
         if callable(get_cached) and (cached := get_cached()): return _split_bindings(cached)
-        if self._argocd_app_teams or self._kargo_project_teams or self._service_teams:
-            return self._argocd_app_teams, self._kargo_project_teams, self._service_teams
+        if self._argocd_app_teams or self._kargo_project_teams or self._service_teams: return self._argocd_app_teams, self._kargo_project_teams, self._service_teams
         return None, None, None
-
     async def _refresh_kargo_bindings(self, session: WSClientSession | None = None) -> tuple[dict[str, str] | None, dict[str, str] | None]:
         if not (is_iam_enabled() and self._auth_enabled): return {}, {}
         snap = await _binding_resolver._load_snapshot()
@@ -208,13 +195,10 @@ class DashboardWSAdapter:
             p, is_pa = session.principal, getattr(session.principal, "is_platform_admin", False) is True
             session.bound_kargo_projects = frozenset(k for m in (kargo_teams, svc_teams) for k, slug in m.items() if is_pa or (hasattr(p, "has_team_role") and p.has_team_role(slug, "viewer")))
         return kargo_teams, svc_teams
-
     def _apply_verified_user(self, ws: WebSocket, live_user: Any) -> WSClientSession | None:
         session, meta = self._sessions.get(ws), self._session_meta.get(ws)
-        if session is not None:
-            session.principal, session.jwt_exp = live_user, getattr(live_user, "jwt_exp", session.jwt_exp)
-        if meta is not None:
-            meta["gen"], meta["resolved_at"] = _cache_gen(), time.monotonic()
+        if session is not None: session.principal, session.jwt_exp = live_user, getattr(live_user, "jwt_exp", session.jwt_exp)
+        if meta is not None: meta["gen"], meta["resolved_at"] = _cache_gen(), time.monotonic()
         return session
 
     async def _warm_stamp_cache(self) -> None:
@@ -289,41 +273,34 @@ class DashboardWSAdapter:
                 payload_json = default_json
             else:
                 if session is None: continue
-                meta = self._session_meta.get(client)
-                if meta is not None and client not in self._refreshing_ws and (cur_gen != meta["gen"] or (now_mono - meta["resolved_at"]) >= 60.0):
+                if (meta := self._session_meta.get(client)) is not None and client not in self._refreshing_ws and (cur_gen != meta["gen"] or (now_mono - meta["resolved_at"]) >= 60.0):
                     self._refreshing_ws.add(client); self._spawn_bg(self._refresh_session(client))
-                filtered = filter_ws_frame_for_client(session, message, self._stamp_cache, iam_enabled=True, kargo_project_teams=kargo_teams, service_teams=svc_teams, argocd_app_teams=argocd_teams)
-                if filtered is None: continue
+                if (filtered := filter_ws_frame_for_client(session, message, self._stamp_cache, iam_enabled=True, kargo_project_teams=kargo_teams, service_teams=svc_teams, argocd_app_teams=argocd_teams)) is None: continue
                 if filtered is message:
                     if default_json is None: default_json = json.dumps(message)
                     payload_json = default_json
                 else:
                     items = filtered.get("stages") if msg_type == "kargo_stages_update" else filtered.get("applications", ())
-                    cache_key = (msg_type, *(id(s) for s in (items or ())))
-                    if (payload_json := bound_json_cache.get(cache_key)) is None: payload_json = bound_json_cache[cache_key] = json.dumps(filtered)
+                    if (payload_json := bound_json_cache.get(cache_key := (msg_type, *(id(s) for s in (items or ()))))) is None:
+                        payload_json = bound_json_cache[cache_key] = json.dumps(filtered)
             try: await client.send_text(payload_json)
             except Exception: disconnected.add(client)
         for dc in disconnected: self._drop_ws_state(dc)
-
     async def _reverify_recovered_clients(self, recovered: dict[WebSocket, Any]) -> None:
         """Re-verify degraded-connect WS clients after PG16 recovery and re-promote onboarded ones."""
         enforced = is_onboarding_enforced()
         for ws, u in recovered.items():
             if ws not in self._clients: continue
             if _is_jwt_expired(u): await self._close_ws(ws, 4001); self._drop_ws_state(ws); continue
-            try:
-                live_user = await self._resolve_live_user(u)
+            try: live_user = await self._resolve_live_user(u)
             except Exception as exc:
                 logger.warning("WS degraded recovery re-verify failed: %s", exc)
                 if ws in self._clients: self._degraded_clients[ws], self._reverify_cooldowns[ws] = u, time.monotonic()
                 continue
             if ws not in self._clients: continue
-            if _is_jwt_expired(live_user) or not getattr(live_user, "email", None):
-                await self._close_ws(ws, 4001); self._drop_ws_state(ws); continue
-            if getattr(live_user, "iam_degraded", False) is True:
-                self._degraded_clients[ws], self._reverify_cooldowns[ws] = u, time.monotonic(); continue
-            session = self._apply_verified_user(ws, live_user)
-            was_unonboarded = ws in self._unonboarded_clients
+            if _is_jwt_expired(live_user) or not getattr(live_user, "email", None): await self._close_ws(ws, 4001); self._drop_ws_state(ws); continue
+            if getattr(live_user, "iam_degraded", False) is True: self._degraded_clients[ws], self._reverify_cooldowns[ws] = u, time.monotonic(); continue
+            session, was_unonboarded = self._apply_verified_user(ws, live_user), (ws in self._unonboarded_clients)
             if not enforced or classify_onboarding(live_user, stateless_break_glass=False) == "allow":
                 await self._refresh_kargo_bindings(session)
                 if ws not in self._clients: continue

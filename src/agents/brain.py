@@ -1702,10 +1702,7 @@ async def _build_event_state_tail_block(
     transient_overlays = _build_transient_overlays(brain, context_cache)
     if is_iam_enabled():
         stamp = infer_tenant_stamp(event)
-        transient_overlays = [
-            format_tenant_overlay(workspace_scope=stamp.workspace_scope, team_id=stamp.team_id, workspace_id=stamp.workspace_id, created_by_email=stamp.created_by_email),
-            *transient_overlays,
-        ]
+        transient_overlays = [format_tenant_overlay(workspace_scope=stamp.workspace_scope, team_id=stamp.team_id, workspace_id=stamp.workspace_id, created_by_email=stamp.created_by_email), *transient_overlays]
 
     return format_event_state_tail(
         compass=compass,
@@ -4557,18 +4554,10 @@ class Brain:
                     break
             flags["has_related"] = has_related
 
-            recent_closed = await self.blackboard.get_recent_closed_for_service(
-                event.service, minutes=15
-            )
+            recent_closed = await self.blackboard.get_recent_closed_for_service(event.service, minutes=15)
             if recent_closed and is_iam_enabled():
-                recent_closed = [
-                    it for it in recent_closed
-                    if isinstance((cid := it[0] if isinstance(it, (list, tuple)) and it else None), str)
-                    and (cand := await self.blackboard.get_event(cid)) is not None and is_cross_event_visible(event, cand)
-                ]
-            flags["_cached_recent_closed"] = recent_closed
-            flags["_cached_recent_closed_filtered"] = True
-            flags["has_recent_closed"] = bool(recent_closed)
+                recent_closed = [it for it in recent_closed if isinstance((cid := it[0] if isinstance(it, (list, tuple)) and it else None), str) and (cand := await self.blackboard.get_event(cid)) is not None and is_cross_event_visible(event, cand)]
+            flags["_cached_recent_closed"], flags["_cached_recent_closed_filtered"], flags["has_recent_closed"] = recent_closed, True, bool(recent_closed)
 
             flags["_cached_mermaid"] = ""
             flags["has_graph_edges"] = (
@@ -7364,10 +7353,7 @@ class Brain:
         if event:
             turns = len(event.conversation)
             if not (is_iam_enabled() and infer_tenant_stamp(event).workspace_scope == "private"):
-                await self.blackboard.append_journal(
-                    event.service,
-                    f"[{event_id}] {summary}"
-                )
+                await self.blackboard.append_journal(event.service, f"[{event_id}] {summary}")
                 # Invalidate journal cache for this service (immediate freshness)
                 self._journal_cache.pop(event.service, None)
                 self._journal_cache.pop(f"{event.service}:no_priv", None)

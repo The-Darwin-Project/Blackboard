@@ -20,9 +20,7 @@ def _sget(o: Any, k: str) -> Any:
     return o.get(k) if callable(getattr(o, "get", None)) and not inspect.iscoroutinefunction(o.get) else None
 async def _sync_group_lookup(repo: Any) -> None:
     invalidate_binding_cache()
-    if (gate := get_ocp_group_gate()) is not None:
-        gate.set_extra_lookup_groups(collect_extra_lookup_groups(await repo.list_teams()))
-        gate.request_refresh()
+    if (gate := get_ocp_group_gate()) is not None: gate.set_extra_lookup_groups(collect_extra_lookup_groups(await repo.list_teams())); gate.request_refresh()
     if (cache := get_iam_cache()) is not None: await cache.invalidate_global()
 async def _validate_team_channel(request: Request, channel_id: str, *, is_pa: bool, caller_email: str | None = None) -> None:
     if channel_id in {c for c in (os.getenv("SLACK_INFRA_CHANNEL", "").strip(), os.getenv("SLACK_MR_CHANNEL", "").strip()) if c}:
@@ -45,8 +43,13 @@ async def _validate_team_channel(request: Request, channel_id: str, *, is_pa: bo
     if not is_pa and caller_email and callable(getattr(client, "users_lookupByEmail", None)) and callable(getattr(client, "conversations_members", None)):
         try:
             uid = _sget(_sget(await asyncio.wait_for(client.users_lookupByEmail(email=caller_email), timeout=2.0), "user"), "id")
-            members = _sget(await asyncio.wait_for(client.conversations_members(channel=channel_id), timeout=2.0), "members") if uid else None
-            if not uid or not isinstance(members, (list, tuple, set)) or uid not in members: raise HTTPException(status_code=403, detail="Caller must be a member of that Slack channel")
+            cur, is_mem = "", False
+            for _ in range(5):
+                if not uid: break
+                m_resp = await asyncio.wait_for(client.conversations_members(channel=channel_id, limit=1000, **({"cursor": cur} if cur else {})), timeout=2.0)
+                if uid in (_sget(m_resp, "members") or ()): is_mem = True; break
+                if not (cur := str(_sget(_sget(m_resp, "response_metadata"), "next_cursor") or "").strip()): break
+            if not is_mem: raise HTTPException(status_code=403, detail="Caller must be a member of that Slack channel")
         except HTTPException: raise
         except asyncio.TimeoutError as exc: raise HTTPException(status_code=503, detail="Slack membership verification timed out") from exc
         except Exception as exc: raise HTTPException(status_code=403, detail="Slack membership verification failed") from exc
@@ -57,12 +60,7 @@ async def list_teams(principal: PrincipalContext = Depends(resolve_principal), _
     if principal.iam_degraded: raise HTTPException(status_code=503, detail="iam_unavailable")
     repo, is_pa, managed = active_repo_or_503(), principal.is_platform_admin is True, set(principal.managed_team_slugs())
     try:
-        rows = []
-        for t in await repo.list_teams():
-            d = serialize_record(t)
-            if not is_pa and t.slug not in managed: d["idp_groups"] = []
-            rows.append(d)
-        return rows
+        return [(d if (is_pa or t.slug in managed) else {**d, "idp_groups": []}) for t in await repo.list_teams() for d in (serialize_record(t),)]
     except IAMError as exc: raise_iam_http(exc)
 @teams_router.post("", status_code=201)
 async def create_team(body: TeamCreateRequest, request: Request, principal: PrincipalContext = Depends(require_platform_admin)) -> dict[str, Any]:

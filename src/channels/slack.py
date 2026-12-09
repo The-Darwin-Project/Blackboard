@@ -1423,90 +1423,52 @@ class SlackChannel:
         from ..iam.authz_onboarding import classify_onboarding, is_onboarding_enforced
         principal = None
         if is_iam_enabled():
-            try:
-                principal = await resolve_slack_principal(self, user_id, client=client)
-            except Exception as exc:
-                logger.debug("Home tab principal check degraded for %s: %s", user_id, exc)
-                principal = None
+            try: principal = await resolve_slack_principal(self, user_id, client=client)
+            except Exception as exc: logger.debug("Home tab principal check degraded for %s: %s", user_id, exc)
         if is_onboarding_enforced():
             try:
-                if principal is None:
-                    principal = await self._resolve_slack_principal(client, user_id)
+                if principal is None: principal = await self._resolve_slack_principal(client, user_id)
                 ob = classify_onboarding(principal, allow_degraded_read=True)
             except Exception as exc:
-                logger.debug("Home tab onboarding check degraded for %s: %s", user_id, exc)
-                ob = "allow"
+                logger.debug("Home tab onboarding check degraded for %s: %s", user_id, exc); ob = "allow"
             if ob == "unauthenticated":
                 from .formatter import build_access_denied_home_view
-                await client.views_publish(user_id=user_id, view=build_access_denied_home_view())
-                return
+                await client.views_publish(user_id=user_id, view=build_access_denied_home_view()); return
             if ob != "allow":
                 from .formatter import build_onboarding_home_tab_view
                 from .slack_signing import sign_onboarding_token
                 from .slack_stash import get_user_stash_nonce
-                try:
-                    nonce = await get_user_stash_nonce(getattr(getattr(self, "_blackboard", None), "redis", None), user_id)
-                except Exception:
-                    nonce = ""
-                await client.views_publish(user_id=user_id, view=build_onboarding_home_tab_view(nonce=sign_onboarding_token({"u": user_id, "n": nonce})))
-                return
+                try: nonce = await get_user_stash_nonce(getattr(getattr(self, "_blackboard", None), "redis", None), user_id)
+                except Exception: nonce = ""
+                await client.views_publish(user_id=user_id, view=build_onboarding_home_tab_view(nonce=sign_onboarding_token({"u": user_id, "n": nonce}))); return
 
         from .formatter import build_home_tab_view
-
-        event_ids = await self._blackboard.get_active_events()
-        active_docs = []
-        for eid in event_ids:
-            event = await self._blackboard.get_event(eid)
-            if event:
-                active_docs.append(event)
-        if is_iam_enabled():
-            active_docs = await filter_slack_events_for_user(principal, active_docs)
+        active_docs = [ev for eid in await self._blackboard.get_active_events() if (ev := await self._blackboard.get_event(eid))]
+        if is_iam_enabled(): active_docs = await filter_slack_events_for_user(principal, active_docs)
         visible_active_ids = {event.id for event in active_docs}
-        active_events = [
-            {
-                "id": event.id,
-                "source": event.source,
-                "service": event.service,
-                "subject_type": getattr(event, "subject_type", "service"),
-                "status": event.status.value,
-                "reason": event.event.reason,
-                "turns": len(event.conversation),
-            }
-            for event in active_docs
-        ]
+        active_events = [{
+            "id": e.id, "source": e.source, "service": e.service, "subject_type": getattr(e, "subject_type", "service"),
+            "status": e.status.value, "reason": e.event.reason, "turns": len(e.conversation),
+        } for e in active_docs]
 
         import time as _time
-        cutoff = _time.time() - 86400
-        closed_ids = await self._blackboard.redis.zrangebyscore(
-            self._blackboard.EVENT_CLOSED, cutoff, "+inf",
-        )
+        closed_ids = await self._blackboard.redis.zrangebyscore(self._blackboard.EVENT_CLOSED, _time.time() - 86400, "+inf")
         closed_docs = []
         if closed_ids:
-            scan_ids = list(closed_ids)[-200:]
             async with self._blackboard.redis.pipeline(transaction=False) as pipe:
-                for eid in scan_ids:
-                    pipe.get(f"{self._blackboard.EVENT_PREFIX}{eid}")
+                for eid in list(closed_ids)[-200:]: pipe.get(f"{self._blackboard.EVENT_PREFIX}{eid}")
                 raw = await pipe.execute()
             import json as _json
             for raw_doc in raw:
-                if not raw_doc:
-                    continue
+                if not raw_doc: continue
                 try:
-                    doc = _json.loads(raw_doc)
-                    if isinstance(doc, dict):
-                        closed_docs.append(doc)
-                except Exception:
-                    continue
-        if is_iam_enabled():
-            closed_docs = await filter_slack_events_for_user(principal, closed_docs)
-        recent_closed = []
-        for doc in closed_docs[-8:]:
-            last_turn = doc.get("conversation", [{}])[-1] if doc.get("conversation") else {}
-            recent_closed.append({
-                "id": doc.get("id", "?"),
-                "service": doc.get("service", "general"),
-                "summary": last_turn.get("thoughts") or last_turn.get("result") or "Closed",
-            })
+                    if isinstance((doc := _json.loads(raw_doc)), dict): closed_docs.append(doc)
+                except Exception: continue
+        if is_iam_enabled(): closed_docs = await filter_slack_events_for_user(principal, closed_docs)
+        recent_closed = [{
+            "id": d.get("id", "?"), "service": d.get("service", "general"),
+            "summary": ((d.get("conversation") or [{}])[-1].get("thoughts") or (d.get("conversation") or [{}])[-1].get("result") or "Closed"),
+        } for d in closed_docs[-8:]]
 
         agents = await self._brain.list_connected_agents()
         if is_iam_enabled() and agents:
@@ -1515,8 +1477,7 @@ class SlackChannel:
                 cur_eid = ag.get("current_event_id") if isinstance(ag, dict) else None
                 if cur_eid and cur_eid not in visible_active_ids:
                     ev = await self._blackboard.get_event(cur_eid)
-                    if not (ev and await filter_slack_events_for_user(principal, [ev])):
-                        ag = {**ag, "current_event_id": ""}
+                    if not (ev and await filter_slack_events_for_user(principal, [ev])): ag = {**ag, "current_event_id": ""}
                 scoped_agents.append(ag)
             agents = scoped_agents
 

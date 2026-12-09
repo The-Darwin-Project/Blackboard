@@ -40,5 +40,5 @@ spec:
         {{- end }}
       ports:
         - protocol: TCP
-          port: {{ .Values.service.port | default 8000 }}
+          port: 8000
 {{- end }}

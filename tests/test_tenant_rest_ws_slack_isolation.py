@@ -114,8 +114,10 @@ class TestT6T7RestRoleMatrixPaginationAndD7:
                     assert cold.workspace_scope == "private" and cold.workspace_id == "private:__legacy_unowned__"  # H2 cold fail-closed
     @pytest.mark.asyncio
     async def test_t7_role_matrix_global_fleet_404_then_403_and_bounded_zset_pagination(self, monkeypatch):
+        from src import dependencies as deps
         from src.agents.handlers_observations import handle_list_observations, handle_record_observation, handle_take_note
         from src.main import app as main_app
+        from src.reports import observations_reporter as obs_rep
         monkeypatch.setenv("IAM_ENABLED", "true"); monkeypatch.setenv("IAM_ENFORCE_ONBOARDING", "true")
         async with _SurfaceDriver() as drv:
             ids = await _seed_multi_tenant_world(drv)
@@ -126,10 +128,11 @@ class TestT6T7RestRoleMatrixPaginationAndD7:
                 if b_id not in alpha_closed_ids: await drv.redis.zadd(drv.bb.EVENT_CLOSED, {b_id: time.time() + 100 + idx}); await drv.redis.zadd(drv.bb.REPORT_INDEX, {b_id: time.time() + 100 + idx})
             obs_turns: list[ConversationTurn] = []
             obs_ctx = SimpleNamespace(get_blackboard=lambda: drv.bb, next_turn_number=AsyncMock(return_value=2), append_and_broadcast=AsyncMock(side_effect=lambda _e, t: obs_turns.append(t)))
-            await handle_record_observation(obs_ctx, ids["priv"], {"name": "priv_lat", "value": 1.0, "unit": "ms"}, None); await handle_record_observation(obs_ctx, ids["beta"], {"name": "beta_lat", "value": 2.0, "unit": "ms"}, None)
+            await handle_record_observation(obs_ctx, ids["priv"], {"name": "priv_lat", "value": 1.0, "unit": "ms"}, None); await handle_record_observation(obs_ctx, ids["beta"], {"name": "beta_lat", "value": 2.0, "unit": "ms|team:alpha"}, None)
             await handle_take_note(obs_ctx, ids["alpha"], {"content": "Shared operational convention", "category": "convention"}, None)
             assert "skipped" in (obs_turns[0].thoughts or "") and not await drv.redis.exists(f"{drv.bb.OBS_GLOBAL_PREFIX}priv_lat")
-            mock_brain = _mock_brain(); mock_brain.agents["_headhunter"] = MagicMock(_poll_lock=None); mock_brain.skill_loader = None
+            mock_brain = _mock_brain(); mock_brain.agents["_headhunter"] = MagicMock(_poll_lock=None); mock_brain.skill_loader = None; pdfs: list[str] = []
+            monkeypatch.setattr(obs_rep, "render_pdf", lambda md: pdfs.append(md) or b"%PDF-1.4")
             monkeypatch.setattr(drv.bb, "get_headhunter_snapshot", AsyncMock(return_value=SimpleNamespace(items=[SimpleNamespace(status="pending", item_id=77, item_kind="mr", project_ref="beta/beta-repo", raw={"project_id": 999})])))
             mock_pt = SimpleNamespace(get_heat=AsyncMock(return_value={}), get_batches=AsyncMock(return_value=[{"event_id": ids["alpha"], "pulses": []}, {"event_id": ids["beta"], "pulses": []}, {"event_id": ids["priv"], "pulses": []}]))
             mock_arch = SimpleNamespace(list_lessons=AsyncMock(return_value=[]), list_knowledge=AsyncMock(return_value=[]), list_memories=AsyncMock(return_value=[{"id": "ma", "payload": {"service": "alpha-svc", "symptom": "A", "workspace_scope": "team", "team_id": "alpha", "workspace_id": "team:alpha"}}, {"id": "mb", "payload": {"service": "beta-svc", "symptom": "B", "workspace_scope": "team", "team_id": "beta", "workspace_id": "team:beta"}}, {"id": "mp", "payload": {"service": "general", "symptom": "P", "workspace_scope": "private", "workspace_id": "private:b-mem@example.com", "created_by_email": "b-mem@example.com"}}, {"id": "mg", "payload": {"service": "global-svc", "symptom": "G", "workspace_scope": "global", "workspace_id": "global"}}]))
@@ -137,6 +140,7 @@ class TestT6T7RestRoleMatrixPaginationAndD7:
             fake_reg = SimpleNamespace(list_agents=AsyncMock(return_value=[{"agent_id": "a-priv", "bound_event_id": ids["priv"]}, {"agent_id": "a-alpha", "current_event_id": ids["alpha"]}, {"agent_id": "a-beta", "current_event_id": ids["beta"]}]))
             with _mount_app(drv, brain=mock_brain, with_redis=True, pulse_tracker=mock_pt, archivist=mock_arch):
                 drv.test_app.state.agent_registry = main_app.state.agent_registry = fake_reg
+                drv.test_app.dependency_overrides[deps.get_report_client] = main_app.dependency_overrides[deps.get_report_client] = lambda: SimpleNamespace(models=SimpleNamespace(generate_content=lambda **_kw: SimpleNamespace(text="## Summary\nOK")))
                 try:
                     async with drv.client() as client:
                         h_view, h_mem, h_maint = _jwt_headers(monkeypatch, "a-view@example.com", name="Viewer"), _jwt_headers(monkeypatch, "a-mem@example.com", name="Member"), _jwt_headers(monkeypatch, "a-maint@example.com", name="Maintainer")
@@ -158,16 +162,17 @@ class TestT6T7RestRoleMatrixPaginationAndD7:
                         assert not any(n.get("content") == "Shared operational convention" for n in (await client.get("/api/notebook", headers=h_beta)).json()["notes"])  # M4
                         r_obs = await client.get("/api/observations", headers=h_mem); await handle_list_observations(obs_ctx, ids["alpha"], {}, None)  # H4
                         assert r_obs.status_code == 200 and {o["name"] for o in r_obs.json()["observations"]}.isdisjoint({"priv_lat", "beta_lat"}) and "priv_lat" not in (obs_turns[-1].thoughts or "") and "beta_lat" not in (obs_turns[-1].thoughts or "")
+                        for fmt in ("json", "csv"): ra, rb = await client.get(f"/api/observations/manage/export?format={fmt}", headers=h_mem), await client.get(f"/api/observations/manage/export?format={fmt}", headers=h_beta); assert ra.status_code == 200 and "beta_lat" not in ra.text and ids["beta"] not in ra.text and rb.status_code == 200 and "beta_lat" in rb.text and "ms/team:alpha" in rb.text
+                        assert (await client.post("/api/observations/manage/report", headers=h_mem, json={"series_names": ["beta_lat"]})).status_code == 200 and "No matching observation series found." in pdfs[-1] and (await client.post("/api/observations/manage/report", headers=h_beta, json={"series_names": ["beta_lat"]})).status_code == 200 and "beta_lat" in pdfs[-1]
                         for hdrs in ({**h_mem, "X-Darwin-Scope": "team", "X-Darwin-Team": "alpha"}, h_view):  # H1 /api/agents
-                            r_ag = await client.get("/api/agents", headers=hdrs); assert r_ag.status_code == 200
-                            by_id = {a["agent_id"]: a for a in r_ag.json()}; assert "a-priv" not in by_id and by_id["a-alpha"]["current_event_id"] == ids["alpha"] and by_id["a-beta"]["current_event_id"] is None
+                            r_ag = await client.get("/api/agents", headers=hdrs); assert r_ag.status_code == 200; by_id = {a["agent_id"]: a for a in r_ag.json()}; assert "a-priv" not in by_id and by_id["a-alpha"]["current_event_id"] == ids["alpha"] and by_id["a-beta"]["current_event_id"] is None
                         r_act = await client.get("/api/cortex/activity", headers=h_view)  # CR-06
                         assert r_act.status_code == 200 and [b["event_id"] for b in r_act.json()["batches"]] == [ids["alpha"]] and (await client.get(f"/api/cortex/activity?event_id={ids['beta']}", headers=h_view)).status_code == 403
                         assert (await client.post("/queue/headhunter/items/dismiss", headers=h_maint, json={"platform": "gitlab", "project_id": "999", "owner": "alpha", "repo": "alpha-repo", "item_number": 77})).status_code == 403  # CR-08
                         r_cg = await client.get("/api/cognitive-graph", headers=h_mem)  # M1
                         assert r_cg.status_code == 200 and {n["id"] for n in r_cg.json()["neurons"] if n["type"] == "memory"} == {"memory:ma", "memory:mg"}
                 finally:
-                    drv.test_app.state.agent_registry, main_app.state.agent_registry = orig_test_reg, orig_main_reg
+                    drv.test_app.dependency_overrides.pop(deps.get_report_client, None); main_app.dependency_overrides.pop(deps.get_report_client, None); drv.test_app.state.agent_registry, main_app.state.agent_registry = orig_test_reg, orig_main_reg
 
 class TestT8T9BffAndD8SidecarCallbacks:
     """Layer 1: T-8 & T-9 — Release Console X-BFF-Token probe parity & D8 sidecar callback dual-mode (CR-09, C1 #1)."""
@@ -195,41 +200,38 @@ class TestT8T9BffAndD8SidecarCallbacks:
             for svc, eid, msg in (("general", ids["priv"], "SECRET_PRIVATE_JOURNAL"), ("alpha-svc", ids["priv"], "SECRET_PRIV_ALPHA_JOURNAL"), ("alpha-svc", ids["alpha"], "Alpha deployment journal"), ("general", ids["beta"], "TEAM_B_GENERAL_SECRET"), ("general", ids["alpha_chat"], "TEAM_A_GENERAL_OK"), ("alpha-svc", ids["beta"], "TEAM_B_SVC_SECRET")):
                 await drv.bb.append_journal(svc, eid, msg, service=svc)
             for svc in ("general", "alpha-svc"): await drv.redis.rpush(f"{drv.bb.JOURNAL_PREFIX}{svc}", "[2026-12-01 00:00] [evt-gone] Team B expired secret")
-            orig_get_tickets = drv.bb._get_ticket_nodes
-            monkeypatch.setattr(drv.bb, "_get_ticket_nodes", AsyncMock(return_value=[TicketNode(id="tn-priv", event_id=ids["priv"], service="general", reason="PRIVATE_SECRET_NODE", status="active", workspace_scope="private", workspace_id="private:a-mem@example.com"), TicketNode(id="tn-alpha", event_id=ids["alpha"], service="alpha-svc", reason="ALPHA_NODE", status="active", workspace_scope="team", team_id="alpha", workspace_id="team:alpha")]))
+            _get_tickets = AsyncMock(return_value=[TicketNode(id="tn-priv", event_id=ids["priv"], service="general", reason="PRIVATE_SECRET_NODE", status="active", workspace_scope="private", workspace_id="private:a-mem@example.com"), TicketNode(id="tn-alpha", event_id=ids["alpha"], service="alpha-svc", reason="ALPHA_NODE", status="active", workspace_scope="team", team_id="alpha", workspace_id="team:alpha")])
+            monkeypatch.setattr(drv.bb, "_get_ticket_nodes", _get_tickets)
             with _mount_app(drv, brain=_mock_brain(), with_redis=True):
-                try:
-                    async with drv.client() as client:
-                        with caplog.at_level(logging.INFO):
-                            resps = [await client.get(f"/events/{ids['alpha']}/document"), await client.get(f"/queue/{ids['alpha']}/turns"), await client.get(f"/queue/{ids['alpha']}/approval"), await client.post(f"/queue/{ids['alpha']}/plan-step", json={"step_id": "s1", "status": "in_progress"}), await client.post(f"/events/{ids['alpha']}/tamper"), await client.get("/api/journal/alpha-svc"), await client.get("/topology/mermaid"), await client.get("/topology/service/alpha-svc")]
-                        assert all(r.status_code in (200, 404) for r in resps) and resps[6].status_code == 200
-                        assert "PRIVATE_SECRET_NODE" not in resps[6].text and ids["priv"] not in resps[6].text and "[Audit]" in caplog.text
-                        assert (await client.get(f"/queue/{ids['priv']}/turns")).status_code == 403  # H3 D8 private block
-                        assert _is_external_d8_request(SimpleNamespace(headers={}, client=None)) and _is_external_d8_request(SimpleNamespace(headers={}, client=SimpleNamespace(host="bad-host")))
-                        sidecar_ids = {row["id"] for row in (await client.get("/queue/active/sidecar")).json()}
-                        assert ids["priv"] not in sidecar_ids and {ids["alpha"], ids["global"]}.issubset(sidecar_ids)
-                        h_mem, h_beta, h_pa = _jwt_headers(monkeypatch, "a-mem@example.com", name="Mem"), _jwt_headers(monkeypatch, "b-mem@example.com", name="Beta"), _jwt_headers(monkeypatch, "pa@example.com", name="PA")
-                        with pytest.raises(HTTPException) as exc_d8: await resolve_d8_optional_caller(SimpleNamespace(headers={}, client=None, method="GET", url=SimpleNamespace(path="/api/journal/general")))
-                        assert exc_d8.value.status_code == 401
-                        assert (await client.post(f"/queue/{ids['priv']}/close", headers=h_mem, json={"reason": "SECRET_FORCE_CLOSE_REASON"})).status_code == 200
-                        assert (await client.get("/api/journal/alpha-svc", headers=h_beta)).status_code == 403
-                        r_jg, r_jg_d8 = await client.get("/api/journal/general", headers=h_mem), await client.get("/api/journal/general")  # H2
-                        assert "SECRET_PRIVATE_JOURNAL" not in r_jg.text and "SECRET_FORCE_CLOSE_REASON" not in r_jg.text and "TEAM_B_GENERAL_SECRET" not in r_jg.text and "evt-gone" not in r_jg.text and "TEAM_A_GENERAL_OK" in r_jg.text
-                        assert "TEAM_A_GENERAL_OK" not in r_jg_d8.text and "TEAM_B_GENERAL_SECRET" not in r_jg_d8.text and "evt-gone" not in r_jg_d8.text
-                        assert "SECRET_FORCE_CLOSE_REASON" not in (await client.get("/api/journal/general", headers=h_pa)).text
-                        r_rep = await client.get(f"/queue/{ids['alpha']}/report", headers=h_mem); await drv.bb.persist_report(ids["alpha"]); r_pers = await client.get(f"/reports/{ids['alpha']}", headers=h_mem)
-                        assert r_rep.status_code == 200 and "SECRET_PRIV_ALPHA_JOURNAL" not in r_rep.text and "TEAM_B_SVC_SECRET" not in r_rep.text and "evt-gone" not in r_rep.text and "Alpha deployment journal" in r_rep.text
-                        assert r_pers.status_code == 200 and "TEAM_B_SVC_SECRET" not in r_pers.text and "evt-gone" not in r_pers.text
-                        assert (await client.get(f"/events/{ids['alpha']}/document", headers={"Authorization": "Bearer bad-tok"})).status_code == 401
-                        assert (await client.get(f"/events/{ids['alpha']}/document", headers=h_beta)).status_code == 403 and (await client.get(f"/queue/{ids['alpha']}/turns", headers=h_beta)).status_code == 403
-                        fwd = {"X-Forwarded-For": "203.0.113.10", "X-Forwarded-Proto": "https"}
-                        assert (await client.get("/queue/active/sidecar", headers=fwd)).status_code == 401 and (await client.post(f"/queue/{ids['alpha']}/plan-step", headers=fwd, json={"step_id": "s1", "status": "in_progress"})).status_code == 401
-                        assert (await client.get("/queue/active/sidecar")).status_code == 200
-                        r_jb, r_ja = await client.get("/api/journal/", headers=h_beta), await client.get("/api/journal/", headers=h_mem)
-                        assert r_jb.status_code == 200 and "[alpha-svc]" not in r_jb.text and "Alpha deployment journal" not in r_jb.text and "SECRET_PRIVATE_JOURNAL" not in r_jb.text
-                        assert r_ja.status_code == 200 and "Alpha deployment journal" in r_ja.text and "SECRET_PRIVATE_JOURNAL" not in r_ja.text and "SECRET_PRIV_ALPHA_JOURNAL" not in r_ja.text
-                finally:
-                    monkeypatch.setattr(drv.bb, "_get_ticket_nodes", orig_get_tickets)
+                async with drv.client() as client:
+                    with caplog.at_level(logging.INFO):
+                        resps = [await client.get(f"/events/{ids['alpha']}/document"), await client.get(f"/queue/{ids['alpha']}/turns"), await client.get(f"/queue/{ids['alpha']}/approval"), await client.post(f"/queue/{ids['alpha']}/plan-step", json={"step_id": "s1", "status": "in_progress"}), await client.post(f"/events/{ids['alpha']}/tamper"), await client.get("/api/journal/alpha-svc"), await client.get("/topology/mermaid"), await client.get("/topology/service/alpha-svc")]
+                    assert all(r.status_code in (200, 404) for r in resps) and resps[6].status_code == 200
+                    assert "PRIVATE_SECRET_NODE" not in resps[6].text and ids["priv"] not in resps[6].text and "[Audit]" in caplog.text
+                    assert (await client.get(f"/queue/{ids['priv']}/turns")).status_code == 403  # H3 D8 private block
+                    assert _is_external_d8_request(SimpleNamespace(headers={}, client=None)) and _is_external_d8_request(SimpleNamespace(headers={}, client=SimpleNamespace(host="bad-host")))
+                    sidecar_ids = {row["id"] for row in (await client.get("/queue/active/sidecar")).json()}
+                    assert ids["priv"] not in sidecar_ids and {ids["alpha"], ids["global"]}.issubset(sidecar_ids)
+                    h_mem, h_beta, h_pa = _jwt_headers(monkeypatch, "a-mem@example.com", name="Mem"), _jwt_headers(monkeypatch, "b-mem@example.com", name="Beta"), _jwt_headers(monkeypatch, "pa@example.com", name="PA")
+                    with pytest.raises(HTTPException) as exc_d8: await resolve_d8_optional_caller(SimpleNamespace(headers={}, client=None, method="GET", url=SimpleNamespace(path="/api/journal/general")))
+                    assert exc_d8.value.status_code == 401
+                    assert (await client.post(f"/queue/{ids['priv']}/close", headers=h_mem, json={"reason": "SECRET_FORCE_CLOSE_REASON"})).status_code == 200
+                    assert (await client.get("/api/journal/alpha-svc", headers=h_beta)).status_code == 403
+                    r_jg, r_jg_d8 = await client.get("/api/journal/general", headers=h_mem), await client.get("/api/journal/general")  # H2
+                    assert "SECRET_PRIVATE_JOURNAL" not in r_jg.text and "SECRET_FORCE_CLOSE_REASON" not in r_jg.text and "TEAM_B_GENERAL_SECRET" not in r_jg.text and "evt-gone" not in r_jg.text and "TEAM_A_GENERAL_OK" in r_jg.text
+                    assert "TEAM_A_GENERAL_OK" not in r_jg_d8.text and "TEAM_B_GENERAL_SECRET" not in r_jg_d8.text and "evt-gone" not in r_jg_d8.text
+                    assert "SECRET_FORCE_CLOSE_REASON" not in (await client.get("/api/journal/general", headers=h_pa)).text
+                    r_rep = await client.get(f"/queue/{ids['alpha']}/report", headers=h_mem); await drv.bb.persist_report(ids["alpha"]); r_pers = await client.get(f"/reports/{ids['alpha']}", headers=h_mem)
+                    assert r_rep.status_code == 200 and "SECRET_PRIV_ALPHA_JOURNAL" not in r_rep.text and "TEAM_B_SVC_SECRET" not in r_rep.text and "evt-gone" not in r_rep.text and "Alpha deployment journal" in r_rep.text
+                    assert r_pers.status_code == 200 and "TEAM_B_SVC_SECRET" not in r_pers.text and "evt-gone" not in r_pers.text
+                    assert (await client.get(f"/events/{ids['alpha']}/document", headers={"Authorization": "Bearer bad-tok"})).status_code == 401
+                    assert (await client.get(f"/events/{ids['alpha']}/document", headers=h_beta)).status_code == 403 and (await client.get(f"/queue/{ids['alpha']}/turns", headers=h_beta)).status_code == 403
+                    fwd = {"X-Forwarded-For": "203.0.113.10", "X-Forwarded-Proto": "https"}
+                    assert (await client.get("/queue/active/sidecar", headers=fwd)).status_code == 401 and (await client.post(f"/queue/{ids['alpha']}/plan-step", headers=fwd, json={"step_id": "s1", "status": "in_progress"})).status_code == 401
+                    assert (await client.get("/queue/active/sidecar")).status_code == 200
+                    r_jb, r_ja = await client.get("/api/journal/", headers=h_beta), await client.get("/api/journal/", headers=h_mem)
+                    assert r_jb.status_code == 200 and "[alpha-svc]" not in r_jb.text and "Alpha deployment journal" not in r_jb.text and "SECRET_PRIVATE_JOURNAL" not in r_jb.text
+                    assert r_ja.status_code == 200 and "Alpha deployment journal" in r_ja.text and "SECRET_PRIVATE_JOURNAL" not in r_ja.text and "SECRET_PRIV_ALPHA_JOURNAL" not in r_ja.text
 
 class TestT10T11WsZeroIOIsolationAndF1Recovery:
     """Layer 1: T-10 & T-11 — O(1) zero-I/O WS broadcast isolation, zero dict mutation, C1 #3/CR-04, & F-1 flapping PG16 recovery."""

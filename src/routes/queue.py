@@ -199,16 +199,12 @@ async def _fetch_live_active_events(blackboard: BlackboardState) -> list[EventDo
     live_events: list[EventDocument] = []
     for eid in await blackboard.get_active_events():
         event = await blackboard.get_event(eid)
-        if not event or event.status == EventStatus.CLOSED:
-            await blackboard.redis.srem(blackboard.EVENT_ACTIVE, eid)
-            continue
+        if not event or event.status == EventStatus.CLOSED: await blackboard.redis.srem(blackboard.EVENT_ACTIVE, eid); continue
         live_events.append(event)
     return live_events
 
 
-def _serialize_summary_row(
-    event: EventDocument, *, include_active_fields: bool = False, include_approval_sha: bool = False, include_token_total: bool = False,
-) -> dict:
+def _serialize_summary_row(event: EventDocument, *, include_active_fields: bool = False, include_approval_sha: bool = False, include_token_total: bool = False) -> dict:
     row: dict[str, Any] = {
         "id": event.id, "title": getattr(event, "title", None), "title_source": getattr(event, "title_source", None),
         "source": event.source, "service": event.service, "subject_type": getattr(event, "subject_type", "service"),
@@ -231,35 +227,25 @@ async def _build_active_row(blackboard: BlackboardState, event: EventDocument) -
 @router.get("/active")
 async def list_active_events(request: Request, blackboard: BlackboardState = Depends(get_blackboard)):
     """Get all active event IDs with basic metadata."""
-    caller = await resolve_active_queue_caller(request)
-    if caller is None: return []
-    live_events = await _fetch_live_active_events(blackboard)
-    return [await _build_active_row(blackboard, ev) for ev in filter_items_for_request(request, caller, live_events)]
+    if (caller := await resolve_active_queue_caller(request)) is None: return []
+    return [await _build_active_row(blackboard, ev) for ev in filter_items_for_request(request, caller, await _fetch_live_active_events(blackboard))]
 
 
 @router.get("/active/sidecar")
 async def list_active_events_sidecar(request: Request, blackboard: BlackboardState = Depends(get_blackboard)):
     """D8 dual-mode active queue endpoint for internal sidecars (excludes private when headerless)."""
-    caller = await resolve_d8_caller(request)
-    live_events = await _fetch_live_active_events(blackboard)
-    visible = (
-        [e for e in live_events if not is_iam_enabled() or infer_tenant_stamp(e).workspace_scope != "private"]
-        if caller is None else filter_items_for_request(request, caller, live_events)
-    )
+    caller, live_events = await resolve_d8_caller(request), await _fetch_live_active_events(blackboard)
+    visible = ([e for e in live_events if not is_iam_enabled() or infer_tenant_stamp(e).workspace_scope != "private"] if caller is None else filter_items_for_request(request, caller, live_events))
     return [await _build_active_row(blackboard, ev) for ev in visible]
 
 
 @router.get("/waiting_approval")
-async def list_waiting_approval_events(
-    request: Request, blackboard: BlackboardState = Depends(get_blackboard), caller: PrincipalContext = Depends(require_tenant_read),
-):
+async def list_waiting_approval_events(request: Request, blackboard: BlackboardState = Depends(get_blackboard), caller: PrincipalContext = Depends(require_tenant_read)):
     """Get all waiting-approval event IDs with basic metadata."""
     live_events: list[EventDocument] = []
     for eid in await blackboard.get_waiting_approval_events():
         event = await blackboard.get_event(eid)
-        if not event or event.status == EventStatus.CLOSED:
-            await blackboard.redis.srem(blackboard.EVENT_WAITING_APPROVAL, eid)
-            continue
+        if not event or event.status == EventStatus.CLOSED: await blackboard.redis.srem(blackboard.EVENT_WAITING_APPROVAL, eid); continue
         live_events.append(event)
     return [_serialize_summary_row(ev, include_approval_sha=True) for ev in filter_items_for_request(request, caller, live_events)]
 
