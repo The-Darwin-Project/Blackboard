@@ -105,7 +105,7 @@ fi
 # Exact (case-insensitive) membership test; avoids treating TOOL_NAME as a grep pattern.
 in_list() {
     local needle="${1,,}" item
-    for item in $2; do
+    for item in ${2//,/ }; do
         [ "${item,,}" = "$needle" ] && return 0
     done
     return 1
