@@ -630,6 +630,29 @@ describe('T-06: Fast-path for non-shell read/comms tools', () => {
         assert.equal(spawnSyncSpy.mock.callCount(), 0);
     });
 
+    it('returns null synchronously with 0 spawn calls for whitespace-separated HOOK_EXTRA_ALLOWED_TOOLS', async (t) => {
+        const spawnSpy = t.mock.method(cp, 'spawn', () => ({
+            stdout: { on: () => {} },
+            stdin: { on: () => {}, end: () => {} },
+            on: (evt, cb) => { if(evt==='close') cb(0); }
+        }));
+        const spawnSyncSpy = t.mock.method(cp, 'spawnSync', () => ({}));
+
+        const original = process.env.HOOK_EXTRA_ALLOWED_TOOLS;
+        process.env.HOOK_EXTRA_ALLOWED_TOOLS = 'custom_tool_a custom_tool_b';
+        try {
+            const payload = { tool_name: 'custom_tool_a', tool_input: {} };
+            const deps = { role: 'developer', workStyle: 'atdd_green', sidecarPort: 1234 };
+            const result = await claudeMergeGuard(payload, deps);
+            assert.equal(result, null);
+        } finally {
+            process.env.HOOK_EXTRA_ALLOWED_TOOLS = original;
+        }
+
+        assert.equal(spawnSpy.mock.callCount(), 0);
+        assert.equal(spawnSyncSpy.mock.callCount(), 0);
+    });
+
     it('fails closed synchronously without spawning for malformed payloads', async (t) => {
         const spawnSpy = t.mock.method(cp, 'spawn', () => ({
             stdout: { on: () => {} },

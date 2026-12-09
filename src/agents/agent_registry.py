@@ -12,10 +12,11 @@ import asyncio
 import logging
 import time
 from dataclasses import dataclass
-from .pod_poison import MAX_TRACKED_EVENTS, MAX_KNOWN_EVENTS
 from typing import Callable
 
 from fastapi import WebSocket
+
+from .pod_poison import MAX_TRACKED_EVENTS, MAX_KNOWN_EVENTS
 
 logger = logging.getLogger(__name__)
 
@@ -40,6 +41,8 @@ class AgentConnection:
     poisoned: bool = False
     pod_name: str = ""
     provider: str = ""
+
+
 class AgentRegistry:
     """Thread-safe registry of live agent sidecar WebSocket connections."""
 

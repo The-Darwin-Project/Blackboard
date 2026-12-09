@@ -95,7 +95,13 @@ function matchBacktick(str, start) {
   return Math.min(j, str.length);
 }
 
-const isWordStart = (str, j, lo) => j === lo || /[\s;&|()]/.test(str[j - 1]);
+function isWordStart(str, j, lo) {
+  if (j === lo) return true;
+  if (!/[\s;&|()]/.test(str[j - 1])) return false;
+  let bs = 0;
+  for (let k = j - 2; k >= lo && str[k] === '\\'; k--) bs++;
+  return (bs % 2) === 0;
+}
 
 // Parse `<<[-]WORD` starting at str[i] === '<' (not `<<<`). Returns { delim, strip, quoted, next } or null.
 function readHeredocStart(str, i) {

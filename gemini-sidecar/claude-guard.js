@@ -113,7 +113,7 @@ function readOnlyRoleHook(payload, role, sidecarPort, workStyle) {
 
 function inHookExtraAllowed(lname, envVar) {
   if (!envVar) return false;
-  return envVar.split(',').map(s => s.trim().toLowerCase()).includes(lname);
+  return envVar.split(/[\s,]+/).map(s => s.trim().toLowerCase()).includes(lname);
 }
 
 /**

