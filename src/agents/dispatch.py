@@ -446,7 +446,7 @@ async def dispatch_to_agent(
                         cb = msg.get("callback_result") or latest_callback_result
                         if cb:
                             meta_out.salvaged_callback = str(cb)
-                    if msg.get("retryable") and not (msg.get("poisoned") is True):
+                    if msg.get("retryable") and not (msg.get("poisoned") is True and meta_out is not None):
                         if latest_callback_result:
                             logger.info(
                                 "Retryable error from %s [%s] but partial_result exists (%d chars), returning it",
@@ -611,7 +611,7 @@ async def consume_wake_task(
                     cb = msg.get("callback_result") or latest_callback_result
                     if cb:
                         meta_out.salvaged_callback = str(cb)
-                if msg.get("retryable") and not (msg.get("poisoned") is True):
+                if msg.get("retryable") and not (msg.get("poisoned") is True and meta_out is not None):
                     if latest_callback_result:
                         logger.info(
                             "Retryable wake error from %s [%s] but partial_result exists (%d chars), returning it",

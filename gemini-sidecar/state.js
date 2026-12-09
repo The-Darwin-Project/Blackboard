@@ -15,6 +15,7 @@
 //    than papered over by AGENT_ROLE; AGENT_ROLE itself still uses `||` since '' genuinely means "unset".
 
 const { AGENT_ROLE } = require('./config');
+const { redactDiagnosticText } = require('./crash-diagnostics');
 
 let _callbackResult = null;
 let currentTask = null;
@@ -31,14 +32,7 @@ let _poisonReason = '';
 const MAX_QUEUE_SIZE = 100;
 
 function sanitizePoisonReason(raw) {
-  return String(raw || 'poisoned')
-    .replace(/[\r\n\t]+/g, ' ')
-    .replace(/:\/\/[^/@\s]+@/g, '://<redacted>@')
-    .replace(/\b(Bearer|Basic|token)\s+[^\s"']+/gi, '$1 <redacted>')
-    .replace(/\b(ghp_|gho_|ghu_|ghs_|glpat-|AKIA)[A-Za-z0-9_-]+/g, '$1<redacted>')
-    .replace(/([A-Za-z_-]*(?:token|password|apikey|api_key|secret)\s*[:=]\s*)[^\s,"']+/gi, '$1<redacted>')
-    .trim()
-    .slice(0, 200) || 'poisoned';
+  return redactDiagnosticText(String(raw || 'poisoned').replace(/[\r\n\t]+/g, ' '), 200).trim() || 'poisoned';
 }
 
 module.exports = {

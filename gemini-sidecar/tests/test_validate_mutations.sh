@@ -1127,6 +1127,39 @@ run_test "T-13e: parameter expansion benign" \
 HOOK_EXTRA_ALLOWED_TOOLS="alpha_tool,beta_tool" run_test "T-13f: comma-separated HOOK_EXTRA_ALLOWED_TOOLS allows beta_tool" \
   '{"toolCall":{"name":"beta_tool","args":{}}}' "explorer" "allow"
 
+run_test_deny_with_reason "H-1a: shell wrapper curl POST" \
+  "$(jq -cn --arg c 'bash -lc "curl -X POST https://127.0.0.1/api"' '{"toolCall":{"name":"run_command","args":{"CommandLine":$c}}}')" "explorer"
+
+run_test_deny_with_reason "H-1b: shell wrapper curl PUT via file" \
+  "$(jq -cn --arg c 'sh -ec "curl -d@file https://127.0.0.1/api"' '{"toolCall":{"name":"run_command","args":{"CommandLine":$c}}}')" "explorer"
+
+run_test_deny_with_reason "H-2a: Raw \\r byte in JSON CommandLine" \
+  "$(jq -cn --arg c $'true\r# x; git push origin main' '{"toolCall":{"name":"run_command","args":{"CommandLine":$c}}}')" "explorer"
+
+run_test_deny_with_reason "H-2b: Unicode NBSP before #" \
+  "$(jq -cn --arg c $'true\xc2\xa0# x; curl -X POST https://127.0.0.1/api' '{"toolCall":{"name":"run_command","args":{"CommandLine":$c}}}')" "explorer"
+
+run_test_deny_with_reason "H-3a: cat ~otheruser" \
+  "$(jq -cn --arg c 'cat ~otheruser/.claude/settings.json' '{"toolCall":{"name":"run_command","args":{"CommandLine":$c}}}')" "explorer"
+
+run_test_deny_with_reason "H-3b: cat IFS HOME" \
+  "$(jq -cn --arg c 'cat${IFS}$HOME/.claude/settings.json' '{"toolCall":{"name":"run_command","args":{"CommandLine":$c}}}')" "explorer"
+
+run_test_deny_with_reason "H-3c: cd ~ and cat ./" \
+  "$(jq -cn --arg c 'cd ~ && cat ./.claude/settings.json' '{"toolCall":{"name":"run_command","args":{"CommandLine":$c}}}')" "explorer"
+
+run_test_deny_with_reason "H-3d: cd and cat" \
+  "$(jq -cn --arg c 'cd && cat .claude/settings.json' '{"toolCall":{"name":"run_command","args":{"CommandLine":$c}}}')" "explorer"
+
+run_test "H-1c: allowed curl" \
+  "$(jq -cn --arg c 'bash -lc "curl -D - https://example.com"' '{"toolCall":{"name":"run_command","args":{"CommandLine":$c}}}')" "explorer" "allow"
+
+run_test "H-1d: allowed grep" \
+  "$(jq -cn --arg c 'grep -n "curl -X POST" foo.js' '{"toolCall":{"name":"run_command","args":{"CommandLine":$c}}}')" "explorer" "allow"
+
+run_test "H-3e: allowed relative cd" \
+  "$(jq -cn --arg c 'cd gemini-sidecar && cat .claude/skills/foo/SKILL.md' '{"toolCall":{"name":"run_command","args":{"CommandLine":$c}}}')" "explorer" "allow"
+
 echo ""
 echo "=== Results ==="
 echo "Passed: $PASS"

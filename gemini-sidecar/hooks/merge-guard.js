@@ -55,6 +55,7 @@ const PROTECTED = new Set(['main', 'master']);
 const SHELLS = new Set(['bash', 'sh', 'zsh', 'dash', 'ksh', 'ash']);
 const HTTP_CLIENTS = new Set(['curl', 'wget', 'http', 'https', 'xh', 'xhs']);
 const MAX_DEPTH = 4;
+const UNSAFE_WS_RE = /[\x0b\x0c\u0085\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000\ufeff]/;
 
 // ---------------------------------------------------------------------------------------------
 // Shell tokenizer
@@ -97,7 +98,7 @@ function matchBacktick(str, start) {
 
 function isWordStart(str, j, lo) {
   if (j === lo) return true;
-  if (!/[\s;&|()]/.test(str[j - 1])) return false;
+  if (!/[ \t\n;&|()]/.test(str[j - 1])) return false;
   let bs = 0;
   for (let k = j - 2; k >= lo && str[k] === '\\'; k--) bs++;
   return (bs % 2) === 0;
@@ -433,7 +434,9 @@ function parseShell(str) {
       if (c === '\n' && pending.length) readHeredocBodies();
       continue;
     }
-    if (c === ' ' || c === '\t' || c === '\r') { pushTok(); i++; continue; }
+    if (c === '\r' && str[i + 1] === '\n') { pushCmd(); i += 2; if (pending.length) readHeredocBodies(); continue; }
+    if (c === ' ' || c === '\t') { pushTok(); i++; continue; }
+    if (c === '\r' || UNSAFE_WS_RE.test(c)) { unsafe = true; cur += c; has = true; i++; continue; }
     if (c === '<' || c === '>') {
       if (has && !curRedir && !/^\d+$/.test(cur) && cur !== '&') pushTok();
       else if (curRedir && !/^\d*(>>?\|?|<<?<?|>&|<&|&>>?)$/.test(cur + c)) pushTok();
@@ -952,6 +955,30 @@ function combineCategories(c1, c2) {
   return null;
 }
 
+function extractShellWrapperPayload(bin, rest) {
+  if (SHELLS.has(bin)) {
+    const endOpts = rest.indexOf('--');
+    const opts = endOpts === -1 ? rest : rest.slice(0, endOpts);
+    const ci = opts.findIndex((x) => /^-[A-Za-z]*c[A-Za-z]*$/.test(x));
+    if (ci !== -1) {
+      return rest[ci + 1] !== undefined ? { kind: 'inline', script: rest[ci + 1] } : { kind: 'unseen' };
+    }
+    if (opts.some((x) => /^-[A-Za-z]*s[A-Za-z]*$/.test(x))) return { kind: 'unseen' };
+    const hasScript = opts.some((x, k) => !x.startsWith('-') && !(k > 0 && /^([-+][A-Za-z]*[oO]|--rcfile|--init-file)$/.test(opts[k - 1])))
+      || (endOpts !== -1 && endOpts + 1 < rest.length);
+    return hasScript ? { kind: 'file' } : { kind: 'unseen' };
+  }
+  if (bin === 'su' || bin === 'script' || bin === 'runuser') {
+    const endOpts = rest.indexOf('--');
+    const opts = endOpts === -1 ? rest : rest.slice(0, endOpts);
+    const ci = opts.findIndex((x) => /^-[A-Za-z]*c[A-Za-z]*$/.test(x) || /^--command(=|$)/.test(x));
+    if (ci === -1) return null;
+    const sc = opts[ci].includes('=') ? opts[ci].slice(opts[ci].indexOf('=') + 1) : rest[ci + 1];
+    return sc !== undefined ? { kind: 'inline', script: sc } : { kind: 'unseen' };
+  }
+  return null;
+}
+
 function analyzeTokens(tokens, depth, strict) {
   const redirs = tokens.redirs || [];
   const t = stripPrefix(tokens);
@@ -976,21 +1003,10 @@ function analyzeTokens(tokens, depth, strict) {
     }
     return 'git_merge';
   }
-  if (SHELLS.has(bin)) {
-    const ci = rest.findIndex((x) => /^-[A-Za-z]*c[A-Za-z]*$/.test(x));
-    if (ci !== -1 && rest[ci + 1] !== undefined) return analyzeString(rest[ci + 1], depth + 1, true);
-    // `bash -s [-- args]` reads the program from stdin even when positional args follow.
-    if (rest.some((x) => /^-[A-Za-z]*s[A-Za-z]*$/.test(x))) return 'git_merge';
-    // No -c and no script file: the shell reads its program from stdin (`... | bash`, `bash <<EOF`, `bash -s`,
-    // here-strings) which cannot be inspected => needs approval. `bash script.sh` is NOT flagged (file body unseen).
-    const hasScript = rest.some((x, k) => !x.startsWith('-') && !(k > 0 && /^-[A-Za-z]*[oO]$/.test(rest[k - 1])));
-    return hasScript ? null : 'git_merge';
-  }
-  if (bin === 'su' || bin === 'script' || bin === 'runuser') { // `su -c 'cmd' user`, `script -qc 'cmd' file`
-    const ci = rest.findIndex((x) => /^-[A-Za-z]*c$/.test(x) || /^--command(=|$)/.test(x));
-    if (ci === -1) return null;
-    const sc = rest[ci].includes('=') ? rest[ci].slice(rest[ci].indexOf('=') + 1) : rest[ci + 1];
-    return sc === undefined ? null : analyzeString(sc, depth + 1, true);
+  const w = extractShellWrapperPayload(bin, rest);
+  if (w) {
+    if (w.kind === 'inline') return analyzeString(w.script, depth + 1, true);
+    return w.kind === 'unseen' ? 'git_merge' : null;
   }
   if (bin === 'find') {
     // Accumulate across EVERY -exec/-execdir/-ok/-okdir clause: `find . -exec oc rsh x \; -exec git merge m \;` is
@@ -1334,7 +1350,7 @@ if (require.main === module) {
   }
 }
 
-module.exports = { shellNeedsGuard, classifyTool, classify, approvalVerdict, parseShell, nameTokens, SHELL_TOOLS, NATIVE_MUTATION, hasReadOnlyHttpMutation, hasConflictingEnvelopes };
+module.exports = { shellNeedsGuard, classifyTool, classify, approvalVerdict, parseShell, nameTokens, SHELL_TOOLS, NATIVE_MUTATION, hasReadOnlyHttpMutation, hasConflictingEnvelopes, extractShellWrapperPayload };
 
 
 
@@ -1621,6 +1637,7 @@ function joinContinuationsAndValidate(str) {
       i = hd.next;
       continue;
     }
+    if (c === '\r' && str[i + 1] === '\n') { i++; continue; }
     if (c === '\n' && pending.length) {
       res += '\n';
       const r = skipHeredocBodies(str, i + 1, pending.splice(0, pending.length));
@@ -1632,6 +1649,7 @@ function joinContinuationsAndValidate(str) {
       i = r.next;
       continue;
     }
+    if (c === '\r' || UNSAFE_WS_RE.test(c)) throw new Error('unsafe_ws');
     res += c;
     i++;
   }
@@ -1812,6 +1830,7 @@ function maskQuotes(str, depth = 0) {
        res += str.slice(i, hd.next);
        i = hd.next; continue;
     }
+    if (str[i] === '\r' && str[i + 1] === '\n') { i++; continue; }
     if (str[i] === '\n' && pending.length) {
        res += '\n';
        let r = skipHeredocBodies(str, i+1, pending.splice(0, pending.length));
@@ -1828,6 +1847,7 @@ function maskQuotes(str, depth = 0) {
        }
        i = r.next; continue;
     }
+    if (str[i] === '\r' || UNSAFE_WS_RE.test(str[i])) throw new Error('unsafe_ws');
     res += str[i]; i++;
   }
   if (pending.length) throw new Error('unclosed');
@@ -1857,6 +1877,7 @@ function hasReadOnlyHttpMutation(str, depth = 0) {
        if ((n === 'HOME' || n === 'XDG_CONFIG_HOME') && hasHttpBin) return true;
     }
     if (!t.length) continue;
+    if (/\s/.test(t[0])) { if (hasReadOnlyHttpMutation(t.join(' '), depth + 1)) return true; continue; }
     let bin = base(t[0]).toLowerCase();
     let rest = t.slice(1);
     if (/^(export|declare|typeset)$/.test(bin)) {
@@ -1867,19 +1888,23 @@ function hasReadOnlyHttpMutation(str, depth = 0) {
        }
     }
     if (bin === 'eval') {
-       if (rest.length && hasReadOnlyHttpMutation(rest.join(' '), depth+1)) return true;
+       if (!rest.length || rest.some((x) => DYN.test(x)) || hasReadOnlyHttpMutation(rest.join(' '), depth + 1)) return true;
     }
-    if (bin === 'sh' || bin === 'bash' || bin === 'zsh' || bin === 'dash' || bin === 'su' || bin === 'runuser' || bin === 'script') {
-       let idx = rest.indexOf('-c');
-       if (idx !== -1 && idx+1 < rest.length) if (hasReadOnlyHttpMutation(rest[idx+1], depth+1)) return true;
+    const w = extractShellWrapperPayload(bin, rest);
+    if (w) {
+       if (w.kind === 'unseen') return true;
+       if (w.kind === 'inline' && hasReadOnlyHttpMutation(w.script, depth + 1)) return true;
     }
     if (bin === 'find') {
-       let idx = rest.indexOf('-exec');
-       if (idx === -1) idx = rest.indexOf('-execdir');
-       if (idx !== -1 && idx+1 < rest.length) {
-         let sub = [];
-         for (let j = idx+1; j < rest.length; j++) { if (rest[j] === ';' || rest[j] === '+') break; sub.push(rest[j]); }
-         if (hasReadOnlyHttpMutation(sub.join(' '), depth+1)) return true;
+       for (let i = 0; i < rest.length; i++) {
+         if (/^-(exec|execdir|ok|okdir)$/.test(rest[i])) {
+           let sub = [];
+           for (let j = i + 1; j < rest.length; j++) {
+             if (rest[j] === ';' || rest[j] === '+') break;
+             sub.push(rest[j]);
+           }
+           if (sub.length === 0 || hasReadOnlyHttpMutation(sub.join(' '), depth + 1)) return true;
+         }
        }
     }
     if (HTTP_CLIENTS.has(bin)) {

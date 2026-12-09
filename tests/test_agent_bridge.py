@@ -517,3 +517,57 @@ async def test_t17c_dispatch_to_agent_poisoned_sibling():
     result3, _ = await dispatch_to_agent(registry, bridge, "developer", "evt-3", "test", meta_out=meta_out3)
     assert result3 == "[POISONED_POD] stdout text"
     assert meta_out3.poisoned is False
+
+@pytest.mark.asyncio
+async def test_dispatch_meta_poisoned_m10():
+    from unittest.mock import AsyncMock
+    from src.agents.agent_registry import AgentRegistry
+    from src.agents.task_bridge import TaskBridge
+    from src.agents.dispatch import dispatch_to_agent, RETRYABLE_SENTINEL
+    from src.agents.pod_poison import DispatchMeta
+    
+    registry = AgentRegistry()
+    bridge = TaskBridge()
+    
+    # 1. dispatch_to_agent without meta_out
+    ws1 = AsyncMock()
+    async def mock_send_json1(msg):
+        task_id = msg.get("task_id")
+        bridge.put(task_id, {"type": "error", "task_id": task_id, "retryable": True, "poisoned": True, "error": "EAGAIN"})
+    ws1.send_json.side_effect = mock_send_json1
+    
+    await registry.register("dev-m10a", "developer", ws1, [], "claude", "m", ephemeral=True, event_id="evt-m10a", pod_name="pod-m10a")
+    res1, _ = await dispatch_to_agent(registry, bridge, "developer", "evt-m10a", "test", meta_out=None)
+    assert res1 is RETRYABLE_SENTINEL
+    
+    # 2. dispatch_to_agent with meta_out
+    meta_out = DispatchMeta()
+    ws2 = AsyncMock()
+    async def mock_send_json2(msg):
+        task_id = msg.get("task_id")
+        bridge.put(task_id, {"type": "error", "task_id": task_id, "retryable": True, "poisoned": True, "error": "EAGAIN"})
+    ws2.send_json.side_effect = mock_send_json2
+    
+    await registry.register("dev-m10b", "developer", ws2, [], "claude", "m", ephemeral=True, event_id="evt-m10b", pod_name="pod-m10b")
+    res2, _ = await dispatch_to_agent(registry, bridge, "developer", "evt-m10b", "test", meta_out=meta_out)
+    assert res2 == "Error: EAGAIN"
+    assert meta_out.poisoned is True
+    
+    # 3. consume_wake_task without meta_out
+    from src.agents.dispatch import consume_wake_task
+    ws3 = AsyncMock()
+    await registry.register("dev-m10c", "developer", ws3, [], "claude", "m", ephemeral=True, event_id="evt-m10c", pod_name="pod-m10c")
+    bridge.create_queue("task_123")
+    bridge.put("task_123", {"type": "error", "task_id": "task_123", "retryable": True, "poisoned": True, "error": "EAGAIN"})
+    res3, _ = await consume_wake_task(bridge, registry, "dev-m10c", "task_123", "evt-m10c", "developer", meta_out=None)
+    assert res3 is RETRYABLE_SENTINEL
+    
+    # 4. consume_wake_task with meta_out
+    meta_out2 = DispatchMeta()
+    ws4 = AsyncMock()
+    await registry.register("dev-m10d", "developer", ws4, [], "claude", "m", ephemeral=True, event_id="evt-m10d", pod_name="pod-m10d")
+    bridge.create_queue("task_124")
+    bridge.put("task_124", {"type": "error", "task_id": "task_124", "retryable": True, "poisoned": True, "error": "EAGAIN"})
+    res4, _ = await consume_wake_task(bridge, registry, "dev-m10d", "task_124", "evt-m10d", "developer", meta_out=meta_out2)
+    assert res4 == "Error: EAGAIN"
+    assert meta_out2.poisoned is True

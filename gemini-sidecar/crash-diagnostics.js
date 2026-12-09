@@ -33,8 +33,23 @@ function isPoisonedProcessFailure(opts = {}) {
     return false;
 }
 
+function redactDiagnosticText(raw, maxLen = 2048) {
+    if (!raw) return '';
+    let s = String(raw)
+        .replace(/-----BEGIN [A-Z0-9 _-]+-----[\s\S]*?(?:-----END [A-Z0-9 _-]+-----|$)/g, '<redacted-pem>')
+        .replace(/:\/\/[^/\s@:]+:[^/\s@]+@/g, '://<redacted>@')
+        .replace(/\b(Bearer|Basic|token)\s+[^\s,"']+/gi, '$1 <redacted>')
+        .replace(/\b(ghp_|gho_|ghu_|ghs_|github_pat_|glpat-|sk-ant-|xox[abprs]-|AKIA)[A-Za-z0-9_-]+/g, '$1<redacted>')
+        .replace(/\bAIza[0-9A-Za-z_-]{10,}\b/g, 'AIza<redacted>')
+        .replace(/\bya29\.[0-9A-Za-z._-]+\b/g, 'ya29.<redacted>')
+        .replace(/\beyJ[A-Za-z0-9_-]+\.eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+/g, '<redacted-jwt>')
+        .replace(/([A-Za-z_-]*(?:token|password|passwd|apikey|api_key|api-key|secret|private-token|x-auth-token)\s*[:=]\s*)[^\s,"']+/ig, '$1<redacted>');
+    if (s.length > maxLen) return maxLen >= 512 ? s.slice(0, maxLen) + '...[truncated]' : s.slice(0, maxLen);
+    return s;
+}
+
 function formatCrashDiagnostic({ code, signal, stderr = '', stdout = '' }) {
-    const diag = `[CRASH] exit=${code ?? 'null'} signal=${signal ?? 'null'} stderr=${(stderr || '').trim() || '(none)'}`;
+    const diag = `[CRASH] exit=${code ?? 'null'} signal=${signal ?? 'null'} stderr=${redactDiagnosticText(stderr, 2048).trim() || '(none)'}`;
     return stdout ? `${diag}\n\n${stdout}` : diag;
 }
 
@@ -68,4 +83,4 @@ function settlePoison(err, code, signal, stderr, extraOutput, usedModel, state, 
     return false;
 }
 
-module.exports = { isPoisonedProcessFailure, formatCrashDiagnostic, buildFailedResult, settlePoison };
+module.exports = { isPoisonedProcessFailure, formatCrashDiagnostic, buildFailedResult, settlePoison, redactDiagnosticText };
