@@ -357,7 +357,7 @@ from ..utils.turn_decay import DEFAULT_TURN_DECAY_DISTANCE, decay_cutoff_index
 from ..utils.vcs_approval import is_stale_verification_gitlab_mirror
 from . import llm as _llm_pkg
 from .dispatch import dispatch_to_agent, send_cancel, RETRYABLE_SENTINEL
-from src.agents.pod_poison import DispatchMeta, MAX_POISON_RECYCLES, POISON_RECYCLE_DELAY_S, POISON_PRUNE_FALLBACK_DELAY_S, MAX_TRACKED_EVENTS
+from .pod_poison import DispatchMeta, MAX_POISON_RECYCLES, POISON_RECYCLE_DELAY_S, POISON_PRUNE_FALLBACK_DELAY_S, MAX_TRACKED_EVENTS
 from .event_state_tail import format_event_state_tail
 from .tenant_tail import format_tenant_overlay, is_cross_event_visible, is_private_casual_general
 from .prefix_builder import (
@@ -6082,8 +6082,8 @@ class Brain:
             )
             await self._append_and_broadcast(event_id, ack_turn)
             await self._emit_executive_pulse(event_id, [("dispatcher:paused", "system")])
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.warning("Failed to record poison recycle turn for %s: %s", event_id, exc)
             
         used_prune = False
         if getattr(self, "_ephemeral_provisioner", None):

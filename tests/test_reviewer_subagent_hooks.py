@@ -396,6 +396,10 @@ class TestValidateReviewerBashScript:
         )
         assert res.returncode == 2, f"Expected padded command to be blocked (rc=2), got {res.returncode}"
 
+    def test_t10_sigpipe_64kb_dynamic_cmd(self):
+        res = self._run_hook("$(echo g)it push origin main\n# " + ("x" * 70000))
+        assert res.returncode == 2, f"Expected >64KB dynamic command to be blocked (rc=2), got {res.returncode}"
+
     def test_t08_null_byte_blocked(self):
         import os
         import json

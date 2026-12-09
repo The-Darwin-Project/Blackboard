@@ -1124,6 +1124,9 @@ run_test_deny_with_reason "T-13d: parameter expansion subshell (git push)" \
 run_test "T-13e: parameter expansion benign" \
   "$(jq -cn --arg c 'echo "${HOME:-/tmp}" && git status' '{"toolCall":{"name":"run_command","args":{"CommandLine":$c}}}')" "explorer" "allow"
 
+HOOK_EXTRA_ALLOWED_TOOLS="alpha_tool,beta_tool" run_test "T-13f: comma-separated HOOK_EXTRA_ALLOWED_TOOLS allows beta_tool" \
+  '{"toolCall":{"name":"beta_tool","args":{}}}' "explorer" "allow"
+
 echo ""
 echo "=== Results ==="
 echo "Passed: $PASS"

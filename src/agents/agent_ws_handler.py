@@ -108,6 +108,8 @@ async def agent_websocket_handler(
         provider = raw_provider if isinstance(raw_provider, str) and raw_provider in _ALLOWED_PROVIDERS else ""
         raw_pod = raw.get("pod_name")
         pod_name = raw_pod.strip() if isinstance(raw_pod, str) and _POD_NAME_RE.fullmatch(raw_pod.strip()) else ""
+        if isinstance(raw_pod, str) and raw_pod.strip() and not pod_name:
+            logger.warning("Agent %s supplied invalid pod_name %r; ignoring", candidate_id, raw_pod[:80])
 
         if raw.get("poisoned") is True or (event_id and pod_name and await registry.is_pod_poisoned(event_id, pod_name)):
             try:

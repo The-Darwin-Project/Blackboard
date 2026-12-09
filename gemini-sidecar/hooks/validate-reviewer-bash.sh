@@ -116,7 +116,7 @@ fi
 # `["']*` tolerates the construct being wrapped in quotes (`"$(...)"`), which would
 # otherwise dodge a bare `^\$\(` anchor while still resolving to the same
 # dynamically-computed command at execution time.
-if printf '%s\n' "$JOINED" | grep -qE '(^|[;&|({])[[:space:]]*["'"'"']*(\$\(|`|\$[A-Za-z_{])'; then
+if grep_ere "$JOINED" -E '(^|[;&|({])[[:space:]]*["'"'"']*(\$\(|`|\$[A-Za-z_{])'; then
   echo "Blocked: command substitution or variable expansion as the command itself is not permitted." >&2
   exit 2
 fi
