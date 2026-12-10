@@ -305,6 +305,18 @@ class PlanStepRequest(BaseModel):
     test_evidence: dict | None = Field(default=None, description="Test runner execution output, exit code, and failure assertion")
 
 
+async def _wake_brain_after_decision(event_id: str, action: str) -> None:
+    from ..dependencies import get_brain
+    try:
+        brain = await get_brain()
+        brain.clear_waiting(event_id)
+        resumed = await brain.resume_if_parked(event_id)
+        brain.enqueue_for_processing(event_id)
+        if not resumed:
+            logger.info(f"{action}: {event_id} was not in waiting_approval (already resumed or race)")
+    except RuntimeError as exc:
+        logger.warning(f"{action} waking brain failed: {exc}")
+
 @router.post("/{event_id}/plan-step")
 async def update_plan_step(
     event_id: str,
@@ -332,7 +344,12 @@ async def update_plan_step(
         turn=turn_num, actor=req.role or "agent", action="plan_step",
         thoughts=req.notes or f"Step {req.step_id}: {req.status}", taskForAgent=task_payload,
     )
-    await (brain.append_and_broadcast(event_id, turn) if brain is not None else blackboard.append_turn(event_id, turn))
+    try:
+        await (brain.append_and_broadcast(event_id, turn) if brain is not None else blackboard.append_turn(event_id, turn))
+    except AttachmentValidationError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=str(exc))
+    except RuntimeError as exc:
+        raise HTTPException(status_code=503, detail="Concurrent update conflict; please retry.") from exc
 
     if req.status == "red_locked":
         await blackboard.stamp_event(event_id, red_locked_at=time.time())
@@ -615,17 +632,14 @@ async def approve_event(
         approved_mr_id=mr_id,
         approved_mr_sha=mr_sha,
     )
-    await blackboard.append_turn(event_id, turn)
-
     try:
-        brain = await get_brain()
-        brain.clear_waiting(event_id)
-        resumed = await brain.resume_if_parked(event_id)
-        brain.enqueue_for_processing(event_id)
-        if not resumed:
-            logger.info(f"approve_event: {event_id} was not in waiting_approval (already resumed or race)")
-    except RuntimeError:
-        pass  # Brain not initialized (unlikely in normal operation)
+        await blackboard.append_turn(event_id, turn)
+    except RuntimeError as exc:
+        logger.warning(f"approve_event append_turn failed on {event_id} (stamp committed): {exc}")
+        await _wake_brain_after_decision(event_id, "approve_event")
+        raise HTTPException(status_code=503, detail="Approval recorded, but turn log hit a concurrent update; processing resumed.") from exc
+
+    await _wake_brain_after_decision(event_id, "approve_event")
 
     logger.info(f"User {user.label} approved event {event_id} (mr_id={mr_id}, sha={mr_sha})")
     return {
@@ -732,17 +746,16 @@ async def reject_event(
         thoughts=body.reason,
         image=body.image,
     )
-    await blackboard.append_turn(event_id, turn)
-
     try:
-        brain = await get_brain()
-        brain.clear_waiting(event_id)
-        resumed = await brain.resume_if_parked(event_id)
-        brain.enqueue_for_processing(event_id)
-        if not resumed:
-            logger.info(f"reject_event: {event_id} was not in waiting_approval (already resumed or race)")
-    except RuntimeError:
-        pass  # Brain not initialized (unlikely in normal operation)
+        await blackboard.append_turn(event_id, turn)
+    except AttachmentValidationError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
+    except RuntimeError as exc:
+        logger.warning(f"reject_event append_turn failed on {event_id} (stamp cleared): {exc}")
+        await _wake_brain_after_decision(event_id, "reject_event")
+        raise HTTPException(status_code=503, detail="Rejection recorded, but turn log hit a concurrent update; processing resumed.") from exc
+
+    await _wake_brain_after_decision(event_id, "reject_event")
 
     logger.info(f"User rejected event {event_id}: {body.reason}")
     return {"status": "rejected", "event_id": event_id}

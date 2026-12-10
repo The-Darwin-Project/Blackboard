@@ -698,7 +698,11 @@ class Aligner:
                     action="confirm",
                     evidence=message,
                 )
-                await self.blackboard.append_turn(eid, turn)
+                try:
+                    await self.blackboard.append_turn(eid, turn)
+                except RuntimeError as exc:
+                    logger.warning("Aligner notify append_turn conflict for %s (will retry next cycle): %s", eid, exc)
+                    continue
                 logger.info(f"Aligner notified active event {eid}: {message}")
 
     async def check_state(self, service: str) -> dict:

@@ -31,6 +31,8 @@ Archivist Ranking API redaction is a separate restore (not wired on this branch)
 """
 from __future__ import annotations
 
+import base64
+import binascii
 import re
 
 # Quantifiers are BOUNDED (RFC 5321: local part <= 64, domain <= 255). Unbounded `+` made a long
@@ -47,7 +49,7 @@ _ANTHROPIC_KEY_RE = re.compile(r"(?<![A-Za-z0-9_-])sk-ant-[A-Za-z0-9_-]{16,}+(?!
 _STRIPE_KEY_RE = re.compile(r"(?<![A-Za-z0-9_-])sk_(?:live|test)_[A-Za-z0-9]{16,}+(?![A-Za-z0-9_-])")
 _OPENAI_KEY_RE = re.compile(r"(?<![A-Za-z0-9_-])sk-(?:(?:proj|svcacct|admin|None)-[A-Za-z0-9_-]{16,}+|[A-Za-z0-9]{20,}+)(?![A-Za-z0-9_-])")
 _BEARER_TOKEN_RE = re.compile(r"\bBearer\s++[A-Za-z0-9\-._~+/!@#$%^&*]{8,}+=*+", re.IGNORECASE)
-_BASIC_AUTH_RE = re.compile(r"\bBasic[ \t]++[A-Za-z0-9+/]{8,}={0,2}(?![A-Za-z0-9+/=])", re.IGNORECASE)
+_BASIC_AUTH_RE = re.compile(r"\bBasic[ \t]++([A-Za-z0-9+/]{8,}={0,2})(?![A-Za-z0-9+/=])", re.IGNORECASE)
 # Catch-all for "key=value"/"key: value" secrets (api_key, token, secret, password, ...).
 # Codereview finding: `\b` before the keyword failed on SCREAMING_SNAKE_CASE names
 # (DB_PASSWORD=, AWS_SECRET_ACCESS_KEY=) because '_' and the keyword's first letter are
@@ -107,7 +109,19 @@ def _redact_token_secrets(text: str) -> str:
     text = _GITHUB_TOKEN_RE.sub("[redacted-github-token]", text)
     text = _SLACK_TOKEN_RE.sub("[redacted-slack-token]", text)
     text = _BEARER_TOKEN_RE.sub("Bearer [redacted-token]", text)
-    text = _BASIC_AUTH_RE.sub("Basic [redacted-token]", text)
+    def _basic_auth_repl(m):
+        raw = m.group(1)
+        padded = raw + "=" * ((-len(raw)) % 4) if len(raw) % 4 != 0 and "=" not in raw else raw
+        try:
+            decoded = base64.b64decode(padded, validate=True)
+            decoded_str = decoded.decode("utf-8")
+        except (binascii.Error, ValueError, UnicodeDecodeError):
+            return m.group(0)
+        if ":" in decoded_str and all(ch.isprintable() for ch in decoded_str):
+            return "Basic [redacted-token]"
+        return m.group(0)
+
+    text = _BASIC_AUTH_RE.sub(_basic_auth_repl, text)
 
     # Preserve the original separator (':' or '=') instead of always rewriting to '='.
     def keyed_repl(m):

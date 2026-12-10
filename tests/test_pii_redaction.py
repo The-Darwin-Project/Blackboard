@@ -377,6 +377,20 @@ def test_m5_bare_tokens_and_json_quoted():
     assert redact_secrets_only(json_sec) == redacted_json
 
 class TestRedactAdditionalSecretFormats:
+    def test_basic_auth_preserves_english_prose_and_redacts_valid_creds(self):
+        from src.utils.pii_redaction import redact_secrets_only, redact_pii
+        
+        prose_list = ["Basic configuration", "Basic authentication", "Basic installation", "Basic documentation"]
+        for p in prose_list:
+            assert redact_secrets_only(p) == p
+            assert redact_pii(p) == p
+            
+        res1 = redact_secrets_only("Authorization: Basic dXNlcjpwYXNzMTIzNDU2")
+        assert res1 == "Authorization: Basic [redacted-token]"
+        
+        res2 = redact_secrets_only("Basic YWRtaW46c2VjcmV0")
+        assert res2 == "Basic [redacted-token]"
+
     def test_redact_secrets_only_for_env_vars_and_keys(self):
         from src.utils.pii_redaction import redact_secrets_only
         res1 = redact_secrets_only("SECRET_KEY=supersecretkey1234")
@@ -415,8 +429,7 @@ class TestRedactAdditionalSecretFormats:
     def test_linear_time_benchmark(self):
         from src.utils.pii_redaction import redact_secrets_only
         import time
-        # The prompt says: 100_000 chars repeated unclosed "-----BEGIN PGP PRIVATE KEY" + "SECRET_KEY" + "Basic " runs in < 0.5s
-        payload = ("-----BEGIN PGP PRIVATE KEY" + "SECRET_KEY" + "Basic ") * 3000
+        payload = ("-----BEGIN PGP PRIVATE KEY BLOCK-----abc\n" * 2000) + ("SECRET_KEY=" + " " * 100_000) + ("Basic " + "A" * 100_000) + ("sk-learn-" + "a-" * 50_000)
         t0 = time.perf_counter()
         redact_secrets_only(payload)
         dt = time.perf_counter() - t0

@@ -621,7 +621,14 @@ class SlackChannel:
             approved_mr_id=mr_id,
             approved_mr_sha=mr_sha,
         )
-        await self._blackboard.append_turn(event_id, turn)
+        try:
+            await self._blackboard.append_turn(event_id, turn)
+        except RuntimeError as exc:
+            logger.warning(f"Slack approve append_turn failed on {event_id}: {exc}")
+            try:
+                await client.chat_postEphemeral(channel=channel, user=user, text="Decision recorded, but appending turn failed due to concurrent update error.", timeout=_SLACK_API_TIMEOUT)
+            except Exception:
+                pass
         self._brain.clear_waiting(event_id)
         await self._brain.resume_if_parked(event_id)
         self._brain.enqueue_for_processing(event_id)
@@ -847,7 +854,15 @@ class SlackChannel:
             if event_doc and event_doc.status != "closed":
                 display_name = await self._resolve_display_name(client, user_id)
                 turn = ConversationTurn(turn=len(event_doc.conversation) + 1, actor="user", action="message", thoughts=text, source="slack", user_name=display_name)
-                await self._blackboard.append_turn(existing_event_id, turn)
+                try:
+                    await self._blackboard.append_turn(existing_event_id, turn)
+                except Exception as exc: # catches RuntimeError and AttachmentValidationError
+                    logger.warning(f"Slack app_mention append_turn failed on {existing_event_id}: {exc}")
+                    try:
+                        await client.chat_postEphemeral(channel=channel, user=user_id, text=f"Failed to record message due to concurrent update error or limit: {exc}", timeout=_SLACK_API_TIMEOUT)
+                    except Exception:
+                        pass
+                    return
                 self._brain.clear_waiting(existing_event_id)
                 await self._brain.resume_if_parked(existing_event_id)
                 self._brain.enqueue_for_processing(existing_event_id)
@@ -960,7 +975,18 @@ class SlackChannel:
 
         is_channel_thread = channel_type != "im"
         turn = ConversationTurn(turn=len(event_doc.conversation) + 1, actor="user", action="message", thoughts=text, source="slack", user_name=display_name)
-        await self._blackboard.append_turn(event_id, turn)
+        try:
+            await self._blackboard.append_turn(event_id, turn)
+        except RuntimeError as exc:
+            logger.warning(f"Slack on_dm_message append_turn failed on {event_id}: {exc}")
+            try:
+                if is_channel_thread:
+                    await client.chat_postEphemeral(channel=channel, user=user, text="Failed to record message due to concurrent update error.", timeout=_SLACK_API_TIMEOUT)
+                else:
+                    await client.chat_postMessage(channel=channel, thread_ts=thread_ts, text="Failed to record message due to concurrent update error.")
+            except Exception:
+                pass
+            return
         if is_channel_thread:
             await self._safe_react(client, channel, event_ts, "eyes")
             logger.info(f"Infra thread reply on {event_id} from {display_name}")
@@ -1254,7 +1280,14 @@ class SlackChannel:
                 user_name=clean_name_str,
                 user_email=email_str,
             )
-            await self._blackboard.append_turn(event_id, turn)
+            try:
+                await self._blackboard.append_turn(event_id, turn)
+            except RuntimeError as exc:
+                logger.warning(f"Slack reject append_turn failed on {event_id}: {exc}")
+                try:
+                    await client.chat_postEphemeral(channel=channel, user=user, text="Decision recorded, but appending turn failed due to concurrent update error.", timeout=_SLACK_API_TIMEOUT)
+                except Exception:
+                    pass
             self._brain.clear_waiting(event_id)
             await self._brain.resume_if_parked(event_id)
             self._brain.enqueue_for_processing(event_id)

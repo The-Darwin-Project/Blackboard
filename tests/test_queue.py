@@ -291,6 +291,65 @@ async def test_reject_event_enqueues_for_processing():
 
 
 @pytest.mark.asyncio
+async def test_approve_event_returns_503_on_append_turn_runtime_error():
+    event = _make_event_document("evt-appr-err")
+    mock_bb = AsyncMock()
+    mock_bb.get_event = AsyncMock(return_value=event)
+    mock_bb.append_turn = AsyncMock(side_effect=RuntimeError("redis down"))
+
+    mock_brain = MagicMock()
+    mock_brain.clear_waiting = MagicMock()
+    mock_brain.resume_if_parked = AsyncMock(return_value=True)
+    mock_brain.enqueue_for_processing = MagicMock(return_value=True)
+
+    resp = await _post_with_mocked_deps("/queue/evt-appr-err/approve", mock_bb, mock_brain)
+
+    assert resp.status_code == 503
+    mock_brain.clear_waiting.assert_called_once_with("evt-appr-err")
+    mock_brain.resume_if_parked.assert_awaited_once_with("evt-appr-err")
+    mock_brain.enqueue_for_processing.assert_called_once_with("evt-appr-err")
+
+
+@pytest.mark.asyncio
+async def test_reject_event_returns_503_on_append_turn_runtime_error():
+    event = _make_event_document("evt-rej-err")
+    mock_bb = AsyncMock()
+    mock_bb.get_event = AsyncMock(return_value=event)
+    mock_bb.append_turn = AsyncMock(side_effect=RuntimeError("redis down"))
+
+    mock_brain = MagicMock()
+    mock_brain.clear_waiting = MagicMock()
+    mock_brain.resume_if_parked = AsyncMock(return_value=True)
+    mock_brain.enqueue_for_processing = MagicMock(return_value=True)
+
+    resp = await _post_with_mocked_deps(
+        "/queue/evt-rej-err/reject", mock_bb, mock_brain, json_body={"reason": "no"}
+    )
+
+    assert resp.status_code == 503
+    mock_brain.clear_waiting.assert_called_once_with("evt-rej-err")
+    mock_brain.resume_if_parked.assert_awaited_once_with("evt-rej-err")
+    mock_brain.enqueue_for_processing.assert_called_once_with("evt-rej-err")
+
+
+@pytest.mark.asyncio
+async def test_update_plan_step_returns_503_on_append_turn_runtime_error():
+    event = _make_event_document("evt-plan-err")
+    mock_bb = AsyncMock()
+    mock_bb.get_event = AsyncMock(return_value=event)
+    
+    mock_brain = MagicMock()
+    mock_brain.next_turn_number = AsyncMock(return_value=1)
+    mock_brain.append_and_broadcast = AsyncMock(side_effect=RuntimeError("redis down"))
+    mock_brain.enqueue_for_processing = MagicMock(return_value=True)
+    
+    resp = await _post_with_mocked_deps(
+        "/queue/evt-plan-err/plan-step", mock_bb, mock_brain, json_body={"step_id": "1", "status": "red_locked"}
+    )
+    assert resp.status_code == 503
+
+
+@pytest.mark.asyncio
 async def test_approve_event_404_skips_enqueue():
     """Unknown event_id returns 404 and never reaches brain.enqueue_for_processing."""
     mock_bb = AsyncMock()
