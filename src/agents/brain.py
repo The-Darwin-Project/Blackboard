@@ -6065,13 +6065,16 @@ class Brain:
         else:
             strike = self._poison_recycle_count.get(event_id, 0)
             
-        if is_valid_deliverable:
-            await self._append_agent_deliverable_turn(event_id, agent_name, cand, is_cancel=False)
-            if routing_turn_num:
-                await self.blackboard.mark_turn_status(event_id, routing_turn_num, MessageStatus.EVALUATED)
-                await self._broadcast_status_update(event_id, routing_turn_num, MessageStatus.EVALUATED.value)
-            await self.blackboard.stamp_event(event_id, last_completed_at=time.time())
-            self._last_processed[event_id] = time.time()
+        try:
+            if is_valid_deliverable:
+                await self._append_agent_deliverable_turn(event_id, agent_name, cand, is_cancel=False)
+                if routing_turn_num:
+                    await self.blackboard.mark_turn_status(event_id, routing_turn_num, MessageStatus.EVALUATED)
+                    await self._broadcast_status_update(event_id, MessageStatus.EVALUATED.value, turns=[routing_turn_num])
+                await self.blackboard.stamp_event(event_id, last_completed_at=time.time())
+                self._last_processed[event_id] = time.time()
+        except Exception as e:
+            logger.error(f"[{event_id}] Failed deliverable processing: {e}", exc_info=True)
             
         if not is_new_strike:
             return

@@ -37,7 +37,7 @@ if ! command -v node >/dev/null 2>&1; then
 fi
 
 _HOME_ESC=$(printf '%s' "${HOME%/}" | sed 's/[.[\*^$()+?{|]/\\&/g')
-_HOME_GROUP="(~[A-Za-z0-9._-]*|\\\$HOME|\\\$\\{HOME\\}|/home/[^/[:space:];&|]+|/tekton/home|/root${_HOME_ESC:+|${_HOME_ESC}})"
+_HOME_GROUP="(~[A-Za-z0-9._-]*|\\\$HOME|\\\$\\{HOME\\}|/?home/[^/[:space:];&|]+|/?tekton/home|/?root|/?opt/app-root/src${_HOME_ESC:+|/?${_HOME_ESC#/}})"
 
 PARSED=$(timeout 5 node -e "
   let raw = Buffer.alloc(0);
@@ -83,7 +83,7 @@ COMMAND="${PARSED#OK:}"
 # behavior gives `^` a free per-line anchor, catching a substitution/ANSI-C construct
 # that starts a genuine new statement on its own line, not just after a literal ;/&/|.
 # Collapsing to a single line happens AFTER those checks, right before UNQUOTED.
-JOINED=$(printf '%s' "$COMMAND" | sed -z 's/\\\r\?\n//g')
+JOINED=$(printf '%s' "$COMMAND" | sed -z 's/\\\n//g')
 
 # ANSI-C quoting ($'...') lets bash interpret \xNN/\oNNN escapes into arbitrary literal
 # bytes at parse time -- the only standard construct that can produce a command name
@@ -183,7 +183,9 @@ BLOCK_PATTERN+='|\bnpm\s+(publish|version)\b'
 # Symlinking sensitive directories
 BLOCK_PATTERN+='|\bln\s+.*(/tmp/git-creds|/secrets|/var/run/secrets|/\.ssh|/\.kube|/\.aws|/\.git-credentials)'
 # Credential file paths — block read access to sensitive token stores
-CRED_READ_PATTERN='(^|[[:space:]=<>"'"'"'@{},:])('"${_HOME_GROUP}"'/(\.(claude|gemini)(\b|/)|\.[^/[:space:];&|]*[*?\[])|/proc/[^[:space:];&|]*([*?$\[{]|/(root|cwd|fd|environ|mem)(\b|/)|/task/)|\bcd([[:space:]]+-[LP]+)*([[:space:]]+'"${_HOME_GROUP}"')?[[:space:]]*[;&|]+.*\.(claude|gemini)(\b|/))'
+CRED_READ_PATTERN='(^|[[:space:]=<>"'\''@{},:(])((((\.\.?/+)*\.\.)?)'"${_HOME_GROUP}"'/(\.(claude|gemini)(\b|/)|\.[^/[:space:];&|]*[*?\[])|/proc/[^[:space:];&|]*([*?$[{]|/(root|cwd|fd|environ|mem)(\b|/)|/task/))'
+CRED_READ_PATTERN+='|(/home/[^/[:space:];&|]+|/tekton/home|/opt/app-root/src)/(\.(claude|gemini)(\b|/)|\.[^/[:space:];&|]*[*?\[])'
+CRED_READ_PATTERN+='|\b(cd|pushd)([[:space:]]+-[LP]+)*([[:space:]]+'"${_HOME_GROUP}"')?[[:space:]]*[);&|]+.*\.(claude|gemini)(\b|/)'
 CRED_READ_PATTERN+="|(^|[[:space:]/=<>"'"'"'@{},:]|\$HOME/|\$\{HOME\}/)(\.(ssh|git-credentials|gitconfig|aws|netrc|curlrc|wgetrc|claude\.json|credentials\.json|docker|kube|config/(gh|glab-cli|gcloud|git|curl))(\b|/)|(mcp_config\.json|oauth_creds\.json|antigravity-oauth-token)\b)"
 CRED_READ_PATTERN+="|/tmp/(gh[-_a-zA-Z0-9*?]*|git-creds(\b|[-/])|k8s-mcp(\b|[-/])|vertex-sa|[^[:space:]]*token|[^[:space:]]*credential)|/secrets/|(/var)?/run/secrets"
 

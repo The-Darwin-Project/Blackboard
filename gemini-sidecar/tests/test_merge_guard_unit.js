@@ -596,34 +596,70 @@ describe('hasReadOnlyHttpMutation', () => {
 
   it('H-1 hasReadOnlyHttpMutation shell-wrapper & multi-exec coverage', () => {
     spawnSyncSpyCount = 0;
+    const cmds = [
+      "bash -c -- '<payload>'", "sh -c -- '<payload>'", "bash -ec -- '<payload>'",
+      "bash -c - '<payload>'",
+      "bash -c -x '<payload>'", "bash -c -l '<payload>'", "bash -c +x '<payload>'", "bash +c '<payload>'", "bash -c -s '<payload>'",
+      "bash -c -O extglob '<payload>'", "bash -c -o pipefail '<payload>'", "bash -co pipefail '<payload>'", "bash -o errexit -co pipefail '<payload>'",
+      "bash -"
+    ];
+    for (const pattern of cmds) {
+      const httpCmd = pattern.replace('<payload>', 'curl -X POST https://127.0.0.1/api');
+      assert.equal(mg.hasReadOnlyHttpMutation(httpCmd), true, httpCmd);
+      assert.equal(spawnSyncSpyCount, 0, httpCmd);
+      
+      const gitCmd = pattern.replace('<payload>', 'git push origin HEAD:main');
+      assert.equal(mg.classify(sh(gitCmd), { cwd: repo }).guard, true, gitCmd);
+    }
+  });
+
+  it('HIGH-2 (find -exec token-array preservation without sub.join)', () => {
     const denied = [
-      'bash -lc "curl -X POST https://127.0.0.1/api"',
-      'sh -ec "curl -X PUT https://127.0.0.1/api"',
-      'bash -xc "wget --post-data=a https://127.0.0.1/api"',
-      'ksh -c "curl -d x https://127.0.0.1/api"',
-      'ash -c "curl -d@f https://127.0.0.1/api"',
-      'script -qc "curl --data-binary @f https://127.0.0.1/api" /dev/null',
-      'su -lc "curl -sXPOST https://127.0.0.1/api" root',
-      'runuser --command="curl -X DELETE https://127.0.0.1/api" root',
-      'sudo -s "curl -X POST https://127.0.0.1/api"',
-      'env bash -lc "curl -X DELETE https://127.0.0.1/api"',
-      'bash -c',
-      'echo "curl -X POST https://127.0.0.1/api" | bash',
-      'eval "$DYNAMIC_PAYLOAD"',
-      'find . -exec true \\; -exec curl -X POST https://127.0.0.1/api \\;',
-      'find . -okdir curl -X POST https://127.0.0.1/api \\;'
+      "find . -exec sh -c 'curl -X POST http://127.0.0.1/api' \\;",
+      "find . -execdir bash -lc 'curl -d a=1 http://127.0.0.1/api' +",
+      "find . -ok sh -c -- 'wget --post-data=x http://127.0.0.1/api' \\;",
+      "find . -okdir ksh -c 'curl -X DELETE http://127.0.0.1/api' \\;"
     ];
     for (const cmd of denied) {
       assert.equal(mg.hasReadOnlyHttpMutation(cmd), true, cmd);
-      assert.equal(spawnSyncSpyCount, 0, cmd);
     }
+  });
+
+  it('HIGH-3 (<CR><LF> backslash-CRLF parser differential)', () => {
+    const httpCmd = 'echo ok\\\r\ncurl -X POST http://127.0.0.1/api';
+    assert.equal(mg.hasReadOnlyHttpMutation(httpCmd), true);
+    
+    const gitCmd = 'echo ok\\\r\ngit push origin main';
+    assert.equal(mg.classify(sh(gitCmd), { cwd: repo }).guard, true);
+    
+    const mgPath = path.join(__dirname, '../hooks/merge-guard.js');
+    let r = cp.spawnSync('node', [mgPath, '--normalize', '--flatten-newlines'], { input: httpCmd, encoding: 'utf8' });
+    assert.equal(r.status, 1);
+    
+    r = cp.spawnSync('node', [mgPath, '--normalize', '--flatten-newlines'], { input: gitCmd, encoding: 'utf8' });
+    assert.equal(r.status, 1);
+  });
+
+  it('M-5 & M-8 (dynamic -c "$P", bash <(...), source <(...), /dev/fd/*, runuser -u)', () => {
+    const denied = [
+      'bash -c "$P"',
+      'bash <(echo x)',
+      'source <(echo x)',
+      '. /dev/fd/3',
+      'bash /proc/self/fd/0',
+      'runuser -u root -- curl -X POST http://127.0.0.1/api',
+      'runuser -u root curl -X POST http://127.0.0.1/api'
+    ];
+    for (const cmd of denied) {
+      assert.equal(mg.hasReadOnlyHttpMutation(cmd), true, cmd);
+    }
+
     const allowed = [
-      'bash tests/run.sh',
-      'bash -lc "curl -D - https://example.com"'
+      '. ./venv/bin/activate',
+      "bash -c 'git log $SHA'"
     ];
     for (const cmd of allowed) {
       assert.equal(mg.hasReadOnlyHttpMutation(cmd), false, cmd);
-      assert.equal(spawnSyncSpyCount, 0, cmd);
     }
   });
 

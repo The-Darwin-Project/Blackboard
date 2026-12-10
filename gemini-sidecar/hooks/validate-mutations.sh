@@ -78,7 +78,7 @@ fi
 # Output: OK|||<tool>|||<guard>|||<readok>|||<command>  (or __MALFORMED__). Missing helper/node => deny.
 HOOK_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 _HOME_ESC=$(printf '%s' "${HOME%/}" | sed 's/[.[\*^$()+?{|]/\\&/g')
-_HOME_GROUP="(~[A-Za-z0-9._-]*|\\\$HOME|\\\$\\{HOME\\}|/home/[^/[:space:];&|]+|/tekton/home|/root${_HOME_ESC:+|${_HOME_ESC}})"
+_HOME_GROUP="(~[A-Za-z0-9._-]*|\\\$HOME|\\\$\\{HOME\\}|/?home/[^/[:space:];&|]+|/?tekton/home|/?root|/?opt/app-root/src${_HOME_ESC:+|/?${_HOME_ESC#/}})"
 PARSED=$(printf '%s' "$INPUT" | timeout -k 1 2 node "$HOOK_DIR/merge-guard.js" 2>/dev/null); NODE_RC=$?
 
 if [ "$NODE_RC" -ne 0 ]; then
@@ -364,13 +364,48 @@ if [ "$IS_MUTATION" = 1 ]; then
         try {
           const d = JSON.parse(s);
           const args = d.toolCall?.args ?? d.tool_input ?? d.functionCall?.args ?? {};
-          const p = args.TargetFile || args.file_path || args.path || args.notebook_path || "";
-          process.stdout.write(String(p));
+          const fs = require("fs");
+          const pt = require("path");
+          const home = process.env.HOME || "/root";
+          const out = new Set();
+          function add(val) {
+            if (typeof val !== "string") return;
+            const v = val.trim();
+            if (!v) return;
+            out.add(v);
+            let c = v;
+            if (c.startsWith("~/")) c = pt.join(home, c.slice(2));
+            else if (c.startsWith("$HOME/")) c = pt.join(home, c.slice(6));
+            else if (c.startsWith("${HOME}/")) c = pt.join(home, c.slice(9));
+            else if (c === "~" || c === "$HOME" || c === "${HOME}") c = home;
+            c = c.replace(/^\/proc\/(self|thread-self|\d+)\/(root|cwd)/, "");
+            c = pt.posix.resolve(process.cwd(), c);
+            let cur = c, real = c;
+            while (cur && cur !== "/") {
+              try {
+                if (fs.existsSync(cur)) {
+                  real = pt.posix.join(fs.realpathSync(cur), c.slice(cur.length));
+                  break;
+                }
+              } catch (e) {}
+              cur = pt.posix.dirname(cur);
+            }
+            out.add(c);
+            out.add(real);
+          }
+          for (const k of ["TargetFile", "file_path", "path", "Path", "target_file", "filePath", "notebook_path"]) add(args[k]);
+          if (Array.isArray(args.edits)) args.edits.forEach(e => {
+            if (e && typeof e === "object") {
+              for (const k of ["TargetFile", "file_path", "path", "Path", "target_file", "filePath", "notebook_path"]) add(e[k]);
+            }
+          });
+          process.stdout.write(Array.from(out).join("\n"));
         } catch (_) {
           process.stdout.write("");
         }
       });
     ' 2>/dev/null)
+
 
     SENSITIVE_WRITE_PATTERN="((^|[[:space:]/]|~|\$HOME/)\.(git|ssh|aws|kube|config/git|config/gh|config/glab-cli|bashrc|profile|bash_profile|zshrc|gitconfig|curlrc|wgetrc|config/curl)(\b|/)|(${_HOME_GROUP}/\.(claude|gemini)(\b|/))|(/tmp/git-creds|/tmp/gh-token-map|/tmp/k8s-mcp|/tmp/vertex-sa|/tmp/[^[:space:]]*token|/tmp/[^[:space:]]*credential|/secrets/|(/var)?/run/secrets/|^/app/))"
     if [ -n "$TARGET_PATH" ] && grep_ere "$TARGET_PATH" -iE "$SENSITIVE_WRITE_PATTERN"; then
@@ -430,7 +465,9 @@ BLOCK_PATTERN+='|\bln\s+.*(/tmp/git-creds|/secrets|/var/run/secrets|/\.ssh|/\.ku
 BLOCK_PATTERN+='|/dev/(tcp|udp)/'
 
 # Sensitive read traversal (secrets, auth tokens, git credentials)
-CRED_READ_PATTERN='(^|[[:space:]=<>"'\''@{},:])('"${_HOME_GROUP}"'/(\.(claude|gemini)(\b|/)|\.[^/[:space:];&|]*[*?\[])|/proc/[^[:space:];&|]*([*?$[{]|/(root|cwd|fd|environ|mem)(\b|/)|/task/)|\bcd([[:space:]]+-[LP]+)*([[:space:]]+'"${_HOME_GROUP}"')?[[:space:]]*[;&|]+.*\.(claude|gemini)(\b|/))'
+CRED_READ_PATTERN='(^|[[:space:]=<>"'\''@{},:(])((((\.\.?/+)*\.\.)?)'"${_HOME_GROUP}"'/(\.(claude|gemini)(\b|/)|\.[^/[:space:];&|]*[*?\[])|/proc/[^[:space:];&|]*([*?$[{]|/(root|cwd|fd|environ|mem)(\b|/)|/task/))'
+CRED_READ_PATTERN+='|(/home/[^/[:space:];&|]+|/tekton/home|/opt/app-root/src)/(\.(claude|gemini)(\b|/)|\.[^/[:space:];&|]*[*?\[])'
+CRED_READ_PATTERN+='|\b(cd|pushd)([[:space:]]+-[LP]+)*([[:space:]]+'"${_HOME_GROUP}"')?[[:space:]]*[);&|]+.*\.(claude|gemini)(\b|/)'
 CRED_READ_PATTERN+='|(^|[[:space:]/=<>"'\''~@{},:]|\$HOME/|\$\{HOME\}/)(\.(ssh|git-credentials|gitconfig|aws|netrc|curlrc|wgetrc|claude\.json|credentials\.json|docker|kube|config/(gh|glab-cli|gcloud|git|curl))(\b|/)|(mcp_config\.json|oauth_creds\.json|antigravity-oauth-token)\b)'
 CRED_READ_PATTERN+='|/tmp/(gh[-_a-zA-Z0-9*?]*|git-creds(\b|[-/])|k8s-mcp(\b|[-/])|vertex-sa|[^[:space:]]*token|[^[:space:]]*credential)|/secrets/|(/var)?/run/secrets'
 
@@ -442,7 +479,9 @@ ${STRIPPED_CMD//[\"\'\\]/}
 $CHECK_CMD
 $COMMAND" -iE "$BLOCK_PATTERN" || grep_ere "$NORM_CMD
 $STRIPPED_CMD
-${STRIPPED_CMD//[\"\'\\]/}" -iE "$CRED_READ_PATTERN"; then
+${STRIPPED_CMD//[\"\'\\]/}
+${NORM_CMD//$'\n'/;}
+${STRIPPED_CMD//$'\n'/;}" -iE "$CRED_READ_PATTERN"; then
     LOG_CMD=$(printf '%s' "$COMMAND" | cut -c1-120)
     node -e "
       process.stdout.write(JSON.stringify({
