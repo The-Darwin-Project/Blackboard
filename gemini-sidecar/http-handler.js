@@ -58,6 +58,10 @@ function proxyGet(brainPath) {
       let data = '';
       resp.on('data', c => data += c);
       resp.on('end', () => {
+        if (resp.statusCode >= 400) {
+          reject(new Error(`Brain HTTP ${resp.statusCode}`));
+          return;
+        }
         try { resolve(JSON.parse(data)); }
         catch { resolve(data); }
       });
@@ -575,7 +579,7 @@ async function handleRequest(req, res) {
 
   if (url.pathname === '/proxy/active-events' && req.method === 'GET') {
     try {
-      const data = await proxyGet('/queue/active');
+      const data = await proxyGet('/queue/active/sidecar');
       res.writeHead(200, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify(data));
     } catch (err) {

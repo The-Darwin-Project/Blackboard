@@ -1,4 +1,6 @@
 // BlackBoard/ui/src/hooks/useEvents.ts
+// @ai-rules:
+// 1. [Constraint]: Scope queryKey via scopedKey(..., queryScopeKey) so IAM workspace scopes never collide in TanStack Query cache.
 /**
  * TanStack Query hook for events data.
  * Fetches /events/ for agent activity stream.
@@ -7,6 +9,8 @@
 import { useQuery } from '@tanstack/react-query';
 import { getEvents } from '../api/client';
 import type { ArchitectureEvent } from '../api/types';
+import { useWorkspaceScope } from '../contexts/WorkspaceScopeContext';
+import { scopedKey } from '../utils/workspaceScope';
 
 // Polling interval: 30 seconds (reduced from 5s to save memory)
 const EVENTS_POLL_INTERVAL = 30000;
@@ -17,8 +21,9 @@ const EVENTS_POLL_INTERVAL = 30000;
  * @param service - Optional service name to filter events by
  */
 export function useEvents(limit = 20, service?: string) {
+  const { queryScopeKey } = useWorkspaceScope();
   return useQuery<ArchitectureEvent[]>({
-    queryKey: ['events', limit, service],
+    queryKey: scopedKey(['events', limit, service], queryScopeKey),
     queryFn: () => getEvents(limit, undefined, undefined, service),
     refetchInterval: EVENTS_POLL_INTERVAL,
     staleTime: EVENTS_POLL_INTERVAL,

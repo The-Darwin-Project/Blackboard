@@ -10,6 +10,7 @@ from typing import Any
 
 from src.iam.schema_requests import REQUESTS_SCHEMA_DDL
 from src.iam.schema_v2 import apply_schema_v2
+from src.iam.schema_v3 import apply_schema_v3
 
 CORE_SCHEMA_DDL = """
 CREATE TABLE IF NOT EXISTS iam_schema_version (
@@ -39,6 +40,7 @@ CREATE TABLE IF NOT EXISTS teams (
     name TEXT NOT NULL,
     description TEXT NOT NULL DEFAULT '',
     idp_groups JSONB NOT NULL DEFAULT '[]'::jsonb,
+    slack_channel_id TEXT,
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
@@ -75,3 +77,4 @@ async def ensure_iam_schema(conn: Any) -> None:
             timeout=30.0,
         )
         await apply_schema_v2(conn)
+        await apply_schema_v3(conn)

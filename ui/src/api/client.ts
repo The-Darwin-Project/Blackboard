@@ -34,12 +34,14 @@ import type {
   ReportMeta,
   Service,
   TopologyResponse,
+  WorkspaceScope,
 } from './types';
 
 // Base URL is proxied by Vite in development
 const BASE_URL = '';
 
 let _getToken: (() => string | null) | null = null;
+let _getScopeHeaders: (() => Record<string, string>) | null = null;
 let _onUnauthorized: (() => void) | null = null;
 let _wsAuthFailureCallback: (() => void) | null = null;
 let _onOnboardingRequired: (() => void) | null = null;
@@ -47,6 +49,11 @@ let _onOnboardingRequired: (() => void) | null = null;
 /** Set the token getter for authenticated API calls. Synced by AuthProvider and AuthGate. */
 export function setTokenGetter(getter: () => string | null) {
   _getToken = getter;
+}
+
+/** Set the workspace scope header getter. Synced by WorkspaceScopeProvider. */
+export function setScopeHeaderGetter(getter: (() => Record<string, string>) | null) {
+  _getScopeHeaders = getter;
 }
 
 /** Set the 401 handler. Called by AuthProvider -- triggers logout on expired token. */
@@ -122,11 +129,13 @@ export async function fetchApi<T>(
   if (token) {
     authHeaders['Authorization'] = `Bearer ${token}`;
   }
+  const scopeHeaders = _getScopeHeaders?.() ?? {};
   const response = await fetch(`${BASE_URL}${endpoint}`, {
     ...restOptions,
     headers: {
       'Content-Type': 'application/json',
       ...authHeaders,
+      ...scopeHeaders,
       ...optHeaders,
     },
   });
@@ -583,6 +592,10 @@ export interface ScheduleItem {
   created_by: string;
   enabled: boolean;
   last_fired: number | null;
+  workspace_scope?: WorkspaceScope | null;
+  team_id?: string | null;
+  workspace_id?: string | null;
+  created_by_email?: string | null;
 }
 
 export interface ScheduleCreatePayload {
@@ -905,7 +918,10 @@ export async function bulkDeleteObservations(names: string[]) {
 }
 
 export async function generateObservationsReport(seriesNames: string[], context = ''): Promise<Blob> {
-  const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/json',
+    ...(_getScopeHeaders?.() ?? {}),
+  };
   const token = _getToken?.();
   if (token) headers['Authorization'] = `Bearer ${token}`;
   const resp = await fetch('/api/observations/manage/report', {

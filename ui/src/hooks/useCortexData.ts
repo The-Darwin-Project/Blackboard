@@ -6,6 +6,8 @@
 import { useQuery } from '@tanstack/react-query';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useWSMessage, useWSReconnect } from '../contexts/WebSocketContext';
+import { useWorkspaceScope } from '../contexts/WorkspaceScopeContext';
+import { scopedKey } from '../utils/workspaceScope';
 import { getCognitiveGraph, getCortexActivity, getKGServiceDetail, getKGServices, getKGStats, getRecentPulses } from '../api/client';
 import type { KGServiceDetail, KGServiceEntity, KGStats } from '../api/types';
 import type {
@@ -24,8 +26,9 @@ export function useCortexGraph() {
 }
 
 export function useRecentPulses() {
+  const { queryScopeKey } = useWorkspaceScope();
   return useQuery<PulseBatch[]>({
-    queryKey: ['recent-pulses'],
+    queryKey: scopedKey(['recent-pulses'], queryScopeKey),
     queryFn: () => getRecentPulses(5 * 60),
     staleTime: 30_000,
   });
@@ -59,6 +62,7 @@ export function useKGStats() {
 }
 
 export function usePulseStream() {
+  const { queryScopeKey } = useWorkspaceScope();
   const [batches, setBatches] = useState<PulseBatch[]>([]);
   const seenIds = useRef<Set<string>>(new Set());
 
@@ -83,8 +87,11 @@ export function usePulseStream() {
     }).catch(() => {});
   }, []);
 
-  // Backfill on mount
-  useEffect(() => { backfill(); }, [backfill]);
+  // Backfill on mount and scope switch
+  useEffect(() => {
+    seenIds.current.clear();
+    backfill();
+  }, [backfill, queryScopeKey]);
 
   // Backfill on WS reconnect
   useWSReconnect(backfill);
@@ -230,6 +237,12 @@ const PLATEAU_SECONDS = 1800;
 const THINKING_DWELL_PULSES = 6;
 
 export function useFrictionIndicators(eventId: string, batches: PulseBatch[]): FrictionIndicator[] {
+  const [nowSec, setNowSec] = useState(() => Date.now() / 1000);
+  useEffect(() => {
+    const id = setInterval(() => setNowSec(Date.now() / 1000), 15_000);
+    return () => clearInterval(id);
+  }, []);
+
   return useMemo(() => {
     const eventBatches = batches.filter(b => b.event_id === eventId);
     if (eventBatches.length === 0) return [];
@@ -255,9 +268,8 @@ export function useFrictionIndicators(eventId: string, batches: PulseBatch[]): F
     }
 
     // Plateau: active processing (not deferred) with no phase change
-    const now = Date.now() / 1000;
     const activeBatches = eventBatches.filter(
-      b => b.timestamp > now - PLATEAU_SECONDS && !b.pulses.some(p => p.neuron_id === 'tool:defer_event'),
+      b => b.timestamp > nowSec - PLATEAU_SECONDS && !b.pulses.some(p => p.neuron_id === 'tool:defer_event'),
     );
     const recentPhase = activeBatches.some(b => b.pulses.some(p => p.neuron_type === 'phase'));
     if (activeBatches.length > 0 && !recentPhase) {
@@ -297,5 +309,5 @@ export function useFrictionIndicators(eventId: string, batches: PulseBatch[]): F
     }
 
     return indicators;
-  }, [eventId, batches]);
+  }, [eventId, batches, nowSec]);
 }

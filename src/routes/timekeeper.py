@@ -13,8 +13,14 @@ import os
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 
-from ..auth import UserContext, require_auth, require_authenticated_if_enabled
+from .. import auth
+from ..auth import UserContext, require_auth
 from ..dependencies import get_blackboard
+from ..iam.authz_tenancy import resolve_interactive_scope
+from ..iam.authz_tenant_deps import extract_requested_scope, require_tenant_read
+from ..iam.models import IAMForbiddenError, PrincipalContext
+from ..iam.runtime import is_iam_enabled
+from .tenant_http_helpers import assert_can_mutate_item_or_403, assert_can_view_item_or_403, filter_items_for_request, is_tenant_iam_active
 from ..models import (
     RefineRequest,
     RefineResponse,
@@ -84,6 +90,7 @@ def _load_brain_context() -> str:
 @router.post("", status_code=201)
 async def create_schedule(
     req: ScheduleCreateRequest,
+    request: Request,
     user: UserContext = Depends(require_auth),
     blackboard: BlackboardState = Depends(get_blackboard),
 ) -> dict:
@@ -96,7 +103,14 @@ async def create_schedule(
     if len(all_schedules) >= TIMEKEEPER_MAX_TOTAL:
         raise HTTPException(422, f"System limit: max {TIMEKEEPER_MAX_TOTAL} active schedules")
 
-    sched = req.to_scheduled_event(created_by=user.email)
+    stamp_kwargs: dict = {"created_by_email": user.email}
+    if is_iam_enabled() and auth.is_auth_enabled() and isinstance(user, PrincipalContext):
+        req_scope, req_team = extract_requested_scope(request)
+        try: stamp = resolve_interactive_scope(user, requested_scope=req_scope or req.workspace_scope, requested_team=req_team or req.team_id)
+        except IAMForbiddenError as exc: raise HTTPException(status_code=403, detail=str(exc)) from exc
+        stamp_kwargs = {"workspace_scope": stamp.workspace_scope, "team_id": stamp.team_id, "workspace_id": stamp.workspace_id, "created_by_email": stamp.created_by_email or user.email}
+
+    sched = req.to_scheduled_event(created_by=user.email, **stamp_kwargs)
     sched_id = await blackboard.create_schedule(sched)
     logger.info("Schedule created: %s (%s) by %s", sched_id, sched.name, user.email)
     return {"id": sched_id, "status": "created"}
@@ -104,25 +118,32 @@ async def create_schedule(
 
 @router.get("")
 async def list_schedules(
+    request: Request,
     blackboard: BlackboardState = Depends(get_blackboard),
-    _user=Depends(require_authenticated_if_enabled),
+    caller: PrincipalContext = Depends(require_tenant_read),
 ) -> list[dict]:
-    """List all schedules."""
+    """List schedules visible in the caller's active workspace scope."""
     schedules = await blackboard.list_schedules()
-    return [s.model_dump() for s in schedules]
+    return [s.model_dump() for s in filter_items_for_request(request, caller, schedules)]
 
 
 @router.get("/{sched_id}")
 async def get_schedule(
     sched_id: str,
     blackboard: BlackboardState = Depends(get_blackboard),
-    _user=Depends(require_authenticated_if_enabled),
+    caller: PrincipalContext = Depends(require_tenant_read),
 ) -> dict:
-    """Get a single schedule."""
+    """Get a single schedule (404-then-403)."""
     sched = await blackboard.get_schedule(sched_id)
-    if not sched:
-        raise HTTPException(404, "Schedule not found")
+    assert_can_view_item_or_403(caller, sched, not_found_detail="Schedule not found")
     return sched.model_dump()
+
+
+def _assert_schedule_mutate(user: UserContext, existing: ScheduledEvent) -> None:
+    if is_tenant_iam_active() and isinstance(user, PrincipalContext):
+        min_role = "member" if getattr(existing, "workspace_scope", None) == "team" and existing.created_by == user.email else "maintainer"
+        assert_can_mutate_item_or_403(user, existing, min_team_role=min_role, not_found_detail="Schedule not found")
+    elif existing.created_by != user.email: raise HTTPException(403, "Not the schedule owner")
 
 
 @router.put("/{sched_id}")
@@ -132,14 +153,16 @@ async def update_schedule(
     user: UserContext = Depends(require_auth),
     blackboard: BlackboardState = Depends(get_blackboard),
 ) -> dict:
-    """Update a schedule (owner only)."""
+    """Update a schedule."""
     existing = await blackboard.get_schedule(sched_id)
     if not existing:
         raise HTTPException(404, "Schedule not found")
-    if existing.created_by != user.email:
-        raise HTTPException(403, "Not the schedule owner")
+    _assert_schedule_mutate(user, existing)
 
-    updated = req.to_scheduled_event(created_by=user.email)
+    updated = req.to_scheduled_event(
+        created_by=user.email, workspace_scope=getattr(existing, "workspace_scope", None),
+        team_id=getattr(existing, "team_id", None), workspace_id=getattr(existing, "workspace_id", None), created_by_email=getattr(existing, "created_by_email", None),
+    )
     updates = updated.model_dump(exclude={"id", "created_by", "last_fired"})
     await blackboard.update_schedule(sched_id, updates)
     return {"id": sched_id, "status": "updated"}
@@ -151,14 +174,13 @@ async def delete_schedule(
     user: UserContext = Depends(require_auth),
     blackboard: BlackboardState = Depends(get_blackboard),
 ) -> dict:
-    """Delete a schedule (owner only)."""
+    """Delete a schedule."""
     existing = await blackboard.get_schedule(sched_id)
     if not existing:
         raise HTTPException(404, "Schedule not found")
-    if existing.created_by != user.email:
-        raise HTTPException(403, "Not the schedule owner")
+    _assert_schedule_mutate(user, existing)
 
-    await blackboard.delete_schedule(sched_id, user.email)
+    await blackboard.delete_schedule(sched_id, existing.created_by or user.email)
     return {"id": sched_id, "status": "deleted"}
 
 
@@ -168,12 +190,11 @@ async def toggle_schedule(
     user: UserContext = Depends(require_auth),
     blackboard: BlackboardState = Depends(get_blackboard),
 ) -> dict:
-    """Enable/disable a schedule (owner only). ZREM on pause, ZADD on resume."""
+    """Enable/disable a schedule. ZREM on pause, ZADD on resume."""
     existing = await blackboard.get_schedule(sched_id)
     if not existing:
         raise HTTPException(404, "Schedule not found")
-    if existing.created_by != user.email:
-        raise HTTPException(403, "Not the schedule owner")
+    _assert_schedule_mutate(user, existing)
 
     new_state = not existing.enabled
     await blackboard.toggle_schedule(sched_id, new_state)

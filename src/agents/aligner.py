@@ -97,8 +97,9 @@ class Aligner:
     - Configurable via natural language (Gemini Flash via LLM adapter, filter config only)
     """
     
-    def __init__(self, blackboard: "BlackboardState"):
+    def __init__(self, blackboard: "BlackboardState", brain: Any = None):
         self.blackboard = blackboard
+        self.brain = brain
         self.filter_rules: list[FilterRule] = []
         self._adapter = None
         
@@ -620,7 +621,10 @@ class Aligner:
             logger.info(f"Skipping event for {service} ({anomaly_type}): escalation gate (scope={scope})")
             return "suppressed_escalation"
 
+        from ..iam.binding_resolver import resolve_automated_stamp
+        from ..iam.runtime import is_tenancy_enforced
         from ..models import EventEvidence
+
         evidence_obj = EventEvidence(
             display_text=display_text,
             source_type="aligner",
@@ -632,12 +636,19 @@ class Aligner:
             argocd_app=argocd_app or None,
         )
 
+        create_kwargs: dict[str, Any] = {}
+        if is_tenancy_enforced():
+            candidates = ([("argocd_app", argocd_app)] if argocd_app else []) + [("argocd_app", service), ("service", service)]
+            stamp = await resolve_automated_stamp(candidates)
+            create_kwargs = {"workspace_scope": stamp.workspace_scope, "team_id": stamp.team_id, "workspace_id": stamp.workspace_id}
+
         await self.blackboard.create_event(
             source="aligner",
             service=service,
             reason=anomaly_type.replace("_", " "),
             evidence=evidence_obj,
             subject_type=subject_type,
+            **create_kwargs,
         )
         self._last_event_creation[service] = now
         await self.blackboard.redis.set(
@@ -645,6 +656,10 @@ class Aligner:
         )
         logger.info(f"Created event for {service} ({anomaly_type})")
         return "created"
+
+    async def _trigger_event(self, service: str, anomaly_type: str, display_text: str, domain: str = "complicated", severity_level: str = "warning", subject_type: str = "service", argocd_app: str = "") -> str:
+        """Alias for _trigger_architect."""
+        return await self._trigger_architect(service, anomaly_type, display_text, domain=domain, severity_level=severity_level, subject_type=("service" if subject_type == "argocd_app" else subject_type), argocd_app=argocd_app)
 
     async def _notify_active_events(self, service: str, message: str) -> None:
         """Append an aligner.confirm turn to any active events for this service.
@@ -701,41 +716,39 @@ class Aligner:
             "version": svc.version,
         }
     
-    async def handle_failed_promotion(
-        self, *, service: str, project: str, stage: str, promotion: str,
-        freight: str, phase: str, message: str, failed_step: str,
-        mr_url: str, started_at: str = "", finished_at: str = "",
-        failure_type: str = "promotion", verification_id: str = "",
-        analysis_run: str = "",
-    ) -> Optional[str]:
-        """Create an event for a failed Kargo promotion or verification (called by KargoObserver).
-
-        Returns the event_id on creation, None if skipped (active event, cooldown, or escalation gate).
-        """
-        safe_service = sanitize_untrusted_line(service, max_len=120, redact=False)
-        active_ids = await self.blackboard.get_active_events()
-        for eid in active_ids:
+    async def _passes_kargo_gate(self, safe_service: str) -> bool:
+        for eid in await self.blackboard.get_active_events():
             existing = await self.blackboard.get_event(eid)
             if existing and existing.service == safe_service and existing.status.value in ("new", "active", "deferred"):
-                logger.info(f"Skipping Kargo event for {safe_service}: active event {eid} exists")
-                return None
+                logger.info(f"Skipping Kargo event for {safe_service}: active event {eid} exists"); return False
+        COOLDOWN_SECONDS, now = 300, time.time()
+        last_ts = self._last_event_creation.get(safe_service, 0)
+        if not last_ts and (redis_ts := await self.blackboard.redis.get(f"darwin:aligner:cooldown:{safe_service}")):
+            last_ts = self._last_event_creation[safe_service] = float(redis_ts)
+        if now - last_ts < COOLDOWN_SECONDS:
+            logger.info(f"Skipping Kargo event for {safe_service}: cooldown ({int(now - last_ts)}s/{COOLDOWN_SECONDS}s)"); return False
+        return not await self._check_escalation_gate(safe_service, "kargo")
 
-        COOLDOWN_SECONDS = 300
-        now = time.time()
-        last_event_time = self._last_event_creation.get(safe_service, 0)
-        if not last_event_time:
-            redis_ts = await self.blackboard.redis.get(f"darwin:aligner:cooldown:{safe_service}")
-            if redis_ts:
-                last_event_time = float(redis_ts)
-                self._last_event_creation[safe_service] = last_event_time
-        if now - last_event_time < COOLDOWN_SECONDS:
-            logger.info(f"Skipping Kargo event for {safe_service}: cooldown ({int(now - last_event_time)}s/{COOLDOWN_SECONDS}s)")
-            return None
+    async def handle_failed_promotion(
+        self, *, service: str, project: str, stage: str, promotion: str, freight: str, phase: str, message: str, failed_step: str,
+        mr_url: str = "", started_at: str = "", finished_at: str = "", failure_type: str = "promotion", verification_id: str = "", analysis_run: str = "",
+    ) -> Optional[str]:
+        """Create an event for a failed Kargo promotion or verification (called by KargoObserver)."""
+        if not await self._passes_kargo_gate(sanitize_untrusted_line(service, max_len=120, redact=False)): return None
+        return await self.trigger_kargo_event(
+            service=service, project=project, stage=stage, promotion=promotion, freight=freight, phase=phase, message=message, failed_step=failed_step,
+            mr_url=mr_url, started_at=started_at, finished_at=finished_at, failure_type=failure_type, verification_id=verification_id, analysis_run=analysis_run,
+        )
 
-        # Layer 3: escalation suppression (kargo scope)
-        if await self._check_escalation_gate(safe_service, "kargo"):
-            return None
-
+    async def trigger_kargo_event(
+        self, *, service: str, project: str, stage: str, promotion: str = "", freight: str = "", phase: str = "", message: str = "", failed_step: str = "",
+        mr_url: str = "", started_at: str = "", finished_at: str = "", failure_type: str = "promotion", verification_id: str = "", analysis_run: str = "",
+        workspace_scope: Optional[str] = None, team_id: Optional[str] = None, workspace_id: Optional[str] = None, created_by_email: Optional[str] = None, enforce_dedup: bool = False,
+    ) -> Optional[str]:
+        """Build Kargo evidence, stamp tenant scope, and create the event."""
+        COOLDOWN_SECONDS, now = 300, time.time()
+        safe_service = sanitize_untrusted_line(service, max_len=120, redact=False)
+        if enforce_dedup and not await self._passes_kargo_gate(safe_service): return None
         gitlab_context = None
         if mr_url and failure_type != "verification":
             from ..utils.vcs_approval import parse_mr_url
@@ -765,6 +778,8 @@ class Aligner:
             display_text = f"[kargo] Promotion failed: {safe_stage}@{safe_project} -- {safe_msg}"
             reason = f"kargo promotion failed: {safe_failed_step or safe_phase}"
 
+        from ..iam.binding_resolver import resolve_automated_stamp
+        from ..iam.runtime import is_tenancy_enforced
         from ..models import EventEvidence
         evidence = EventEvidence(
             display_text=display_text,
@@ -790,12 +805,20 @@ class Aligner:
                 "analysis_run": analysis_run,
             },
         )
+        create_kwargs: dict[str, Any] = {}
+        if workspace_scope is not None:
+            create_kwargs = {"workspace_scope": workspace_scope, "team_id": team_id, "workspace_id": workspace_id, "created_by_email": created_by_email}
+        elif is_tenancy_enforced():
+            cands = [("kargo_project", project)] + ([("gitlab_repo", mr_url)] if mr_url else []) + [("service", safe_service)]
+            stamp = await resolve_automated_stamp(cands)
+            create_kwargs = {"workspace_scope": stamp.workspace_scope, "team_id": stamp.team_id, "workspace_id": stamp.workspace_id}
         event_id = await self.blackboard.create_event(
             source="aligner",
             service=safe_service,
             reason=reason,
             evidence=evidence,
             subject_type="kargo_stage",
+            **create_kwargs,
         )
         self._last_event_creation[safe_service] = now
         await self.blackboard.redis.set(

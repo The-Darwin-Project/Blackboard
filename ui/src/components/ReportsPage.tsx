@@ -19,6 +19,8 @@ import ReportContent from './ReportContent';
 import ReportToolbar from './ReportToolbar';
 import { DOMAIN_COLORS } from '../constants/colors';
 import { resolveDescription } from '../utils/eventFormat';
+import { useWorkspaceScope } from '../contexts/WorkspaceScopeContext';
+import { scopedKey } from '../utils/workspaceScope';
 
 export default function ReportsPage() {
   const [searchParams, setSearchParams] = useSearchParams();
@@ -28,17 +30,18 @@ export default function ReportsPage() {
   const [sidebarExpanded, setSidebarExpanded] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
   const [sortBy, setSortBy] = useState<'date' | 'service' | 'domain' | 'severity'>('date');
+  const { queryScopeKey } = useWorkspaceScope();
 
   // Fetch report list
   const { data: reports = [], isError: reportsError } = useQuery({
-    queryKey: ['reports'],
+    queryKey: scopedKey(['reports'], queryScopeKey),
     queryFn: () => getReports(200),
     refetchOnWindowFocus: true,
   });
 
   // Fetch selected report content
   const { data: selectedReport } = useQuery({
-    queryKey: ['report', selectedReportId],
+    queryKey: scopedKey(['report', selectedReportId], queryScopeKey),
     queryFn: () => getReport(selectedReportId!),
     enabled: !!selectedReportId,
   });

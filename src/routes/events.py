@@ -1,22 +1,25 @@
 # BlackBoard/src/routes/events.py
-"""
-Events API endpoint for agent activity stream + event document access.
-
-Returns architecture events from the Blackboard state for UI visualization.
-Provides event markdown documents for ephemeral agent bootstrap.
-"""
+# @ai-rules:
+# 1. [Constraint]: <= 100L; /events/ uses require_tenant_read, /{id}/document and /{id}/tamper use D8 resolve_d8_caller.
+# 2. [Pattern]: /events/ resolves linked event_id stamps via BlackboardState for active scope filtering.
+"""Events API endpoint for agent activity stream + event document access."""
 from __future__ import annotations
 
 import logging
-from typing import List, Optional
+from typing import Any, List, Optional
 
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import PlainTextResponse
 
 from ..dependencies import get_blackboard, get_redis
+from ..iam.authz_tenant_deps import require_tenant_read
+from ..iam.models import PrincipalContext
 from ..models import ArchitectureEvent
 from ..state.blackboard import BlackboardState
 from ..utils.event_markdown import event_to_markdown
+from .tenant_http_helpers import (
+    assert_d8_item_access, filter_items_for_request, is_tenant_iam_active, resolve_d8_caller,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -25,53 +28,47 @@ router = APIRouter(prefix="/events", tags=["events"])
 
 @router.get("/", response_model=List[ArchitectureEvent])
 async def list_events(
+    request: Request,
     start_time: Optional[float] = Query(None, description="Filter events after this timestamp"),
     end_time: Optional[float] = Query(None, description="Filter events before this timestamp"),
     service: Optional[str] = Query(None, description="Filter by service name"),
     limit: int = Query(100, ge=1, le=1000, description="Max events to return"),
     blackboard: BlackboardState = Depends(get_blackboard),
+    caller: PrincipalContext = Depends(require_tenant_read),
 ) -> List[ArchitectureEvent]:
-    """
-    Get architecture events for the agent activity stream.
-    
-    Events are returned newest first (ZREVRANGEBYSCORE from Redis).
-    """
+    """Get architecture events for the agent activity stream (newest first)."""
     if service:
-        return await blackboard.get_events_for_service(service, start_time, end_time, limit=limit)
-    return await blackboard.get_events_in_range(start_time, end_time, limit=limit)
+        raw = await blackboard.get_events_for_service(service, start_time, end_time, limit=limit)
+    else:
+        raw = await blackboard.get_events_in_range(start_time, end_time, limit=limit)
+    if not is_tenant_iam_active():
+        return raw
+    ev_cache: dict[str, Any] = {}
+    visible: list[ArchitectureEvent] = []
+    for item in raw:
+        eid = (item.details or {}).get("event_id") if isinstance(item.details, dict) else None
+        target: Any = item
+        if isinstance(eid, str) and eid:
+            if eid not in ev_cache: ev_cache[eid] = await blackboard.get_event(eid)
+            if ev_cache[eid] is not None: target = ev_cache[eid]
+        if filter_items_for_request(request, caller, [target]): visible.append(item)
+    return visible
 
 
 @router.get("/{event_id}/document", response_class=PlainTextResponse)
-async def get_event_document(
-    event_id: str,
-    blackboard: BlackboardState = Depends(get_blackboard),
-):
-    """Return event markdown document for ephemeral agent bootstrap.
-
-    Includes service metadata and architecture mermaid for full context
-    parity with local sidecar volume writes (write_event_to_volume).
-    """
-    event = await blackboard.get_event(event_id)
-    if not event:
-        raise HTTPException(404, f"Event {event_id} not found")
-    service_meta = await blackboard.get_service(event.service)
-    content = event_to_markdown(event, service_meta, "")
-    return PlainTextResponse(content=content, media_type="text/markdown")
+async def get_event_document(event_id: str, request: Request, blackboard: BlackboardState = Depends(get_blackboard)):
+    """Return event markdown document for ephemeral agent bootstrap (D8 dual-mode)."""
+    caller = await resolve_d8_caller(request)
+    event = assert_d8_item_access(request, caller, await blackboard.get_event(event_id), not_found_detail=f"Event {event_id} not found")
+    return PlainTextResponse(content=event_to_markdown(event, await blackboard.get_service(event.service), ""), media_type="text/markdown")
 
 
 @router.post("/{event_id}/tamper")
-async def report_tampering(
-    event_id: str,
-    blackboard: BlackboardState = Depends(get_blackboard),
-    redis = Depends(get_redis),
-):
-    """Record a test specification tampering attempt reported by the sidecar guard."""
-    event = await blackboard.get_event(event_id)
-    if not event:
-        raise HTTPException(404, f"Event {event_id} not found")
-    # Fleet-wide cumulative counter: the flow collector snapshots this key (observers/flow_collector.py).
+async def report_tampering(event_id: str, request: Request, blackboard: BlackboardState = Depends(get_blackboard), redis = Depends(get_redis)):
+    """Record a test specification tampering attempt reported by the sidecar guard (D8 dual-mode)."""
+    caller = await resolve_d8_caller(request)
+    assert_d8_item_access(request, caller, await blackboard.get_event(event_id), mutate=True, not_found_detail=f"Event {event_id} not found")
     await redis.incr("darwin:flow:tampering_strikes")
-    # Event-scoped counter: the strike count returned to the sidecar is per event, not shared across events.
     new_count = await redis.incr(f"darwin:flow:tampering_strikes:{event_id}")
     return {"ok": True, "strikes": new_count}
 

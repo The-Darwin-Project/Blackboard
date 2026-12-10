@@ -26,13 +26,15 @@ import { useActiveEvents, useClosedEvents, useWaitingApprovalEvents, useQueueInv
 import { useResizablePanel } from '../../hooks/useResizablePanel';
 import { useOpsControl } from '../../contexts/OpsStateContext';
 import { useAuth } from '../../contexts/AuthContext';
+import { useWorkspaceScope } from '../../contexts/WorkspaceScopeContext';
+import { SCOPE_STORAGE_KEY } from '../../utils/workspaceScope';
+import ScopeSwitcher from '../ScopeSwitcher';
 import WorkspaceTaskItem from './WorkspaceTaskItem';
 import ContextMenu, { type ContextMenuItem } from '../ops/ContextMenu';
 import { eventMenuItems } from '../ops/sidebarMenus';
 import type { ActiveEvent } from '../../api/types';
 
 const EMPTY_EVENTS: ActiveEvent[] = [];
-const SCOPE_STORAGE_KEY = 'darwin:workspaceScope';
 
 const createdMs = (evt: ActiveEvent): number => {
   const t = Date.parse(evt.created);
@@ -83,6 +85,7 @@ export default function WorkspaceSessionsHub({
   const opsControl = useOpsControl();
   const { invalidateAll } = useQueueInvalidation();
   const { user } = useAuth();
+  const { iamEnabled, scope: iamScope } = useWorkspaceScope();
 
   const selectedEventId = propSelectedEventId !== undefined ? propSelectedEventId : opsControl.selectedEventId;
 
@@ -136,6 +139,8 @@ export default function WorkspaceSessionsHub({
   const effectiveProject =
     selectedProject === 'all' || availableProjects.includes(selectedProject) ? selectedProject : 'all';
 
+  const showGlobalProjectFilter = iamEnabled ? iamScope !== 'private' : scope === 'all';
+
   // Categorize events
   const { waitingApprovalTasks, activeTasks, deferredTasks, closedTasks } = useMemo(() => {
     const matchesUser = (evt: ActiveEvent): boolean => {
@@ -144,8 +149,8 @@ export default function WorkspaceSessionsHub({
       return owners.some(o => o !== '' && (o === profileEmail || o === profileUsername));
     };
     const matchesProject = (evt: ActiveEvent): boolean =>
-      scope === 'mine' || effectiveProject === 'all' || deriveProject(evt) === effectiveProject;
-    const filterFn = (evt: ActiveEvent) => (scope !== 'mine' || matchesUser(evt)) && matchesProject(evt);
+      !showGlobalProjectFilter || effectiveProject === 'all' || deriveProject(evt) === effectiveProject;
+    const filterFn = (evt: ActiveEvent) => (iamEnabled || scope !== 'mine' || matchesUser(evt)) && matchesProject(evt);
 
     // Identity-level dedup against the UNFILTERED lists so one event never renders in two folders:
     // closed wins over waiting, and a non-waiting active row wins over a stale waiting cache entry.
@@ -180,7 +185,7 @@ export default function WorkspaceSessionsHub({
       deferredTasks: deferred,
       closedTasks: closed,
     };
-  }, [rawActiveEvents, rawClosedEvents, rawWaitingApprovalEvents, scope, effectiveProject, profileEmail, profileUsername]);
+  }, [rawActiveEvents, rawClosedEvents, rawWaitingApprovalEvents, iamEnabled, scope, showGlobalProjectFilter, effectiveProject, profileEmail, profileUsername]);
 
   // Eviction tracking: check against UNFILTERED raw events to prevent filtering from kicking the user out
   const seenIdsRef = useRef<Set<string>>(new Set());
@@ -266,37 +271,41 @@ export default function WorkspaceSessionsHub({
         </button>
       </div>
 
-      {/* Scope Segmented Control: My Workspace vs Global */}
+      {/* Scope Segmented Control: WorkspaceScopeSwitcher (IAM) or Legacy My Workspace vs Global */}
       <div className="p-2 border-b border-border/60 bg-bg-tertiary/20 flex flex-col gap-2">
-        <div className="grid grid-cols-2 p-0.5 rounded-md bg-bg-tertiary/60 border border-border/40 text-xs">
-          <button
-            onClick={() => handleScopeChange('mine')}
-            className={`flex items-center justify-center gap-1.5 py-1 px-2 rounded font-medium transition-colors ${
-              scope === 'mine'
-                ? 'bg-bg-primary text-text-primary shadow-xs'
-                : 'text-text-muted hover:text-text-secondary'
-            }`}
-            title="Show tasks triggered by you"
-          >
-            <User size={12} />
-            <span>My Tasks</span>
-          </button>
-          <button
-            onClick={() => handleScopeChange('all')}
-            className={`flex items-center justify-center gap-1.5 py-1 px-2 rounded font-medium transition-colors ${
-              scope === 'all'
-                ? 'bg-bg-primary text-text-primary shadow-xs'
-                : 'text-text-muted hover:text-text-secondary'
-            }`}
-            title="Show all cluster and automated tasks"
-          >
-            <Globe size={12} />
-            <span>Global</span>
-          </button>
-        </div>
+        {iamEnabled ? (
+          <ScopeSwitcher className="w-full" />
+        ) : (
+          <div className="grid grid-cols-2 p-0.5 rounded-md bg-bg-tertiary/60 border border-border/40 text-xs">
+            <button
+              onClick={() => handleScopeChange('mine')}
+              className={`flex items-center justify-center gap-1.5 py-1 px-2 rounded font-medium transition-colors ${
+                scope === 'mine'
+                  ? 'bg-bg-primary text-text-primary shadow-xs'
+                  : 'text-text-muted hover:text-text-secondary'
+              }`}
+              title="Show tasks triggered by you"
+            >
+              <User size={12} />
+              <span>My Tasks</span>
+            </button>
+            <button
+              onClick={() => handleScopeChange('all')}
+              className={`flex items-center justify-center gap-1.5 py-1 px-2 rounded font-medium transition-colors ${
+                scope === 'all'
+                  ? 'bg-bg-primary text-text-primary shadow-xs'
+                  : 'text-text-muted hover:text-text-secondary'
+              }`}
+              title="Show all cluster and automated tasks"
+            >
+              <Globe size={12} />
+              <span>Global</span>
+            </button>
+          </div>
+        )}
 
-        {/* Project Selector (shown in Global view when projects exist) */}
-        {scope === 'all' && availableProjects.length > 0 && (
+        {/* Project Selector (shown in Team/Global view when projects exist) */}
+        {showGlobalProjectFilter && availableProjects.length > 0 && (
           <div className="flex items-center gap-1.5 px-1 text-xs text-text-muted">
             <Filter size={11} className="flex-shrink-0" />
             <select
@@ -320,8 +329,8 @@ export default function WorkspaceSessionsHub({
           <div className="p-4 text-center text-xs text-text-muted animate-pulse">Loading tasks...</div>
         )}
 
-        {/* 1. Waiting for Approval Tasks Folder (Global View or when present in personal tasks) */}
-        {(scope === 'all' || waitingApprovalTasks.length > 0) && (
+        {/* 1. Waiting for Approval Tasks Folder (Team/Global View or when present in personal tasks) */}
+        {(showGlobalProjectFilter || waitingApprovalTasks.length > 0) && (
           <div className="space-y-1">
             <button
               onClick={() => setWaitingApprovalOpen(v => !v)}

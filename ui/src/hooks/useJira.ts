@@ -5,10 +5,13 @@
 // 3. [Constraint]: No optimistic updates -- Jira API latency makes stale reads acceptable.
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { getJiraMissions, postJiraAction } from '../api/client';
+import { useWorkspaceScope } from '../contexts/WorkspaceScopeContext';
+import { scopedKey } from '../utils/workspaceScope';
 
 export function useJiraMissions() {
+  const { queryScopeKey } = useWorkspaceScope();
   return useQuery({
-    queryKey: ['jiraMissions'],
+    queryKey: scopedKey(['jiraMissions'], queryScopeKey),
     queryFn: getJiraMissions,
     refetchInterval: 10_000,
     refetchOnWindowFocus: true,

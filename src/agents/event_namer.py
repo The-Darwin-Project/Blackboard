@@ -6,10 +6,7 @@
 # 4. [Hexagonal]: Broadcasts 'event_title_updated' via brain.broadcast(). No direct UI/Slack calls.
 """Background task for generating concise event titles using a lightweight LLM."""
 from __future__ import annotations
-import asyncio
-import logging
-import os
-import re
+import asyncio, logging, os, re
 from typing import TYPE_CHECKING, Any
 
 from ..utils.prompt_sanitize import sanitize_prompt_text, sanitize_title
@@ -50,10 +47,17 @@ def get_adapter() -> Any:
 
 
 async def generate_event_title(
-    blackboard: "BlackboardState", brain: Any, event_id: str, text: str, source: str
+    blackboard: "BlackboardState", brain: Any, event_id: str, text: str, source: str, team_id: str | None = None
 ) -> None:
     """Generate a 3-6 word title for a user event and update state + broadcast."""
     try:
+        raw_tid = team_id
+        if raw_tid is None and callable(getattr(blackboard, "get_event", None)):
+            try:
+                ev = blackboard.get_event(event_id)
+                ev = await ev if hasattr(ev, "__await__") else ev
+                raw_tid = cand if isinstance((cand := getattr(ev, "team_id", None)), str) else None
+            except Exception: raw_tid = None
         clean_input = sanitize_prompt_text(text[:NAMER_MAX_INPUT_CHARS], max_len=300)
         while (stripped := _USER_REQUEST_TAG.sub("", clean_input)) != clean_input:
             clean_input = stripped  # loop: removal must not splice a new tag together
@@ -65,7 +69,7 @@ async def generate_event_title(
             async with _get_semaphore():
                 response = await get_adapter().generate(system_prompt=sys_prompt, contents=user_prompt, max_output_tokens=256, thinking_level="low", priority=PRIORITY_HIGH)
         if getattr(response, "usage", None):
-            record_token_usage("event_namer", response.usage, event_id, provider=PROVIDER_VERTEX_GEMINI)
+            record_token_usage("event_namer", response.usage, event_id, provider=PROVIDER_VERTEX_GEMINI, team_id=raw_tid)
 
         # First visible line of the model output (extra lines are commentary), sanitized like user titles.
         line = next((t for ln in (response.text or "").splitlines() if (t := sanitize_title(ln).strip("\"'*` "))), "")
@@ -81,15 +85,13 @@ async def generate_event_title(
 
 
 def spawn_event_namer_task(
-    blackboard: "BlackboardState", brain: Any, event_id: str, text: str, source: str
+    blackboard: "BlackboardState", brain: Any, event_id: str, text: str, source: str, team_id: str | None = None
 ) -> asyncio.Task | None:
     """Spawn background naming task with GC retention; skip (keep fallback title) when backlog is full."""
     if len(_background_tasks) >= NAMER_MAX_PENDING:
         logger.warning("Event namer backlog full (%d); %s keeps fallback title", len(_background_tasks), event_id)
         return None
-    task = asyncio.create_task(
-        generate_event_title(blackboard, brain, event_id, text[:NAMER_MAX_INPUT_CHARS], source)
-    )
+    task = asyncio.create_task(generate_event_title(blackboard, brain, event_id, text[:NAMER_MAX_INPUT_CHARS], source, team_id=team_id))
     _background_tasks.add(task)
     task.add_done_callback(_background_tasks.discard)
     return task

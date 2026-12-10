@@ -254,8 +254,19 @@ route:
     haproxy.router.openshift.io/timeout-tunnel: 3600s
   tls:
     enabled: true
-    termination: edge # edge, passthrough, or reencrypt
+    termination: edge # edge or reencrypt (passthrough rejected when auth/IAM enabled)
     insecureEdgeTerminationPolicy: Redirect # Allow, Redirect, or None
+# =============================================================================
+# NetworkPolicy Configuration
+# =============================================================================
+networkPolicy:
+  brain:
+    enabled: true
+    # Required at render time whenever trustedProxy.existingSecret is set (unless sameNamespaceTrustedProxy=true)
+    allowedNamespaces: [] # e.g. ["bff-namespace"]
+    # Required at render time when ingress.enabled=true
+    ingressNamespaceLabels: {}
+    sameNamespaceTrustedProxy: false
 # =============================================================================
 # Ingress Configuration (vanilla Kubernetes -- alternative to OpenShift Route)
 # =============================================================================

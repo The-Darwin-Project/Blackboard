@@ -9,12 +9,14 @@ from __future__ import annotations
 import logging
 from typing import Literal, Optional
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel, ConfigDict, Field
 
-from ..auth import UserContext, require_auth
+from ..auth import require_authenticated_if_enabled
 from ..dependencies import get_blackboard
+from ..iam.authz_privilege import require_platform_admin_if_enabled
 from ..state.blackboard import BlackboardState
+from .tenant_http_helpers import _is_break_glass, filter_items_for_request, is_tenant_iam_active
 
 logger = logging.getLogger(__name__)
 
@@ -31,10 +33,17 @@ class NotePatchRequest(BaseModel):
 
 @router.get("")
 async def get_notebook(
+    request: Request,
     blackboard: BlackboardState = Depends(get_blackboard),
+    _user=Depends(require_authenticated_if_enabled),
 ):
     """Return all field notes sorted by timestamp."""
-    notes = await blackboard.get_notes()
+    if is_tenant_iam_active():
+        if getattr(_user, "iam_degraded", False) and not (getattr(_user, "is_platform_admin", False) is True or _is_break_glass(_user)):
+            return {"notes": [], "count": 0}
+        notes = filter_items_for_request(request, _user, await blackboard.get_notes())
+    else:
+        notes = await blackboard.get_notes()
     return {"notes": notes, "count": len(notes)}
 
 
@@ -42,7 +51,7 @@ async def get_notebook(
 async def update_notebook_note(
     note_id: str,
     body: NotePatchRequest,
-    user: UserContext = Depends(require_auth),
+    _user=Depends(require_platform_admin_if_enabled),
     blackboard: BlackboardState = Depends(get_blackboard),
 ):
     """Update a note's content and/or category."""
@@ -57,7 +66,7 @@ async def update_notebook_note(
 @router.delete("/{note_id}")
 async def delete_notebook_note(
     note_id: str,
-    user: UserContext = Depends(require_auth),
+    _user=Depends(require_platform_admin_if_enabled),
     blackboard: BlackboardState = Depends(get_blackboard),
 ):
     """Delete a field note."""

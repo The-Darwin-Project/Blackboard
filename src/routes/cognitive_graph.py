@@ -26,8 +26,12 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from pydantic import BaseModel, Field
 from typing import Optional
 
-from ..auth import UserContext, require_auth
-from ..dependencies import get_archivist, get_brain, get_pulse_tracker
+from ..auth import UserContext, require_authenticated_if_enabled
+from ..dependencies import get_archivist, get_blackboard, get_brain, get_pulse_tracker
+from ..iam.authz_privilege import require_platform_admin_if_enabled
+from ..iam.authz_tenant_deps import require_tenant_read
+from ..iam.models import PrincipalContext
+from .tenant_http_helpers import assert_can_view_item_or_403, filter_items_for_request, is_tenant_iam_active
 
 logger = logging.getLogger(__name__)
 
@@ -35,7 +39,10 @@ router = APIRouter(prefix="/api", tags=["cognitive-graph"])
 
 
 @router.get("/cognitive-graph")
-async def get_cognitive_graph():
+async def get_cognitive_graph(
+    request: Request,
+    _user=Depends(require_authenticated_if_enabled),
+):
     """Load all neurons (lessons + memories) with heat counters for initial graph render."""
     try:
         archivist = await get_archivist()
@@ -47,6 +54,11 @@ async def get_cognitive_graph():
 
     lessons = await archivist.list_lessons(limit=600)
     memories = await archivist.list_memories(limit=600)
+    if is_tenant_iam_active():
+        if getattr(_user, "iam_degraded", False) and not (getattr(_user, "is_platform_admin", False) is True or getattr(_user, "break_glass_eligible", False) is True):
+            memories = []
+        else:
+            memories = [p for p in memories if filter_items_for_request(request, _user, [p.get("payload") or {}])]
     knowledge = await archivist.list_knowledge(limit=600) if hasattr(archivist, "list_knowledge") else []
 
     neurons = []
@@ -112,13 +124,35 @@ async def get_cognitive_graph():
     return {"neurons": neurons, "total": len(neurons)}
 
 
+async def _filter_pulse_batches(request: Request, caller: object, batches: list) -> list:
+    try: bb = await get_blackboard()
+    except RuntimeError:
+        if is_tenant_iam_active(): raise HTTPException(503, "Blackboard not available")
+        return batches
+    ev_cache: dict[str, object] = {}; visible = []
+    for b in batches:
+        bid = b.get("event_id") if isinstance(b, dict) else getattr(b, "event_id", None)
+        if not bid:
+            if filter_items_for_request(request, caller, [b]): visible.append(b)
+            continue
+        if bid not in ev_cache: ev_cache[bid] = await bb.get_event(bid)
+        if (ev := ev_cache[bid]) is not None and filter_items_for_request(request, caller, [ev]): visible.append(b)
+    return visible
+
+
 @router.get("/pulses")
 async def get_pulses(
+    request: Request,
     event_id: Optional[str] = Query(None, description="Filter by event ID"),
     since: Optional[float] = Query(None, description="Unix timestamp -- return pulses after this time"),
     limit: int = Query(200, ge=1, le=1000),
+    caller: PrincipalContext = Depends(require_tenant_read),
 ):
     """Query pulse log history, optionally filtered by event or time window."""
+    if event_id and is_tenant_iam_active():
+        try: bb = await get_blackboard(); assert_can_view_item_or_403(caller, await bb.get_event(event_id), not_found_detail=f"Event {event_id} not found")
+        except RuntimeError: raise HTTPException(503, "Blackboard not available")
+
     pulse_tracker = await get_pulse_tracker()
     if not pulse_tracker:
         raise HTTPException(503, "PulseTracker not enabled (PULSE_TRACKING_ENABLED=false)")
@@ -133,15 +167,25 @@ async def get_pulses(
         since=since_id,
         count=limit,
     )
+    if not event_id and is_tenant_iam_active() and batches: batches = await _filter_pulse_batches(request, caller, batches)
     return {"batches": batches, "count": len(batches)}
 
 
 @router.get("/cortex/activity")
 async def get_cortex_activity(
+    request: Request,
     event_id: Optional[str] = Query(None, description="Filter by event ID"),
     limit: int = Query(50, ge=1, le=500),
+    _user=Depends(require_authenticated_if_enabled),
 ):
     """Return recent pulse batches for UI backfill on mount/reconnect."""
+    if is_tenant_iam_active():
+        if getattr(_user, "iam_degraded", False) and not (getattr(_user, "is_platform_admin", False) is True or getattr(_user, "break_glass_eligible", False) is True):
+            return {"batches": [], "count": 0}
+        if event_id:
+            try: bb = await get_blackboard(); assert_can_view_item_or_403(_user, await bb.get_event(event_id), not_found_detail=f"Event {event_id} not found")
+            except RuntimeError: raise HTTPException(503, "Blackboard not available")
+
     pulse_tracker = await get_pulse_tracker()
     if not pulse_tracker:
         raise HTTPException(503, "PulseTracker not enabled (PULSE_TRACKING_ENABLED=false)")
@@ -151,11 +195,15 @@ async def get_cortex_activity(
         count=limit,
         latest=True,
     )
+    if not event_id and is_tenant_iam_active() and batches: batches = await _filter_pulse_batches(request, _user, batches)
     return {"batches": batches, "count": len(batches)}
 
 
 @router.get("/cortex/status")
-async def get_cortex_status(request: Request):
+async def get_cortex_status(
+    request: Request,
+    _user=Depends(require_authenticated_if_enabled),
+):
     """Return current JARVIS session state so UI can hydrate on mount."""
     live_adapter = getattr(request.app.state, "live_adapter", None)
     if not live_adapter:
@@ -175,10 +223,11 @@ async def get_cortex_status(request: Request):
 
 @router.get("/cortex/shadow")
 async def get_all_shadow_interventions(
+    request: Request,
     limit: int = Query(50, ge=1, le=500),
+    caller: PrincipalContext = Depends(require_tenant_read),
 ):
-    """Return recent shadow interventions across all events."""
-    from ..dependencies import get_blackboard
+    """Return recent shadow interventions across events visible to caller."""
     try:
         blackboard = await get_blackboard()
     except RuntimeError:
@@ -187,6 +236,9 @@ async def get_all_shadow_interventions(
     event_ids = await blackboard.get_shadow_event_ids()
     all_entries: list[dict] = []
     for eid in event_ids:
+        if is_tenant_iam_active():
+            ev = await blackboard.get_event(eid)
+            if ev is None or not filter_items_for_request(request, caller, [ev]): continue
         entries = await blackboard.get_shadow_interventions(eid, limit)
         all_entries.extend(entries)
 
@@ -198,13 +250,15 @@ async def get_all_shadow_interventions(
 async def get_event_shadow_interventions(
     event_id: str,
     limit: int = Query(50, ge=1, le=500),
+    caller: PrincipalContext = Depends(require_tenant_read),
 ):
-    """Return shadow interventions for a specific event."""
-    from ..dependencies import get_blackboard
+    """Return shadow interventions for a specific event (404-then-403)."""
     try:
         blackboard = await get_blackboard()
     except RuntimeError:
         raise HTTPException(503, "Blackboard not available")
+    if is_tenant_iam_active():
+        assert_can_view_item_or_403(caller, await blackboard.get_event(event_id), not_found_detail=f"Event {event_id} not found")
 
     entries = await blackboard.get_shadow_interventions(event_id, limit)
     return {"interventions": entries, "count": len(entries)}
@@ -214,34 +268,51 @@ async def get_event_shadow_interventions(
 # JARVIS Memory Endpoints (handoff reports + proposals)
 # =============================================================================
 
+async def _filter_cortex_records(request: Request, caller: PrincipalContext, records: list[dict], blackboard) -> list[dict]:
+    if not is_tenant_iam_active() or not records: return records
+    ev_cache: dict[str, object] = {}; out: list[dict] = []
+    for rec in records:
+        eid = rec.get("event_id") if isinstance(rec, dict) else None
+        target: object = rec
+        if isinstance(eid, str) and eid:
+            if eid not in ev_cache: ev_cache[eid] = await blackboard.get_event(eid)
+            if ev_cache[eid] is not None: target = ev_cache[eid]
+        if filter_items_for_request(request, caller, [target]): out.append(rec)
+    return out
+
+
 @router.get("/cortex/handoff-reports")
-async def get_handoff_reports(limit: int = 100):
+async def get_handoff_reports(
+    request: Request,
+    limit: int = 100,
+    caller: PrincipalContext = Depends(require_tenant_read),
+):
     """Return accumulated JARVIS session handoff reports from Redis."""
-    from ..dependencies import get_blackboard
     try:
         blackboard = await get_blackboard()
     except RuntimeError:
         raise HTTPException(503, "Blackboard not available")
 
     reports = await blackboard.get_handoff_reports(limit)
+    reports = await _filter_cortex_records(request, caller, reports, blackboard)
     return {"reports": reports, "count": len(reports)}
 
 
-
 @router.get("/cortex/proposals")
-async def get_proposals(limit: int = 100, include_dismissed: bool = False):
-    """Return JARVIS enhancement proposals from Redis.
-
-    Proposals have no TTL (intentional) -- they persist until explicitly
-    dismissed by an operator or converted to events.
-    """
-    from ..dependencies import get_blackboard
+async def get_proposals(
+    request: Request,
+    limit: int = 100,
+    include_dismissed: bool = False,
+    caller: PrincipalContext = Depends(require_tenant_read),
+):
+    """Return JARVIS enhancement proposals from Redis."""
     try:
         blackboard = await get_blackboard()
     except RuntimeError:
         raise HTTPException(503, "Blackboard not available")
 
     proposals = await blackboard.get_proposals(limit, include_dismissed)
+    proposals = await _filter_cortex_records(request, caller, proposals, blackboard)
     return {"proposals": proposals, "count": len(proposals)}
 
 
@@ -251,7 +322,7 @@ class DismissRequest(BaseModel):
 
 
 @router.post("/cortex/proposals/dismiss")
-async def dismiss_proposals(body: DismissRequest, user: UserContext = Depends(require_auth)):
+async def dismiss_proposals(body: DismissRequest, user: UserContext = Depends(require_platform_admin_if_enabled)):
     """Mark proposals as dismissed by timestamp.
 
     Dismissed proposals are filtered from GET by default (use ?include_dismissed=true to see them).

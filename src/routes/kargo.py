@@ -10,10 +10,13 @@
 """Kargo stage status REST endpoint -- polling fallback for WS-only kargo_stages_update."""
 from __future__ import annotations
 
-from fastapi import APIRouter
+from fastapi import APIRouter, Depends, Request
 from pydantic import BaseModel
 
 from ..dependencies import get_brain
+from ..iam.authz_tenant_deps import require_tenant_read
+from ..iam.models import PrincipalContext
+from .tenant_http_helpers import filter_bound_records_for_request
 
 router = APIRouter(tags=["kargo"])
 
@@ -36,16 +39,17 @@ class KargoStageSnapshot(BaseModel):
     analysis_run: str = ""
 
 
+def _kargo_candidates(stage: dict) -> list[tuple[str, str]]:
+    return ([("kargo_project", p)] if (p := str(stage.get("project") or "").strip()) else []) + ([("service", s)] if (s := str(stage.get("service") or "").strip()) else [])
+
+
 @router.get("/api/kargo/stages", response_model=list[KargoStageSnapshot])
-async def list_failed_stages() -> list[KargoStageSnapshot]:
+async def list_failed_stages(request: Request, caller: PrincipalContext = Depends(require_tenant_read)) -> list[KargoStageSnapshot]:
     """Return current failed Kargo stage snapshots from the observer cache."""
-    try:
-        brain = await get_brain()
-    except RuntimeError:
-        return []
+    try: brain = await get_brain()
+    except RuntimeError: return []
     observer = brain.agents.get("_kargo_observer")
-    if not observer:
-        return []
-    return [KargoStageSnapshot(**s) for s in observer.get_failed_stages()]
+    if not observer: return []
+    return [KargoStageSnapshot(**s) for s in await filter_bound_records_for_request(request, caller, observer.get_failed_stages(), _kargo_candidates)]
 
 

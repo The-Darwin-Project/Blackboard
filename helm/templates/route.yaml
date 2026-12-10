@@ -1,5 +1,8 @@
 # BlackBoard/helm/templates/route.yaml
 {{- if .Values.route.enabled }}
+{{- if and .Values.route.tls.enabled (eq .Values.route.tls.termination "passthrough") (or ((.Values.iam | default dict).enabled | default false) ((.Values.dex | default dict).enabled | default false) (ne (((.Values.trustedProxy | default dict).existingSecret) | default "") "")) }}
+{{- fail "route.tls.termination=passthrough is not permitted when IAM, Dex, or TrustedProxy auth is enabled" -}}
+{{- end }}
 apiVersion: route.openshift.io/v1
 kind: Route
 metadata:

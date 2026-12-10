@@ -19,6 +19,7 @@
 //    On /workspace the in-memory selection survives so the inspector stays populated, while sessionStorage never resurrects the closed event on `/`.
 import { createContext, useContext, useState, useEffect, useCallback, useMemo, useRef, type ReactNode } from 'react';
 import { useWSMessage, useWSConnection, useWSReconnect } from './WebSocketContext';
+import { useWorkspaceScope } from './WorkspaceScopeContext';
 import { useQueueInvalidation, useActiveEvents } from '../hooks/useQueue';
 import { useKargoStages, useKargoStagesInvalidation } from '../hooks/useKargo';
 import { getAgents, notifyOnboardingRequired } from '../api/client';
@@ -113,18 +114,23 @@ export function OpsControlProvider({ children }: { children: ReactNode }) {
   }, []);
 
   const [registeredAgents, setRegisteredAgents] = useState<AgentRegistryEntry[]>([]);
+  const { queryScopeKey } = useWorkspaceScope();
 
   useEffect(() => {
+    let cancelled = false;
     const fetchAgents = async () => {
       try {
         const agents = await getAgents();
-        if (Array.isArray(agents)) setRegisteredAgents(agents);
+        if (!cancelled && Array.isArray(agents)) setRegisteredAgents(agents);
       } catch { /* fire-and-forget */ }
     };
     fetchAgents();
     const id = setInterval(fetchAgents, 10_000);
-    return () => clearInterval(id);
-  }, []);
+    return () => {
+      cancelled = true;
+      clearInterval(id);
+    };
+  }, [queryScopeKey]);
 
   const { data: kargoStages = [] } = useKargoStages();
   const { setKargoStages, invalidateKargoStages } = useKargoStagesInvalidation();

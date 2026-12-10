@@ -61,6 +61,9 @@ import uuid
 from datetime import datetime
 from typing import TYPE_CHECKING, Any
 
+from ..iam.authz_tenancy import infer_tenant_stamp, is_private_casual_general
+from ..iam.runtime import is_tenancy_enforced
+
 if TYPE_CHECKING:
     from ..models import EventDocument
 
@@ -387,6 +390,9 @@ class Archivist:
         for consistent schema and authorization boundary enforcement.
         """
         try:
+            if is_tenancy_enforced() and infer_tenant_stamp(event).workspace_scope == "private":
+                logger.debug("Archivist skipping private event %s", getattr(event, "id", "?"))
+                return
             if not await self._ensure_initialized():
                 return
 
@@ -474,8 +480,8 @@ class Archivist:
             vector = await self._embed(embed_text)
 
             point_id = str(uuid.uuid5(uuid.NAMESPACE_URL, f"darwin:{event.id}"))
-            summary["event_id"] = event.id
-            summary["closed_at"] = time.time()
+            stamp = infer_tenant_stamp(event)
+            summary.update({"event_id": event.id, "closed_at": time.time(), "workspace_scope": stamp.workspace_scope, "team_id": stamp.team_id, "workspace_id": stamp.workspace_id, "created_by_email": stamp.created_by_email})
 
             await self._vector_store.upsert(
                 collection=COLLECTION_NAME,
@@ -570,8 +576,8 @@ class Archivist:
         vector = await self._embed(embed_text)
 
         point_id = str(uuid.uuid5(uuid.NAMESPACE_URL, f"darwin:{event.id}"))
-        summary["event_id"] = event.id
-        summary["closed_at"] = time.time()
+        stamp = infer_tenant_stamp(event)
+        summary.update({"event_id": event.id, "closed_at": time.time(), "workspace_scope": stamp.workspace_scope, "team_id": stamp.team_id, "workspace_id": stamp.workspace_id, "created_by_email": stamp.created_by_email})
 
         await self._vector_store.upsert(
             collection=COLLECTION_NAME,
@@ -644,6 +650,8 @@ class Archivist:
                     continue
 
                 payload = memory.get("payload", {})
+                if is_tenancy_enforced() and infer_tenant_stamp(payload).workspace_scope == "private":
+                    continue
                 service = payload.get("service")
                 await self._extract_and_store_graph(payload, service, eid)
                 backfilled += 1
@@ -679,7 +687,7 @@ class Archivist:
             backfilled = 0
             for eid, _ in missing:
                 event = await blackboard.get_event(eid)
-                if event:
+                if event and not (is_tenancy_enforced() and is_private_casual_general(event)):
                     logger.info(f"Backfill: archiving missed event {eid}")
                     await self.archive_event(event)
                     backfilled += 1

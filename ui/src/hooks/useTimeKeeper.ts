@@ -1,4 +1,6 @@
 // BlackBoard/ui/src/hooks/useTimeKeeper.ts
+// @ai-rules:
+// 1. [Constraint]: Scope useSchedules queryKey via scopedKey(..., queryScopeKey); mutations invalidate prefix QUERY_KEY across scopes.
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   createSchedule,
@@ -9,12 +11,15 @@ import {
   updateSchedule,
 } from '../api/client';
 import type { ScheduleCreatePayload } from '../api/client';
+import { useWorkspaceScope } from '../contexts/WorkspaceScopeContext';
+import { scopedKey } from '../utils/workspaceScope';
 
 const QUERY_KEY = ['timekeeper-schedules'];
 
 export function useSchedules() {
+  const { queryScopeKey } = useWorkspaceScope();
   return useQuery({
-    queryKey: QUERY_KEY,
+    queryKey: scopedKey(QUERY_KEY, queryScopeKey),
     queryFn: getSchedules,
     refetchInterval: 30_000,
   });

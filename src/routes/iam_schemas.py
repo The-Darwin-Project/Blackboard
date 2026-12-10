@@ -5,9 +5,10 @@
 """Pydantic schemas and error mappers for /api/iam/* endpoints."""
 from __future__ import annotations
 from dataclasses import asdict
+import re
 from typing import Annotated, Any, Optional
 from fastapi import HTTPException
-from pydantic import BaseModel, Field, model_validator, ConfigDict
+from pydantic import BaseModel, Field, field_validator, model_validator, ConfigDict
 from src.iam.authz_privilege import is_effective_iam_active
 from src.iam.models import (
     AdminGuardrailError, DuplicatePendingRequestError, IAMDatabaseUnavailableError,
@@ -27,12 +28,21 @@ class SafeBaseModel(BaseModel):
                 for item in v:
                     if isinstance(item, str) and ("\x00" in item or any(0xD800 <= ord(c) <= 0xDFFF for c in item)): raise ValueError(f"Invalid characters in {k}")
         return self
+_SLACK_CHAN_RE = re.compile(r"^C[A-Z0-9]{4,31}$")
+def _validate_slack_channel_id(v: Optional[str]) -> Optional[str]:
+    if v is None: return None
+    cleaned = v.strip()
+    if not cleaned: return None
+    if not _SLACK_CHAN_RE.match(cleaned): raise ValueError("slack_channel_id must be a public Slack channel ID (^C[A-Z0-9]{4,31}$)")
+    return cleaned
 class TeamCreateRequest(SafeBaseModel):
-    slug: str = Field(..., min_length=1, max_length=64, pattern=r"^[a-z0-9][a-z0-9_-]*$")
+    slug: str = Field(..., min_length=1, max_length=63, pattern=r"^[a-z0-9][a-z0-9_-]*$")
     name: str = Field(..., min_length=1, max_length=120)
     description: str = Field(default="", max_length=500)
     idp_groups: list[Annotated[str, Field(min_length=1, max_length=256)]] = Field(default_factory=list, max_length=50)
-class TeamUpdateRequest(SafeBaseModel): name: Optional[str] = Field(default=None, min_length=1, max_length=120); description: Optional[str] = Field(default=None, max_length=500); idp_groups: Optional[list[Annotated[str, Field(min_length=1, max_length=256)]]] = Field(default=None, max_length=50)
+    slack_channel_id: Optional[str] = None
+    _check_ch = field_validator("slack_channel_id")(_validate_slack_channel_id)
+class TeamUpdateRequest(SafeBaseModel): name: Optional[str] = Field(default=None, min_length=1, max_length=120); description: Optional[str] = Field(default=None, max_length=500); idp_groups: Optional[list[Annotated[str, Field(min_length=1, max_length=256)]]] = Field(default=None, max_length=50); slack_channel_id: Optional[str] = None; _check_ch = field_validator("slack_channel_id")(_validate_slack_channel_id)
 class MembershipUpsertRequest(SafeBaseModel):
     role: TeamRole
 class JoinRequestCreate(SafeBaseModel): team_slug: str = Field(..., min_length=1, max_length=64); requested_role: TeamRole = "member"; message: str = Field(default="", max_length=1000)

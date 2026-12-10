@@ -6,6 +6,8 @@
 import { useInfiniteQuery } from '@tanstack/react-query';
 import { searchReports, type ReportSearchParams } from '../api/client';
 import type { ReportSearchResponse } from '../api/types';
+import { useWorkspaceScope } from '../contexts/WorkspaceScopeContext';
+import { scopedKey } from '../utils/workspaceScope';
 
 export interface ReportSearchFilters {
   startTime?: number;
@@ -20,8 +22,9 @@ export interface ReportSearchFilters {
 const PAGE_SIZE = 50;
 
 export function useReportSearch(filters: ReportSearchFilters) {
+  const { queryScopeKey } = useWorkspaceScope();
   return useInfiniteQuery<ReportSearchResponse>({
-    queryKey: ['reportSearch', filters],
+    queryKey: scopedKey(['reportSearch', filters], queryScopeKey),
     queryFn: ({ pageParam }) => {
       const params: ReportSearchParams = {
         limit: PAGE_SIZE,

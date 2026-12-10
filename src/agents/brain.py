@@ -338,6 +338,8 @@ from ..models import (
     _resolve_domain,
     _resolve_phase,
 )
+from ..iam.authz_tenancy import infer_tenant_stamp
+from ..iam.runtime import is_tenancy_enforced
 from ..ports import BroadcastPort, JarvisPeerPort
 from ..utils.event_markdown import event_to_markdown
 from ..utils.jira_context import extract_jira_context
@@ -356,6 +358,7 @@ from ..utils.vcs_approval import is_stale_verification_gitlab_mirror
 from . import llm as _llm_pkg
 from .dispatch import dispatch_to_agent, send_cancel, RETRYABLE_SENTINEL
 from .event_state_tail import format_event_state_tail
+from .tenant_tail import format_tenant_overlay, is_cross_event_visible, is_private_casual_general
 from .prefix_builder import (
     GLOBAL_CORE_EXTRA_PATHS,
     build_global_core_si,
@@ -1578,6 +1581,8 @@ async def _build_event_state_tail_block(
             other = await _safe_bb_call(bb, "get_event", eid)
             if not other or not getattr(other, "event", None):
                 continue
+            if not is_cross_event_visible(event, other):
+                continue
             other_svc = getattr(other, "service", None)
             if other_svc == event.service:
                 other_conv = getattr(other, "conversation", None) or []
@@ -1596,12 +1601,18 @@ async def _build_event_state_tail_block(
 
     # 7. Live recent_closed
     if context_cache is not None and "_cached_recent_closed" in context_cache:
-        recent_closed_raw = context_cache["_cached_recent_closed"]
+        recent_closed_raw, rc_filtered = context_cache["_cached_recent_closed"], bool(context_cache.get("_cached_recent_closed_filtered"))
     else:
         raw_rc = await _safe_bb_call(bb, "get_recent_closed_for_service", event.service, minutes=15)
-        recent_closed_raw = raw_rc if isinstance(raw_rc, (list, tuple)) else []
-        if context_cache is not None:
-            context_cache["_cached_recent_closed"] = recent_closed_raw
+        recent_closed_raw, rc_filtered = (raw_rc if isinstance(raw_rc, (list, tuple)) else []), False
+    if recent_closed_raw and is_tenancy_enforced() and not rc_filtered:
+        recent_closed_raw = [
+            it for it in recent_closed_raw
+            if isinstance((cid := it[0] if isinstance(it, (list, tuple)) and it else None), str)
+            and (cand := await _safe_bb_call(bb, "get_event", cid)) is not None and is_cross_event_visible(event, cand)
+        ]
+    if context_cache is not None:
+        context_cache["_cached_recent_closed"], context_cache["_cached_recent_closed_filtered"] = recent_closed_raw, True
     recent_closed_lines: list[str] = []
     now_ts = time.time()
     for item in recent_closed_raw:
@@ -1612,12 +1623,21 @@ async def _build_event_state_tail_block(
 
     # 8. Live service journal
     journal_lines: list[str] = []
+    is_priv_event = is_tenancy_enforced() and infer_tenant_stamp(event).workspace_scope == "private"
     journal_fn = getattr(brain, "_get_journal_cached", None)
     if callable(journal_fn):
         try:
-            raw_journal = journal_fn(event.service)
-            if inspect.isawaitable(raw_journal):
-                raw_journal = await raw_journal
+            raw_journal = None
+            if is_priv_event:
+                try: supports_kw = "include_private_general" in inspect.signature(journal_fn).parameters
+                except (TypeError, ValueError): supports_kw = False
+                raw_journal = journal_fn(event.service, include_private_general=False) if supports_kw else await _safe_bb_call(bb, "get_journal", event.service, include_private_general=False)
+            else:
+                raw_journal = journal_fn(event.service)
+            if inspect.isawaitable(raw_journal): raw_journal = await raw_journal
+            if is_tenancy_enforced() and isinstance(raw_journal, (list, tuple)) and raw_journal:
+                from .handlers_lookup import _filter_journal_entries_for_caller
+                raw_journal = await _filter_journal_entries_for_caller(bb, event, list(raw_journal), service_name=event.service)
             if isinstance(raw_journal, (list, tuple)) and raw_journal:
                 journal_lines.append(
                     f"Service ops journal available ({len(raw_journal)} entries). Last: {raw_journal[-1]}"
@@ -1678,8 +1698,11 @@ async def _build_event_state_tail_block(
         except Exception:
             pass
 
-    # 11. Transient micro-overlays
+    # 11. Transient micro-overlays (plus tenant workspace overlay when IAM is enabled)
     transient_overlays = _build_transient_overlays(brain, context_cache)
+    if is_tenancy_enforced():
+        stamp = infer_tenant_stamp(event)
+        transient_overlays = [format_tenant_overlay(workspace_scope=stamp.workspace_scope, team_id=stamp.team_id, workspace_id=stamp.workspace_id, created_by_email=stamp.created_by_email), *transient_overlays]
 
     return format_event_state_tail(
         compass=compass,
@@ -2104,14 +2127,13 @@ class Brain:
         """Public accessor for the cognitive graph API."""
         return self._skill_loader
 
-    async def _get_journal_cached(self, service: str) -> list[str]:
+    async def _get_journal_cached(self, service: str, *, include_private_general: bool = True) -> list[str]:
         """Get journal with 60s in-memory cache. Invalidated on close_event."""
-        now = time.time()
-        cached = self._journal_cache.get(service)
-        if cached and (now - cached[0]) < self.JOURNAL_CACHE_TTL:
-            return cached[1]
-        entries = await self.blackboard.get_journal(service)
-        self._journal_cache[service] = (now, entries)
+        cache_key, now = (service if include_private_general else f"{service}:no_priv"), time.time()
+        cached = self._journal_cache.get(cache_key)
+        if cached and (now - cached[0]) < self.JOURNAL_CACHE_TTL: return cached[1]
+        entries = await (self.blackboard.get_journal(service) if include_private_general else self.blackboard.get_journal(service, include_private_general=False))
+        self._journal_cache[cache_key] = (now, entries)
         return entries
 
     # Sources that bypass the global WIP cap entirely (admitted immediately).
@@ -4527,16 +4549,15 @@ class Brain:
                 if eid == event.id:
                     continue
                 other = await self.blackboard.get_event(eid)
-                if other and other.service == event.service:
+                if other and other.service == event.service and is_cross_event_visible(event, other):
                     has_related = True
                     break
             flags["has_related"] = has_related
 
-            recent_closed = await self.blackboard.get_recent_closed_for_service(
-                event.service, minutes=15
-            )
-            flags["_cached_recent_closed"] = recent_closed
-            flags["has_recent_closed"] = bool(recent_closed)
+            recent_closed = await self.blackboard.get_recent_closed_for_service(event.service, minutes=15)
+            if recent_closed and is_tenancy_enforced():
+                recent_closed = [it for it in recent_closed if isinstance((cid := it[0] if isinstance(it, (list, tuple)) and it else None), str) and (cand := await self.blackboard.get_event(cid)) is not None and is_cross_event_visible(event, cand)]
+            flags["_cached_recent_closed"], flags["_cached_recent_closed_filtered"], flags["has_recent_closed"] = recent_closed, True, bool(recent_closed)
 
             flags["_cached_mermaid"] = ""
             flags["has_graph_edges"] = (
@@ -7328,15 +7349,14 @@ class Brain:
             await self.blackboard.persist_report(event_id)
         except Exception as e:
             logger.warning(f"Report persistence failed for {event_id} (non-fatal): {e}")
-        # Append to service ops journal (temporal memory)
+        # Append to service ops journal (temporal memory; skip private events)
         if event:
             turns = len(event.conversation)
-            await self.blackboard.append_journal(
-                event.service,
-                f"[{event_id}] {summary}"
-            )
-            # Invalidate journal cache for this service (immediate freshness)
-            self._journal_cache.pop(event.service, None)
+            if not (is_tenancy_enforced() and infer_tenant_stamp(event).workspace_scope == "private"):
+                await self.blackboard.append_journal(event.service, f"[{event_id}] {summary}")
+                # Invalidate journal cache for this service (immediate freshness)
+                self._journal_cache.pop(event.service, None)
+                self._journal_cache.pop(f"{event.service}:no_priv", None)
             # Archive to deep memory (fire-and-forget, non-blocking).
             # Re-fetch post-close: the pre-close `event` snapshot lacks the final
             # closing turns (summary, close_reason) that Archivist needs to see.
@@ -7553,7 +7573,7 @@ class Brain:
         logger.critical(f"EMERGENCY STOP: {cancelled} tasks cancelled")
         return cancelled
 
-    async def create_kargo_event(self, project: str, stage: str, *, directive: str = "") -> dict:
+    async def create_kargo_event(self, project: str, stage: str, *, directive: str = "", user: Any = None) -> dict:
         """Create a Kargo event from the dashboard (user right-click -> Create Event)."""
         observer = self.agents.get("_kargo_observer")
         if observer is None:
@@ -7567,14 +7587,38 @@ class Brain:
             if aligner is None:
                 return {"status": "error", "detail": "Aligner not available"}
             aligner_kwargs = {k: v for k, v in status.items() if not k.startswith("_")}
-            event_id = await aligner.handle_failed_promotion(**aligner_kwargs)
+
+            from ..iam.authz_tenancy import TenantStamp, can_mutate_tenant_item, resolve_interactive_scope
+            from ..iam.binding_resolver import resolve_automated_stamp
+            from ..iam.models import IAMForbiddenError, PrincipalContext
+            from ..iam.runtime import is_tenancy_enforced
+
+            if is_tenancy_enforced():
+                auto_stamp = await resolve_automated_stamp([("kargo_project", project), ("service", status["service"])])
+                if user is not None and isinstance(user, PrincipalContext):
+                    if not can_mutate_tenant_item(user, auto_stamp, min_team_role="member"):
+                        return {"status": "forbidden", "detail": "Insufficient permissions for Kargo project"}
+                    if auto_stamp.workspace_scope == "team":
+                        stamp = TenantStamp("team", auto_stamp.team_id, auto_stamp.workspace_id, getattr(user, "email", None))
+                    else:
+                        try: stamp = resolve_interactive_scope(user, requested_scope=getattr(user, "default_scope", None))
+                        except IAMForbiddenError as exc: return {"status": "forbidden", "detail": str(exc)}
+                else:
+                    stamp = auto_stamp
+                aligner_kwargs.update({"workspace_scope": stamp.workspace_scope, "team_id": stamp.team_id, "workspace_id": stamp.workspace_id, "created_by_email": stamp.created_by_email})
+            if hasattr(aligner, "trigger_kargo_event"):
+                event_id = await aligner.trigger_kargo_event(**aligner_kwargs, enforce_dedup=True)
+            else:
+                for _k in ("workspace_scope", "team_id", "workspace_id", "created_by_email"): aligner_kwargs.pop(_k, None)
+                event_id = await aligner.handle_failed_promotion(**aligner_kwargs)
             if event_id and directive:
+                from ..auth import prompt_display_name
                 user_turn = ConversationTurn(
                     turn=2,
                     actor="user",
                     action="message",
                     thoughts=directive,
-                    user_name="dashboard",
+                    user_name=prompt_display_name(user) if user is not None else "dashboard",
                 )
                 await self.blackboard.append_turn(event_id, user_turn)
             if event_id:
@@ -7872,13 +7916,14 @@ class Brain:
                         except Exception as e:
                             logger.warning(f"Report persistence failed for {eid} (non-fatal): {e}")
                         # Write to ops journal so Brain has temporal context for stale closures
-                        try:
-                            await self.blackboard.append_journal(
-                                event.service,
-                                f"{event.event.reason} -- stale closure on restart ({len(event.conversation)} turns)"
-                            )
-                        except Exception as e:
-                            logger.warning(f"Startup journal append failed for {eid} (non-fatal): {e}")
+                        if not (is_tenancy_enforced() and infer_tenant_stamp(event).workspace_scope == "private"):
+                            try:
+                                await self.blackboard.append_journal(
+                                    event.service,
+                                    f"[{eid}] Stale closure on restart ({len(event.conversation)} turns)"
+                                )
+                            except Exception as e:
+                                logger.warning(f"Startup journal append failed for {eid} (non-fatal): {e}")
                         # Broadcast closure to UI + Slack (notifies active threads)
                         try:
                             await self._broadcast({

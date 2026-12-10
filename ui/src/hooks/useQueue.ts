@@ -27,10 +27,13 @@ import {
   type HeadhunterItemActionPayload,
 } from '../api/client';
 import type { ActiveEvent, EventDocument, EventEvidence, MessageStatus, ConversationTurn } from '../api/types';
+import { useWorkspaceScope } from '../contexts/WorkspaceScopeContext';
+import { scopedKey } from '../utils/workspaceScope';
 
 export function useActiveEvents() {
+  const { queryScopeKey } = useWorkspaceScope();
   return useQuery({
-    queryKey: ['activeEvents'],
+    queryKey: scopedKey(['activeEvents'], queryScopeKey),
     queryFn: getActiveEvents,
     // 10s polling safety net: catches ghost events when WS event_closed was
     // sent to a dead connection (e.g., page refresh during active processing).
@@ -40,8 +43,9 @@ export function useActiveEvents() {
 }
 
 export function useClosedEvents(limit = 50) {
+  const { queryScopeKey } = useWorkspaceScope();
   return useQuery({
-    queryKey: ['closedEvents', limit],
+    queryKey: scopedKey(['closedEvents', limit], queryScopeKey),
     queryFn: () => getClosedEvents(limit),
     refetchInterval: 10_000,
     refetchOnWindowFocus: true,
@@ -49,8 +53,9 @@ export function useClosedEvents(limit = 50) {
 }
 
 export function useWaitingApprovalEvents() {
+  const { queryScopeKey } = useWorkspaceScope();
   return useQuery({
-    queryKey: ['waitingApprovalEvents'],
+    queryKey: scopedKey(['waitingApprovalEvents'], queryScopeKey),
     queryFn: getWaitingApprovalEvents,
     refetchInterval: 30_000,
     refetchOnWindowFocus: true,
@@ -58,8 +63,9 @@ export function useWaitingApprovalEvents() {
 }
 
 export function useEventDocument(eventId: string | null) {
+  const { queryScopeKey } = useWorkspaceScope();
   return useQuery({
-    queryKey: ['eventDocument', eventId],
+    queryKey: scopedKey(['eventDocument', eventId], queryScopeKey),
     queryFn: () => getEventDocument(eventId!),
     enabled: !!eventId,
     refetchInterval: 5_000,
@@ -72,8 +78,9 @@ export function useEventDocument(eventId: string | null) {
 }
 
 export function useHeadhunterPending() {
+  const { queryScopeKey } = useWorkspaceScope();
   return useQuery({
-    queryKey: ['headhunterPending'],
+    queryKey: scopedKey(['headhunterPending'], queryScopeKey),
     queryFn: getHeadhunterPending,
     refetchInterval: 30_000,
     refetchOnWindowFocus: true,
@@ -81,8 +88,9 @@ export function useHeadhunterPending() {
 }
 
 export function useHeadhunterStatus() {
+  const { queryScopeKey } = useWorkspaceScope();
   return useQuery({
-    queryKey: ['headhunterStatus'],
+    queryKey: scopedKey(['headhunterStatus'], queryScopeKey),
     queryFn: getHeadhunterStatus,
     refetchInterval: 30_000,
     refetchOnWindowFocus: true,
@@ -130,8 +138,9 @@ export function useHeadhunterItemAction() {
 }
 
 export function useAlignerPending() {
+  const { queryScopeKey } = useWorkspaceScope();
   return useQuery({
-    queryKey: ['alignerPending'],
+    queryKey: scopedKey(['alignerPending'], queryScopeKey),
     queryFn: getAlignerPending,
     refetchInterval: 30_000,
     refetchOnWindowFocus: true,
@@ -139,8 +148,9 @@ export function useAlignerPending() {
 }
 
 export function useJenkinsPending() {
+  const { queryScopeKey } = useWorkspaceScope();
   return useQuery({
-    queryKey: ['jenkinsPending'],
+    queryKey: scopedKey(['jenkinsPending'], queryScopeKey),
     queryFn: getJenkinsPending,
     refetchInterval: 30_000,
     refetchOnWindowFocus: true,
@@ -155,7 +165,7 @@ const HH_INVALIDATE_COOLDOWN_MS = 1500;
 export function useQueueInvalidation() {
   const queryClient = useContext(QueryClientContext);
   const optimisticPatchTurn = (eventId: string, turn: ConversationTurn) => {
-    queryClient?.setQueryData<EventDocument>(['eventDocument', eventId], (old) => old ? { ...old, conversation: old.conversation.map((t: ConversationTurn) => t.turn === turn.turn ? turn : t) } : old);
+    queryClient?.setQueriesData<EventDocument>({ queryKey: ['eventDocument', eventId] }, (old) => old ? { ...old, conversation: old.conversation.map((t: ConversationTurn) => t.turn === turn.turn ? turn : t) } : old);
   };
   const hhCooldownTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const hhPendingTrailingRef = useRef(false);
@@ -205,7 +215,7 @@ export function useQueueInvalidation() {
     invalidateAligner: () => queryClient?.invalidateQueries({ queryKey: ['alignerPending'] }),
     invalidateJenkins: () => queryClient?.invalidateQueries({ queryKey: ['jenkinsPending'] }),
     optimisticRemoveEvent: (eventId: string) => {
-      queryClient?.setQueryData<ActiveEvent[]>(['activeEvents'], (old) =>
+      queryClient?.setQueriesData<ActiveEvent[]>({ queryKey: ['activeEvents'] }, (old) =>
         old ? old.filter((e) => e.id !== eventId) : old,
       );
     },
@@ -216,7 +226,7 @@ export function useQueueInvalidation() {
       eventId: string,
       patch: Omit<Partial<ActiveEvent>, 'evidence'> & { evidence?: Partial<EventEvidence> },
     ) => {
-      queryClient?.setQueryData<ActiveEvent[]>(['activeEvents'], (old) => {
+      queryClient?.setQueriesData<ActiveEvent[]>({ queryKey: ['activeEvents'] }, (old) => {
         if (!old) return old;
         return old.map((e) => {
           if (e.id !== eventId) return e;
@@ -229,7 +239,7 @@ export function useQueueInvalidation() {
           };
         });
       });
-      queryClient?.setQueryData<EventDocument>(['eventDocument', eventId], (old) => {
+      queryClient?.setQueriesData<EventDocument>({ queryKey: ['eventDocument', eventId] }, (old) => {
         if (!old) return old;
         return {
           ...old,
@@ -242,7 +252,7 @@ export function useQueueInvalidation() {
       });
     },
     optimisticUpdateTurnStatus: (eventId: string, status: MessageStatus, turns: number[] | 'all') => {
-      queryClient?.setQueryData(['eventDocument', eventId], (old: EventDocument | undefined) => {
+      queryClient?.setQueriesData<EventDocument>({ queryKey: ['eventDocument', eventId] }, (old) => {
         if (!old?.conversation) return old;
         return {
           ...old,

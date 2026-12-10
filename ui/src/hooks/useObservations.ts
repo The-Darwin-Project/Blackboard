@@ -6,10 +6,13 @@
 import { useQuery } from '@tanstack/react-query';
 import { getEventObservations, getGlobalObservations } from '../api/client';
 import type { ObservationsResponse } from '../api/types';
+import { useWorkspaceScope } from '../contexts/WorkspaceScopeContext';
+import { scopedKey } from '../utils/workspaceScope';
 
 export function useObservations(eventId: string | null, isActive: boolean) {
+  const { queryScopeKey } = useWorkspaceScope();
   return useQuery<ObservationsResponse>({
-    queryKey: ['observations', eventId],
+    queryKey: scopedKey(['observations', eventId], queryScopeKey),
     queryFn: () => getEventObservations(eventId!),
     enabled: !!eventId,
     refetchInterval: isActive ? 15_000 : false,
@@ -18,8 +21,9 @@ export function useObservations(eventId: string | null, isActive: boolean) {
 }
 
 export function useGlobalObservations(filters?: { name?: string; service?: string }) {
+  const { queryScopeKey } = useWorkspaceScope();
   return useQuery<ObservationsResponse>({
-    queryKey: ['observations', 'global', filters?.name, filters?.service],
+    queryKey: scopedKey(['observations', 'global', filters?.name, filters?.service], queryScopeKey),
     queryFn: () => getGlobalObservations(filters),
     refetchInterval: 30_000,
     staleTime: 20_000,
