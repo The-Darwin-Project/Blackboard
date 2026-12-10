@@ -46,7 +46,8 @@
 //    The read-only allowlist is verb-based -- extend READ/SAFE sets here, or set HOOK_EXTRA_ALLOWED_TOOLS in
 //    validate-mutations.sh's env, rather than loosening the shell wrapper.
 'use strict';
-const { spawnSync } = require('child_process');
+const cp = require('child_process');
+const os = require('os');
 const fs = require('fs');
 const path = require('path');
 
@@ -54,6 +55,7 @@ const PROTECTED = new Set(['main', 'master']);
 const SHELLS = new Set(['bash', 'sh', 'zsh', 'dash', 'ksh', 'ash']);
 const HTTP_CLIENTS = new Set(['curl', 'wget', 'http', 'https', 'xh', 'xhs']);
 const MAX_DEPTH = 4;
+const UNSAFE_WS_RE = /[\x0b\x0c\u0085\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000\ufeff]/;
 
 // ---------------------------------------------------------------------------------------------
 // Shell tokenizer
@@ -94,7 +96,13 @@ function matchBacktick(str, start) {
   return Math.min(j, str.length);
 }
 
-const isWordStart = (str, j, lo) => j === lo || /[\s;&|()]/.test(str[j - 1]);
+function isWordStart(str, j, lo) {
+  if (j === lo) return true;
+  if (!/[ \t\n;&|()]/.test(str[j - 1])) return false;
+  let bs = 0;
+  for (let k = j - 2; k >= lo && str[k] === '\\'; k--) bs++;
+  return (bs % 2) === 0;
+}
 
 // Parse `<<[-]WORD` starting at str[i] === '<' (not `<<<`). Returns { delim, strip, quoted, next } or null.
 function readHeredocStart(str, i) {
@@ -143,11 +151,88 @@ function skipHeredocBodies(str, i, pending) {
   return { next: i, bodies, ok };
 }
 
+function matchBrace(str, start, depth = 0) {
+  if (depth > 32) return str.length + 1;
+  const n = str.length;
+  const UNTERM = n + 1;
+  let j = start;
+  while (j < n) {
+    const c = str[j];
+    if (c === '}') return j + 1;
+    if (c === '\\') {
+      if (j + 1 >= n) return UNTERM;
+      j += 2;
+      continue;
+    }
+    if (c === '$' && str[j + 1] === "'") {
+      const r = scanAnsiC(str, j + 2);
+      if (!r.closed) return UNTERM;
+      j = r.end;
+      continue;
+    }
+    if (c === "'") {
+      const k = str.indexOf("'", j + 1);
+      if (k === -1) return UNTERM;
+      j = k + 1;
+      continue;
+    }
+    if (c === '"') {
+      j++;
+      while (j < n && str[j] !== '"') {
+        if (str[j] === '\\') {
+          if (j + 1 >= n) return UNTERM;
+          j += 2;
+          continue;
+        }
+        if (str[j] === '$' && str[j + 1] === '(') {
+          j = matchParen(str, j + 2, depth + 1);
+          if (j > n) return UNTERM;
+          continue;
+        }
+        if (str[j] === '$' && str[j + 1] === '{') {
+          j = matchBrace(str, j + 2, depth + 1);
+          if (j > n) return UNTERM;
+          continue;
+        }
+        if (str[j] === '`') {
+          const k = matchBacktick(str, j + 1);
+          if (k >= n) return UNTERM;
+          j = k + 1;
+          continue;
+        }
+        j++;
+      }
+      if (j >= n) return UNTERM;
+      j++;
+      continue;
+    }
+    if (c === '$' && str[j + 1] === '(') {
+      j = matchParen(str, j + 2, depth + 1);
+      if (j > n) return UNTERM;
+      continue;
+    }
+    if (c === '$' && str[j + 1] === '{') {
+      j = matchBrace(str, j + 2, depth + 1);
+      if (j > n) return UNTERM;
+      continue;
+    }
+    if (c === '`') {
+      const k = matchBacktick(str, j + 1);
+      if (k >= n) return UNTERM;
+      j = k + 1;
+      continue;
+    }
+    j++;
+  }
+  return UNTERM;
+}
+
 // Quote-, comment-, heredoc- and nesting-aware: returns the index just past the ')' matching the '(' before `start`,
 // or n + 1 when the construct is UNTERMINATED (callers must fail closed). Quotes ('..', "..", $'..'), backticks,
 // ${..}, `# comments`, heredoc bodies and nested $( ) must not close the substitution early; otherwise the remainder
 // of the command is re-parsed with the wrong state and a trailing `git push origin main` hides.
-function matchParen(str, start) {
+function matchParen(str, start, rdepth = 0) {
+  if (rdepth > 32) return str.length + 1;
   const n = str.length;
   const UNTERM = n + 1;
   let depth = 1;
@@ -162,7 +247,8 @@ function matchParen(str, start) {
       j++;
       while (j < n && str[j] !== '"') {
         if (str[j] === '\\') { j += 2; continue; }
-        if (str[j] === '$' && str[j + 1] === '(') { j = matchParen(str, j + 2); if (j > n) return UNTERM; continue; }
+        if (str[j] === '$' && str[j + 1] === '(') { j = matchParen(str, j + 2, rdepth + 1); if (j > n) return UNTERM; continue; }
+        if (str[j] === '$' && str[j + 1] === '{') { j = matchBrace(str, j + 2, rdepth + 1); if (j > n) return UNTERM; continue; }
         if (str[j] === '`') { const k = matchBacktick(str, j + 1); if (k >= n) return UNTERM; j = k + 1; continue; }
         j++;
       }
@@ -170,7 +256,7 @@ function matchParen(str, start) {
       j++; continue;
     }
     if (c === '`') { const k = matchBacktick(str, j + 1); if (k >= n) return UNTERM; j = k + 1; continue; }
-    if (c === '$' && str[j + 1] === '{') { const k = str.indexOf('}', j + 2); if (k === -1) return UNTERM; j = k + 1; continue; }
+    if (c === '$' && str[j + 1] === '{') { j = matchBrace(str, j + 2, rdepth + 1); if (j > n) return UNTERM; continue; }
     if (c === '#' && isWordStart(str, j, start)) { const k = str.indexOf('\n', j); j = k === -1 ? n : k; continue; }
     if (c === '<' && str[j + 1] === '<' && str[j + 2] !== '<') {
       const hd = readHeredocStart(str, j);
@@ -216,6 +302,11 @@ function bodySubstitutions(body, nested, quoteAware = false) {
       const end = matchParen(body, i + 2);
       if (end > body.length) { unsafe = true; nested.push(body.slice(i + 2)); break; }
       nested.push(body.slice(i + 2, Math.max(i + 2, end - 1)));
+      i = end - 1;
+    } else if (body[i] === '$' && body[i + 1] === '{') {
+      const end = matchBrace(body, i + 2);
+      if (end > body.length) { unsafe = true; nested.push(body.slice(i + 2)); break; }
+      if (bodySubstitutions(body.slice(i + 2, Math.max(i + 2, end - 1)), nested, false)) unsafe = true;
       i = end - 1;
     } else if (body[i] === '`') {
       const end = matchBacktick(body, i + 1);
@@ -263,6 +354,15 @@ function parseShell(str) {
     nested.push(str.slice(start, end));
     return end + 1;
   };
+  const grabBrace = (start) => {
+    const end = matchBrace(str, start);
+    const closed = end <= n;
+    if (!closed) unsafe = true;
+    const body = str.slice(start, closed ? end - 1 : n);
+    if (bodySubstitutions(body, nested, false)) unsafe = true;
+    cur += '${' + body.replace(/\s+/g, '_') + '}';
+    return Math.min(end, n);
+  };
   const readHeredocBodies = () => {
     const r = skipHeredocBodies(str, i, pending);
     i = r.next;
@@ -277,6 +377,7 @@ function parseShell(str) {
     redirTail = false;
     if (c === '\\') {
       if (str[i + 1] === '\n') { i += 2; continue; }
+      if (str[i + 1] === '\r' || UNSAFE_WS_RE.test(str[i + 1] || '')) unsafe = true;
       cur += str[i + 1] ?? ''; has = true; i += 2; continue;
     }
     if (c === "'") {
@@ -290,8 +391,9 @@ function parseShell(str) {
     if (c === '"') {
       i++; has = true;
       while (i < n && str[i] !== '"') {
-        if (str[i] === '\\' && i + 1 < n) { cur += str[i + 1]; i += 2; continue; }
+        if (str[i] === '\\' && i + 1 < n) { if (str[i + 1] === '\n') { i += 2; continue; } cur += str[i + 1]; i += 2; continue; }
         if (str[i] === '$' && str[i + 1] === '(') { i = grabParen(i + 2); cur += '$SUBST'; continue; }
+        if (str[i] === '$' && str[i + 1] === '{') { i = grabBrace(i + 2); continue; }
         if (str[i] === '`') { i = grabTick(i + 1); cur += '$SUBST'; continue; }
         cur += str[i]; i++;
       }
@@ -299,6 +401,7 @@ function parseShell(str) {
       i++; continue;
     }
     if (c === '$' && str[i + 1] === '(') { i = grabParen(i + 2); cur += '$SUBST'; has = true; continue; }
+    if (c === '$' && str[i + 1] === '{') { i = grabBrace(i + 2); has = true; continue; }
     if ((c === '<' || c === '>') && str[i + 1] === '(') { i = grabParen(i + 2); cur += '$SUBST'; has = true; continue; }
     if (c === '`') { i = grabTick(i + 1); cur += '$SUBST'; has = true; continue; }
     if (c === '#' && !has) { const e = str.indexOf('\n', i); i = e === -1 ? n : e; continue; } // comment to end of line
@@ -322,16 +425,25 @@ function parseShell(str) {
       continue;
     }
     if (c === ';' || c === '&' || c === '|' || c === '\n' || c === '(' || c === ')') {
-      // `>&` / `2>&1` / `&>` are redirections, not command separators. Only an UNQUOTED < or > counts, so
-      // `echo ">" & git merge` still splits at the '&'.
-      if (c === '&' && (prevRedir || str[i + 1] === '>')) { cur += c; has = true; i++; continue; }
+      // `>&` / `2>&1` / `&>` / `>|` are redirections, not command separators.
+      if (c === '|' && prevRedir && /^\d*>$/.test(cur)) { cur += c; has = true; i++; continue; }
+      if (c === '&' && (prevRedir || str[i + 1] === '>')) {
+        if (has && !prevRedir && !/^\d*$/.test(cur)) pushTok();
+        cur += c; has = true; i++; continue;
+      }
       pushCmd(); i++;
       if (c === '\n' && pending.length) readHeredocBodies();
       continue;
     }
-    if (c === ' ' || c === '\t' || c === '\r') { pushTok(); i++; continue; }
-    if ((c === '<' || c === '>') && (!has || /^\d*$/.test(cur) || cur === '&')) curRedir = true;
-    if (c === '<' || c === '>') redirTail = true;
+    if (c === '\r' && str[i + 1] === '\n') { pushCmd(); i += 2; if (pending.length) readHeredocBodies(); continue; }
+    if (c === ' ' || c === '\t') { pushTok(); i++; continue; }
+    if (c === '\r' || UNSAFE_WS_RE.test(c)) { unsafe = true; cur += c; has = true; i++; continue; }
+    if (c === '<' || c === '>') {
+      if (has && !curRedir && !/^\d+$/.test(cur) && cur !== '&') pushTok();
+      else if (curRedir && !/^\d*(>>?\|?|<<?<?|>&|<&|&>>?)$/.test(cur + c)) pushTok();
+      curRedir = true;
+      redirTail = true;
+    }
     cur += c; has = true; i++;
   }
   if (pending.length) unsafe = true; // heredoc operator with no body at all
@@ -445,7 +557,7 @@ const MAX_GIT_SPAWNS = 8;
 function gitQuery(args) {
   if (Date.now() >= CTX.deadline || CTX.spawns >= MAX_GIT_SPAWNS) return { ok: false, out: '' };
   CTX.spawns++;
-  const r = spawnSync('git', args, {
+  const r = cp.spawnSync('git', args, {
     encoding: 'utf8', timeout: GIT_TIMEOUT_MS, killSignal: 'SIGKILL', cwd: CTX.cwd, stdio: ['ignore', 'pipe', 'ignore'],
   });
   if (r.error || r.signal) return { ok: false, out: '' };
@@ -608,6 +720,7 @@ function gitGuard(args, depth) {
   const rest = args.slice(i + 1);
   if (DYN.test(sub)) return true; // git $SUB / ${X} / m{er,}ge / mer*: dynamic subcommand
   if (sub === 'merge') return true;
+  if (sub === 'commit-tree') return true;
   if (sub === 'config') return configWriteGuard(rest);
   if (sub === 'push') return pushGuard(rest, dirOverride);
   if (sub && !GIT_BUILTINS.has(sub)) {
@@ -843,6 +956,80 @@ function combineCategories(c1, c2) {
   return null;
 }
 
+const SHELL_BOOL_LONG = new Set([
+  '--login', '--norc', '--noprofile', '--posix', '--restricted', '--verbose',
+  '--noediting', '--dump-strings', '--dump-po-strings', '--debugger', '--wordexp', '--pretty-print',
+]);
+function extractShellWrapperPayload(bin, rest) {
+  if (SHELLS.has(bin)) {
+    let cFlag = false;
+    let sFlag = false;
+    const operands = [];
+    for (let i = 0; i < rest.length; i++) {
+      const a = rest[i];
+      if (a === '--' || a === '-') {
+        if (a === '-' && !cFlag && i + 1 >= rest.length) return { kind: 'unseen' };
+        operands.push(...rest.slice(i + 1));
+        break;
+      }
+      if (a.startsWith('-') || a.startsWith('+')) {
+        if (DYN.test(a)) return { kind: 'unseen' };
+        if (a.startsWith('--')) {
+          if (SHELL_BOOL_LONG.has(a)) continue;
+          return { kind: 'unseen' };
+        }
+        if (/^[-+][A-Za-z]+$/.test(a)) {
+          if (a.includes('c')) cFlag = true;
+          if (a.includes('s')) sFlag = true;
+          const oCount = (a.slice(1).match(/[oO]/g) || []).length;
+          if (i + oCount >= rest.length) return { kind: 'unseen' };
+          i += oCount;
+          continue;
+        }
+        return { kind: 'unseen' };
+      }
+      operands.push(...rest.slice(i));
+      break;
+    }
+    if (cFlag) {
+      return operands.length > 0 ? { kind: 'inline', script: operands[0] } : { kind: 'unseen' };
+    }
+    if (sFlag || operands.length === 0) return { kind: 'unseen' };
+    const scriptFile = operands[0];
+    if (DYN.test(scriptFile) || /^(\/dev\/(stdin|fd\/)|\/proc\/[^/]+\/fd\/)/.test(scriptFile)) {
+      return { kind: 'unseen' };
+    }
+    return { kind: 'file' };
+  }
+  if (bin === 'su' || bin === 'script' || bin === 'runuser') {
+    for (let i = 0; i < rest.length; i++) {
+      const a = rest[i];
+      if (a === '--') {
+        const after = rest.slice(i + 1);
+        return after.length ? { kind: 'tokens', tokens: after } : null;
+      }
+      if (/^-[A-Za-z]*c[A-Za-z]*$/.test(a) || a === '--command' || a === '--session-command') {
+        return rest[i + 1] !== undefined ? { kind: 'inline', script: rest[i + 1] } : { kind: 'unseen' };
+      }
+      if (/^--(?:session-)?command=/.test(a)) {
+        return { kind: 'inline', script: a.slice(a.indexOf('=') + 1) };
+      }
+    }
+    if (bin === 'runuser') {
+      for (let i = 0; i < rest.length; i++) {
+        if ((rest[i] === '-u' || rest[i] === '--user') && i + 2 < rest.length) {
+          return { kind: 'tokens', tokens: rest.slice(i + 2) };
+        }
+        if (/^--user=/.test(rest[i]) && i + 1 < rest.length) {
+          return { kind: 'tokens', tokens: rest.slice(i + 1) };
+        }
+      }
+    }
+    return null;
+  }
+  return null;
+}
+
 function analyzeTokens(tokens, depth, strict) {
   const redirs = tokens.redirs || [];
   const t = stripPrefix(tokens);
@@ -867,21 +1054,15 @@ function analyzeTokens(tokens, depth, strict) {
     }
     return 'git_merge';
   }
-  if (SHELLS.has(bin)) {
-    const ci = rest.findIndex((x) => /^-[A-Za-z]*c[A-Za-z]*$/.test(x));
-    if (ci !== -1 && rest[ci + 1] !== undefined) return analyzeString(rest[ci + 1], depth + 1, true);
-    // `bash -s [-- args]` reads the program from stdin even when positional args follow.
-    if (rest.some((x) => /^-[A-Za-z]*s[A-Za-z]*$/.test(x))) return 'git_merge';
-    // No -c and no script file: the shell reads its program from stdin (`... | bash`, `bash <<EOF`, `bash -s`,
-    // here-strings) which cannot be inspected => needs approval. `bash script.sh` is NOT flagged (file body unseen).
-    const hasScript = rest.some((x, k) => !x.startsWith('-') && !(k > 0 && /^-[A-Za-z]*[oO]$/.test(rest[k - 1])));
-    return hasScript ? null : 'git_merge';
+  const w = extractShellWrapperPayload(bin, rest);
+  if (w) {
+    if (w.kind === 'inline') return analyzeString(w.script, depth + 1, true);
+    if (w.kind === 'tokens') return analyzeTokens(w.tokens, depth + 1, strict);
+    return w.kind === 'unseen' ? 'git_merge' : null;
   }
-  if (bin === 'su' || bin === 'script' || bin === 'runuser') { // `su -c 'cmd' user`, `script -qc 'cmd' file`
-    const ci = rest.findIndex((x) => /^-[A-Za-z]*c$/.test(x) || /^--command(=|$)/.test(x));
-    if (ci === -1) return null;
-    const sc = rest[ci].includes('=') ? rest[ci].slice(rest[ci].indexOf('=') + 1) : rest[ci + 1];
-    return sc === undefined ? null : analyzeString(sc, depth + 1, true);
+  if (bin === 'source' || bin === '.') {
+    if (!rest.length || DYN.test(rest[0]) || /^(\/dev\/(stdin|fd\/)|\/proc\/[^/]+\/fd\/)/.test(rest[0])) return 'git_merge';
+    return null;
   }
   if (bin === 'find') {
     // Accumulate across EVERY -exec/-execdir/-ok/-okdir clause: `find . -exec oc rsh x \; -exec git merge m \;` is
@@ -1120,6 +1301,14 @@ function approvalVerdict(approval, localSha, category = 'git_merge') {
 // Keep in sync with SHELL_TOOLS in validate-mutations.sh. Claude Code's tool is named `Bash`.
 const SHELL_TOOLS = new Set(['bash', 'shell', 'run_in_terminal', 'execute_command', 'run_shell_command', 'run_command', 'execute']);
 
+function hasConflictingEnvelopes(d) {
+  if (!d || typeof d !== 'object') return true;
+  const count = Number(d.toolCall !== undefined && d.toolCall !== null)
+    + Number(d.tool_name !== undefined || d.tool_input !== undefined)
+    + Number(d.functionCall !== undefined && d.functionCall !== null);
+  return count > 1;
+}
+
 // Classify a PreToolUse payload (agy {toolCall:{name,args}} or Claude {tool_name,tool_input}).
 // Returns null if malformed, else { name, guard, readok, cmd, isShell, guardCategory }.
 function classify(d, opts = {}) {
@@ -1128,6 +1317,7 @@ function classify(d, opts = {}) {
   CTX.aliasCache = new Map();
   CTX.deadline = Date.now() + (opts.budgetMs || 1500);
   if (!d || typeof d !== 'object' || Array.isArray(d)) return null;
+  if (hasConflictingEnvelopes(d)) return null;
   let name = d.toolCall?.name || d.tool_name || d.functionCall?.name || '';
   if (!name || typeof name !== 'string') return null;
   name = name.trim();
@@ -1164,6 +1354,33 @@ if (require.main === module) {
       try { out = JSON.stringify(classify(JSON.parse(raw), { cwd: process.env.MERGE_GUARD_CWD || undefined, budgetMs: 1500 })); } catch { out = 'null'; }
       process.stdout.write(out);
     });
+
+  } else if (process.argv[2] === '--normalize') {
+    let flatten = process.argv.includes('--flatten-newlines');
+    const chunks = [];
+    process.stdin.on('data', (c) => chunks.push(c));
+    process.stdin.on('end', () => {
+      const rawBuf = Buffer.concat(chunks);
+      if (rawBuf.includes(0)) process.exit(2);
+      const raw = rawBuf.toString('utf8');
+      let stripped, norm;
+      try {
+        const joined = joinContinuationsAndValidate(raw);
+        stripped = canonicalizePaths(stripToolResults(joined));
+        norm = canonicalizePaths(maskQuotes(stripped, 0));
+      } catch (e) {
+        if (e && e.message === 'NUL') process.exit(2);
+        process.exit(1);
+      }
+      const mut = (hasReadOnlyHttpMutation(raw) || hasReadOnlyHttpMutation(stripped)) ? '1' : '0';
+      if (flatten) {
+        stripped = stripped.replace(/\n/g, ';');
+        norm = norm.replace(/\n/g, ';');
+      }
+      if (stripped.includes('\0') || norm.includes('\0')) process.exit(2);
+      process.stdout.write("OK\0" + stripped + "\0" + norm + "\0" + mut + "\0");
+      process.exit(0);
+    });
   } else if (process.argv[2] === '--readonly') {
     // node merge-guard.js --readonly <role>  =>  1 | 0 (shared predicate, ../roles.js)
     let ro = true;
@@ -1189,4 +1406,612 @@ if (require.main === module) {
   }
 }
 
-module.exports = { shellNeedsGuard, classifyTool, classify, approvalVerdict, parseShell, nameTokens };
+module.exports = { shellNeedsGuard, classifyTool, classify, approvalVerdict, parseShell, nameTokens, SHELL_TOOLS, NATIVE_MUTATION, hasReadOnlyHttpMutation, hasConflictingEnvelopes, extractShellWrapperPayload };
+
+
+
+function stripToolResults(str) {
+  let re = /(^|[\s=<>"'@,]|:(?!\/\/))([^\s=<>"'@,;:|&()]+)/g;
+  return str.replace(re, (m, prefix, p) => {
+    if (!p.includes('/.claude/projects/')) return m;
+    let parts = p.split('/');
+    let tcIdx = parts.indexOf('.claude');
+    if (tcIdx === -1 || tcIdx + 3 >= parts.length) return m;
+    if (parts[tcIdx + 1] !== 'projects' || parts[tcIdx + 3] !== 'tool-results') return m;
+    if (parts.includes('..')) return m;
+    let fullPath = p;
+    if (p.startsWith('~/')) fullPath = (process.env.HOME || os.homedir()) + p.slice(1);
+    else if (p.startsWith('$HOME/')) fullPath = (process.env.HOME || os.homedir()) + p.slice(5);
+    else if (p.startsWith('${HOME}/')) fullPath = (process.env.HOME || os.homedir()) + p.slice(7);
+    
+    try {
+      if (!path.isAbsolute(fullPath)) return m;
+      let cur = '/';
+      let segments = fullPath.split('/').filter(Boolean);
+      for (let seg of segments) {
+        cur = path.join(cur, seg);
+        let st = fs.lstatSync(cur);
+        if (st.isSymbolicLink()) return m;
+      }
+      let st = fs.lstatSync(fullPath);
+      if (!st.isFile() || st.nlink !== 1) return m;
+      let toolResultsDir = parts.slice(0, tcIdx + 4).join('/');
+      if (p.startsWith('~/') || p.startsWith('$')) {
+         toolResultsDir = fullPath.split('/').slice(0, fullPath.split('/').indexOf('.claude') + 4).join('/');
+      }
+      if (!fs.realpathSync(fullPath).startsWith(fs.realpathSync(toolResultsDir) + path.sep)) return m;
+      return prefix + '/tmp/claude-tool-result-ok';
+    } catch(e) {
+      return m;
+    }
+  });
+}
+
+function canonicalizePaths(cmdStr) {
+  let re = /(^|[\s=<>"'@,]|:(?!\/\/))([^\s=<>"'@,:]+)/g;
+  return cmdStr.replace(re, (m, prefix, p) => {
+    if (p.startsWith('://') || p.includes('://')) return m;
+    let isTilde = p === '~' || p.startsWith('~/');
+    let isHome = p.startsWith('$HOME/') || p.startsWith('${HOME}/');
+    let isAbs = p.startsWith('/');
+    let hasDotDot = /(^|\/)\.\.(\/|$)/.test(p);
+    if (!isTilde && !isHome && !isAbs && !hasDotDot) return m;
+    
+    let expanded = p;
+    if (isTilde) expanded = (process.env.HOME || os.homedir()) + expanded.slice(1);
+    else if (p.startsWith('$HOME/')) expanded = (process.env.HOME || os.homedir()) + expanded.slice(5);
+    else if (p.startsWith('${HOME}/')) expanded = (process.env.HOME || os.homedir()) + expanded.slice(7);
+    else if (!isAbs && hasDotDot) expanded = path.posix.resolve(process.cwd(), expanded);
+    
+    let parts = expanded.split('/');
+    let res = [];
+    for (let i = 0; i < parts.length; i++) {
+       if (parts[i] === '' && i > 0 && i < parts.length - 1) continue; 
+       if (parts[i] === '.') continue;
+       if (parts[i] === '..') {
+          if (res.length > 0 && res[res.length - 1] !== '..') {
+             if (res[res.length - 1] === '') {} // don't pop leading slash
+             else res.pop();
+          } else res.push('..');
+       } else {
+          res.push(parts[i]);
+       }
+    }
+    let norm = res.join('/');
+    if (norm.startsWith('//')) norm = '/' + norm.slice(2);
+    
+    let prev = '';
+    while (norm !== prev) {
+       prev = norm;
+       norm = norm.replace(/^\/proc\/(?:self|thread-self|[0-9]+)\/(?:root|cwd)(?=\/|$)/, '');
+       if (norm === '') norm = '/';
+       else if (!norm.startsWith('/') && prev.startsWith('/')) norm = '/' + norm; // preserve absolute
+    }
+    // after stripping proc, if it was // it might be /
+    if (norm.startsWith('//')) norm = '/' + norm.slice(2);
+    return prefix + norm;
+  });
+}
+
+function joinContinuationsAndValidate(str) {
+  function cleanBraceJoined(inner, depth = 0) {
+    if (depth > 32) throw new Error('unclosed');
+    let res = '';
+    const n = inner.length;
+    for (let i = 0; i < n; ) {
+      const c = inner[i];
+      if (c === '\\') {
+        if (inner[i + 1] === '\n') {
+          i += 2;
+          continue;
+        }
+        res += inner.slice(i, i + 2);
+        i += i + 1 < n ? 2 : 1;
+        continue;
+      }
+      if (c === '$' && inner[i + 1] === "'") {
+        const r = scanAnsiC(inner, i + 2);
+        if (!r.closed) throw new Error('unclosed');
+        if (r.text.includes('\0')) throw new Error('NUL');
+        res += inner.slice(i, r.end);
+        i = r.end;
+        continue;
+      }
+      if (c === "'") {
+        const k = inner.indexOf("'", i + 1);
+        if (k === -1) throw new Error('unclosed');
+        res += inner.slice(i, k + 1);
+        i = k + 1;
+        continue;
+      }
+      if (c === '"') {
+        res += '"';
+        i++;
+        while (i < n && inner[i] !== '"') {
+          if (inner[i] === '\\') {
+            if (inner[i + 1] === '\n') {
+              i += 2;
+              continue;
+            }
+            res += inner.slice(i, i + 2);
+            i += i + 1 < n ? 2 : 1;
+            continue;
+          }
+          if (inner[i] === '$' && inner[i + 1] === '(') {
+            const end = matchParen(inner, i + 2);
+            if (end > n) throw new Error('unclosed');
+            res += inner.slice(i, end);
+            i = end;
+            continue;
+          }
+          if (inner[i] === '$' && inner[i + 1] === '{') {
+            const end = matchBrace(inner, i + 2);
+            if (end > n) throw new Error('unclosed');
+            res += '${' + cleanBraceJoined(inner.slice(i + 2, end - 1), depth + 1) + '}';
+            i = end;
+            continue;
+          }
+          if (inner[i] === '`') {
+            const end = matchBacktick(inner, i + 1);
+            if (end >= n) throw new Error('unclosed');
+            res += inner.slice(i, end + 1);
+            i = end + 1;
+            continue;
+          }
+          res += inner[i++];
+        }
+        if (i >= n) throw new Error('unclosed');
+        res += '"';
+        i++;
+        continue;
+      }
+      if (c === '$' && inner[i + 1] === '(') {
+        const end = matchParen(inner, i + 2);
+        if (end > n) throw new Error('unclosed');
+        res += inner.slice(i, end);
+        i = end;
+        continue;
+      }
+      if (c === '$' && inner[i + 1] === '{') {
+        const end = matchBrace(inner, i + 2);
+        if (end > n) throw new Error('unclosed');
+        res += '${' + cleanBraceJoined(inner.slice(i + 2, end - 1), depth + 1) + '}';
+        i = end;
+        continue;
+      }
+      if (c === '`') {
+        const end = matchBacktick(inner, i + 1);
+        if (end >= n) throw new Error('unclosed');
+        res += inner.slice(i, end + 1);
+        i = end + 1;
+        continue;
+      }
+      res += inner[i++];
+    }
+    return res;
+  }
+
+  let res = '';
+  const n = str.length;
+  const pending = [];
+  for (let i = 0; i < n; ) {
+    const c = str[i];
+    if (c === '\\') {
+      if (str[i + 1] === '\n') {
+        i += 2;
+        continue;
+      }
+      if (str[i + 1] === '\r' || UNSAFE_WS_RE.test(str[i + 1] || '')) throw new Error('unsafe_ws');
+      res += str.slice(i, i + 2);
+      i += i + 1 < n ? 2 : 1;
+      continue;
+    }
+    if (c === '$' && str[i + 1] === "'") {
+      const r = scanAnsiC(str, i + 2);
+      if (!r.closed) throw new Error('unclosed');
+      if (r.text.includes('\0')) throw new Error('NUL');
+      res += str.slice(i, r.end);
+      i = r.end;
+      continue;
+    }
+    if (c === "'") {
+      const k = str.indexOf("'", i + 1);
+      if (k === -1) throw new Error('unclosed');
+      res += str.slice(i, k + 1);
+      i = k + 1;
+      continue;
+    }
+    if (c === '"') {
+      res += '"';
+      i++;
+      while (i < n && str[i] !== '"') {
+        if (str[i] === '\\') {
+          if (str[i + 1] === '\n' || (str[i + 1] === '\r' && str[i + 2] === '\n')) {
+            i += str[i + 1] === '\r' ? 3 : 2;
+            continue;
+          }
+          res += str.slice(i, i + 2);
+          i += i + 1 < n ? 2 : 1;
+          continue;
+        }
+        if (str[i] === '$' && str[i + 1] === '(') {
+          const end = matchParen(str, i + 2);
+          if (end > n) throw new Error('unclosed');
+          res += str.slice(i, end);
+          i = end;
+          continue;
+        }
+        if (str[i] === '$' && str[i + 1] === '{') {
+          const end = matchBrace(str, i + 2);
+          if (end > n) throw new Error('unclosed');
+          res += '${' + cleanBraceJoined(str.slice(i + 2, end - 1)) + '}';
+          i = end;
+          continue;
+        }
+        if (str[i] === '`') {
+          const end = matchBacktick(str, i + 1);
+          if (end >= n) throw new Error('unclosed');
+          res += str.slice(i, end + 1);
+          i = end + 1;
+          continue;
+        }
+        res += str[i++];
+      }
+      if (i >= n) throw new Error('unclosed');
+      res += '"';
+      i++;
+      continue;
+    }
+    if (c === '$' && str[i + 1] === '(') {
+      const end = matchParen(str, i + 2);
+      if (end > n) throw new Error('unclosed');
+      res += str.slice(i, end);
+      i = end;
+      continue;
+    }
+    if (c === '$' && str[i + 1] === '{') {
+      const end = matchBrace(str, i + 2);
+      if (end > n) throw new Error('unclosed');
+      res += '${' + cleanBraceJoined(str.slice(i + 2, end - 1)) + '}';
+      i = end;
+      continue;
+    }
+    if (c === '`') {
+      const end = matchBacktick(str, i + 1);
+      if (end >= n) throw new Error('unclosed');
+      res += str.slice(i, end + 1);
+      i = end + 1;
+      continue;
+    }
+    if (c === '#' && isWordStart(str, i, 0)) {
+      const end = str.indexOf('\n', i);
+      i = end === -1 ? n : end;
+      continue;
+    }
+    if (c === '<' && str[i + 1] === '<' && str[i + 2] !== '<') {
+      const hd = readHeredocStart(str, i);
+      pending.push(hd);
+      res += str.slice(i, hd.next);
+      i = hd.next;
+      continue;
+    }
+    if (c === '\r' && str[i + 1] === '\n') { i++; continue; }
+    if (c === '\n' && pending.length) {
+      res += '\n';
+      const r = skipHeredocBodies(str, i + 1, pending.splice(0, pending.length));
+      if (!r.ok) throw new Error('unclosed');
+      for (const b of r.bodies) {
+        if (!b.hd.quoted && bodySubstitutions(b.text, [], false)) throw new Error('unclosed');
+      }
+      res += str.slice(i + 1, r.next);
+      i = r.next;
+      continue;
+    }
+    if (c === '\r' || UNSAFE_WS_RE.test(c)) throw new Error('unsafe_ws');
+    res += c;
+    i++;
+  }
+  if (pending.length) throw new Error('unclosed');
+  return res;
+}
+
+function maskQuotes(str, depth = 0) {
+  function maskBrace(inner, depth, inDouble) {
+    if (depth > 32) throw new Error('depth');
+    let res = '';
+    let n = inner.length;
+    for (let i = 0; i < n; ) {
+      if (inner[i] === '\\') {
+         if (inner[i+1] === '\n') { i += 2; continue; }
+         if (i+1 < n) { res += (inner[i+1] === ' ' ? '_' : (inner[i+1] === 'x' ? 'x' : inner[i+1])); i+=2; } else i++;
+         continue;
+      }
+      if (inner[i] === '$' && inner[i+1] === "'") {
+         let r = scanAnsiC(inner, i+2);
+         if (!r.closed) throw new Error('unclosed');
+         if (r.text.includes('\0')) throw new Error('NUL');
+         res += r.text.replace(/\s+/g, '_');
+         i = r.end;
+         continue;
+      }
+      if (inner[i] === "'") {
+         let k = inner.indexOf("'", i+1);
+         if (k === -1) throw new Error('unclosed');
+         let sqBody = inner.slice(i+1, k);
+         if (inDouble) {
+            let subs = [];
+            if (bodySubstitutions(sqBody, subs, false)) throw new Error('unclosed');
+            res += subs.map(s => '$(' + maskQuotes(s, depth + 1) + ')').join('_');
+         } else {
+            res += sqBody.replace(/\s+/g, '_');
+         }
+         i = k + 1;
+         continue;
+      }
+      if (inner[i] === '"') {
+         i++;
+         while(i < n && inner[i] !== '"') {
+           if (inner[i] === '\\') {
+             if (inner[i+1] === '\n') { i += 2; continue; }
+             res += inner[i+1] ?? ''; i+=2; continue;
+           }
+           if (inner[i] === '$' && inner[i+1] === '(') {
+             let end = matchParen(inner, i+2);
+             if (end > n) throw new Error('unclosed');
+             res += '$(' + maskQuotes(inner.slice(i+2, end-1), depth+1) + ')';
+             i = end; continue;
+           }
+           if (inner[i] === '$' && inner[i+1] === '{') {
+             let end = matchBrace(inner, i+2);
+             if (end > n) throw new Error('unclosed');
+             res += '${' + maskBrace(inner.slice(i+2, end-1), depth+1, true) + '}';
+             i = end; continue;
+           }
+           if (inner[i] === '`') {
+             let end = matchBacktick(inner, i+1);
+             if (end >= n) throw new Error('unclosed');
+             res += '`' + maskQuotes(inner.slice(i+1, end), depth+1) + '`';
+             i = end + 1; continue;
+           }
+           if (inner[i] === ' ' || inner[i] === '\t' || inner[i] === '\r' || inner[i] === '\n') { res += '_'; i++; continue; }
+           res += inner[i]; i++;
+         }
+         if (i >= n) throw new Error('unclosed');
+         i++; continue;
+      }
+      if (inner[i] === '$' && inner[i+1] === '(') {
+         let end = matchParen(inner, i+2);
+         if (end > n) throw new Error('unclosed');
+         res += '$(' + maskQuotes(inner.slice(i+2, end-1), depth+1) + ')';
+         i = end; continue;
+      }
+      if (inner[i] === '$' && inner[i+1] === '{') {
+         let end = matchBrace(inner, i+2);
+         if (end > n) throw new Error('unclosed');
+         res += '${' + maskBrace(inner.slice(i+2, end-1), depth+1, inDouble) + '}';
+         i = end; continue;
+      }
+      if (inner[i] === '`') {
+         let end = matchBacktick(inner, i+1);
+         if (end >= n) throw new Error('unclosed');
+         res += '`' + maskQuotes(inner.slice(i+1, end), depth+1) + '`';
+         i = end + 1; continue;
+      }
+      if (inner[i] === ' ' || inner[i] === '\t' || inner[i] === '\r' || inner[i] === '\n') { res += '_'; i++; continue; }
+      res += inner[i]; i++;
+    }
+    return res;
+  }
+
+  if (depth > 32) throw new Error('depth');
+  let res = '';
+  let n = str.length;
+  let pending = [];
+  for (let i = 0; i < n; ) {
+    if (str[i] === '\\') {
+       if (str[i+1] === '\n') { i += 2; continue; }
+       if (str[i + 1] === '\r' || UNSAFE_WS_RE.test(str[i + 1] || '')) throw new Error('unsafe_ws');
+       if (i+1 < n) { res += (str[i+1] === ' ' ? '_' : (str[i+1] === 'x' ? 'x' : str[i+1])); i+=2; } else i++;
+       continue;
+    }
+    if (str[i] === '$' && str[i+1] === "'") {
+       let r = scanAnsiC(str, i+2);
+       if (!r.closed) throw new Error('unclosed');
+       if (r.text.includes('\0')) throw new Error('NUL');
+       res += r.text.replace(/\s+/g, '_');
+       i = r.end;
+       continue;
+    }
+    if (str[i] === "'") {
+       let k = str.indexOf("'", i+1);
+       if (k === -1) throw new Error('unclosed');
+       res += str.slice(i+1, k).replace(/\s+/g, '_');
+       i = k + 1;
+       continue;
+    }
+    if (str[i] === '"') {
+       i++;
+       while(i < n && str[i] !== '"') {
+         if (str[i] === '\\') {
+           if (str[i+1] === '\n') { i += 2; continue; }
+           res += str[i+1] ?? ''; i+=2; continue;
+         }
+         if (str[i] === '$' && str[i+1] === '(') {
+           let end = matchParen(str, i+2);
+           if (end > n) throw new Error('unclosed');
+           res += '$(' + maskQuotes(str.slice(i+2, end-1), depth+1) + ')';
+           i = end; continue;
+         }
+         if (str[i] === '$' && str[i+1] === '{') {
+           let end = matchBrace(str, i+2);
+           if (end > n) throw new Error('unclosed');
+           res += '${' + maskBrace(str.slice(i+2, end-1), depth+1, true) + '}';
+           i = end; continue;
+         }
+         if (str[i] === '`') {
+           let end = matchBacktick(str, i+1);
+           if (end >= n) throw new Error('unclosed');
+           res += '`' + maskQuotes(str.slice(i+1, end), depth+1) + '`';
+           i = end + 1; continue;
+         }
+         if (str[i] === ' ' || str[i] === '\t' || str[i] === '\r' || str[i] === '\n') { res += '_'; i++; continue; }
+         res += str[i]; i++;
+       }
+       if (i >= n) throw new Error('unclosed');
+       i++; continue;
+    }
+    if (str[i] === '$' && str[i+1] === '(') {
+       let end = matchParen(str, i+2);
+       if (end > n) throw new Error('unclosed');
+       res += '$(' + maskQuotes(str.slice(i+2, end-1), depth+1) + ')';
+       i = end; continue;
+    }
+    if (str[i] === '$' && str[i+1] === '{') {
+       let end = matchBrace(str, i+2);
+       if (end > n) throw new Error('unclosed');
+       res += '${' + maskBrace(str.slice(i+2, end-1), depth+1, false) + '}';
+       i = end; continue;
+    }
+    if (str[i] === '`') {
+       let end = matchBacktick(str, i+1);
+       if (end >= n) throw new Error('unclosed');
+       res += '`' + maskQuotes(str.slice(i+1, end), depth+1) + '`';
+       i = end + 1; continue;
+    }
+    if (str[i] === '#' && isWordStart(str, i, 0)) {
+       let end = str.indexOf('\n', i);
+       if (end === -1) end = n;
+       i = end; continue;
+    }
+    if (str[i] === '<' && str[i+1] === '<' && str[i+2] !== '<') {
+       let hd = readHeredocStart(str, i);
+       pending.push(hd);
+       res += str.slice(i, hd.next);
+       i = hd.next; continue;
+    }
+    if (str[i] === '\r' && str[i + 1] === '\n') { i++; continue; }
+    if (str[i] === '\n' && pending.length) {
+       res += '\n';
+       let r = skipHeredocBodies(str, i+1, pending.splice(0, pending.length));
+       if (!r.ok) throw new Error('unclosed');
+       for (let b of r.bodies) {
+         if (!b.hd.quoted) {
+            let subs = [];
+            let unsafe = bodySubstitutions(b.text, subs, false);
+            if (unsafe) throw new Error('unclosed');
+            if (subs.length) {
+               res += ' ; ' + subs.map(s => maskQuotes(s, depth+1)).join(' ; ');
+            }
+         }
+       }
+       i = r.next; continue;
+    }
+    if (str[i] === '\r' || UNSAFE_WS_RE.test(str[i])) throw new Error('unsafe_ws');
+    res += str[i]; i++;
+  }
+  if (pending.length) throw new Error('unclosed');
+  return res;
+}
+
+function hasReadOnlyHttpMutation(str, depth = 0) {
+  if (depth > MAX_DEPTH) return true;
+  let parsed = parseShell(str);
+  if (parsed.unsafe) return true;
+  for (let sub of parsed.nested) if (hasReadOnlyHttpMutation(sub, depth+1)) return true;
+  
+  let hasHttpBin = false;
+  for (let cmd of parsed.cmds) {
+    let t = stripPrefix(cmd);
+    if (!t.length) continue;
+    let b = base(t[0]).toLowerCase();
+    if (HTTP_CLIENTS.has(b)) hasHttpBin = true;
+  }
+  
+  for (let cmd of parsed.cmds) {
+    if (httpMutationInTokens(cmd, hasHttpBin, depth)) return true;
+  }
+  return false;
+}
+
+function httpMutationInTokens(cmd, hasHttpBin, depth) {
+  if (depth > MAX_DEPTH) return true;
+  let t = stripPrefix(cmd);
+  for (let sub of t.extras) if (hasReadOnlyHttpMutation(sub, depth+1)) return true;
+  for (let a of t.assigns) {
+     let n = a.split('=')[0].replace(/^\+/, '');
+     if (n === 'WGETRC' || n === 'CURL_HOME') return true;
+     if ((n === 'HOME' || n === 'XDG_CONFIG_HOME') && hasHttpBin) return true;
+  }
+  if (!t.length) return false;
+  if (/\s/.test(t[0])) return hasReadOnlyHttpMutation(t.join(' '), depth + 1);
+  if (t[0] !== '[' && t[0] !== '[[' && DYN.test(t[0])) {
+    if (t.length > 1 && t.slice(1).every((x) => x === '--help' || x === '-h' || x === '--version' || x === '-v')) return false;
+    return true;
+  }
+  let bin = base(t[0]).toLowerCase();
+  let rest = t.slice(1);
+  if (bin === 'source' || bin === '.') {
+    if (!rest.length || DYN.test(rest[0]) || /^(\/dev\/(stdin|fd\/)|\/proc\/[^/]+\/fd\/)/.test(rest[0])) return true;
+  }
+  if (/^(export|declare|typeset)$/.test(bin)) {
+     for (let arg of rest) {
+       let n = arg.split('=')[0];
+       if (n === 'WGETRC' || n === 'CURL_HOME') return true;
+       if ((n === 'HOME' || n === 'XDG_CONFIG_HOME') && hasHttpBin) return true;
+     }
+  }
+  if (bin === 'eval') {
+     if (!rest.length || rest.some((x) => DYN.test(x)) || hasReadOnlyHttpMutation(rest.join(' '), depth + 1)) return true;
+  }
+  const w = extractShellWrapperPayload(bin, rest);
+  if (w) {
+     if (w.kind === 'unseen') return true;
+     if (w.kind === 'inline' && hasReadOnlyHttpMutation(w.script, depth + 1)) return true;
+     if (w.kind === 'tokens' && httpMutationInTokens(w.tokens, hasHttpBin || w.tokens.some((tok) => HTTP_CLIENTS.has(base(tok).toLowerCase())), depth + 1)) return true;
+  }
+  if (bin === 'find') {
+     for (let i = 0; i < rest.length; i++) {
+       if (/^-(exec|execdir|ok|okdir)$/.test(rest[i])) {
+         let sub = [];
+         for (let j = i + 1; j < rest.length; j++) {
+           if (rest[j] === ';' || rest[j] === '+') break;
+           sub.push(rest[j]);
+         }
+         if (sub.length === 0 || httpMutationInTokens(sub, hasHttpBin || sub.some((tok) => HTTP_CLIENTS.has(base(tok).toLowerCase())), depth + 1)) return true;
+       }
+     }
+  }
+  if (HTTP_CLIENTS.has(bin)) {
+     let preDash = rest.includes('--') ? rest.slice(0, rest.indexOf('--')) : rest;
+     if (!isReadMethod(httpMethod(bin, preDash))) return true;
+     if (bin === 'curl') {
+       for (let j = 0; j < preDash.length; j++) {
+         let arg = preDash[j];
+         if (/^-[A-Za-z0-9]*[dFTK]/.test(arg)) return true;
+         if (/^-X=/i.test(arg)) {
+           if (!isReadMethod(arg.slice(3).toUpperCase())) return true;
+         }
+         if (/^--(conf|data|form|json|up)[a-z-]*(=|$)/i.test(arg)) return true;
+         if (/^--request(=|$)/i.test(arg)) {
+           let val = arg.includes('=') ? arg.split('=')[1] : preDash[j+1];
+           if (!isReadMethod((val||'').toUpperCase())) return true;
+         }
+       }
+     } else if (bin === 'wget') {
+       for (let j = 0; j < preDash.length; j++) {
+         let arg = preDash[j];
+         if (arg === '-e' || arg === '--execute') return true;
+         if (/^-[A-Za-z0-9]+/.test(arg) && !arg.startsWith('--')) {
+           let strippedArg = arg.replace(/[tOoPiBUTwQaDXIRA][^\s]*/g, '');
+           if (strippedArg.includes('e')) return true;
+         }
+         if (/^--(post-d|post-f|body-d|body-f|exe|conf)[a-z-]*(=|$)/i.test(arg)) return true;
+         if (/^--meth[a-z-]*(=|$)/i.test(arg)) {
+           let val = arg.includes('=') ? arg.split('=')[1] : preDash[j+1];
+           if (!isReadMethod((val||'').toUpperCase())) return true;
+         }
+       }
+     }
+  }
+  return false;
+}

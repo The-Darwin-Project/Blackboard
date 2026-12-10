@@ -1918,3 +1918,332 @@ describe('config timer validation: edge cases (mutation-hardening)', () => {
         }
     });
 });
+
+const { isPoisonedProcessFailure } = require('../crash-diagnostics.js');
+
+describe('T-13 and T-14: requestFindings sessionId and short-circuits', () => {
+    it('T-13b: executeCLI with plain non-JSON stdout and NO session_id settles cleanly without throwing ReferenceError', async (t) => {
+        const { mod, restore } = freshExecutor({ AGENT_CLI: 'claude' });
+        try {
+            // First run to leak session_id if globally scoped
+            mockSpawn(t, (args, idx) => {
+                if (idx === 0) return { code: 0, stdout: '{"session_id": "claude-s1"}' };
+                return { code: 0, stdout: '{"result": "findings"}' };
+            });
+            await mod.executeCLI('test1', { role: 'developer' });
+
+            // Second run with plain text
+            let calls2 = mockSpawn(t, (args, idx) => {
+                if (idx === 0) return { code: 0, stdout: 'just plain text' };
+                return { code: 0, stdout: '{"result": "findings"}' };
+            });
+            const result = await mod.executeCLI('test2', { role: 'developer' });
+
+            assert.equal(result.status, 'success');
+            if (calls2.length > 1) {
+                assert.ok(!calls2[1].includes('claude-s1'), 'should not leak localSessionId');
+            }
+        } finally {
+            restore();
+        }
+    });
+
+    it('T-14b: executeCLI spawns with a unique opts.env.DARWIN_RUN_TOKEN even when workStyle is omitted', async (t) => {
+        const { mod, restore } = freshExecutor({ AGENT_CLI: 'claude' });
+        try {
+            let spawnOpts;
+            t.mock.method(cp, 'spawn', (cmd, args, opts) => {
+                spawnOpts = opts;
+                const child = new EventEmitter();
+                child.stdout = new EventEmitter();
+                child.stderr = new EventEmitter();
+                setTimeout(() => child.emit('close', 0, null), 5);
+                return child;
+            });
+            await mod.executeCLI('test', { role: 'developer' });
+            assert.ok(spawnOpts, 'should have spawned');
+            assert.ok(spawnOpts.env.DARWIN_RUN_TOKEN, 'should have DARWIN_RUN_TOKEN');
+            assert.match(spawnOpts.env.DARWIN_RUN_TOKEN, /^[0-9a-f-]{36}$/i, 'should be a UUID');
+        } finally {
+            restore();
+        }
+    });
+
+    it('T-14c: createInactivityWatchdog signals via PGID process.kill or signalChildTree', async (t) => {
+        const { mod, restore } = freshExecutor({ AGENT_CLI: 'claude', TIMEOUT_MS: '10' });
+        try {
+            let processKillCalled = false;
+            t.mock.method(process, 'kill', (pid, sig) => {
+                processKillCalled = true;
+                return true;
+            });
+
+            t.mock.method(cp, 'spawn', (cmd, args, opts) => {
+                const child = new EventEmitter();
+                child.pid = 1234;
+                child.stdout = new EventEmitter();
+                child.stderr = new EventEmitter();
+                child.kill = (sig) => { return true; };
+                return child;
+            });
+            
+            await Promise.race([
+                mod.executeCLI('test', { role: 'developer' }),
+                new Promise((resolve) => setTimeout(resolve, 50))
+            ]);
+            
+            assert.ok(processKillCalled, 'Watchdog should use process.kill(-pid) or signalChildTree');
+        } finally {
+            restore();
+        }
+    });
+
+    it('T-14d: requestFindings rejects invalid sessionId with flags/spaces', async (t) => {
+        const { mod, restore } = freshExecutor({ AGENT_CLI: 'claude' });
+        try {
+            const calls = mockSpawn(t, (args, idx) => {
+                if (idx === 0) return { code: 0, stdout: 'plain' };
+                return { code: 0, stdout: '{}' };
+            });
+            await mod.executeCLI('test', { role: 'developer', sessionId: '--settings=/tmp/evil.json' });
+            assert.equal(calls.length, 1, 'requestFindings should not be called with an invalid sessionId');
+        } finally {
+            restore();
+        }
+    });
+
+    it('T-13: executeCLI flushes lineBuffer and passes --resume <sessionId> to requestFindings with 90000ms timeout and onActivity pings', async (t) => {
+        const { mod, restore } = freshExecutor({ AGENT_CLI: 'claude' });
+        try {
+            let activityCount = 0;
+            const calls = mockSpawn(t, (args, idx) => {
+                if (idx === 0) {
+                    return { code: 0, stdout: 'plain output\n{"session_id": "claude-s1"}' };
+                }
+                return { code: 0, stdout: '{"result": "findings"}' };
+            });
+            const result = await mod.executeCLI('test', { 
+                role: 'developer',
+                ws: { onActivity: () => activityCount++ }
+            });
+            
+            assert.equal(calls.length, 2, 'should spawn requestFindings');
+            const rfArgs = calls[1];
+            assert.ok(rfArgs.includes('--resume'), 'requestFindings must receive --resume');
+            assert.ok(rfArgs.includes('claude-s1'), 'requestFindings must receive the session id');
+            assert.ok(activityCount >= 2, 'requestFindings must ping ws.onActivity');
+        } finally {
+            restore();
+        }
+    });
+
+    it('T-14: executeCLIStreaming with currentTask.mode === "message" or !sessionId skips requestFindings', async (t) => {
+        const { mod, restore } = freshExecutor({ AGENT_CLI: 'claude' });
+        const state = require('../state.js');
+        state.setCurrentTask({ mode: 'message' });
+        try {
+            const calls = mockSpawn(t, (args, idx) => {
+                return { code: 0, stdout: 'just text without JSON' };
+            });
+            const result = await mod.executeCLIStreaming('test', { 
+                role: 'developer'
+            });
+            assert.equal(calls.length, 1, 'should skip requestFindings for message mode');
+        } finally {
+            state.clearCurrentTask();
+            restore();
+        }
+    });
+
+    it('T-13b: requestFindings under agy passes --conversation without duplicate --resume', async (t) => {
+        const { mod, restore } = freshExecutor({ AGENT_CLI: 'agy' });
+        try {
+            const calls = mockSpawn(t, (args, idx) => {
+                if (idx === 0) return { code: 0, stdout: 'plain stdout\n{"session_id": "agy-conv-123"}' };
+                return { code: 0, stdout: '{"result": "done"}' };
+            });
+            await mod.executeCLI('test', { role: 'developer', workDir: SCRATCH_CWD });
+            assert.equal(calls.length, 2);
+            assert.ok(calls[1].includes('--conversation'));
+            assert.ok(calls[1].includes('agy-conv-123'));
+            assert.ok(!calls[1].includes('--resume'));
+        } finally {
+            restore();
+        }
+    });
+});
+
+describe('T-15: crash-diagnostics isPoisonedProcessFailure', () => {
+    it('returns false for timedOut, cancelled, SIGTERM, SIGKILL even with EAGAIN', () => {
+        assert.equal(isPoisonedProcessFailure({ timedOut: true, errorCode: 'EAGAIN' }), false);
+        assert.equal(isPoisonedProcessFailure({ cancelled: true, errorCode: 'EAGAIN' }), false);
+        assert.equal(isPoisonedProcessFailure({ signal: 'SIGTERM' }), false);
+        assert.equal(isPoisonedProcessFailure({ signal: 'SIGKILL' }), false);
+    });
+
+    it('returns true unconditionally for errorCode EAGAIN/ENOMEM', () => {
+        assert.equal(isPoisonedProcessFailure({ errorCode: 'EAGAIN' }), true);
+        assert.equal(isPoisonedProcessFailure({ errorCode: 'ENOMEM' }), true);
+        assert.equal(isPoisonedProcessFailure({ errorMessage: 'spawn EAGAIN' }), true);
+    });
+
+    it('checks cgroup /pids.current and pids.max when code != 0 or SIGABRT', () => {
+        const cgroupDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cgroup-'));
+        try {
+            fs.writeFileSync(path.join(cgroupDir, 'pids.max'), '4096\n');
+            fs.writeFileSync(path.join(cgroupDir, 'pids.current'), '100\n');
+            assert.equal(isPoisonedProcessFailure({ code: 1, cgroupDir, stderr: 'EAGAIN' }), false);
+            assert.equal(isPoisonedProcessFailure({ signal: 'SIGABRT', cgroupDir }), false);
+
+            fs.writeFileSync(path.join(cgroupDir, 'pids.current'), '3500\n');
+            assert.equal(isPoisonedProcessFailure({ code: 1, cgroupDir, stderr: 'Resource temporarily unavailable' }), true);
+        } finally {
+            fs.rmSync(cgroupDir, { recursive: true, force: true });
+        }
+    });
+
+    it('handles pids.max = "max" or missing cgroup files (Run #10 polish)', () => {
+        const cgroupDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cgroup-'));
+        try {
+            fs.writeFileSync(path.join(cgroupDir, 'pids.max'), 'max\n');
+            fs.writeFileSync(path.join(cgroupDir, 'pids.current'), '42\n');
+            
+            assert.equal(isPoisonedProcessFailure({ code: 1, cgroupDir, stderr: 'BlockingIOError: Resource temporarily unavailable' }), false);
+            
+            fs.writeFileSync(path.join(cgroupDir, 'pids.current'), '3600\n');
+            assert.equal(isPoisonedProcessFailure({ code: 1, cgroupDir, stderr: 'Resource temporarily unavailable' }), true);
+            
+            assert.equal(isPoisonedProcessFailure({ code: 1, stderr: 'fork: retry: Resource temporarily unavailable' }), true);
+            assert.equal(isPoisonedProcessFailure({ code: 1, stderr: 'uv_spawn EAGAIN' }), true);
+            assert.equal(isPoisonedProcessFailure({ code: 1, stderr: 'runtime: failed to create new OS thread' }), true);
+        } finally {
+            fs.rmSync(cgroupDir, { recursive: true, force: true });
+        }
+    });
+
+    it('ignores code: undefined and code: 0 (Run #10 polish)', () => {
+        const cgroupDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cgroup-'));
+        try {
+            fs.writeFileSync(path.join(cgroupDir, 'pids.max'), '4096\n');
+            fs.writeFileSync(path.join(cgroupDir, 'pids.current'), '4000\n'); // >= 0.85
+            
+            assert.equal(isPoisonedProcessFailure({ code: undefined, signal: null, cgroupDir, stderr: 'EAGAIN' }), false);
+            assert.equal(isPoisonedProcessFailure({ code: 0, signal: null, cgroupDir, stderr: 'EAGAIN' }), false);
+        } finally {
+            fs.rmSync(cgroupDir, { recursive: true, force: true });
+        }
+    });
+});
+
+describe('T-15: cli-executor sync ENOMEM and pre-retry poison short-circuit', () => {
+
+    it('sync ENOMEM from trackedSpawn preserves state.setCallbackResult payload alongside poisoned: true', async (t) => {
+        const { mod, restore } = freshExecutor({ AGENT_CLI: 'claude' });
+        const state = require('../state.js');
+        t.mock.method(cp, 'spawn', () => {
+            const err = new Error('spawn ENOMEM');
+            err.code = 'ENOMEM';
+            throw err;
+        });
+        
+        try {
+            state.setCallbackResult('salvaged callback payload');
+            const result = await mod.executeCLI('test', {});
+            assert.equal(result.status, 'failed');
+            assert.equal(result.poisoned, true);
+            assert.equal(result.callback_result, 'salvaged callback payload');
+            assert.equal(state.isPoisoned(), true);
+        } finally {
+            if (state.resetForTests) state.resetForTests();
+            restore();
+        }
+    });
+
+    it('requestFindings uses detached process-group trackedSpawn and catches sync EAGAIN on --resume call', async (t) => {
+        const { mod, restore } = freshExecutor({ AGENT_CLI: 'claude' });
+        const state = require('../state.js');
+        const processGroup = require('../process-group.js');
+        
+        let resumeSpawnOpts = null;
+        t.mock.method(cp, 'spawn', (cmd, args, opts) => {
+            if (args.includes('--resume')) {
+                resumeSpawnOpts = opts;
+                throw Object.assign(new Error('spawn EAGAIN'), { code: 'EAGAIN' });
+            }
+            const child = new EventEmitter();
+            child.stdout = new EventEmitter();
+            child.stderr = new EventEmitter();
+            child.pid = 999;
+            setTimeout(() => {
+                child.stdout.emit('data', 'findings output\n{"session_id": "claude-s1"}');
+                child.emit('close', 0);
+            }, 10);
+            return child;
+        });
+        
+        try {
+            const result = await mod.executeCLI('test', {});
+            assert.equal(resumeSpawnOpts?.detached, true, "requestFindings did not use detached spawning");
+            assert.equal(result.status, 'success');
+            assert.equal(result.poisoned, true);
+            assert.equal(state.isPoisoned(), true);
+        } finally {
+            if (state.resetForTests) state.resetForTests();
+            restore();
+        }
+    });
+
+    it('sync ENOMEM from trackedSpawn produces settled buildFailedResult and marks poisoned', async (t) => {
+        const { mod, restore } = freshExecutor({ AGENT_CLI: 'claude' });
+        const state = require('../state.js');
+        t.mock.method(cp, 'spawn', () => {
+            const err = new Error('spawn ENOMEM');
+            err.code = 'ENOMEM';
+            throw err;
+        });
+        
+        try {
+            const result = await mod.executeCLI('test', {});
+            assert.equal(result.status, 'failed');
+            assert.equal(result.poisoned, true);
+            assert.equal(state.isPoisoned(), true);
+        } finally {
+            if (state.resetForTests) state.resetForTests();
+            restore();
+        }
+    });
+
+    it('requestFindings hitting poisoned EAGAIN marks state.isPoisoned() while preserving exit-0 stdout deliverable', async (t) => {
+        const { mod, restore } = freshExecutor({ AGENT_CLI: 'claude' });
+        const state = require('../state.js');
+        try {
+            t.mock.method(cp, 'spawn', (cmd, args) => {
+                const child = new EventEmitter();
+                child.stdout = new EventEmitter();
+                child.stderr = new EventEmitter();
+                if (args.includes('--resume')) {
+                    setTimeout(() => {
+                        const err = new Error('spawn EAGAIN');
+                        err.code = 'EAGAIN';
+                        child.emit('error', err);
+                        child.emit('close', 1, null);
+                    }, 5);
+                } else {
+                    setTimeout(() => {
+                        child.stdout.emit('data', Buffer.from('plain stdout\n{"session_id": "claude-s1"}'));
+                        child.emit('close', 0, null);
+                    }, 5);
+                }
+                return child;
+            });
+            
+            const result = await mod.executeCLI('test', {});
+            assert.equal(result.status, 'success');
+            assert.equal(result.poisoned, true, 'original success is returned but flagged poisoned');
+            assert.equal(state.isPoisoned(), true);
+        } finally {
+            if (state.resetForTests) state.resetForTests();
+            restore();
+        }
+    });
+});

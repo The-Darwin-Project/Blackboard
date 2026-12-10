@@ -45,6 +45,7 @@ from .sidecar_usage import (
     validate_usage_payload,
 )
 from .task_bridge import TaskBridge, ERROR_SENTINEL_TYPE
+from .pod_poison import DispatchMeta
 from .security import FORBIDDEN_PATTERNS, SecurityError
 
 logger = logging.getLogger(__name__)
@@ -263,6 +264,7 @@ async def dispatch_to_agent(
     effort: str = "",
     work_style: str = "autonomous",
     team_id: str | None = None,
+    *, meta_out: DispatchMeta | None = None,
 ) -> tuple[str, str | None]:
     """Send task to an available agent via persistent WS, return (result, session_id)."""
     if mode and mode not in KNOWN_AGENT_MODES:
@@ -297,7 +299,27 @@ async def dispatch_to_agent(
         agent_conn = await registry.get_available(role)
 
     if not agent_conn:
+        if meta_out is not None:
+            if agent_id:
+                cand = await registry.get_by_id(agent_id, include_poisoned=True)
+                if cand and getattr(cand, "poisoned", False):
+                    meta_out.poisoned = True
+                    meta_out.agent_id = cand.agent_id
+                    meta_out.pod_name = getattr(cand, "pod_name", "") or ""
+                    return RETRYABLE_SENTINEL, None
+            elif hasattr(registry, "get_all_by_event"):
+                cands = await registry.get_all_by_event(event_id, include_poisoned=True)
+                for cand in cands:
+                    if getattr(cand, "poisoned", False) and (cand.role == role or role in getattr(cand, "capabilities", ())):
+                        meta_out.poisoned = True
+                        meta_out.agent_id = cand.agent_id
+                        meta_out.pod_name = getattr(cand, "pod_name", "") or ""
+                        return RETRYABLE_SENTINEL, None
         return f"Error: No available agent for role {role}", None
+    else:
+        if meta_out is not None:
+            meta_out.agent_id = getattr(agent_conn, "agent_id", "")
+            meta_out.pod_name = getattr(agent_conn, "pod_name", "") or ""
 
     task_id = str(uuid.uuid4())
     queue = bridge.create_queue(task_id)
@@ -387,6 +409,11 @@ async def dispatch_to_agent(
                         default_cli=conn_cli, default_provider=conn_prov, team_id=team_id,
                     )
                     status = msg.get("status", "success")
+                    if msg.get("poisoned") is True and meta_out is not None:
+                        meta_out.poisoned = True
+                        cb = msg.get("callback_result") or latest_callback_result
+                        if cb:
+                            meta_out.salvaged_callback = str(cb)
                     output = msg.get("output", "")
                     source = msg.get("source", "stdout")
                     if isinstance(output, dict):
@@ -414,7 +441,12 @@ async def dispatch_to_agent(
                         default_cli=conn_cli, default_provider=conn_prov, team_id=team_id,
                     )
                     error_msg = msg.get("error", msg.get("message", "Unknown error"))
-                    if msg.get("retryable"):
+                    if msg.get("poisoned") is True and meta_out is not None:
+                        meta_out.poisoned = True
+                        cb = msg.get("callback_result") or latest_callback_result
+                        if cb:
+                            meta_out.salvaged_callback = str(cb)
+                    if msg.get("retryable") and not (msg.get("poisoned") is True and meta_out is not None):
                         if latest_callback_result:
                             logger.info(
                                 "Retryable error from %s [%s] but partial_result exists (%d chars), returning it",
@@ -426,6 +458,8 @@ async def dispatch_to_agent(
                     return f"Error: {error_msg}", returned_session_id
 
                 elif msg_type == ERROR_SENTINEL_TYPE:
+                    if msg.get("retryable") is True:
+                        return (latest_callback_result, returned_session_id) if latest_callback_result else (RETRYABLE_SENTINEL, None)
                     return f"Error: {msg.get('message', 'Agent disconnected')}", returned_session_id
 
                 elif msg_type == "busy":
@@ -471,6 +505,7 @@ async def consume_wake_task(
     on_progress: Callable | None = None,
     on_huddle: Callable | None = None,
     team_id: str | None = None,
+    *, meta_out: DispatchMeta | None = None,
 ) -> tuple[str, str | None]:
     """Consume a self-initiated wake task's messages from a pre-created TaskBridge queue.
 
@@ -485,7 +520,10 @@ async def consume_wake_task(
     returned_session_id: str | None = None
     timeout_s = _dispatch_timeout_s()
     streamed_by_provider: dict[str, dict[str, int]] = {}
-    conn = await registry.get_by_id(agent_id) if registry is not None else None
+    conn = await registry.get_by_id(agent_id, include_poisoned=True) if registry is not None else None
+    if conn is not None and meta_out is not None:
+        meta_out.agent_id = agent_id
+        meta_out.pod_name = getattr(conn, "pod_name", "") or ""
     conn_cli = getattr(conn, "cli", "") if conn is not None else ""
     conn_prov = getattr(conn, "provider", "") if conn is not None else ""
 
@@ -540,6 +578,11 @@ async def consume_wake_task(
                     default_cli=conn_cli, default_provider=conn_prov, team_id=team_id,
                 )
                 status = msg.get("status", "success")
+                if msg.get("poisoned") is True and meta_out is not None:
+                    meta_out.poisoned = True
+                    cb = msg.get("callback_result") or latest_callback_result
+                    if cb:
+                        meta_out.salvaged_callback = str(cb)
                 output = msg.get("output", "")
                 source = msg.get("source", "stdout")
                 if isinstance(output, dict):
@@ -563,7 +606,12 @@ async def consume_wake_task(
                     default_cli=conn_cli, default_provider=conn_prov, team_id=team_id,
                 )
                 error_msg = msg.get("error", msg.get("message", "Unknown error"))
-                if msg.get("retryable"):
+                if msg.get("poisoned") is True and meta_out is not None:
+                    meta_out.poisoned = True
+                    cb = msg.get("callback_result") or latest_callback_result
+                    if cb:
+                        meta_out.salvaged_callback = str(cb)
+                if msg.get("retryable") and not (msg.get("poisoned") is True and meta_out is not None):
                     if latest_callback_result:
                         logger.info(
                             "Retryable wake error from %s [%s] but partial_result exists (%d chars), returning it",
@@ -575,6 +623,8 @@ async def consume_wake_task(
                 return f"Error: {error_msg}", returned_session_id
 
             elif msg_type == ERROR_SENTINEL_TYPE:
+                if msg.get("retryable") is True:
+                    return (latest_callback_result, returned_session_id) if latest_callback_result else (RETRYABLE_SENTINEL, None)
                 return f"Error: {msg.get('message', 'Agent disconnected')}", returned_session_id
 
             elif msg_type == "busy":

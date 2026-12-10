@@ -357,6 +357,7 @@ from ..utils.turn_decay import DEFAULT_TURN_DECAY_DISTANCE, decay_cutoff_index
 from ..utils.vcs_approval import is_stale_verification_gitlab_mirror
 from . import llm as _llm_pkg
 from .dispatch import dispatch_to_agent, send_cancel, RETRYABLE_SENTINEL
+from .pod_poison import DispatchMeta, MAX_POISON_RECYCLES, POISON_RECYCLE_DELAY_S, POISON_PRUNE_FALLBACK_DELAY_S, MAX_TRACKED_EVENTS
 from .event_state_tail import format_event_state_tail
 from .tenant_tail import format_tenant_overlay, is_cross_event_visible, is_private_casual_general
 from .prefix_builder import (
@@ -2051,6 +2052,10 @@ class Brain:
         # /flow or similar in a future pass) indicates the circuit-breaker defer path
         # itself is degraded, not just the agent it was trying to defer.
         self._defer_safety_failures: int = 0
+        # Poison handling state
+        self._poison_recycle_count: dict[str, int] = {}
+        self._poison_recycle_until: dict[str, float] = {}
+        self._poisoned_pods_seen: dict[str, set[str]] = {}
         # LLM reasoning (thinking) per event -- consumed by _emit_executive_pulse for JARVIS
         self._reasoning_by_event: dict[str, str | None] = {}
         # Bounded empty output retries per event for steering recovery (VMER-2398)
@@ -5796,6 +5801,7 @@ class Brain:
             await self._append_and_broadcast(event_id, turn)
 
         current_task = asyncio.current_task()
+        meta = DispatchMeta()
         self._active_tasks[event_id] = current_task
         if hasattr(self, "_active_event_sources") and self._active_tasks.get(event_id) is current_task:
             self._active_event_sources[event_id] = event_source
@@ -5817,7 +5823,12 @@ class Brain:
                 event_id=event_id, role=role,
                 on_progress=on_progress, on_huddle=on_huddle,
                 team_id=getattr(evt, "team_id", None),
+                meta_out=meta,
             )
+
+            if getattr(meta, "poisoned", False):
+                await self._handle_poisoned_result(event_id, role, result, meta, parallel=False)
+                return
 
             if result == RETRYABLE_SENTINEL:
                 logger.info("Wake task retryable error for %s, skipping re-entry", event_id)
@@ -5955,6 +5966,143 @@ class Brain:
         """Re-enqueue an event for the next Brain decision, unless it closed meanwhile."""
         if not await self._is_event_closed(event_id) and self._scheduler:
             self._scheduler.enqueue(event_id)
+
+    async def _append_agent_deliverable_turn(self, event_id: str, agent_name: str, result_str: str, *, is_cancel: bool = False) -> None:
+        # Parse plan frontmatter for ANY agent with reasoning: in frontmatter
+        # (loosened from architect-only; reasoning: guard mirrors MCP enforcement)
+        body, plan_steps, fm = None, None, {}
+        reasoning = None
+        assessment = None
+        if not is_cancel and result_str.lstrip().startswith("---"):
+            body, plan_steps, fm = self._parse_plan_frontmatter(result_str)
+            reasoning = fm.get("reasoning")
+            if reasoning and not isinstance(reasoning, str):
+                reasoning = str(reasoning)
+            assessment = fm.get("assessment")
+            if assessment and not isinstance(assessment, str):
+                assessment = str(assessment)
+            # CRITICAL: consume jenkins_retrigger BEFORE the `if not reasoning`
+            # wipe below. A missing `reasoning` field (test fixtures may omit
+            # it; MCP production usage always includes it) would otherwise
+            # discard the entire `fm` dict, including jenkins_retrigger.
+            if fm.get("jenkins_retrigger") is not None:
+                await self._consume_jenkins_retrigger_signal(event_id, agent_name, fm)
+            if not reasoning:
+                body, plan_steps, fm = None, None, {}
+                reasoning = None
+                assessment = None
+
+        has_structured_plan = body and plan_steps
+
+        if has_structured_plan:
+            result_for_turn = body[:self._agent_result_max]
+        elif reasoning and body:
+            result_for_turn = body[:self._agent_result_max]
+        else:
+            result_for_turn = result_str[:self._agent_result_max]
+
+        task_for_agent = None
+        if has_structured_plan:
+            task_for_agent = {"steps": plan_steps, "source": agent_name, "reasoning": reasoning}
+            if assessment:
+                task_for_agent["assessment"] = assessment
+        elif reasoning:
+            task_for_agent = {"reasoning": reasoning}
+            if assessment:
+                task_for_agent["assessment"] = assessment
+
+        turn = ConversationTurn(
+            turn=(await self._next_turn_number(event_id)),
+            actor=agent_name,
+            action="cancel" if is_cancel else ("plan" if has_structured_plan else "execute"),
+            result=result_for_turn,
+            plan=body if has_structured_plan else None,
+            taskForAgent=task_for_agent,
+        )
+        await self._append_and_broadcast(event_id, turn)
+        logger.info(
+            f"Agent task {'cancelled' if is_cancel else 'plan' if has_structured_plan else 'completed'}: "
+            f"{agent_name} for {event_id}"
+            f"{f' (reasoning={len(reasoning)} chars)' if reasoning else ''}"
+        )
+
+
+    def _clear_agent_session(self, event_id: str, agent_name: str) -> None:
+        self._agent_sessions.get(event_id, {}).pop(agent_name, None)
+        self._agent_session_modes.get(event_id, {}).pop(agent_name, None)
+
+    async def _handle_poisoned_result(self, event_id: str, agent_name: str, result: Any, meta: DispatchMeta, *, parallel: bool = False) -> None:
+        if not hasattr(self, "_poison_recycle_count"):
+            self._poison_recycle_count = {}
+        if not hasattr(self, "_poison_recycle_until"):
+            self._poison_recycle_until = {}
+        if not hasattr(self, "_poisoned_pods_seen"):
+            self._poisoned_pods_seen = {}
+            
+        routing_turn_num = self._routing_turn_for_event.get(event_id) if not parallel else None
+        if not parallel:
+            self._release_task_state(event_id)
+            
+        cand = (meta.salvaged_callback or "").strip() or (str(result).strip() if result else "")
+        is_valid_deliverable = bool(cand and cand != RETRYABLE_SENTINEL and not cand.startswith("Error:") and cand != "Cancelled by Brain")
+        
+        if not is_valid_deliverable and event_id in getattr(self, "_agent_sessions", {}):
+            self._clear_agent_session(event_id, agent_name)
+            
+        pod_key = meta.pod_name or f"agent:{meta.agent_id or agent_name}"
+        if event_id not in self._poisoned_pods_seen:
+            while len(self._poisoned_pods_seen) >= MAX_TRACKED_EVENTS:
+                self._clear_brain_poison_state(next(iter(self._poisoned_pods_seen)))
+        seen = self._poisoned_pods_seen.setdefault(event_id, set())
+        in_cooldown = time.monotonic() < self._poison_recycle_until.get(event_id, 0.0)
+        is_new_strike = (pod_key not in seen) or (not in_cooldown)
+        if is_new_strike:
+            seen.add(pod_key)
+            strike = self._poison_recycle_count.get(event_id, 0) + 1
+            self._poison_recycle_count[event_id] = strike
+            if strike <= MAX_POISON_RECYCLES:
+                self._poison_recycle_until[event_id] = time.monotonic() + POISON_PRUNE_FALLBACK_DELAY_S
+        else:
+            strike = self._poison_recycle_count.get(event_id, 0)
+            
+        try:
+            if is_valid_deliverable:
+                await self._append_agent_deliverable_turn(event_id, agent_name, cand, is_cancel=False)
+                if routing_turn_num:
+                    await self.blackboard.mark_turn_status(event_id, routing_turn_num, MessageStatus.EVALUATED)
+                    await self._broadcast_status_update(event_id, MessageStatus.EVALUATED.value, turns=[routing_turn_num])
+                await self.blackboard.stamp_event(event_id, last_completed_at=time.time())
+                self._last_processed[event_id] = time.time()
+        except Exception as e:
+            logger.error(f"[{event_id}] Failed deliverable processing: {e}", exc_info=True)
+            
+        if not is_new_strike:
+            return
+            
+        if strike > MAX_POISON_RECYCLES:
+            self._poison_recycle_until.pop(event_id, None)
+            if getattr(self, "_ephemeral_provisioner", None):
+                await self._ephemeral_provisioner.terminate_agent(event_id, for_recycle=False, clear_tracking=True)
+            await self._close_and_broadcast(event_id, f"Poisoned pod recycle maxed out ({MAX_POISON_RECYCLES})", close_reason="error")
+            return
+            
+        try:
+            ack_turn = ConversationTurn(
+                turn=0, actor="dispatcher", action="paused", thoughts=f"Recycling poisoned agent pod ({strike}/{MAX_POISON_RECYCLES})."
+            )
+            await self._append_and_broadcast(event_id, ack_turn)
+            await self._emit_executive_pulse(event_id, [("dispatcher:paused", "system")])
+        except Exception as exc:
+            logger.warning("Failed to record poison recycle turn for %s: %s", event_id, exc)
+            
+        used_prune = False
+        if getattr(self, "_ephemeral_provisioner", None):
+            used_prune = bool(await self._ephemeral_provisioner.terminate_agent(event_id, for_recycle=True, retryable_orphan=True))
+            
+        delay = POISON_PRUNE_FALLBACK_DELAY_S if used_prune else POISON_RECYCLE_DELAY_S
+        self._poison_recycle_until[event_id] = time.monotonic() + delay
+        await self._defer_event_safely(event_id, delay, f"Poisoned pod recycle ({strike}/{MAX_POISON_RECYCLES})")
+
 
     async def _finalize_agent_turn(
         self,
@@ -6114,7 +6262,7 @@ class Brain:
             resume_session_id = self._agent_sessions.get(event_id, {}).get(agent_name) if reuse_session else None
             if not reuse_session and prior_mode and prior_mode != mode:
                 logger.info(f"Skipping session resume for {agent_name} on {event_id}: mode changed {prior_mode}->{mode}")
-                self._agent_sessions.get(event_id, {}).pop(agent_name, None)
+                self._clear_agent_session(event_id, agent_name)
                 self._agent_session_modes.get(event_id, {}).pop(agent_name, None)
             # Determine ephemeral dispatch early so all progress broadcasts include the flag.
             # This lets the UI route immediately without waiting for registry polling.
@@ -6160,6 +6308,15 @@ class Brain:
 
                     use_ephemeral = False
                     ephemeral_is_overflow = False
+
+                    if hasattr(self, "_poison_recycle_until") and event_id in self._poison_recycle_until:
+                        if time.monotonic() < self._poison_recycle_until[event_id]:
+                            if not parallel:
+                                self._release_task_state(event_id)
+                            await self._defer_event_safely(event_id, 30, "Poisoned pod backoff active")
+                            return
+                        else:
+                            self._poison_recycle_until.pop(event_id, None)
 
                     # Tier 0: Ephemeral-only roles (no local sidecar exists)
                     if agent_name in self.EPHEMERAL_ONLY_ROLES and self._ephemeral_provisioner:
@@ -6355,6 +6512,7 @@ class Brain:
                         dispatch_model = ""
                         dispatch_effort = effort
 
+                    meta = DispatchMeta()
                     result, session_id = await dispatch_to_agent(
                         registry=registry,
                         bridge=bridge,
@@ -6371,7 +6529,11 @@ class Brain:
                         effort=dispatch_effort,
                         work_style=work_style,
                         team_id=getattr(evt, "team_id", None),
+                        meta_out=meta,
                     )
+                    if getattr(meta, "poisoned", False):
+                        await self._handle_poisoned_result(event_id, agent_name, result, meta, parallel=parallel)
+                        return
                 else:
                     logger.warning(f"Registry/Bridge not available, falling back to legacy for {agent_name}")
                     if not agent:
@@ -6400,6 +6562,10 @@ class Brain:
                     )
 
             if result == RETRYABLE_SENTINEL:
+                if hasattr(self, "_poison_recycle_until") and event_id in self._poison_recycle_until and time.monotonic() < self._poison_recycle_until[event_id]:
+                    if not parallel:
+                        self._release_task_state(event_id)
+                    return
                 logger.info(f"Retryable error for {event_id}, deferring event")
                 try:
                     retry_turn = ConversationTurn(
@@ -6427,8 +6593,7 @@ class Brain:
                 self._agent_sessions.setdefault(event_id, {})[agent_name] = session_id
                 self._agent_session_modes.setdefault(event_id, {})[agent_name] = mode or ""
             elif is_error_result and event_id in self._agent_sessions:
-                self._agent_sessions.get(event_id, {}).pop(agent_name, None)
-                self._agent_session_modes.get(event_id, {}).pop(agent_name, None)
+                self._clear_agent_session(event_id, agent_name)
                 logger.info(f"Cleared corrupted session for {agent_name} on {event_id}")
             # Lock released -- Brain continues freely
 
@@ -6488,9 +6653,8 @@ class Brain:
                         return
             except (json.JSONDecodeError, TypeError):
                 pass  # Not a JSON question, treat as regular result
-
-            # Handle empty result as an error (Gemini CLI returned no output)
             result_str = str(result).strip() if result else ""
+            
             if not result_str:
                 logger.warning(f"Agent {agent_name} returned EMPTY result for {event_id}")
                 await self._finalize_agent_turn(
@@ -6499,14 +6663,7 @@ class Brain:
                 )
                 return
 
-            # Message-mode: agent typically delivers content via progress turns (team_send_message).
-            # CLI exit stdout is usually redundant noise -- skip result turn in that case.
-            # However: if sendResults was used (shell fallback bypasses MCP notInModes gate),
-            # the result_str contains the agent's actual deliverable and MUST be written as
-            # a conversation turn so FRIDAY and wait_for_agent can see it.
             if mode == "message":
-                # Detect sendResults payload: structured results start with "---" (frontmatter)
-                # or contain substantial content (>100 chars) that isn't just CLI noise.
                 has_deliverable = (
                     result_str.lstrip().startswith("---")
                     or len(result_str) > 100
@@ -6528,78 +6685,20 @@ class Brain:
                         )
                     await self.blackboard.stamp_event(event_id, last_completed_at=time.time())
                     return
-                # Has deliverable -- fall through to write result turn below
                 logger.info(
                     f"Message-mode task completed with deliverable: {agent_name} for {event_id} "
                     f"({len(result_str)} chars -- writing result turn)"
                 )
 
-            # Append agent result turn (cancel = clean termination, not an error)
-            is_cancel = result_str.strip() == "Cancelled by Brain"
+            is_cancel = result_str == "Cancelled by Brain"
+            await self._append_agent_deliverable_turn(event_id, agent_name, result_str, is_cancel=is_cancel)
 
-            # Parse plan frontmatter for ANY agent with reasoning: in frontmatter
-            # (loosened from architect-only; reasoning: guard mirrors MCP enforcement)
-            body, plan_steps, fm = None, None, {}
-            reasoning = None
-            assessment = None
-            if not is_cancel and result_str.lstrip().startswith("---"):
-                body, plan_steps, fm = self._parse_plan_frontmatter(result_str)
-                reasoning = fm.get("reasoning")
-                if reasoning and not isinstance(reasoning, str):
-                    reasoning = str(reasoning)
-                assessment = fm.get("assessment")
-                if assessment and not isinstance(assessment, str):
-                    assessment = str(assessment)
-                # CRITICAL: consume jenkins_retrigger BEFORE the `if not reasoning`
-                # wipe below. A missing `reasoning` field (test fixtures may omit
-                # it; MCP production usage always includes it) would otherwise
-                # discard the entire `fm` dict, including jenkins_retrigger.
-                if fm.get("jenkins_retrigger") is not None:
-                    await self._consume_jenkins_retrigger_signal(event_id, agent_name, fm)
-                if not reasoning:
-                    body, plan_steps, fm = None, None, {}
-                    reasoning = None
-                    assessment = None
-
-            has_structured_plan = body and plan_steps
-
-            if has_structured_plan:
-                result_for_turn = body[:self._agent_result_max]
-            elif reasoning and body:
-                result_for_turn = body[:self._agent_result_max]
-            else:
-                result_for_turn = result_str[:self._agent_result_max]
-
-            task_for_agent = None
-            if has_structured_plan:
-                task_for_agent = {"steps": plan_steps, "source": agent_name, "reasoning": reasoning}
-                if assessment:
-                    task_for_agent["assessment"] = assessment
-            elif reasoning:
-                task_for_agent = {"reasoning": reasoning}
-                if assessment:
-                    task_for_agent["assessment"] = assessment
-
-            turn = ConversationTurn(
-                turn=(await self._next_turn_number(event_id)),
-                actor=agent_name,
-                action="cancel" if is_cancel else ("plan" if has_structured_plan else "execute"),
-                result=result_for_turn,
-                plan=body if has_structured_plan else None,
-                taskForAgent=task_for_agent,
-            )
-            await self._append_and_broadcast(event_id, turn)
-            self._release_task_state(event_id)
-            logger.info(
-                f"Agent task {'cancelled' if is_cancel else 'plan' if has_structured_plan else 'completed'}: "
-                f"{agent_name} for {event_id}"
-                f"{f' (reasoning={len(reasoning)} chars)' if reasoning else ''}"
-            )
+            if not parallel:
+                self._release_task_state(event_id)
 
             if is_cancel:
                 return
 
-            # Mark routing turn as EVALUATED (agent completed its work)
             if routing_turn_num:
                 await self.blackboard.mark_turn_status(
                     event_id, routing_turn_num, MessageStatus.EVALUATED
@@ -6608,12 +6707,10 @@ class Brain:
                     event_id, "evaluated", turns=[routing_turn_num],
                 )
 
-            # Value stream: stamp agent completion time
             await self.blackboard.stamp_event(event_id, last_completed_at=time.time())
 
             self._last_processed[event_id] = time.time()
 
-            # Trigger next Brain decision (skip if event was closed while agent ran)
             if not await self._is_event_closed(event_id) and self._scheduler:
                 self._scheduler.enqueue(event_id)
             else:
@@ -6860,8 +6957,17 @@ class Brain:
         """Public facade for _clear_jarvis_wait. Satisfies BrainLifecyclePort."""
         self._clear_jarvis_wait(event_id)
 
+    def _clear_brain_poison_state(self, event_id: str) -> None:
+        if hasattr(self, "_poison_recycle_count"):
+            self._poison_recycle_count.pop(event_id, None)
+        if hasattr(self, "_poison_recycle_until"):
+            self._poison_recycle_until.pop(event_id, None)
+        if hasattr(self, "_poisoned_pods_seen"):
+            self._poisoned_pods_seen.pop(event_id, None)
+
     def cleanup_jarvis_event_state(self, event_id: str) -> None:
         """Release all in-memory JARVIS wait/stabilization state and cached anchor for a closing or stale event."""
+        self._clear_brain_poison_state(event_id)
         self._clear_jarvis_wait(event_id)
         self._jarvis_wait_count.pop(event_id, None)
         self._jarvis_recovery_rounds.pop(event_id, None)
@@ -7311,9 +7417,11 @@ class Brain:
         event = await self.blackboard.get_event(event_id)
         if not event or event.status.value == "closed":
             self.cleanup_jarvis_event_state(event_id)
+            if getattr(self, "_ephemeral_provisioner", None):
+                await self._ephemeral_provisioner.clear_event_tracking(event_id)
             return
-        if self._ephemeral_provisioner:
-            await self._ephemeral_provisioner.terminate_agent(event_id)
+        if getattr(self, "_ephemeral_provisioner", None):
+            await self._ephemeral_provisioner.terminate_agent(event_id, clear_tracking=False)
         await self.cancel_active_task(event_id, f"Event closing: {summary}")
         token_usage = None
         try:
@@ -7335,6 +7443,8 @@ class Brain:
             t.turn for t in source_event.conversation if getattr(t, "pendingApproval", False)
         } if source_event else set()
         await self.blackboard.close_event(event_id, summary, close_reason=close_reason, token_usage=token_usage)
+        if getattr(self, "_ephemeral_provisioner", None):
+            await self._ephemeral_provisioner.clear_event_tracking(event_id)
         if pending_turn_nums:
             try:
                 updated = await self.blackboard.get_event(event_id)
@@ -7432,6 +7542,8 @@ class Brain:
 
     async def cancel_active_task(self, event_id: str, reason: str = "cancelled") -> bool:
         """Cancel a running agent task for an event. Single kill path for all layers."""
+        if not reason.startswith("Event closing"):
+            self._clear_brain_poison_state(event_id)
         task = self._active_tasks.get(event_id)
         if not task or task.done():
             return False
@@ -7910,6 +8022,8 @@ class Brain:
                         except Exception as exc:
                             logger.warning("Stale close_event failed for %s: %s", eid, exc)
                             continue
+                        if getattr(self, "_ephemeral_provisioner", None):
+                            await self._ephemeral_provisioner.clear_event_tracking(eid)
                         # Persist report snapshot (non-fatal)
                         try:
                             await self.blackboard.persist_report(eid)

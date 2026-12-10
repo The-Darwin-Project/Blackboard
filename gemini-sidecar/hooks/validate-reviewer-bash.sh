@@ -22,22 +22,39 @@
 
 set -uo pipefail
 
-INPUT=$(cat) || { echo "Blocked: failed to read hook input, failing closed" >&2; exit 2; }
+grep_ere() {
+    local txt="$1"
+    shift
+    printf '%s\n' "$txt" | /usr/bin/grep -q "$@" 2>/dev/null
+    local ps=("${PIPESTATUS[@]}")
+    [ "${ps[1]:-2}" -eq 1 ] && return 1
+    return 0
+}
 
 if ! command -v node >/dev/null 2>&1; then
   echo "Blocked: node runtime unavailable, cannot validate command safely, failing closed" >&2
   exit 2
 fi
 
-# Input goes to node via STDIN (not argv) so a large command can never hit execve's
-# ARG_MAX and silently truncate to empty (the fail-open bypass found in review).
-PARSED=$(printf '%s' "$INPUT" | timeout 5 node -e "
-  let raw = '';
-  process.stdin.on('data', (chunk) => { raw += chunk; });
+_HOME_ESC=$(printf '%s' "${HOME%/}" | sed 's/[.[\*^$()+?{|]/\\&/g')
+_HOME_GROUP="(~[A-Za-z0-9._-]*|\\\$HOME|\\\$\\{HOME\\}|/?home/[^/[:space:];&|]+|/?tekton/home|/?root|/?opt/app-root/src${_HOME_ESC:+|/?${_HOME_ESC#/}})"
+
+PARSED=$(timeout 5 node -e "
+  let raw = Buffer.alloc(0);
+  process.stdin.on('data', (chunk) => { raw = Buffer.concat([raw, chunk]); });
   process.stdin.on('end', () => {
+    if (raw.includes(0)) {
+      process.stdout.write('NUL');
+      return;
+    }
     try {
-      const data = JSON.parse(raw);
-      process.stdout.write('OK:' + ((data.tool_input && data.tool_input.command) || ''));
+      const data = JSON.parse(raw.toString('utf8'));
+      let cmd = ((data.tool_input && data.tool_input.command) || '');
+      if (cmd.includes('\0')) {
+         process.stdout.write('NUL');
+         return;
+      }
+      process.stdout.write('OK:' + cmd);
     } catch (e) {
       process.stdout.write('ERR');
     }
@@ -45,10 +62,13 @@ PARSED=$(printf '%s' "$INPUT" | timeout 5 node -e "
 " 2>/dev/null)
 NODE_STATUS=$?
 
-# Any failure (missing node, non-zero exit, timeout kill, or an ERR sentinel from a
-# JSON parse failure) fails CLOSED. Only an explicit "OK:" prefix is treated as a
-# successfully-parsed command (which may legitimately be empty).
-if [ "$NODE_STATUS" -ne 0 ] || [[ "$PARSED" != OK:* ]]; then
+if [ "$PARSED" = "NUL" ]; then
+  echo "Blocked: NUL/ANSI-C byte rejected — failing closed" >&2
+  exit 2
+elif [ "$NODE_STATUS" -ne 0 ]; then
+  echo "Blocked: Hook runtime/OS failure (rc=${NODE_STATUS}) — failing closed" >&2
+  exit 2
+elif [[ "$PARSED" != OK:* ]]; then
   echo "Blocked: could not parse hook input or validator timed out, failing closed" >&2
   exit 2
 fi
@@ -70,7 +90,7 @@ JOINED=$(printf '%s' "$COMMAND" | sed -z 's/\\\n//g')
 # (e.g. "rm") without its literal text ever appearing anywhere in $COMMAND for the
 # checks below to see. Legitimate reviewer commands (git/grep/find/rg/cat) never need
 # this construct; block it outright rather than trying to decode every escape form.
-if printf '%s\n' "$JOINED" | grep -q "\$'"; then
+if grep_ere "$JOINED" "\$'"; then
   echo "Blocked: ANSI-C quoting (\$'...') is not permitted -- reviewer subagents are read-only." >&2
   exit 2
 fi
@@ -96,37 +116,37 @@ fi
 # `["']*` tolerates the construct being wrapped in quotes (`"$(...)"`), which would
 # otherwise dodge a bare `^\$\(` anchor while still resolving to the same
 # dynamically-computed command at execution time.
-if printf '%s\n' "$JOINED" | grep -qE '(^|[;&|({])[[:space:]]*["'"'"']*(\$\(|`|\$[A-Za-z_{])'; then
+if grep_ere "$JOINED" -E '(^|[;&|({])[[:space:]]*["'"'"']*(\$\(|`|\$[A-Za-z_{])'; then
   echo "Blocked: command substitution or variable expansion as the command itself is not permitted." >&2
   exit 2
 fi
 
-# NOW normalize bare (non-continuation) newlines into semicolons so multi-line
-# commands retain statement boundary delimiters for statement-anchored checks.
-NORMALIZED=$(printf '%s' "$JOINED" | tr '\n' ';')
+# Normalize quotes and escapes via merge-guard.js
+# This strips comments, resolves unquoted variables, handles heredocs, etc.
+# --flatten-newlines converts non-continuation newlines into semicolons.
+HOOK_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+exec 3< <(printf '%s' "$COMMAND" | timeout -k 1 5 node "$HOOK_DIR/merge-guard.js" --normalize --flatten-newlines)
+_NORM_PID=$!
+_NORM_OK=0
+if IFS= read -r -d '' _S <&3 && IFS= read -r -d '' STRIPPED_CMD <&3 && IFS= read -r -d '' NORM_CMD <&3 && IFS= read -r -d '' HTTP_MUT <&3 && [ "$_S" = "OK" ]; then
+    _NORM_OK=1
+fi
+exec 3<&-
+wait "$_NORM_PID" 2>/dev/null
+NORM_RC=$?
 
-# Strip quote characters while converting spaces inside quotes to underscores to preserve flag-token boundaries
-UNQUOTED=$(printf '%s' "$NORMALIZED" | node -e '
-  let s = "";
-  process.stdin.on("data", c => s += c);
-  process.stdin.on("end", () => {
-    s = s.replace(/\\ /g, "_");
-    s = s.replace(/\\(.)/g, "$1");
-    s = s.replace(/"([^"]*)"/g, (m, g) => g.replace(/\s+/g, "_"));
-    s = s.replace(/\x27([^\x27]*)\x27/g, (m, g) => g.replace(/\s+/g, "_"));
-    process.stdout.write(s);
-  });
-' 2>/dev/null || printf '%s' "$NORMALIZED" | sed -E "s/[\"']//g")
+if [ "$NORM_RC" -eq 2 ]; then
+  echo "Blocked: NUL/ANSI-C byte rejected — failing closed" >&2
+  exit 2
+elif [ "$NORM_RC" -ne 0 ] || [ "$_NORM_OK" -ne 1 ]; then
+  echo "Blocked: Hook runtime/OS failure (rc=${NORM_RC}) — failing closed" >&2
+  exit 2
+fi
 
-# Strip backslash-escapes the same way: outside single quotes (already stripped above),
-# bash removes a backslash and keeps the following character literally, so `r\m -rf`
-# executes as `rm -rf`.
-UNESCAPED=$(printf '%s' "$UNQUOTED" | sed -E 's/\\(.)/\1/g')
-
-# Strip the common /dev/null redirect idiom before the mutation check so legitimate
-# read-only commands (`grep ... 2>/dev/null`, `git log ... 2>/dev/null`) aren't
-# false-positived.
-CHECK_COMMAND=$(printf '%s' "$UNESCAPED" | sed -E 's#[0-9]?>>?[[:space:]]*/dev/null##g')
+# Strip /dev/null redirect idioms from the normalized outputs
+CHECK_COMMAND=$(printf '%s' "$COMMAND" | sed -E 's#[0-9]?>>?[[:space:]]*/dev/null##g')
+NORM_CMD=$(printf '%s' "$NORM_CMD" | sed -E 's#[0-9]?>>?[[:space:]]*/dev/null##g')
+STRIPPED_CMD=$(printf '%s' "$STRIPPED_CMD" | sed -E 's#[0-9]?>>?[[:space:]]*/dev/null##g')
 
 GIT_GAP='((-\S+)(\s+\S+)?\s+)*'
 # Statement anchor including start-of-line, semicolons, pipes, subshells, backticks, and shell keywords
@@ -136,14 +156,14 @@ WRAPPERS='((sudo([[:space:]]+-\S+([[:space:]]+\S+)?)*|env|command|exec|nohup|tim
 GIT_BIN='([^[:space:]]*/)?git'
 
 # End-of-flow Git mutations: commit, push, merge, send-pack, config, credential (anchored to statement position)
-BLOCK_PATTERN="${STATEMENT_ANCHOR}[[:space:]]*([A-Za-z_][A-Za-z0-9_]*=[^[:space:]]*[[:space:]]+)*${WRAPPERS}${GIT_BIN}[[:space:]]+${GIT_GAP}(commit|push|merge|send-pack|config|credential\\b)"
+BLOCK_PATTERN="${STATEMENT_ANCHOR}[[:space:]]*([A-Za-z_][A-Za-z0-9_]*=[^[:space:]]*[[:space:]]+)*${WRAPPERS}${GIT_BIN}[[:space:]]+${GIT_GAP}(commit|commit-tree|push|merge|send-pack|config|credential(-[a-z0-9_-]+)?)($|[^-[:alnum:]_])"
 # Direct credential helper execution and CLI auth dumps
 BLOCK_PATTERN+="|\\b(git-credential-[a-zA-Z0-9_-]+)\\b|([^[:space:]]*/)?git-credential-darwin\\b"
 BLOCK_PATTERN+="|\\b(gh|glab)([[:space:]]+-[^[:space:]]+([[:space:]]+[^[:space:]]+)?)*[[:space:]]+auth\\b"
 # Git alias and config injection bypasses
 BLOCK_PATTERN+='|\bgit\s+.*(-c\s*(alias|credential|core\.hooksPath|core\.sshCommand|http\.proxy|uploadpack|receivepack)\b|--config-env\b)|\b(GIT_CONFIG_[A-Za-z0-9_]*|GIT_SSH_COMMAND)\b'
 # Config and hook file redirection/writes or copy/moves
-BLOCK_PATTERN+='|(>>?|[|;&][[:space:]]*tee([[:space:]]+-[a-zA-Z]+)*)[[:space:]]*[^[:space:]]*(\.git/config|\.gitconfig|\.git/hooks)|\b(cp|mv|install|ln)\b.*(\.git/config|\.gitconfig|\.git/hooks)'
+BLOCK_PATTERN+='|((>>?|>[[:space:]]*[|])|[|;&][[:space:]]*tee([[:space:]]+-[a-zA-Z]+)*)[[:space:]]*[^[:space:]]*(\.git/config|\.gitconfig|\.git/hooks|\.(bashrc|profile|bash_profile|zshrc)(\b|$)|\.curlrc|\.wgetrc|\.config/curl\b|('"${_HOME_GROUP}"'/\.(claude|gemini)(\b|/)))|\b(cp|mv|install|ln)\b.*(\.git/config|\.gitconfig|\.git/hooks|\.(bashrc|profile|bash_profile|zshrc)(\b|$)|\.curlrc|\.wgetrc|\.config/curl\b|('"${_HOME_GROUP}"'/\.(claude|gemini)(\b|/)))'
 # Raw reverse-shell pseudo-devices
 BLOCK_PATTERN+='|/dev/(tcp|udp)/'
 # Cluster mutations
@@ -161,12 +181,22 @@ BLOCK_PATTERN+='|\b(gh|glab)([[:space:]]+-[^[:space:]]+([[:space:]]+[^[:space:]]
 # Package publish and versioning
 BLOCK_PATTERN+='|\bnpm\s+(publish|version)\b'
 # Symlinking sensitive directories
-BLOCK_PATTERN+='|\bln\s+.*-[a-zA-Z]*s[a-zA-Z]*\s+.*(/tmp/git-creds|/secrets|/var/run/secrets|/\.ssh|/\.kube|/\.aws|/\.git-credentials)'
+BLOCK_PATTERN+='|\bln\s+.*(/tmp/git-creds|/secrets|/var/run/secrets|/\.ssh|/\.kube|/\.aws|/\.git-credentials)'
 # Credential file paths — block read access to sensitive token stores
-CRED_READ_PATTERN='(/tmp/gh[-_a-zA-Z0-9*?]*|/tmp/git-creds(\b|[-/])|/tmp/vertex-sa|/tmp/[^[:space:]]*token|/tmp/[^[:space:]]*credential|(/var)?/run/secrets|/secrets/|(/[^[:space:]]+|~|\$HOME)?/\.(ssh|git-credentials|gitconfig|aws|netrc|claude|gemini|docker|kube|config/(gh|glab-cli|gcloud|git)))'
-BLOCK_PATTERN+="|${CRED_READ_PATTERN}"
+CRED_READ_PATTERN='(^|[[:space:]=<>"'\''@{},:(])((((\.\.?/+)*\.\.)?)'"${_HOME_GROUP}"'/(\.(claude|gemini)(\b|/)|\.[^/[:space:];&|]*[*?\[])|/proc/[^[:space:];&|]*([*?$[{]|/(root|cwd|fd|environ|mem)(\b|/)|/task/))'
+CRED_READ_PATTERN+='|(/home/[^/[:space:];&|]+|/tekton/home|/opt/app-root/src)/(\.(claude|gemini)(\b|/)|\.[^/[:space:];&|]*[*?\[])'
+CRED_READ_PATTERN+='|\b(cd|pushd)([[:space:]]+-[LP]+)*([[:space:]]+'"${_HOME_GROUP}"')?[[:space:]]*[);&|]+.*\.(claude|gemini)(\b|/)'
+CRED_READ_PATTERN+="|(^|[[:space:]/=<>"'"'"'@{},:]|\$HOME/|\$\{HOME\}/)(\.(ssh|git-credentials|gitconfig|aws|netrc|curlrc|wgetrc|claude\.json|credentials\.json|docker|kube|config/(gh|glab-cli|gcloud|git|curl))(\b|/)|(mcp_config\.json|oauth_creds\.json|antigravity-oauth-token)\b)"
+CRED_READ_PATTERN+="|/tmp/(gh[-_a-zA-Z0-9*?]*|git-creds(\b|[-/])|k8s-mcp(\b|[-/])|vertex-sa|[^[:space:]]*token|[^[:space:]]*credential)|/secrets/|(/var)?/run/secrets"
 
-if printf '%s\n' "$CHECK_COMMAND" | grep -qiE "$BLOCK_PATTERN"; then
+
+if grep_ere "$NORM_CMD
+$STRIPPED_CMD
+${STRIPPED_CMD//[\"\'\\]/}
+$CHECK_COMMAND
+$COMMAND" -iE "$BLOCK_PATTERN" || grep_ere "$NORM_CMD
+$STRIPPED_CMD
+${STRIPPED_CMD//[\"\'\\]/}" -iE "$CRED_READ_PATTERN"; then
   # Bound + redact the logged command: blocked commands can legitimately contain
   # secrets that must not reach pod logs.
   LOG_COMMAND=$(printf '%s' "$COMMAND" \
@@ -182,9 +212,17 @@ if printf '%s\n' "$CHECK_COMMAND" | grep -qiE "$BLOCK_PATTERN"; then
 fi
 
 # Mutating HTTP requests via curl or wget
-if printf '%s\n' "$CHECK_COMMAND" | grep -qiE '\bcurl\b.*((-X|--request)\s*(POST|PUT|DELETE|PATCH)|--data\b|-d(\s|\S)|--form\b|-T\b|--upload-file\b)' \
-    || printf '%s\n' "$CHECK_COMMAND" | grep -qE '\bcurl\b.*-F\S?' \
-    || printf '%s\n' "$CHECK_COMMAND" | grep -qiE '\bwget\b.*(--post-data|--post-file)\b'; then
+_HTTP_ANCHOR='(^|[;&|({`]|(\b(then|do|else|env|sudo|command|exec|nohup|timeout|xargs)\b))[[:space:]]*'
+_HTTP_MUT_FLAG=0
+if [ "$HTTP_MUT" = "1" ]; then
+    _HTTP_MUT_FLAG=1
+elif grep_ere "$NORM_CMD" -iE "${_HTTP_ANCHOR}(([^[:space:]]*/)?curl\b[^;&|\`]*((-X|--request)[[:space:]=]*(POST|PUT|DELETE|PATCH)\b|--(data|form|json|upload-file)\b)|([^[:space:]]*/)?wget\b[^;&|\`]*(--post-|--body-|--method[[:space:]=]*(POST|PUT|DELETE|PATCH)\b))"; then
+    _HTTP_MUT_FLAG=1
+elif grep_ere "$NORM_CMD" -E "${_HTTP_ANCHOR}([^[:space:]]*/)?curl\b[^;&|\`]*[[:space:]]-[A-Za-z0-9]*[dFT]"; then
+    _HTTP_MUT_FLAG=1
+fi
+
+if [ "$_HTTP_MUT_FLAG" = "1" ]; then
   LOG_COMMAND=$(printf '%s' "$COMMAND" | cut -c1-200)
   echo "Blocked: reviewer subagents are read-only. Mutating HTTP requests are not permitted: $LOG_COMMAND" >&2
   exit 2

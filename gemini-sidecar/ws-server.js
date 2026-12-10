@@ -11,6 +11,7 @@
 //    `model` is typically empty for local sidecars (they use their Deployment-configured AGENT_MODEL env).
 
 const { executeCLIStreaming } = require('./cli-executor');
+const { hasValidPgid, signalChildTree } = require('./process-group');
 const {
   hasGitHubCredentials,
   discoverAndGenerateTokens,
@@ -139,8 +140,9 @@ function setupWSServer(wss) {
             event_id: eventId,
             session_id: result.sessionId || null,
             status: result.status,
-            output: result.output || result.stdout || '',
+            output: result.output || result.stdout || (result.status === 'failed' ? result.stderr : '') || '',
             source: result.source || 'stdout',
+            poisoned: Boolean(result.poisoned || state.isPoisoned()),
             used_model: result.used_model || null,
             provider: result.provider || inferProvider(process.env.AGENT_CLI, process.env),
             usage: result.usage || null,
@@ -151,6 +153,7 @@ function setupWSServer(wss) {
             type: 'error',
             event_id: eventId,
             message: err.message,
+            poisoned: state.isPoisoned(),
             provider: inferProvider(process.env.AGENT_CLI, process.env),
           });
         }
@@ -191,8 +194,9 @@ function setupWSServer(wss) {
               type: 'result',
               event_id: eventId,
               session_id: result.sessionId || sessionId,
-              output: result.output || result.stdout || '',
+              output: result.output || result.stdout || (result.status === 'failed' ? result.stderr : '') || '',
               source: result.source || 'stdout',
+              poisoned: Boolean(result.poisoned || state.isPoisoned()),
               used_model: result.used_model || null,
               provider: result.provider || inferProvider(process.env.AGENT_CLI, process.env),
               usage: result.usage || null,
@@ -203,6 +207,7 @@ function setupWSServer(wss) {
               type: 'error',
               event_id: eventId,
               message: err.message,
+              poisoned: state.isPoisoned(),
               provider: inferProvider(process.env.AGENT_CLI, process.env),
             });
           }
@@ -216,14 +221,22 @@ function setupWSServer(wss) {
         if (task && task.child) {
           console.log(`[${new Date().toISOString()}] Cancelling task: ${task.eventId}`);
           const child = task.child;
-          child.kill('SIGTERM');
+          if (hasValidPgid(child)) {
+            signalChildTree(child, 'SIGTERM');
+          } else {
+            child.kill('SIGTERM');
+          }
           const killTimer = setTimeout(() => {
             if (child.exitCode === null && child.signalCode === null) {
               console.log(`[${new Date().toISOString()}] SIGTERM timeout -- SIGKILL for ${task?.eventId || 'unknown'}`);
-              try { child.kill('SIGKILL'); } catch {}
+              if (hasValidPgid(child)) {
+                signalChildTree(child, 'SIGKILL');
+              } else {
+                try { child.kill('SIGKILL'); } catch {}
+              }
             }
           }, 5000);
-          child.on('exit', () => clearTimeout(killTimer));
+          child.once('exit', () => clearTimeout(killTimer));
           state.clearCurrentTask();
         }
       }
@@ -236,14 +249,22 @@ function setupWSServer(wss) {
         // S5 probe: log whether the disconnecting client is the task owner
         console.log(`[${new Date().toISOString()}] Killing orphaned process for ${task.eventId} (disconnect-triggered, task was active)`);
         const child = task.child;
-        child.kill('SIGTERM');
+        if (hasValidPgid(child)) {
+          signalChildTree(child, 'SIGTERM');
+        } else {
+          child.kill('SIGTERM');
+        }
         const killTimer = setTimeout(() => {
           if (child.exitCode === null && child.signalCode === null) {
             console.log(`[${new Date().toISOString()}] SIGTERM timeout -- SIGKILL`);
-            try { child.kill('SIGKILL'); } catch {}
+            if (hasValidPgid(child)) {
+              signalChildTree(child, 'SIGKILL');
+            } else {
+              try { child.kill('SIGKILL'); } catch {}
+            }
           }
         }, 5000);
-        child.on('exit', () => clearTimeout(killTimer));
+        child.once('exit', () => clearTimeout(killTimer));
         state.clearCurrentTask();
       }
     });

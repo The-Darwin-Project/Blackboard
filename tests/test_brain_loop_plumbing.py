@@ -1374,3 +1374,261 @@ class TestDispatcherNotParticipantProcessEvent:
             await brain._process_event_inner(doc.id, doc)
 
         assert llm.await_count == 5
+
+class TestPoisonDeliverableAndBudget:
+    @pytest.mark.asyncio
+    async def test_t15_status_success_poisoned_true_preserves_deliverable(self):
+        from src.agents.pod_poison import POISON_RECYCLE_DELAY_S
+        brain = TestAgentReportedJenkinsRetrigger._make_brain()
+        brain._ephemeral_provisioner = AsyncMock()
+        brain._ephemeral_provisioner.terminate_agent = AsyncMock(return_value=False)
+        brain._defer_event_safely = AsyncMock()
+
+        async def _mock_dispatch(*args, **kwargs):
+            meta_out = kwargs.get("meta_out")
+            if meta_out is not None:
+                meta_out.poisoned = True
+                meta_out.salvaged_callback = "Valid data"
+                meta_out.pod_name = "pod-1"
+                meta_out.agent_id = "sysadmin-1"
+            return "Valid data", "session-123"
+
+        with patch("src.agents.brain.dispatch_to_agent", new_callable=AsyncMock) as mock_dispatch:
+            mock_dispatch.side_effect = _mock_dispatch
+            with patch("src.dependencies.get_registry_and_bridge", return_value=(AsyncMock(), MagicMock())):
+                await brain._run_agent_task(event_id="evt-ci", agent_name="sysadmin", agent=None, task="test", event_md_path="/tmp/evt.md")
+
+        calls = brain._append_and_broadcast.call_args_list
+        def get_turn(c):
+            return c.kwargs.get("turn") or (c.args[1] if len(c.args) > 1 else None)
+        
+        assert any(
+            get_turn(c) and get_turn(c).action == "execute" and get_turn(c).result == "Valid data"
+            for c in calls
+        )
+        brain._ephemeral_provisioner.terminate_agent.assert_awaited_once_with("evt-ci", for_recycle=True, retryable_orphan=True)
+        assert brain._defer_event_safely.await_count >= 1
+        assert brain._defer_event_safely.await_args.args[:2] == ("evt-ci", POISON_RECYCLE_DELAY_S)
+
+    @pytest.mark.asyncio
+    async def test_t18_max_poison_recycles_budget_and_cooldown(self):
+        from src.agents.pod_poison import DispatchMeta, POISON_PRUNE_FALLBACK_DELAY_S
+        import time
+        # Test strike > 2
+        brain = TestAgentReportedJenkinsRetrigger._make_brain()
+        brain._poison_recycle_count = {"evt-ci": 2}
+        brain._poisoned_pods_seen = {"evt-ci": {"pod-1", "pod-2"}}
+        brain._ephemeral_provisioner = AsyncMock()
+        brain._ephemeral_provisioner.terminate_agent = AsyncMock(return_value=True)
+        brain._close_and_broadcast = AsyncMock()
+
+        await brain._handle_poisoned_result("evt-ci", "sysadmin", "Error: spawn EAGAIN", DispatchMeta(poisoned=True, pod_name="pod-3", agent_id="sysadmin-3"), parallel=False)
+
+        brain._ephemeral_provisioner.terminate_agent.assert_awaited_once_with("evt-ci", for_recycle=False, clear_tracking=True)
+        brain._close_and_broadcast.assert_awaited_once()
+
+        # Test active _poison_recycle_until
+        brain2 = TestAgentReportedJenkinsRetrigger._make_brain()
+        brain2._poison_recycle_until = {"evt-ci": time.monotonic() + 60}
+        brain2._ephemeral_provisioner = AsyncMock()
+        brain2._defer_event_safely = AsyncMock()
+
+        mock_registry = AsyncMock()
+        mock_bridge = MagicMock()
+        with patch("src.dependencies.get_registry_and_bridge", return_value=(mock_registry, mock_bridge)):
+            with patch("src.agents.brain.dispatch_to_agent", new_callable=AsyncMock):
+                await brain2._run_agent_task(event_id="evt-ci", agent_name="explorer", agent=None, task="test", event_md_path="/tmp/evt.md")
+
+        brain2._ephemeral_provisioner.ensure_agent.assert_not_awaited()
+        # Assert NO "acknowledge" turn appended
+        calls = brain2._append_and_broadcast.call_args_list
+        def get_turn(c):
+            return c.kwargs.get("turn") or (c.args[1] if len(c.args) > 1 else None)
+            
+        assert not any(get_turn(c) and get_turn(c).action == "acknowledge" for c in calls)
+        assert brain2._defer_event_safely.await_count >= 1
+
+        # Test Brain.__new__(Brain) safety
+        from src.agents.brain import Brain
+        bare = Brain.__new__(Brain)
+        bare._jarvis_wait_tasks = {}
+        bare._jarvis_wait_count = {}
+        bare._jarvis_recovery_rounds = {}
+        bare._waiting_for_jarvis = {}
+        bare._stabilization_waits = {}
+        # should not raise AttributeError
+        bare.cleanup_jarvis_event_state("evt-x")
+
+
+@pytest.mark.asyncio
+async def test_cleanup_stale_events_calls_clear_event_tracking():
+    from unittest.mock import AsyncMock
+    from types import SimpleNamespace
+    from src.models import MessageStatus
+    
+    brain = TestAgentReportedJenkinsRetrigger._make_brain()
+    brain._ephemeral_provisioner = AsyncMock()
+    brain._ephemeral_provisioner.clear_event_tracking = AsyncMock()
+    
+    brain.blackboard.get_active_events = AsyncMock(return_value=["evt-stale1"])
+    
+    active_stale_event = SimpleNamespace(
+        id="evt-stale1",
+        source="chat",
+        service="svc-a",
+        status=SimpleNamespace(value="active"),
+        event=SimpleNamespace(reason="stale test"),
+        conversation=[
+            SimpleNamespace(
+                actor="brain",
+                action="route",
+                status=MessageStatus.EVALUATED,
+                waitingFor=None,
+                timestamp=1.0
+            )
+        ]
+    )
+    brain.blackboard.get_event = AsyncMock(return_value=active_stale_event)
+    
+    brain.blackboard.mark_turns_evaluated = AsyncMock()
+    brain.blackboard.close_event = AsyncMock()
+    brain.blackboard.persist_report = AsyncMock()
+    brain.blackboard.append_journal = AsyncMock()
+    
+    await brain._cleanup_stale_events()
+    
+    assert brain.blackboard.close_event.await_count == 1
+    assert brain.blackboard.close_event.await_args.args[0] == "evt-stale1"
+    brain._ephemeral_provisioner.clear_event_tracking.assert_awaited_once_with("evt-stale1")
+
+
+@pytest.mark.asyncio
+async def test_handle_poisoned_result_bounds_tracked_collections():
+    from unittest.mock import AsyncMock
+    from src.agents.pod_poison import DispatchMeta, MAX_TRACKED_EVENTS
+    
+    brain = TestAgentReportedJenkinsRetrigger._make_brain()
+    brain._ephemeral_provisioner = AsyncMock()
+    brain._ephemeral_provisioner.terminate_agent = AsyncMock(return_value=False)
+    brain._defer_event_safely = AsyncMock()
+    
+    # Seed exactly MAX_TRACKED_EVENTS
+    for i in range(MAX_TRACKED_EVENTS):
+        evt_id = f"evt-{i}"
+        pod_id = f"pod-{i}"
+        brain._poisoned_pods_seen[evt_id] = {pod_id}
+        brain._poison_recycle_count[evt_id] = 1
+        brain._poison_recycle_until[evt_id] = 9999999999
+        
+    await brain._handle_poisoned_result(
+        "evt-1024",
+        "sysadmin",
+        "Error: spawn EAGAIN",
+        DispatchMeta(poisoned=True, pod_name="pod-1024", agent_id="sysadmin-1024"),
+        parallel=False
+    )
+    
+    assert len(brain._poisoned_pods_seen) == MAX_TRACKED_EVENTS
+    assert len(brain._poison_recycle_count) == MAX_TRACKED_EVENTS
+    assert len(brain._poison_recycle_until) == MAX_TRACKED_EVENTS
+    
+    assert "evt-0" not in brain._poison_recycle_count
+    assert "evt-0" not in brain._poison_recycle_until
+    assert "evt-0" not in brain._poisoned_pods_seen
+    
+    assert "evt-1024" in brain._poisoned_pods_seen
+    assert "pod-1024" in brain._poisoned_pods_seen["evt-1024"]
+
+
+@pytest.mark.asyncio
+async def test_handle_poisoned_result_dedup_and_max_recycles():
+    import time
+    from unittest.mock import AsyncMock
+    from src.agents.pod_poison import DispatchMeta, MAX_POISON_RECYCLES
+    
+    brain = TestAgentReportedJenkinsRetrigger._make_brain()
+    brain._ephemeral_provisioner = AsyncMock()
+    brain._ephemeral_provisioner.terminate_agent = AsyncMock(return_value=False)
+    brain._defer_event_safely = AsyncMock()
+    brain.blackboard.close_event = AsyncMock()
+    
+    evt_id = "evt-m5"
+    meta = DispatchMeta(poisoned=True, pod_name="pod-m5-1", agent_id="sysadmin-m5")
+    
+    # First call increments to 1
+    await brain._handle_poisoned_result(evt_id, "sysadmin", "err", meta, parallel=False)
+    assert brain._poison_recycle_count[evt_id] == 1
+    assert brain._defer_event_safely.await_count == 1
+    
+    # Second call while in future: dedup
+    brain._poison_recycle_until[evt_id] = time.monotonic() + 10.0
+    await brain._handle_poisoned_result(evt_id, "sysadmin", "err", meta, parallel=False)
+    assert brain._poison_recycle_count[evt_id] == 1  # No increment
+    assert brain._defer_event_safely.await_count == 1 # No additional defer
+    
+    # Expire and call again until MAX_POISON_RECYCLES
+    for i in range(2, MAX_POISON_RECYCLES + 2):
+        brain._poison_recycle_until[evt_id] = time.monotonic() - 1.0
+        
+        if i == MAX_POISON_RECYCLES + 1:
+            assert brain._poison_recycle_count[evt_id] == MAX_POISON_RECYCLES
+            
+        await brain._handle_poisoned_result(evt_id, "sysadmin", "err", meta, parallel=False)
+        
+        if i <= MAX_POISON_RECYCLES:
+            assert brain._poison_recycle_count[evt_id] == i
+            
+    assert evt_id not in brain._poison_recycle_count
+    brain.blackboard.close_event.assert_awaited_once()
+    assert brain.blackboard.close_event.call_args[0][0] == evt_id
+
+@pytest.mark.asyncio
+async def test_handle_poisoned_result_salvaged_deliverable():
+    from unittest.mock import AsyncMock, patch
+    from src.agents.pod_poison import DispatchMeta
+    from src.models import MessageStatus
+    
+    brain = TestAgentReportedJenkinsRetrigger._make_brain()
+    brain._ephemeral_provisioner = AsyncMock()
+    brain._ephemeral_provisioner.terminate_agent = AsyncMock()
+    brain.blackboard.stamp_event = AsyncMock()
+    brain.blackboard.mark_turn_status = AsyncMock()
+    
+    evt_id = "evt-m6"
+    meta = DispatchMeta(poisoned=True, pod_name="pod-m6", agent_id="sysadmin-m6", salvaged_callback="deliverable")
+    
+    # Pre-existing routing turn
+    brain._routing_turn_for_event[evt_id] = 42
+    
+    # Mock time.time() for the stamp value check
+    with patch("time.time", return_value=1234.0):
+        await brain._handle_poisoned_result(evt_id, "sysadmin", "err", meta, parallel=False)
+        
+    brain.blackboard.mark_turn_status.assert_awaited_once_with(evt_id, 42, MessageStatus.EVALUATED)
+    brain.blackboard.stamp_event.assert_awaited_once_with(evt_id, last_completed_at=1234.0)
+    brain._broadcast_status_update.assert_awaited_once_with(evt_id, MessageStatus.EVALUATED.value, turns=[42])
+
+@pytest.mark.asyncio
+async def test_handle_poisoned_result_salvaged_deliverable_blackboard_error_does_not_abort_recycle():
+    from unittest.mock import AsyncMock, patch
+    from src.agents.pod_poison import DispatchMeta
+    from src.models import MessageStatus
+    
+    brain = TestAgentReportedJenkinsRetrigger._make_brain()
+    brain._ephemeral_provisioner = AsyncMock()
+    brain._ephemeral_provisioner.terminate_agent = AsyncMock()
+    brain._defer_event_safely = AsyncMock()
+    
+    brain.blackboard.stamp_event = AsyncMock()
+    brain.blackboard.mark_turn_status = AsyncMock(side_effect=RuntimeError("redis blip"))
+    
+    evt_id = "evt-m6"
+    meta = DispatchMeta(poisoned=True, pod_name="pod-m6", agent_id="sysadmin-m6", salvaged_callback="deliverable")
+    
+    # Pre-existing routing turn
+    brain._routing_turn_for_event[evt_id] = 42
+    
+    await brain._handle_poisoned_result(evt_id, "sysadmin", "err", meta, parallel=False)
+    
+    assert brain._ephemeral_provisioner.terminate_agent.await_count == 1
+    assert brain._defer_event_safely.await_count == 1
