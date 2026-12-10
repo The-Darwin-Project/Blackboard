@@ -94,7 +94,7 @@ describe('Given attachment limits and credential filename policy', () => {
     expect(MAX_IMAGE_DATA_URI_LEN).toBe(1_400_000);
     expect(MAX_PDF_BYTES).toBe(2_097_152);
     expect(MAX_PDF_DATA_URI_LEN).toBe(2_800_000);
-    expect(MAX_TEXT_BYTES).toBe(102_400);
+    expect(MAX_TEXT_BYTES).toBe(100_000);
     expect(MAX_TURN_TOTAL_BYTES).toBe(3_500_000);
     expect(SMART_PASTE_LINE_THRESHOLD).toBe(150);
     expect(SMART_PASTE_BYTE_THRESHOLD).toBe(8_192);
@@ -160,7 +160,7 @@ describe('Given clipboard plain text for smart paste detection (T-8)', () => {
     expect(shouldAutoAttachPastedText(unicode3000Chars)).toBe(true);
   });
 
-  it('When building a pasted snippet within 102_400 UTF-8 bytes, Then it creates pasted-snippet-{n}.txt', () => {
+  it('When building a pasted snippet within 100_000 UTF-8 bytes, Then it creates pasted-snippet-{n}.txt', () => {
     const text = '中'.repeat(3_000); // 9,000 UTF-8 bytes
     const first = buildPastedSnippetAttachment(text, []);
     expect(first.error).toBeUndefined();
@@ -175,11 +175,18 @@ describe('Given clipboard plain text for smart paste detection (T-8)', () => {
     const second = buildPastedSnippetAttachment('more logs\n', [first.attachment!]);
     expect(second.error).toBeUndefined();
     expect(second.attachment?.name).toBe('pasted-snippet-2.txt');
+
+    // M-7 Boundary assertions
+    const exact100k = 'a'.repeat(100_000);
+    expect(buildPastedSnippetAttachment(exact100k, []).error).toBeUndefined();
+    
+    const over100k = 'a'.repeat(100_001);
+    expect(buildPastedSnippetAttachment(over100k, []).error).toBeTruthy();
   });
 
-  it('When pasted snippet exceeds 102_400 UTF-8 bytes, 5-file cap, or 3.5 MB turn cap, Then it returns an error', () => {
-    const overTextLimit = 'a'.repeat(102_401);
-    const multiByteOverLimit = '中'.repeat(35_000); // 105,000 UTF-8 bytes > 102,400
+  it('When pasted snippet exceeds 100_000 UTF-8 bytes, 5-file cap, or 3.5 MB turn cap, Then it returns an error', () => {
+    const overTextLimit = 'a'.repeat(100_001);
+    const multiByteOverLimit = '中'.repeat(35_000); // 105,000 UTF-8 bytes > 100_000
     expect(buildPastedSnippetAttachment(overTextLimit, []).error).toBeTruthy();
     expect(buildPastedSnippetAttachment(multiByteOverLimit, []).error).toBeTruthy();
 

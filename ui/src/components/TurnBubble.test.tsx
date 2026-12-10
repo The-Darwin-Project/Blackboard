@@ -117,6 +117,76 @@ function renderTurnBubble(
 // Layer 1 & 2: Domain Scenarios & DSL
 // =============================================================================
 describe('TurnBubble: Unified Actor Bubble Cards (ATDD T-1 - T-9)', () => {
+  it('H-1 Test A: .mermaid attachment -> fixed text fence (NO mermaid fence)', () => {
+    const attachments = [{
+      name: 'diagram.mermaid',
+      mime_type: 'text/plain',
+      kind: 'text' as const,
+      size_bytes: 50,
+      text_content: 'graph TD\n<img src=x onerror="window.__xss=1">',
+    }];
+    // NOTE: Type cast if needed, but should match ConversationTurn's attachments array.
+    renderTurnBubble({ actor: 'developer', action: 'message', thoughts: 'diagram', attachments });
+    
+    const chip = screen.getByText('diagram.mermaid');
+    fireEvent.click(chip);
+    
+    const content = screen.getByTestId('markdown-viewer-content').textContent;
+    expect(content).toContain('````text\ngraph TD\n<img src=x onerror="window.__xss=1">\n````');
+    expect(content).not.toContain('````mermaid');
+  });
+
+  it('H-1 Test B: MermaidBlock safe .catch fallback', async () => {
+    // We need the actual MermaidBlock for this test
+    const { default: ActualMermaidBlock } = await vi.importActual<{ default: React.ComponentType<{ code: string }> }>('./MermaidBlock');
+    const actualMermaid = await vi.importActual<{ default: { render: (id: string, text: string) => Promise<{ svg: string }> } }>('mermaid');
+    
+    const renderSpy = vi.spyOn(actualMermaid.default, 'render').mockRejectedValueOnce(new Error('parse err'));
+
+    const { container } = render(<ActualMermaidBlock code={'graph TD\n<img src=x onerror="window.__xss=1">'} />);
+    
+    await waitFor(() => {
+      expect(container.querySelector('pre')).toBeInTheDocument();
+    });
+    
+    expect(container.querySelector('img')).toBeNull();
+    expect(container.querySelector('pre')?.textContent).toContain('<img src=x');
+    renderSpy.mockRestore();
+  });
+
+  it('M-12: rejects unsafe image URIs while allowing safe ones', () => {
+    const unsafeUris = [
+      'data:image/svg+xml;base64,PHN2Zz4=',
+      'javascript:alert(1)',
+      'data:text/html;base64,PHNjcmlwdD4=',
+    ];
+    
+    for (const uri of unsafeUris) {
+      const { container, unmount } = renderTurnBubble({
+        actor: 'user',
+        action: 'message',
+        image: uri,
+      });
+      expect(container.querySelectorAll('img')).toHaveLength(0);
+      unmount();
+    }
+    
+    const safeUris = [
+      'https://example.com/test.png',
+      'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII='
+    ];
+    
+    for (const uri of safeUris) {
+      const { container, unmount } = renderTurnBubble({
+        actor: 'user',
+        action: 'message',
+        image: uri,
+      });
+      expect(container.querySelectorAll('img')).toHaveLength(1);
+      unmount();
+    }
+  });
+
   it('T-1: Given a user message turn, When rendered in TurnBubble, Then it renders strictly left-aligned with operator styling', () => {
     renderTurnBubble({
       actor: 'user',

@@ -10,6 +10,8 @@ import copy
 from typing import Any
 
 import pytest
+from unittest.mock import patch, AsyncMock
+
 
 
 # =============================================================================
@@ -927,7 +929,8 @@ class TestATDDAttachmentValidationAndHygiene:
         assert exc.value.status_code == 413
 
     @pytest.mark.asyncio
-    async def test_h2_append_turn_aborts_after_retries(self):
+    @patch("asyncio.sleep", new_callable=AsyncMock)
+    async def test_h2_append_turn_aborts_after_retries(self, mock_sleep):
         from src.state.blackboard import BlackboardState
         from src.models import EventDocument, ConversationTurn
         from redis.exceptions import WatchError
@@ -954,6 +957,8 @@ class TestATDDAttachmentValidationAndHygiene:
         
         with pytest.raises(RuntimeError, match=r"WATCH_MAX_RETRIES|exceeded"):
             await bb.append_turn("evt-1", turn)
+            
+        assert mock_sleep.call_count >= 1
 
     @pytest.mark.asyncio
     async def test_h2_append_turn_enforces_budget_atomically(self):
@@ -1085,3 +1090,78 @@ class TestATDDPromptFenceUserAttachment:
         assert "before" in out and "after" in out
         assert "<" not in out
         assert "user_attachment" not in out.lower()
+
+    @pytest.mark.asyncio
+    async def test_h2_append_turns_aborts_after_retries(self):
+        from src.state.blackboard import BlackboardState
+        from src.models import EventDocument, ConversationTurn
+        from redis.exceptions import WatchError
+        from unittest.mock import AsyncMock, MagicMock
+        from unittest.mock import patch
+
+        bb = BlackboardState.__new__(BlackboardState)
+        bb.EVENT_PREFIX = "darwin:event:"
+        
+        class FailingPipeline:
+            def __init__(self):
+                self.watch = AsyncMock()
+                self.get = AsyncMock(return_value='{"id": "evt-1", "source": "chat", "service": "test", "status": "active", "event": {"reason": "test", "evidence": "test"}, "conversation": []}')
+                self.multi = MagicMock()
+                self.set = MagicMock()
+                self.execute = AsyncMock(side_effect=WatchError("collision"))
+                self.unwatch = AsyncMock()
+            async def __aenter__(self): return self
+            async def __aexit__(self, *args): pass
+            
+        bb.redis = MagicMock()
+        bb.redis.pipeline.return_value = FailingPipeline()
+        
+        turn = ConversationTurn(turn=1, actor="user", action="message")
+        
+        with patch("asyncio.sleep", new_callable=AsyncMock) as mock_sleep:
+            with pytest.raises(RuntimeError, match=r"WATCH_MAX_RETRIES|exceeded"):
+                await bb.append_turns("evt-1", [turn])
+            assert mock_sleep.call_count >= 1
+
+    @pytest.mark.asyncio
+    async def test_append_turns_multi_turn_budget_enforcement(self):
+        from src.state.blackboard import BlackboardState
+        from src.models import EventDocument, ConversationTurn, TurnAttachment
+        from src.utils.attachments import AttachmentValidationError
+        from unittest.mock import AsyncMock, MagicMock
+
+        bb = BlackboardState.__new__(BlackboardState)
+        bb.EVENT_PREFIX = "darwin:event:"
+        
+        existing_doc_2 = '{"id": "evt-9mb", "source": "chat", "service": "test", "status": "active", "event": {"reason": "test", "evidence": "test"}, "conversation": [{"turn": 1, "actor": "user", "action": "message", "image": "' + "data:image/png;base64," + ("x" * 9_900_000) + '"}]}'
+        
+        class PipeMock:
+            def __init__(self):
+                self.watch = AsyncMock()
+                self.get = AsyncMock(return_value=existing_doc_2)
+                self.multi = MagicMock()
+                self.set = MagicMock()
+                self.execute = AsyncMock(return_value=[True])
+                self.unwatch = AsyncMock()
+            async def __aenter__(self): return self
+            async def __aexit__(self, *args): pass
+            
+        bb.redis = MagicMock()
+        pipe_mock = PipeMock()
+        bb.redis.pipeline.return_value = pipe_mock
+        
+        img_400k = "data:image/png;base64," + ("A" * 400_000)
+        t1 = ConversationTurn(turn=2, actor="user", action="message", image=img_400k)
+        t2 = ConversationTurn(turn=3, actor="user", action="message", image=img_400k)
+        
+        res = await bb.append_turns("evt-9mb", [t1])
+        assert res is not None
+        assert pipe_mock.execute.call_count == 1
+        
+        pipe_mock.execute.reset_mock()
+        pipe_mock.set.reset_mock()
+        
+        with pytest.raises(AttachmentValidationError) as exc:
+            await bb.append_turns("evt-9mb", [t1, t2])
+        assert exc.value.status_code == 413
+        pipe_mock.execute.assert_not_called()

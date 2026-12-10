@@ -41,7 +41,11 @@ _JWT_RE = re.compile(r"(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]{5,}+\.[A-Za-z0-9_-]{5,
 _AWS_ACCESS_KEY_RE = re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b")
 _GOOGLE_API_KEY_RE = re.compile(r"\bAIza[0-9A-Za-z_-]{35}\b")
 _GITHUB_TOKEN_RE = re.compile(r"(?<![A-Za-z0-9_])gh[pousr]_[A-Za-z0-9]{36,}+(?![A-Za-z0-9_])")
-_SLACK_TOKEN_RE = re.compile(r"(?<![A-Za-z0-9_-])xox[baprs]-[A-Za-z0-9-]{10,}+(?![A-Za-z0-9_-])")
+_SLACK_TOKEN_RE = re.compile(r"(?<![A-Za-z0-9])xox[baprs]-[A-Za-z0-9-]{10,}+(?![A-Za-z0-9-])")
+_GITLAB_TOKEN_RE = re.compile(r"(?<![A-Za-z0-9_-])glpat-[A-Za-z0-9_-]{14,}+(?![A-Za-z0-9_-])")
+_ANTHROPIC_KEY_RE = re.compile(r"(?<![A-Za-z0-9_-])sk-ant-[A-Za-z0-9_-]{16,}+(?![A-Za-z0-9_-])")
+_STRIPE_KEY_RE = re.compile(r"(?<![A-Za-z0-9_-])sk_(?:live|test)_[A-Za-z0-9]{16,}+(?![A-Za-z0-9_-])")
+_OPENAI_KEY_RE = re.compile(r"(?<![A-Za-z0-9_-])sk-(?!ant-)[A-Za-z0-9_-]{20,}+(?![A-Za-z0-9_-])")
 _BEARER_TOKEN_RE = re.compile(r"\bBearer\s++[A-Za-z0-9\-._~+/!@#$%^&*]{8,}+=*+", re.IGNORECASE)
 # Catch-all for "key=value"/"key: value" secrets (api_key, token, secret, password, ...).
 # Codereview finding: `\b` before the keyword failed on SCREAMING_SNAKE_CASE names
@@ -54,7 +58,7 @@ _BEARER_TOKEN_RE = re.compile(r"\bBearer\s++[A-Za-z0-9\-._~+/!@#$%^&*]{8,}+=*+",
 # but common password punctuation included) per codereview finding on charset coverage.
 _KEYED_SECRET_RE = re.compile(
     r"(?<![A-Za-z0-9])(api[_-]?key|access[_-]?key|secret|password|passwd|token|authorization)"
-    r"\s*+([:=])\s*+(?:\"([A-Za-z0-9\-._~+/!@#$%^&*=]{8,}+)\"|'([A-Za-z0-9\-._~+/!@#$%^&*=]{8,}+)'|([A-Za-z0-9\-._~+/!@#$%^&*]{8,}+=*+))",
+    r"([\"']?)([ \t]*+[:=][ \t]*+)(?:\"([A-Za-z0-9\-._~+/!@#$%^&*=]{8,}+)\"|'([A-Za-z0-9\-._~+/!@#$%^&*=]{8,}+)'|([A-Za-z0-9\-._~+/!@#$%^&*]{8,}+=*+))",
     re.IGNORECASE,
 )
 # URL basic-auth credentials (scheme://user:password@host). The whole userinfo is dropped
@@ -102,8 +106,22 @@ def _redact_token_secrets(text: str) -> str:
     text = _GITHUB_TOKEN_RE.sub("[redacted-github-token]", text)
     text = _SLACK_TOKEN_RE.sub("[redacted-slack-token]", text)
     text = _BEARER_TOKEN_RE.sub("Bearer [redacted-token]", text)
+    
     # Preserve the original separator (':' or '=') instead of always rewriting to '='.
-    text = _KEYED_SECRET_RE.sub(lambda m: f"{m.group(1)}{m.group(2)}[redacted-secret]", text)
+    def keyed_repl(m):
+        key = m.group(1)
+        kq = m.group(2)
+        sep = m.group(3)
+        if kq:
+            return f'{key}{kq}{sep}{kq}[redacted-secret]{kq}'
+        return f"{key}{sep.strip()}[redacted-secret]"
+    
+    text = _KEYED_SECRET_RE.sub(keyed_repl, text)
+
+    text = _GITLAB_TOKEN_RE.sub("[redacted-gitlab-token]", text)
+    text = _ANTHROPIC_KEY_RE.sub("[redacted-anthropic-key]", text)
+    text = _STRIPE_KEY_RE.sub("[redacted-stripe-key]", text)
+    text = _OPENAI_KEY_RE.sub("[redacted-openai-key]", text)
     return text
 
 

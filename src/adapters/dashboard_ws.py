@@ -493,7 +493,15 @@ class DashboardWSAdapter:
             attachments=scrubbed_atts or None,
             user_name=prompt_display_name(user),
         )
-        await self._blackboard.append_turn(event_id, turn)
+        try:
+            await self._blackboard.append_turn(event_id, turn)
+        except AttachmentValidationError as exc:
+            await ws.send_json({"type": "error", "kind": "payload_too_large", "event_id": event_id, "message": str(exc)})
+            return
+        except RuntimeError as exc:
+            logger.warning("WS user_message append_turn failed on %s: %s", event_id, exc)
+            await ws.send_json({"type": "error", "kind": "error", "event_id": event_id, "message": "Concurrent update conflict; please retry."})
+            return
         self._brain.clear_waiting(event_id)
         await self._brain.resume_if_parked(event_id)
         self._brain.enqueue_for_processing(event_id)
@@ -637,7 +645,15 @@ class DashboardWSAdapter:
             approved_mr_id=mr_id,
             approved_mr_sha=mr_sha,
         )
-        await self._blackboard.append_turn(event_id, turn)
+        try:
+            await self._blackboard.append_turn(event_id, turn)
+        except AttachmentValidationError as exc:
+            await ws.send_json({"type": "error", "kind": "payload_too_large", "event_id": event_id, "message": str(exc)})
+            return
+        except RuntimeError as exc:
+            logger.warning("WS user_message append_turn failed on %s: %s", event_id, exc)
+            await ws.send_json({"type": "error", "kind": "error", "event_id": event_id, "message": "Concurrent update conflict; please retry."})
+            return
         self._brain.clear_waiting(event_id)
         await self._brain.resume_if_parked(event_id)
         self._brain.enqueue_for_processing(event_id)

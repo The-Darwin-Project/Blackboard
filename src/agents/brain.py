@@ -6706,9 +6706,11 @@ class Brain:
         Returns the atomically assigned turn number, or 0 if the event
         was not found (fail-closed: broadcast is skipped).
         """
-        assigned = await self.blackboard.append_turn(event_id, turn)
-        if assigned == 0:
-            logger.warning("append_turn failed for %s (event not found)", event_id)
+        try:
+            from ..utils.attachment_limits import AttachmentValidationError
+            assigned = await self.blackboard.append_turn(event_id, turn)
+        except (AttachmentValidationError, RuntimeError) as exc:
+            logger.warning("append_turn failed for %s: %s", event_id, exc)
             return 0
         await self._broadcast_turn(event_id, turn)
         try:

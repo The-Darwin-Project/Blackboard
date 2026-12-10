@@ -136,6 +136,8 @@ async def create_chat_event(
                     await blackboard.append_turn(request.event_id, turn)
                 except AttachmentValidationError as exc:
                     raise HTTPException(status_code=exc.status_code, detail=str(exc))
+                except RuntimeError as exc:
+                    raise HTTPException(status_code=503, detail="Concurrent update conflict; please retry.") from exc
                 try:
                     brain = await get_brain()
                     brain.clear_waiting(request.event_id)

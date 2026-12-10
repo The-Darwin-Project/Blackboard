@@ -268,8 +268,10 @@ class TestRedactionIsNotQuadratic:
 
     @pytest.mark.parametrize(
         "payload",
-        ["a" * 60_000, "://x" * 15_000, "a.b" * 20_000, "@" * 60_000, "user:" + "p" * 60_000, "eyJaaaaa-" * 12_000, "eyJaaaaa.bbbbb$" * 8_000],
-        ids=["alnum-run", "repeated-scheme", "dotted", "at-signs", "long-password", "long-jwt-quad", "long-jwt-quad2"],
+        ["a" * 60_000, "://x" * 15_000, "a.b" * 20_000, "@" * 60_000, "user:" + "p" * 60_000, "eyJaaaaa-" * 12_000, 
+         "Bearer " + "a$" * 25_000, "ghp_" + "a-" * 25_000, 'token="' + "a" * 50_000, 'token' + ' ' * 100_000, 'token"' + ' ' * 100_000],
+        ids=["alnum-run", "repeated-scheme", "dotted", "at-signs", "long-password", "long-jwt-quad", 
+             "long-bearer", "long-ghp", "long-token-quote", "long-token-space", "long-token-quote-space"],
     )
     def test_adversarial_input_completes_quickly(self, payload):
         import time
@@ -351,3 +353,25 @@ class TestRedactPassOrder:
 
     def test_redact_secrets_only_preserves_email_and_ip(self):
         assert redact_secrets_only("user alice@example.com ip 10.0.0.1 token=secret123") == "user alice@example.com ip 10.0.0.1 token=[redacted-secret]"
+
+def test_l4_slack_token_boundary():
+    from src.utils.pii_redaction import redact_pii, redact_secrets_only
+    assert redact_pii("-xoxb-1234567890-abcdef_") == "-[redacted-slack-token]_"
+    assert redact_secrets_only("-xoxb-1234567890-abcdef_") == "-[redacted-slack-token]_"
+
+def test_m5_bare_tokens_and_json_quoted():
+    from src.utils.pii_redaction import redact_pii, redact_secrets_only
+    tokens = [
+        ("glpat-abcdef12345678901234", "[redacted-gitlab-token]"),
+        ("sk-ant-api03-abcdef1234567890", "[redacted-anthropic-key]"),
+        ("sk_live_abcdefghijklmnop", "[redacted-stripe-key]"),
+        ("sk-proj-abcdefghijklmnop1234", "[redacted-openai-key]"),
+    ]
+    for token, redacted in tokens:
+        assert redact_pii(token) == redacted
+        assert redact_secrets_only(token) == redacted
+        
+    json_sec = '{"api_key": "mysecretjsonkey99"}'
+    redacted_json = '{"api_key": "[redacted-secret]"}'
+    assert redact_pii(json_sec) == redacted_json
+    assert redact_secrets_only(json_sec) == redacted_json

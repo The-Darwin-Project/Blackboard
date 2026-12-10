@@ -386,7 +386,10 @@ async def test_t10_trusted_proxy_auth(monkeypatch, async_client, blackboard):
     
     # Missing token -> 401
     await _seed_event(blackboard, _make_event("evt-t10", status=EventStatus.WAITING_APPROVAL))
-    res = await async_client.post("/queue/evt-t10/decision", json={})
+    from unittest.mock import patch, AsyncMock
+    with patch("src.utils.vcs_approval.resolve_live_head_sha", new_callable=AsyncMock) as m_live_sha:
+        m_live_sha.return_value = ("42", "1111111")
+        res = await async_client.post("/queue/evt-t10/decision", json={})
     assert res.status_code == 401
 
 
@@ -882,3 +885,75 @@ async def test_f4_resolve_approval_decision_atomically_rejects_budget():
     result = await bb.resolve_approval_decision("evt-f4-atomic", approval_id="req-1", effect="reject", user_turn=user_turn)
     assert result.code == "image_too_large"
     mock_pipe.execute.assert_not_called()
+@pytest.mark.asyncio
+async def test_m9_reject_large_image_immutability(async_client, blackboard):
+    from src.models import EventDocument, EventInput, EventStatus, EventEvidence, ConversationTurn
+    
+    # 9.5 MiB event
+    oversized = "data:image/png;base64," + ("x" * 9_900_000)
+    evt = EventDocument(
+        id="evt-m9", source="chat", service="test", status=EventStatus.WAITING_APPROVAL,
+        approved_by="alice",
+        event=EventInput(reason="test", evidence=EventEvidence(display_text="test", logs=[])),
+        conversation=[]
+    )
+    
+    await blackboard.redis.set(f"{blackboard.EVENT_PREFIX}{evt.id}", evt.model_dump_json())
+    await blackboard.redis.sadd(blackboard.EVENT_WAITING_APPROVAL, evt.id)
+    await blackboard.redis.sadd(blackboard.EVENT_ACTIVE, evt.id)
+
+    await blackboard.append_turn("evt-m9", ConversationTurn(turn=1, actor="user", action="message", image=oversized))
+    
+    import base64
+    png_bytes = b"\x89PNG\r\n\x1a\n" + b"A" * 600_000
+    img_600kb = "data:image/png;base64," + base64.b64encode(png_bytes).decode()
+    from unittest.mock import patch, AsyncMock
+    with patch("src.utils.vcs_approval.resolve_live_head_sha", new_callable=AsyncMock) as m_live_sha:
+        m_live_sha.return_value = ("42", "1111111")
+        res = await async_client.post("/queue/evt-m9/reject", json={"reason": "no", "image": img_600kb})
+        
+        assert res.status_code == 413
+    
+    saved = await blackboard.get_event("evt-m9")
+    assert saved is not None
+    assert saved.approved_by == "alice"
+    assert saved.status == EventStatus.WAITING_APPROVAL
+    assert len(saved.conversation) == 1
+
+@pytest.mark.asyncio
+async def test_m10_decision_large_image_returns_413(async_client, blackboard):
+    from src.models import EventDocument, EventInput, EventStatus, EventEvidence, PendingApproval, ApprovalOption, ConversationTurn
+    
+    # 9.5 MiB event
+    oversized = "data:image/png;base64," + ("x" * 9_900_000)
+    evt = EventDocument(
+        id="evt-m10", source="chat", service="test", status=EventStatus.WAITING_APPROVAL,
+        event=EventInput(reason="test", evidence=EventEvidence(display_text="test", logs=[])),
+        pending_approval=PendingApproval(
+            approval_id="a1", summary="sum", message="Approve?",
+            options=[ApprovalOption(id="o1", label="O1", effect="approve")]
+        )
+    )
+    
+    await blackboard.redis.set(f"{blackboard.EVENT_PREFIX}{evt.id}", evt.model_dump_json())
+    await blackboard.redis.sadd(blackboard.EVENT_WAITING_APPROVAL, evt.id)
+    await blackboard.redis.sadd(blackboard.EVENT_ACTIVE, evt.id)
+
+    await blackboard.append_turn("evt-m10", ConversationTurn(turn=1, actor="user", action="message", image=oversized))
+    await blackboard.append_turn("evt-m10", ConversationTurn(turn=2, actor="darwin", action="request_approval", pendingApproval=True, approval_id="a1"))
+    
+    import base64
+    png_bytes = b"\x89PNG\r\n\x1a\n" + b"A" * 600_000
+    img_600kb = "data:image/png;base64," + base64.b64encode(png_bytes).decode()
+    from unittest.mock import patch, AsyncMock
+    with patch("src.utils.vcs_approval.resolve_live_head_sha", new_callable=AsyncMock) as m_live_sha:
+        m_live_sha.return_value = ("42", "1111111")
+        res = await async_client.post("/queue/evt-m10/decision", json={
+        "approval_id": "a1",
+        "option_id": "o1",
+        "image": img_600kb,
+        "expected_sha": "1111111"
+    })
+        
+        assert res.status_code == 413
+    assert res.json().get("code") == "image_too_large"

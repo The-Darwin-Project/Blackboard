@@ -6,7 +6,7 @@ import type { TurnAttachment } from '../api/types';
 import { resizeImage } from './imageResize';
 
 export const MAX_ATTACHMENTS = 5, MAX_IMAGE_DATA_URI_LEN = 1_400_000, MAX_PDF_BYTES = 2_097_152, MAX_PDF_DATA_URI_LEN = 2_800_000;
-export const MAX_TEXT_BYTES = 102_400, MAX_TURN_TOTAL_BYTES = 3_500_000, SMART_PASTE_LINE_THRESHOLD = 150, SMART_PASTE_BYTE_THRESHOLD = 8_192;
+export const MAX_TEXT_BYTES = 100_000, MAX_TURN_TOTAL_BYTES = 3_500_000, SMART_PASTE_LINE_THRESHOLD = 150, SMART_PASTE_BYTE_THRESHOLD = 8_192;
 
 const ENV_ALLOW = new Set(['.env.example', '.env.sample', '.env.template']);
 const CRED_EXACT = new Set(['.env', '.npmrc', '.netrc', 'kubeconfig', 'sa.json', 'credentials', 'credentials.json', 'service-account.json']);

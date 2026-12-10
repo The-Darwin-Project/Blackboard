@@ -631,3 +631,34 @@ class TestChatRouteAttachments:
             mock_bb.append_turn.assert_not_called()
         else:
             mock_bb.append_turn.assert_called()
+
+    @pytest.mark.asyncio
+    async def test_post_chat_watch_max_retries_returns_503(self):
+        from src.models import EventDocument, EventInput, EventEvidence, EventStatus
+        mock_bb = AsyncMock()
+        mock_bb.append_turn.side_effect = RuntimeError("WATCH_MAX_RETRIES exceeded in append_turn")
+        mock_bb.get_event.return_value = EventDocument(
+            id="evt-err", source="chat", service="test", status=EventStatus.ACTIVE,
+            event=EventInput(reason="test", evidence=EventEvidence(display_text="test", logs=[]))
+        )
+        response = await _ChatRouteAttachmentDSL.post_chat(event_id="evt-err", message="msg", mock_bb=mock_bb)
+        assert response.status_code == 503
+
+    @pytest.mark.asyncio
+    async def test_brain_append_and_broadcast_catches_exceptions(self):
+        from src.agents.brain import Brain
+        from src.utils.attachments import AttachmentValidationError
+        from src.models import ConversationTurn
+        from unittest.mock import AsyncMock
+        
+        bb = AsyncMock()
+        brain = Brain(bb)
+        bb.append_turn.side_effect = AttachmentValidationError("Event attachments exceed 10 MiB limit", status_code=413)
+        turn = ConversationTurn(turn=1, actor="user", action="message", message="test")
+        
+        res1 = await brain._append_and_broadcast("evt-1", turn)
+        assert res1 == 0
+        
+        bb.append_turn.side_effect = RuntimeError("WATCH_MAX_RETRIES exceeded in append_turn")
+        res2 = await brain._append_and_broadcast("evt-1", turn)
+        assert res2 == 0

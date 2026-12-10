@@ -1,7 +1,7 @@
 // ui/src/components/TurnAttachments.tsx
 // @ai-rules:
 // 1. [Constraint]: <= 100 lines. Deduplicates legacy image when attachments exist; opens binary via Blob URL (60s + unmount revoke).
-// 2. [Security]: Strictly allowlists data:image/(png|jpeg|jpg|webp|gif);base64, and data:application/pdf;base64, for blobs & img src; wraps text.
+// 2. [Security]: Strictly allowlists data:image/(png|jpeg|jpg|webp|gif);base64, and data:application/pdf;base64, for blobs & img src; always emits fixed text fence.
 import { useEffect, useRef, useState } from 'react';
 import { FileCode, FileText } from 'lucide-react';
 import type { TurnAttachment } from '../api/types';
@@ -14,11 +14,10 @@ function formatBytes(bytes: number): string {
   return bytes < 1024 ? `${bytes} B` : bytes < 1_048_576 ? `${(bytes / 1024).toFixed(1)} KB` : `${(bytes / 1_048_576).toFixed(1)} MB`;
 }
 
-function fenceTextAttachment(name: string, text: string): string {
+function fenceTextAttachment(text: string): string {
   const maxRun = (text.match(/`+/g) ?? []).reduce((m, r) => Math.max(m, r.length), 0);
   const fence = '`'.repeat(Math.max(4, maxRun + 1));
-  const ext = name.includes('.') ? (name.split('.').pop()?.replace(/[^A-Za-z0-9_-]/g, '') ?? '') : '';
-  return `${fence}${ext}\n${text.replace(/\n$/, '')}\n${fence}`;
+  return `${fence}text\n${text.replace(/\n$/, '')}\n${fence}`;
 }
 
 export default function TurnAttachments({ attachments, legacyImage }: { attachments?: TurnAttachment[] | null; legacyImage?: string | null }) {
@@ -85,7 +84,7 @@ export default function TurnAttachments({ attachments, legacyImage }: { attachme
             <button
               key={`${att.name}-${idx}`}
               type="button"
-              onClick={() => att.kind === 'pdf' ? (att.data_url && openSafeBlob(att.data_url)) : setViewer({ filename: att.name, content: fenceTextAttachment(att.name, att.text_content ?? '') })}
+              onClick={() => att.kind === 'pdf' ? (att.data_url && openSafeBlob(att.data_url)) : setViewer({ filename: att.name, content: fenceTextAttachment(att.text_content ?? '') })}
               style={{ display: 'inline-flex', alignItems: 'center', gap: 6, padding: '5px 10px', borderRadius: 6, border: '1px solid #334155', background: '#1e293b', color: '#e2e8f0', fontSize: 12, cursor: 'pointer' }}
             >
               {att.kind === 'pdf' ? <FileText size={14} className="text-red-400" /> : <FileCode size={14} className="text-blue-400" />}

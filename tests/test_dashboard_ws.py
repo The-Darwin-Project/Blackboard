@@ -2,6 +2,7 @@
 # @ai-rules:
 # 1. [Constraint]: WebSocket behavior tests.
 import pytest
+from unittest.mock import patch, AsyncMock
 import asyncio
 from unittest.mock import MagicMock, AsyncMock
 from src.adapters.dashboard_ws import DashboardWSAdapter
@@ -606,18 +607,17 @@ class TestDashboardWsAttachments:
 
 
     @pytest.mark.asyncio
-    async def test_ws_chat_creates_event_but_drops_oversized_legacy_image(self):
+    @patch("src.adapters.dashboard_ws.enforce_event_attachment_budget")
+    async def test_ws_chat_creates_event_but_drops_oversized_legacy_image(self, mock_enforce):
         adapter, bb = _chat_adapter("evt-oversized")
         ws = AsyncMock()
         user = auth.UserContext(user_id="u1", display_name="dev@example.com", email="dev@example.com")
         
-        # 2MB image data URI (exceeds 1MB legacy limit, but under 10MB event budget)
         oversize_image = "data:image/png;base64," + ("x" * 2_000_000)
         chat_payload = {"message": "hello", "image": oversize_image}
         
         await adapter._handle_chat(ws, chat_payload, user)
         
-        # Check bb.create_event was called WITHOUT the image since it's oversized
         bb.create_event.assert_called_once()
         args, kwargs = bb.create_event.call_args
         initial_turns = kwargs.get("initial_turns", [])
@@ -628,11 +628,29 @@ class TestDashboardWsAttachments:
             if args_evt and getattr(args_evt, "conversation", None):
                 assert args_evt.conversation[0].image is None
         
+        mock_enforce.assert_called_once_with([], [], legacy_image=None)
+        
         frames = _WsAttachmentDriver.sent_frames(ws)
-        # Should emit invalid_payload (for the oversized image) and event_created
         types = [(f.get("type"), f.get("kind", "")) for f in frames]
         assert ("error", "invalid_payload") in types
         assert ("event_created", "") in types
+
+    @pytest.mark.asyncio
+    async def test_ws_chat_happy_path_valid_image(self):
+        adapter, bb = _chat_adapter("evt-valid-img")
+        ws = AsyncMock()
+        user = auth.UserContext(user_id="u1", display_name="dev@example.com", email="dev@example.com")
+        valid_image = _WsAttachmentDriver.png_attachment()["data_url"]
+        chat_payload = {"message": "hello", "image": valid_image}
+        await adapter._handle_chat(ws, chat_payload, user)
+        bb.create_event.assert_called_once()
+        args, kwargs = bb.create_event.call_args
+        initial_turns = kwargs.get("initial_turns", [])
+        if initial_turns:
+            assert initial_turns[0].image == valid_image
+        else:
+            args_evt = args[0] if args else None
+            assert args_evt.conversation[0].image == valid_image
 
     @pytest.mark.asyncio
     async def test_ws_chat_and_user_message_reject_malformed_image_and_attachments(self):
@@ -685,3 +703,39 @@ class TestDashboardWsAttachments:
             assert frames[-1]["kind"] == "payload_too_large"
         else:
             bb.append_turn.assert_called()
+
+    @pytest.mark.asyncio
+    async def test_handle_user_message_append_turn_attachment_validation_error(self):
+        from src.utils.attachments import AttachmentValidationError
+        adapter, bb, _ = _WsAttachmentDSL.make_reply_adapter("evt-err-413")
+        ws = AsyncMock()
+        user = auth.UserContext(user_id="u1", display_name="dev@example.com", email="dev@example.com")
+        bb.append_turn.side_effect = AttachmentValidationError("Event attachments exceed 10 MiB limit", status_code=413)
+        
+        await adapter._handle_user_message(ws, {"event_id": "evt-err-413", "message": "msg"}, user)
+        frames = _WsAttachmentDriver.sent_frames(ws)
+        types = [(f.get("type"), f.get("kind", "")) for f in frames]
+        assert ("error", "payload_too_large") in types
+        adapter._brain.resume_if_parked.assert_not_called()
+        adapter._brain.clear_waiting.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_handle_user_message_and_approve_watch_max_retries(self):
+        adapter, bb, _ = _WsAttachmentDSL.make_reply_adapter("evt-err-watch")
+        ws = AsyncMock()
+        user = auth.UserContext(user_id="u1", display_name="dev@example.com", email="dev@example.com")
+        bb.append_turn.side_effect = RuntimeError("WATCH_MAX_RETRIES exceeded in append_turn")
+        
+        await adapter._handle_user_message(ws, {"event_id": "evt-err-watch", "message": "msg"}, user)
+        frames = _WsAttachmentDriver.sent_frames(ws)
+        assert frames[-1].get("type") == "error"
+        assert frames[-1].get("kind") == "error"
+        adapter._brain.resume_if_parked.assert_not_called()
+        
+        ws.reset_mock()
+        adapter._brain.resume_event.reset_mock()
+        await adapter._handle_approve(ws, {"event_id": "evt-err-watch", "message": "msg"}, user)
+        frames = _WsAttachmentDriver.sent_frames(ws)
+        assert frames[-1].get("type") == "error"
+        assert frames[-1].get("kind") == "error"
+        adapter._brain.resume_if_parked.assert_not_called()

@@ -1288,6 +1288,8 @@ return 1
                     return turn.turn
                 except WatchError:
                     retries += 1
+                    if retries < max_retries:
+                        await asyncio.sleep(random.uniform(0.002, 0.015))
                     continue
             raise RuntimeError("WATCH_MAX_RETRIES exceeded in append_turn")
 
@@ -1337,6 +1339,8 @@ return 1
                     return assigned
                 except WatchError:
                     retries += 1
+                    if retries < max_retries:
+                        await asyncio.sleep(random.uniform(0.002, 0.015))
                     continue
             logger.error(f"Failed to append_turns to {event_id} after {max_retries} retries")
             raise RuntimeError("WATCH_MAX_RETRIES exceeded in append_turns")
