@@ -1606,3 +1606,29 @@ async def test_handle_poisoned_result_salvaged_deliverable():
         
     brain.blackboard.mark_turn_status.assert_awaited_once_with(evt_id, 42, MessageStatus.EVALUATED)
     brain.blackboard.stamp_event.assert_awaited_once_with(evt_id, last_completed_at=1234.0)
+    brain._broadcast_status_update.assert_awaited_once_with(evt_id, MessageStatus.EVALUATED.value, turns=[42])
+
+@pytest.mark.asyncio
+async def test_handle_poisoned_result_salvaged_deliverable_blackboard_error_does_not_abort_recycle():
+    from unittest.mock import AsyncMock, patch
+    from src.agents.pod_poison import DispatchMeta
+    from src.models import MessageStatus
+    
+    brain = TestAgentReportedJenkinsRetrigger._make_brain()
+    brain._ephemeral_provisioner = AsyncMock()
+    brain._ephemeral_provisioner.terminate_agent = AsyncMock()
+    brain._defer_event_safely = AsyncMock()
+    
+    brain.blackboard.stamp_event = AsyncMock()
+    brain.blackboard.mark_turn_status = AsyncMock(side_effect=RuntimeError("redis blip"))
+    
+    evt_id = "evt-m6"
+    meta = DispatchMeta(poisoned=True, pod_name="pod-m6", agent_id="sysadmin-m6", salvaged_callback="deliverable")
+    
+    # Pre-existing routing turn
+    brain._routing_turn_for_event[evt_id] = 42
+    
+    await brain._handle_poisoned_result(evt_id, "sysadmin", "err", meta, parallel=False)
+    
+    assert brain._ephemeral_provisioner.terminate_agent.await_count == 1
+    assert brain._defer_event_safely.await_count == 1

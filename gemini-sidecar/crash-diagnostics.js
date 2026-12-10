@@ -35,17 +35,23 @@ function isPoisonedProcessFailure(opts = {}) {
 
 function redactDiagnosticText(raw, maxLen = 2048) {
     if (!raw) return '';
-    let s = String(raw)
+    let s = String(raw);
+    const cap = Math.max(maxLen * 4, 8192);
+    const preTrunc = s.length > cap;
+    if (preTrunc) s = s.slice(0, cap);
+    let ret = s
         .replace(/-----BEGIN [A-Z0-9 _-]+-----[\s\S]*?(?:-----END [A-Z0-9 _-]+-----|$)/g, '<redacted-pem>')
-        .replace(/:\/\/[^/\s@:]+:[^/\s@]+@/g, '://<redacted>@')
+        .replace(/:\/\/[^/\s@]+@/g, '://<redacted>@')
         .replace(/\b(Bearer|Basic|token)\s+[^\s,"']+/gi, '$1 <redacted>')
         .replace(/\b(ghp_|gho_|ghu_|ghs_|github_pat_|glpat-|sk-ant-|xox[abprs]-|AKIA)[A-Za-z0-9_-]+/g, '$1<redacted>')
         .replace(/\bAIza[0-9A-Za-z_-]{10,}\b/g, 'AIza<redacted>')
         .replace(/\bya29\.[0-9A-Za-z._-]+\b/g, 'ya29.<redacted>')
         .replace(/\beyJ[A-Za-z0-9_-]+\.eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+/g, '<redacted-jwt>')
-        .replace(/([A-Za-z_-]*(?:token|password|passwd|apikey|api_key|api-key|secret|private-token|x-auth-token)\s*[:=]\s*)[^\s,"']+/ig, '$1<redacted>');
-    if (s.length > maxLen) return maxLen >= 512 ? s.slice(0, maxLen) + '...[truncated]' : s.slice(0, maxLen);
-    return s;
+        .replace(/\b([A-Za-z_-]{0,64}(?:token|password|passwd|apikey|api_key|api-key|secret|private-token|x-auth-token)\s*[:=]\s*)[^\s,"']+/ig, '$1<redacted>');
+    if (ret.length > maxLen || preTrunc) {
+        ret = ret.slice(0, maxLen >= 512 ? maxLen - 13 : maxLen - 3) + (maxLen >= 512 ? '...[truncated]' : '...');
+    }
+    return ret;
 }
 
 function formatCrashDiagnostic({ code, signal, stderr = '', stdout = '' }) {

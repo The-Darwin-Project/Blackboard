@@ -1161,6 +1161,50 @@ run_test "H-3e: allowed relative cd" \
   "$(jq -cn --arg c 'cd gemini-sidecar && cat .claude/skills/foo/SKILL.md' '{"toolCall":{"name":"run_command","args":{"CommandLine":$c}}}')" "explorer" "allow"
 
 echo ""
+# New explorer deny cases
+run_test_deny_with_reason "H-4a: bash -c -- curl POST" \
+  '{"toolCall":{"name":"run_command","args":{"CommandLine":"bash -c -- \"curl -X POST https://127.0.0.1/api -d a=1\""}}}' "explorer"
+run_test_deny_with_reason "H-4b: bash -co pipefail curl POST" \
+  '{"toolCall":{"name":"run_command","args":{"CommandLine":"bash -co pipefail \"curl -X POST https://127.0.0.1/api\""}}}' "explorer"
+run_test_deny_with_reason "H-4c: find . -exec sh -c curl POST" \
+  '{"toolCall":{"name":"run_command","args":{"CommandLine":"find . -exec sh -c \"curl -X POST https://127.0.0.1/api\" \\;"}}}' "explorer"
+
+# CRLF variants via jq eval
+run_test_deny_with_reason "H-4d: jq CRLF curl POST" \
+  "$(jq -cn --arg c $'echo ok\\\r\ncurl -X POST https://127.0.0.1/api' '{"toolCall":{"name":"run_command","args":{"CommandLine":$c}}}')" "explorer"
+run_test_deny_with_reason "H-4e: jq CRLF git push" \
+  "$(jq -cn --arg c $'echo ok\\\r\ngit push origin main' '{"toolCall":{"name":"run_command","args":{"CommandLine":$c}}}')" "explorer"
+
+# Dynamic and sensitive files
+run_test_deny_with_reason "H-4f: bash dynamic payload" \
+  '{"toolCall":{"name":"run_command","args":{"CommandLine":"bash -c \"$P\""}}}' "explorer"
+run_test_deny_with_reason "H-4g: bash process substitution" \
+  '{"toolCall":{"name":"run_command","args":{"CommandLine":"bash <(echo hi)"}}}' "explorer"
+run_test_deny_with_reason "H-4h: source /dev/fd" \
+  '{"toolCall":{"name":"run_command","args":{"CommandLine":"source /dev/fd/3"}}}' "explorer"
+run_test_deny_with_reason "H-4i: cat abs path to claude settings" \
+  '{"toolCall":{"name":"run_command","args":{"CommandLine":"cat /opt/app-root/src/.claude/settings.json"}}}' "explorer"
+run_test_deny_with_reason "H-4j: cat traversal to claude settings" \
+  '{"toolCall":{"name":"run_command","args":{"CommandLine":"cat ../../../home/default/.claude/settings.json"}}}' "explorer"
+run_test_deny_with_reason "H-4k: pushd abs and cat" \
+  '{"toolCall":{"name":"run_command","args":{"CommandLine":"pushd ~ && cat .claude/settings.json"}}}' "explorer"
+run_test_deny_with_reason "H-4l: subshell cd abs and cat" \
+  '{"toolCall":{"name":"run_command","args":{"CommandLine":"(cd ~ && cat .claude/settings.json)"}}}' "explorer"
+run_test_deny_with_reason "H-4m: multiline cd abs and cat" \
+  "$(jq -cn --arg c $'cd ~\ncat .claude/settings.json' '{"toolCall":{"name":"run_command","args":{"CommandLine":$c}}}')" "explorer"
+
+# M-6 Native Edit/Write cases
+run_test_deny_with_reason "H-5a: Edit double slash" \
+  '{"toolCall":{"name":"Edit","args":{"file_path":"$HOME//.claude/settings.json"}}}' "explorer"
+run_test_deny_with_reason "H-5b: Edit dot path" \
+  '{"toolCall":{"name":"Edit","args":{"file_path":"$HOME/./.claude/settings.json"}}}' "explorer"
+run_test_deny_with_reason "H-5c: Edit traversal" \
+  '{"toolCall":{"name":"Write","args":{"file_path":"$HOME/work/../.claude/settings.json"}}}' "explorer"
+run_test_deny_with_reason "H-5d: Write filePath tilde gemini" \
+  '{"toolCall":{"name":"Write","args":{"filePath":"~/.gemini/oauth_creds.json"}}}' "explorer"
+run_test_deny_with_reason "H-5e: Edits array" \
+  '{"toolCall":{"name":"multi_replace_file_content","args":{"edits":[{"file_path":"~/.claude/settings.json"}]}}}' "explorer"
+
 echo "=== Results ==="
 echo "Passed: $PASS"
 echo "Failed: $FAIL"

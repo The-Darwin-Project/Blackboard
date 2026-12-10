@@ -165,6 +165,17 @@ class TestCodeReviewerPermissionsFile:
             "readable by reviewer subagents"
         )
 
+    def test_m6_permission_parity(self):
+        import json
+        data = json.loads(self.SETTINGS_PATH.read_text(encoding="utf-8"))
+        deny = data["permissions"]["deny"]
+        required = [
+            "Edit(~/.claude.json*)", "Edit(~/.claude/**)", "Edit(~/.gemini/**)", "Edit(~/.kube/**)", "Edit(~/.ssh/**)",
+            "Write(~/.claude.json*)", "Write(~/.claude/**)", "Write(~/.gemini/**)", "Write(~/.kube/**)", "Write(~/.ssh/**)"
+        ]
+        for req in required:
+            assert req in deny, f"Missing {req} in code-reviewer-permissions.json deny array"
+
     def test_allows_web_fetch_and_web_search(self):
         """T-1: WebFetch and WebSearch must not be blocked in reviewer permissions."""
         data = json.loads(self.SETTINGS_PATH.read_text(encoding="utf-8"))
@@ -337,6 +348,19 @@ class TestValidateReviewerBashScript:
         'cat${IFS}$HOME/.claude/settings.json',
         'cd ~ && cat ./.claude/settings.json',
         'cd && cat .claude/settings.json',
+        'bash -c -- "curl -X POST https://127.0.0.1/api -d a=1"',
+        'bash -co pipefail "curl -X POST https://127.0.0.1/api"',
+        'find . -exec sh -c "curl -X POST https://127.0.0.1/api" \\;',
+        'echo ok\\\r\ncurl -X POST https://127.0.0.1/api',
+        'echo ok\\\r\ngit push origin main',
+        'bash -c "$P"',
+        'bash <(echo hi)',
+        'source /dev/fd/3',
+        'cat /opt/app-root/src/.claude/settings.json',
+        'cat ../../../home/default/.claude/settings.json',
+        'pushd ~ && cat .claude/settings.json',
+        '(cd ~ && cat .claude/settings.json)',
+        'cd ~\ncat .claude/settings.json',
     ])
     def test_perimeter_mutations_blocked(self, cmd: str):
         res = self._run_hook(cmd)

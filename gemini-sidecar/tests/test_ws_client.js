@@ -928,8 +928,33 @@ describe('crash-diagnostics.js tests', () => {
   it('formatCrashDiagnostic caps stderr to 2048 chars', () => {
     const { formatCrashDiagnostic } = require('../crash-diagnostics.js');
     const longStderr = 'a'.repeat(5000);
-    const result = formatCrashDiagnostic(longStderr);
-    assert.equal(result.length < 3000, true, 'stderr not capped');
+    const result = formatCrashDiagnostic({ code: 1, signal: null, stderr: longStderr });
+    assert.ok(result.includes('...[truncated]'));
+    assert.ok(result.includes('a'.repeat(100)));
+    assert.equal(result.length < 2200, true, 'stderr not capped');
+  });
+
+  it('redactDiagnosticText linear-time ReDoS test', () => {
+    const { redactDiagnosticText } = require('../crash-diagnostics.js');
+    const t0 = Date.now();
+    const r = redactDiagnosticText('a'.repeat(160000));
+    assert.ok(Date.now() - t0 < 100);
+  });
+
+  it('bare-token URL userinfo test', () => {
+    const { redactDiagnosticText } = require('../crash-diagnostics.js');
+    const { state, restore } = freshClient();
+    try {
+      const redacted = redactDiagnosticText('fatal: https://gho_baretoken123@github.com/org/repo.git');
+      assert.ok(redacted.includes('://<redacted>@'));
+      assert.equal(redacted.includes('baretoken123'), false);
+
+      state.markPoisoned('https://baresecret@gitlab.com/x');
+      assert.ok(state.getPoisonReason().includes('://<redacted>@'));
+      assert.equal(state.getPoisonReason().includes('baresecret'), false);
+    } finally {
+      restore();
+    }
   });
 
   it('verifies /health reason when state.markPoisoned(...) is called also redacts credentials', async () => {
