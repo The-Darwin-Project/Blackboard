@@ -542,3 +542,34 @@ describe('POST /proxy/tamper reports unrecorded strikes honestly (M2)', () => {
     assert.match(res.body.error, /Brain proxy failed/);
   });
 });
+
+describe('GET /proxy/active-events & non-2xx Brain proxy status (H4)', () => {
+  const apps = [];
+  afterEach(() => Promise.all(apps.splice(0).map(({ server }) => new Promise((r) => server.close(r)))));
+  it('forwards /proxy/active-events to /queue/active/sidecar (200)', async () => {
+    const brain = await startFakeBrain({ body: [{ id: 'evt-1' }] });
+    setEnv('BRAIN_HTTP_URL', `http://127.0.0.1:${brain.port}`);
+    const { handler } = freshHttpHandler();
+    const app = await startAppServer(handler.handleRequest);
+    apps.push(app, brain);
+    const res = await httpRequest(app.port, '/proxy/active-events', 'GET');
+    assert.equal(res.status, 200);
+    assert.equal(brain.getLastRequest().url, '/queue/active/sidecar');
+    assert.deepEqual(res.body, [{ id: 'evt-1' }]);
+  });
+  for (const status of [403, 500]) {
+    it(`rejects with 502 on Brain HTTP ${status} for /proxy/active-events and /proxy/turns`, async () => {
+      const brain = await startFakeBrain({ status, body: { detail: 'err' } });
+      setEnv('BRAIN_HTTP_URL', `http://127.0.0.1:${brain.port}`);
+      const { handler, state } = freshHttpHandler();
+      state.setCurrentTask({ eventId: 'evt-49', role: 'explorer' });
+      const app = await startAppServer(handler.handleRequest);
+      apps.push(app, brain);
+      for (const p of ['/proxy/active-events', '/proxy/turns']) {
+        const res = await httpRequest(app.port, p, 'GET');
+        assert.equal(res.status, 502);
+        assert.match(res.body.error, new RegExp(`Brain HTTP ${status}`));
+      }
+    });
+  }
+});

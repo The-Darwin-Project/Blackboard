@@ -23,9 +23,10 @@ import logging
 import os
 from contextlib import asynccontextmanager
 
+from typing import Any
 from pathlib import Path
 
-from fastapi import FastAPI, WebSocket
+from fastapi import Depends, FastAPI, Request, WebSocket
 from fastapi.staticfiles import StaticFiles
 
 from .dependencies import set_agents, set_archivist, set_blackboard, set_brain, set_argocd_observer, set_kargo_observer, set_kg_store, set_pulse_tracker, set_registry_and_bridge
@@ -59,7 +60,9 @@ from . import auth as _auth
 from .auth import DEX_ENABLED, TRUSTED_PROXY_ENABLED, is_auth_enabled, set_oidc_adapter
 from .iam.authz_identity import resolve_principal_from_user
 from .iam.authz_onboarding import is_onboarding_enforced
+from .iam.authz_tenant_deps import require_tenant_read
 from .iam.lifespan import init_iam_lifespan, shutdown_iam_lifespan
+from .iam.models import PrincipalContext
 from .iam.runtime import get_iam_notifier, is_iam_enabled, set_iam_notifier
 from .oidc_prewarm import OIDCKeyPrewarmMiddleware
 from .state.blackboard import BlackboardState
@@ -727,12 +730,35 @@ async def agent_ws_endpoint(websocket: WebSocket):
 # =============================================================================
 
 @app.get("/api/agents", tags=["agents"])
-async def list_agents() -> list[dict]:
-    """Connected agent sidecars with role, status, and current event."""
+async def list_agents(
+    request: Request,
+    caller: PrincipalContext = Depends(require_tenant_read),
+) -> list[dict]:
+    """Connected agent sidecars with role, status, and current event (tenant-filtered)."""
     registry = getattr(app.state, "agent_registry", None)
     if not registry:
         return []
-    return await registry.list_agents()
+    agents = await registry.list_agents()
+    from .dependencies import _blackboard
+    from .routes.tenant_http_helpers import filter_items_for_request, is_tenant_iam_active
+    if not is_tenant_iam_active() or _blackboard is None:
+        return agents
+    ev_cache: dict[str, Any] = {}
+    out: list[dict] = []
+    for a in agents:
+        bound_eid = a.get("bound_event_id")
+        curr_eid = a.get("current_event_id")
+        eid = bound_eid or curr_eid
+        if eid:
+            if eid not in ev_cache:
+                ev_cache[eid] = await _blackboard.get_event(eid)
+            ev = ev_cache[eid]
+            if ev is not None and not filter_items_for_request(request, caller, [ev]):
+                if bound_eid:
+                    continue
+                a = {**a, "current_event_id": None, "current_task_id": None}
+        out.append(a)
+    return out
 
 
 # =============================================================================

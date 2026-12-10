@@ -11,7 +11,10 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
+from ..iam.authz_tenancy import infer_tenant_stamp, is_private_casual_general
+from ..iam.runtime import is_tenancy_enforced
 from ..models import ConversationTurn
+from .tenant_tail import is_cross_event_visible
 
 if TYPE_CHECKING:
     from .tool_router import ToolContext
@@ -37,6 +40,7 @@ async def handle_record_observation(
     unit = args.get("unit", "")
     reason = args.get("reason", "")
     result = await ctx.get_blackboard().record_observation(event_id, name, value, unit, reason=reason)
+    note_suffix = " (global timeline skipped for private event)" if result.get("skipped_global") else ""
     turn = ConversationTurn(
         turn=(await ctx.next_turn_number(event_id)),
         actor="brain",
@@ -44,7 +48,7 @@ async def handle_record_observation(
         thoughts=(
             f"Recorded observation '{name}' = {value}"
             f"{(' ' + unit) if unit else ''}"
-            f" (point #{result['count']}, event age {result['event_age_minutes']}m)"
+            f" (point #{result['count']}, event age {result['event_age_minutes']}m){note_suffix}"
         ),
         waitingFor="record_observation",
         response_parts=response_parts,
@@ -56,8 +60,13 @@ async def handle_record_observation(
 async def handle_list_observations(
     ctx: ToolContext, event_id: str, args: dict, response_parts: list[dict] | None,
 ) -> bool:
+    from ..state.blackboard import BlackboardState
     bb = ctx.get_blackboard()
-    result = await bb.list_observations()
+    ev = await bb.get_event(event_id)
+    if is_tenancy_enforced():
+        result = await bb.list_observations(point_pred=lambda pt: is_cross_event_visible(ev, BlackboardState._stamp_from_ws_id(pt.get("workspace_id") or "global")))
+    else:
+        result = await bb.list_observations()
     if not result["observations"]:
         summary_text = "No observations recorded yet."
     else:
@@ -73,7 +82,6 @@ async def handle_list_observations(
             )
         summary_text = "\n".join(lines)
 
-    ev = await bb.get_event(event_id)
     if ev and ev.source in ("chat", "slack"):
         last_user = next(
             (t for t in reversed(ev.conversation) if t.actor == "user"), None
@@ -103,6 +111,11 @@ async def handle_take_note(
     bb = ctx.get_blackboard()
     if category not in bb.VALID_CATEGORIES:
         category = "convention"
+    if is_tenancy_enforced():
+        caller_event = await bb.get_event(event_id)
+        if caller_event is not None and infer_tenant_stamp(caller_event).workspace_scope == "private":
+            await ctx.append_and_broadcast(event_id, ConversationTurn(turn=(await ctx.next_turn_number(event_id)), actor="brain", action="tool_result", thoughts="Skipped shared FieldNote notebook write: private chats do not write to the shared FieldNote notebook.", waitingFor="take_note", response_parts=response_parts))
+            return True
     result = await bb.take_note(event_id, content, category)
     turn = ConversationTurn(
         turn=(await ctx.next_turn_number(event_id)),
@@ -119,7 +132,11 @@ async def handle_take_note(
 async def handle_review_notes(
     ctx: ToolContext, event_id: str, args: dict, response_parts: list[dict] | None,
 ) -> bool:
-    notes = await ctx.get_blackboard().get_notes()
+    bb = ctx.get_blackboard()
+    notes = await bb.get_notes()
+    if is_tenancy_enforced():
+        ev = await bb.get_event(event_id)
+        notes = [n for n in notes if is_cross_event_visible(ev, n)]
     if not notes:
         summary_text = "No field notes recorded yet."
     else:

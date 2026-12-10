@@ -148,6 +148,10 @@ export interface TicketNode {
   defer_started_at?: number | null;
   has_work_plan: boolean;
   resolved_service: string | null;
+  workspace_scope?: WorkspaceScope | null;
+  team_id?: string | null;
+  workspace_id?: string | null;
+  created_by_email?: string | null;
 }
 
 export interface AppNode {
@@ -270,6 +274,9 @@ export interface ActiveEvent {
   /** True when a StateWatcher subscription is actively polling for this event. */
   subscription_active?: boolean;
   token_total?: number;
+  workspace_scope?: WorkspaceScope | null;
+  team_id?: string | null;
+  workspace_id?: string | null;
   created_by_email?: string | null;
   current_agent?: string | null;
   approval_requested_sha?: string | null;
@@ -382,8 +389,10 @@ export interface EventDocument {
   sticky_notes?: Array<{ timestamp: string; content: string; read: boolean }>;
   unread_notes?: number;
   token_usage?: TokenUsageDict;
+  workspace_scope?: WorkspaceScope | null;
   created_by_email?: string | null;
   team_id?: string | null;
+  workspace_id?: string | null;
   approval_requested_sha?: string | null;
 }
 
@@ -480,6 +489,7 @@ export interface FlowMetrics {
   wip_cap: number;
   wip_utilization_pct: number;
   wip_available: number;
+  wip_by_team?: Record<string, number>;
   avg_reconcile_ms: number;
   token_total_60s: number;
   token_calls_60s: number;
@@ -559,6 +569,7 @@ export interface FlowSnapshot {
   enmaas_tpm_limit?: number;
   claude_token_total_delta?: number;
   sidecar_token_total_delta?: number;
+  wip_by_team?: Record<string, number>;
 }
 
 export interface AlignerPendingItem {
@@ -668,6 +679,7 @@ export interface IamTeam {
   name: string;
   description: string;
   idp_groups: string[];
+  slack_channel_id?: string | null;
   created_at?: string | null;
 }
 
@@ -864,6 +876,30 @@ export interface ShiftCurrentStatus {
 // Reports (persisted event snapshots)
 // =============================================================================
 
+export interface ScheduledEvent {
+  id: string;
+  name: string;
+  schedule_type: 'one_shot' | 'recurring';
+  cron: string | null;
+  fire_at: number;
+  repo_url: string | null;
+  mr_url: string | null;
+  service: string | null;
+  instructions: string;
+  approval_mode: 'autonomous' | 'notify_and_wait';
+  on_failure: 'notify' | 'close_event' | 'retry_once' | 'escalate_human';
+  notify_emails: string[];
+  domain: 'clear' | 'complicated';
+  severity: 'info' | 'warning';
+  created_by: string;
+  enabled: boolean;
+  last_fired: number | null;
+  workspace_scope?: WorkspaceScope | null;
+  team_id?: string | null;
+  workspace_id?: string | null;
+  created_by_email?: string | null;
+}
+
 export interface ReportMeta {
   event_id: string;
   service: string;
@@ -878,6 +914,10 @@ export interface ReportMeta {
   closed_at: string;
   indexed_at?: number;
   triggered_by?: string | null;
+  workspace_scope?: WorkspaceScope | null;
+  team_id?: string | null;
+  workspace_id?: string | null;
+  created_by_email?: string | null;
 }
 
 export interface ReportSearchResponse {

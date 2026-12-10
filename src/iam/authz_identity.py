@@ -48,27 +48,25 @@ async def resolve_principal(request: Request) -> PrincipalContext:
     return await resolve_principal_from_user(auth.get_user_from_request(request))
 
 async def require_authenticated_if_enabled(request: Request) -> PrincipalContext:
-    """Enforce 401 when auth enabled; enforce onboarding (allowing degraded reads) when enforced."""
+    """Enforce 401 when auth enabled; resolve PrincipalContext whenever IAM+auth active (D7 allows degraded reads)."""
     user = auth.get_user_from_request(request)
-    if auth.is_auth_enabled() and not getattr(user, "email", None):
-        raise HTTPException(status_code=401, detail="Authentication required")
-    if is_onboarding_enforced():
+    if auth.is_auth_enabled() and not getattr(user, "email", None): raise HTTPException(status_code=401, detail="Authentication required")
+    if is_iam_enabled() and auth.is_auth_enabled():
         principal = await resolve_principal_from_user(user)
-        assert_onboarded(principal, allow_degraded_read=True)
+        if is_onboarding_enforced(): assert_onboarded(principal, allow_degraded_read=True)
         return principal
     bg = has_stateless_admin(user)
     return PrincipalContext.from_user(user, resolution="stateless", is_platform_admin=not auth.is_auth_enabled() or bg, break_glass_eligible=bg)
 
 async def require_onboarded_mutation(request: Request) -> PrincipalContext:
-    """Enforce 401 + onboarding (with OBS_ADMIN_GROUPS break-glass on PG outage) for user mutations."""
+    """Enforce 401 + IAM/onboarding (with OBS_ADMIN_GROUPS break-glass on PG outage) for user mutations."""
     user = auth.get_user_from_request(request)
-    if not auth.is_auth_enabled():
-        return PrincipalContext.from_user(user, resolution="stateless", is_platform_admin=True, iam_degraded=False, break_glass_eligible=True)
-    if not getattr(user, "email", None):
-        raise HTTPException(status_code=401, detail="Authentication required")
-    if is_onboarding_enforced():
-        principal = await resolve_principal_from_user(user)
-        assert_onboarded(principal, stateless_break_glass=has_stateless_admin(user))
-        return principal
+    if not auth.is_auth_enabled(): return PrincipalContext.from_user(user, resolution="stateless", is_platform_admin=True, iam_degraded=False, break_glass_eligible=True)
+    if not getattr(user, "email", None): raise HTTPException(status_code=401, detail="Authentication required")
     bg = has_stateless_admin(user)
+    if is_iam_enabled():
+        principal = await resolve_principal_from_user(user)
+        if is_onboarding_enforced(): assert_onboarded(principal, stateless_break_glass=bg)
+        elif getattr(principal, "iam_degraded", False) and not bg: raise HTTPException(status_code=503, detail="iam_unavailable")
+        return principal
     return PrincipalContext.from_user(user, resolution="stateless", is_platform_admin=bg, break_glass_eligible=bg)

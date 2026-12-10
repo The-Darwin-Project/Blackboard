@@ -1,0 +1,57 @@
+# BlackBoard/helm/templates/networkpolicy-brain.yaml
+# @ai-rules:
+# 1. [Constraint]: Restrict Brain ingress to Brain/ephemeral-agent/Dex pods, OpenShift ingress, and allowed BFF namespaces.
+# 2. [Pattern]: Enabled by default when networkPolicy.brain.enabled != false.
+{{- $np := ((.Values.networkPolicy | default dict).brain | default dict) }}
+{{- if ne (toString (get $np "enabled")) "false" }}
+{{- if and (ne (((.Values.trustedProxy | default dict).existingSecret) | default "") "") (empty (get $np "allowedNamespaces")) (not (get $np "sameNamespaceTrustedProxy")) }}
+{{- fail "networkPolicy.brain.allowedNamespaces must list the TrustedProxy/BFF namespace when trustedProxy.existingSecret is set (or set networkPolicy.brain.sameNamespaceTrustedProxy=true / enabled=false)" -}}
+{{- end }}
+{{- if and (.Values.ingress | default dict).enabled (empty (get $np "ingressNamespaceLabels")) }}
+{{- fail "networkPolicy.brain.ingressNamespaceLabels must be set when ingress.enabled=true (or set networkPolicy.brain.enabled=false)" -}}
+{{- end }}
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ .Release.Name }}-brain-ingress
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "darwin.labels" . | nindent 4 }}
+    app.kubernetes.io/component: network-security
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "darwin.selectorLabels" . | nindent 6 }}
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              {{- include "darwin.selectorLabels" . | nindent 14 }}
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/component: ephemeral-agent
+              app.kubernetes.io/instance: {{ .Release.Name }}
+        - podSelector:
+            matchLabels:
+              {{- include "darwin.dexLabels" . | nindent 14 }}
+        {{- if (.Values.route | default dict).enabled }}
+        - namespaceSelector:
+            matchLabels:
+              network.openshift.io/policy-group: ingress
+        {{- end }}
+        {{- if (.Values.ingress | default dict).enabled }}
+        - namespaceSelector:
+            matchLabels:
+              {{- toYaml (get $np "ingressNamespaceLabels") | nindent 14 }}
+        {{- end }}
+        {{- range (get $np "allowedNamespaces" | default list) }}
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ . | quote }}
+        {{- end }}
+      ports:
+        - protocol: TCP
+          port: 8000
+{{- end }}

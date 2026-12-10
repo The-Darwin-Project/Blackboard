@@ -12,9 +12,10 @@ from __future__ import annotations
 import base64
 import logging
 import os
+from typing import Any
 
 import httpx
-from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi import APIRouter, Depends, HTTPException, Request, params as fastapi_params
 
 from .. import auth
 from ..agents.headhunter_jira import HeadhunterJira
@@ -22,9 +23,12 @@ from ..auth import UserContext
 from ..dependencies import get_blackboard
 from ..iam.authz_identity import resolve_principal_from_user
 from ..iam.authz_onboarding import assert_onboarded, is_onboarding_enforced
+from ..iam.authz_tenant_deps import require_tenant_read
+from ..iam.runtime import is_iam_enabled
 from ..state.blackboard import BlackboardState
 from ..utils.adf import adf_to_markdown
 from ..utils.jira_context import is_valid_jira_key
+from .tenant_http_helpers import check_bound_item_mutate_or_403, filter_bound_records_for_request, is_tenant_iam_active
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/jira", tags=["jira"])
@@ -33,13 +37,16 @@ _REDIS_PREFIX = HeadhunterJira.REDIS_PREFIX
 
 
 async def _require_jira_mutation_auth(request: Request) -> UserContext:
-    """Enforce authenticated identity (and onboarding when enforced) on Jira mutation routes."""
+    """Enforce authenticated identity (and IAM/onboarding when enabled) on Jira mutation routes."""
     user = auth.get_user_from_request(request)
     if auth.is_auth_enabled() and not user.email:
         raise HTTPException(status_code=401, detail="Authentication required")
-    if is_onboarding_enforced():
+    if is_iam_enabled() and auth.is_auth_enabled():
         principal = await resolve_principal_from_user(user)
-        assert_onboarded(principal)
+        if is_onboarding_enforced():
+            assert_onboarded(principal)
+        elif getattr(principal, "iam_degraded", False):
+            raise HTTPException(status_code=503, detail="iam_unavailable")
         return principal
     return user
 
@@ -73,8 +80,14 @@ def _infer_phase(status: str, has_darwin_comment: bool) -> str:
     return "executing"
 
 
+def _jira_candidates(row_or_key: Any) -> list[tuple[str, str]]:
+    key = row_or_key.get("key", "") if isinstance(row_or_key, dict) else str(row_or_key or "")
+    proj = str(key).split("-", 1)[0]
+    return [("jira_project", proj), ("service", proj.lower())] if proj else []
+
+
 @router.get("/missions")
-async def list_missions():
+async def list_missions(request: Request = None, caller: Any = Depends(require_tenant_read)):
     """List all Jira issues tracked by Darwin (Planning/To Do/In Progress with darwin label)."""
     cfg = _jira_config()
     if not cfg:
@@ -128,6 +141,9 @@ async def list_missions():
         except Exception:
             logger.exception("Failed to process Jira issue %s", issue.get("key", "<unknown>"))
 
+    if is_tenant_iam_active():
+        if isinstance(caller, fastapi_params.Depends): raise HTTPException(401, "Authentication required")
+        if request is not None: return await filter_bound_records_for_request(request, caller, results, _jira_candidates)
     return results
 
 
@@ -135,6 +151,7 @@ async def list_missions():
 async def approve_mission(key: str, user: UserContext = Depends(_require_jira_mutation_auth)):
     """Transition a Jira issue to 'To Do' status."""
     _validate_jira_key(key)
+    await check_bound_item_mutate_or_403(user, _jira_candidates(key), min_team_role="maintainer")
     logger.info("[Audit] Jira mission %s requested for %s by %s", "approve", key, user.email or user.label)
     cfg = _jira_config()
     if not cfg:
@@ -170,6 +187,7 @@ async def reanalyze_mission(
 ):
     """Clear Redis state and post a comment requesting re-analysis."""
     _validate_jira_key(key)
+    await check_bound_item_mutate_or_403(user, _jira_candidates(key), min_team_role="maintainer")
     logger.info("[Audit] Jira mission %s requested for %s by %s", "reanalyze", key, user.email or user.label)
     await blackboard.clear_jira_mission_state(key)
 
@@ -204,6 +222,7 @@ async def reanalyze_mission(
 async def dismiss_mission(key: str, user: UserContext = Depends(_require_jira_mutation_auth)):
     """Remove the darwin label from the issue."""
     _validate_jira_key(key)
+    await check_bound_item_mutate_or_403(user, _jira_candidates(key), min_team_role="maintainer")
     logger.info("[Audit] Jira mission %s requested for %s by %s", "dismiss", key, user.email or user.label)
     cfg = _jira_config()
     if not cfg:
@@ -240,6 +259,7 @@ async def retry_mission(
 ):
     """Clear Darwin state and re-trigger processing for a Jira issue."""
     _validate_jira_key(key)
+    await check_bound_item_mutate_or_403(user, _jira_candidates(key), min_team_role="maintainer")
     logger.info("[Audit] Jira mission %s requested for %s by %s", "retry", key, user.email or user.label)
     await blackboard.clear_jira_mission_state(key)
 

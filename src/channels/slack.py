@@ -56,7 +56,15 @@ from .formatter import (
     get_agent_notification_text, extract_tables, table_block_to_code_block,
     truncate_text, MAX_SECTION_TEXT,
 )
+from .slack_tenancy import (
+    can_slack_user_mutate_event, filter_slack_events_for_user,
+    resolve_slack_intake_stamp, resolve_slack_principal, resolve_slack_target_channel,
+)
 from ..agents.event_namer import spawn_event_namer_task
+from ..iam.authz_tenancy import LEGACY_UNOWNED_OWNER, canonical_workspace_id
+from ..iam.binding_resolver import get_all_team_slack_channels
+from ..iam.models import IAMForbiddenError
+from ..iam.runtime import is_tenancy_enforced
 from ..utils.prompt_sanitize import fallback_title
 from ..models import ConversationTurn, EventEvidence
 
@@ -237,7 +245,8 @@ class SlackChannel:
         if email is None:
             await self._resolve_display_name(client, user_id)
             email = self._get_cached_email(user_id) or ""
-        return self._access_gate.check(email)
+        res = self._access_gate.check(email)
+        return bool(await res) if inspect.isawaitable(res) else bool(res)
 
     def _maintainer_roles(self, email: str) -> list[str]:
         """Map a verified Slack maintainer email onto the configured approver groups.
@@ -309,33 +318,22 @@ class SlackChannel:
 
         maintainer_roles = self._maintainer_roles(email_str)
         from ..iam.authz_onboarding import classify_onboarding, is_onboarding_enforced
-        if is_onboarding_enforced():
-            from dataclasses import replace
-            from ..iam.authz_identity import resolve_principal_from_user
-            principal = await resolve_principal_from_user(get_user_from_slack(user, display_name, email_str, roles=[]))
-            ob_outcome = classify_onboarding(principal, stateless_break_glass=bool(maintainer_roles))
-            if ob_outcome == "unauthenticated":
-                await _deny(":lock: Unable to read Slack email (requires `users:read.email` scope).", "unauthenticated")
-                return None
-            if ob_outcome == "iam_unavailable":
-                await _deny(":warning: IAM database is temporarily unavailable; please try again.", "iam_unavailable")
-                return None
-            if ob_outcome == "onboarding_required":
-                await _deny(":lock: Please complete Darwin onboarding before approving or rejecting plans.", "onboarding_required")
-                return None
-            merged_roles = list(dict.fromkeys([*(getattr(principal, "roles", ()) or ()), *maintainer_roles]))
-            user_ctx = replace(principal, roles=merged_roles)
+        if is_tenancy_enforced():
+            principal = await resolve_slack_principal(self, user, client=client)
+            if is_onboarding_enforced():
+                ob_outcome = classify_onboarding(principal, stateless_break_glass=bool(maintainer_roles))
+                if ob_outcome == "unauthenticated": await _deny(":lock: Unable to read Slack email (requires `users:read.email` scope).", "unauthenticated"); return None
+                if ob_outcome == "iam_unavailable": await _deny(":warning: IAM database is temporarily unavailable; please try again.", "iam_unavailable"); return None
+                if ob_outcome == "onboarding_required": await _deny(":lock: Please complete Darwin onboarding before approving or rejecting plans.", "onboarding_required"); return None
+            elif getattr(principal, "iam_degraded", False) and not maintainer_roles:
+                await _deny(":warning: IAM database is temporarily unavailable; please try again.", "iam_unavailable"); return None
+            authorized = await can_slack_user_mutate_event(self, user, event_doc, min_team_role="maintainer", client=client, principal=principal)
+            user_ctx = principal
         else:
             user_ctx = get_user_from_slack(user, display_name, email_str, roles=maintainer_roles)
-        # auth_enabled passed explicitly (matching queue.py/dashboard_ws.py) rather than
-        # relying on can_approve_event's bool(DEX_ENABLED or TRUSTED_PROXY_ENABLED) default --
-        # Slack identity is always named regardless of Dex, but the APPROVER_GROUPS RBAC
-        # gate this call enforces must still apply whenever either auth mode is on.
-        auth_enabled = bool(DEX_ENABLED or TRUSTED_PROXY_ENABLED)
-        if not can_approve_event(user_ctx, event_doc, auth_enabled=auth_enabled):
-            logger.warning(
-                f"Slack {verb} forbidden on {event_id} by {user} ({_mask_email(email_str)})"
-            )
+            authorized = can_approve_event(user_ctx, event_doc, auth_enabled=bool(DEX_ENABLED or TRUSTED_PROXY_ENABLED))
+        if not authorized:
+            logger.warning(f"Slack {verb} forbidden on {event_id} by {user} ({_mask_email(email_str)})")
             noun = "approve" if verb == "approve" else "reject"
             plural = "Approvals" if verb == "approve" else "Rejections"
             await _deny(
@@ -392,6 +390,14 @@ class SlackChannel:
             parts.append(f"Last agent action: {last_action}")
         return "\n".join(parts)
 
+    async def _post_followup_denied(self, client: Any, channel: str, user: str, thread_ts: str, *, is_im: bool = False) -> None:
+        msg = ":lock: You are not authorized to follow up on this event."
+        try:
+            if is_im: await client.chat_postMessage(channel=channel, thread_ts=thread_ts, text=msg)
+            else: await asyncio.wait_for(client.chat_postEphemeral(channel=channel, user=user, thread_ts=thread_ts, text=msg), timeout=_SLACK_API_TIMEOUT)
+        except Exception:
+            pass
+
     async def _create_followup_event(
         self, event_doc: Any, original_id: str, text: str,
         channel: str, thread_ts: str, user_id: str, display_name: str,
@@ -415,6 +421,13 @@ class SlackChannel:
         email = self._get_cached_email(user_id) or ""
         created_by_email = email or None
         fallback = fallback_title(text)
+        tenant_kw: dict[str, Any] = {}
+        if is_tenancy_enforced():
+            principal = await resolve_slack_principal(self, user_id)
+            try: stamp = await resolve_slack_intake_stamp(principal, parent_event=event_doc)
+            except IAMForbiddenError: logger.warning("[Audit] Denied Slack follow-up: event_id=%s user_id=%s", original_id, user_id); return ""
+            tenant_kw = {"workspace_scope": stamp.workspace_scope, "team_id": stamp.team_id, "workspace_id": stamp.workspace_id}
+            created_by_email = stamp.created_by_email or created_by_email
         new_event_id = await self._blackboard.create_event(
             source="slack",
             service=event_doc.service,
@@ -433,6 +446,7 @@ class SlackChannel:
             initial_turns=[ctx_turn, user_turn],
             title=fallback,
             title_source="fallback",
+            **tenant_kw,
         )
         if getattr(event_doc, "id", None) in self._quiet_events:
             self._quiet_events.add(new_event_id)
@@ -764,6 +778,16 @@ class SlackChannel:
         """Ingest a /darwin slash command with private-channel DM fallback."""
         display_name = await self._resolve_display_name(client, user_id)
         email = self._get_cached_email(user_id) or ""
+        created_by_email = email or None
+        stamp = None
+        tenant_kw: dict[str, Any] = {}
+        if is_tenancy_enforced():
+            principal = await resolve_slack_principal(self, user_id, client=client)
+            try: stamp = await resolve_slack_intake_stamp(principal, channel_id=channel_id, infra_channel=self._infra_channel)
+            except IAMForbiddenError:
+                await self._post_onboarding_notice(client, user_id, ":lock: You are not authorized to create events in this team channel.", channel_id=channel_id); return
+            tenant_kw = {"workspace_scope": stamp.workspace_scope, "team_id": stamp.team_id, "workspace_id": stamp.workspace_id}
+            created_by_email = stamp.created_by_email or created_by_email
         event_id = await self._blackboard.create_event(
             source="slack",
             service="general",
@@ -771,10 +795,11 @@ class SlackChannel:
             evidence=EventEvidence(
                 display_text=text, source_type="slack", triggered_by=display_name, domain="disorder", severity="info",
             ),
-            created_by_email=email or None,
+            created_by_email=created_by_email,
             initial_turns=[ConversationTurn(turn=1, actor="user", action="message", thoughts=text, source="slack", user_name=display_name)],
             title=fallback_title(text),
             title_source="fallback",
+            **tenant_kw,
         )
         try:
             spawn_event_namer_task(self._blackboard, self._brain, event_id, text, "slack")
@@ -784,14 +809,17 @@ class SlackChannel:
         event_doc = await self._blackboard.get_event(event_id)
         blocks = format_event_summary(event_doc) if event_doc else []
         dm_ch = channel_id
-        try:
-            result = await client.chat_postMessage(channel=channel_id, text=f"Event `{event_id}` created: {text}", blocks=blocks)
+        fell_back_to_dm = False
+        try: result = await asyncio.wait_for(client.chat_postMessage(channel=channel_id, text=f"Event `{event_id}` created: {text}", blocks=blocks), timeout=_SLACK_API_TIMEOUT)
         except SlackApiError as exc:
             err = exc.response.get("error") if getattr(exc, "response", None) and hasattr(exc.response, "get") else ""
-            if err not in ("channel_not_found", "not_in_channel"):
-                raise
-            result = await client.chat_postMessage(channel=user_id, text=f"Event `{event_id}` created: {text}", blocks=blocks)
-            dm_ch = result.get("channel") or user_id
+            if err not in ("channel_not_found", "not_in_channel"): raise
+            result = await asyncio.wait_for(client.chat_postMessage(channel=user_id, text=f"Event `{event_id}` created: {text}", blocks=blocks), timeout=_SLACK_API_TIMEOUT)
+            dm_ch, fell_back_to_dm = (result.get("channel") or user_id), True
+        if fell_back_to_dm and is_tenancy_enforced():
+            owner = (stamp.created_by_email if stamp else None) or email or LEGACY_UNOWNED_OWNER
+            if await self._blackboard.update_event_tenant(event_id, workspace_scope="private", team_id=None, workspace_id=canonical_workspace_id("private", owner_email=owner)) is None:
+                logger.warning("update_event_tenant returned None during DM fallback for %s", event_id)
         thread_ts = result["ts"]
         await self._blackboard.update_event_slack_context(event_id, dm_ch, thread_ts, user_id)
         await self._blackboard.set_slack_mapping(dm_ch, thread_ts, event_id)
@@ -805,9 +833,14 @@ class SlackChannel:
         existing_event_id = await self._blackboard.get_event_by_slack_thread(channel, thread_ts)
         if existing_event_id:
             event_doc = await self._blackboard.get_event(existing_event_id)
+            if event_doc and is_tenancy_enforced() and not await can_slack_user_mutate_event(self, user_id, event_doc, min_team_role="member", client=client):
+                try: await asyncio.wait_for(client.chat_postEphemeral(channel=channel, user=user_id, thread_ts=thread_ts, text=":lock: You are not authorized to reply to this event."), timeout=_SLACK_API_TIMEOUT)
+                except Exception: pass
+                return
             if event_doc and event_doc.status == "closed":
                 display_name = await self._resolve_display_name(client, user_id)
                 new_event_id = await self._create_followup_event(event_doc, existing_event_id, text, channel, thread_ts, user_id, display_name)
+                if not new_event_id: await self._post_followup_denied(client, channel, user_id, thread_ts); return
                 await self._safe_react(client, channel, event_ts, "brain")
                 logger.info(f"Slack @mention: smart-routed to new event {new_event_id} (original {existing_event_id} was closed)")
                 return
@@ -824,18 +857,30 @@ class SlackChannel:
 
         display_name = await self._resolve_display_name(client, user_id)
         email = self._get_cached_email(user_id) or ""
+        created_by_email = email or None
+        tenant_kw: dict[str, Any] = {}
+        if is_tenancy_enforced():
+            principal = await resolve_slack_principal(self, user_id, client=client)
+            try: stamp = await resolve_slack_intake_stamp(principal, channel_id=channel, infra_channel=self._infra_channel)
+            except IAMForbiddenError:
+                try: await asyncio.wait_for(client.chat_postEphemeral(channel=channel, user=user_id, thread_ts=thread_ts, text=":lock: You are not authorized to create events in this team channel."), timeout=_SLACK_API_TIMEOUT)
+                except Exception: pass
+                return
+            tenant_kw = {"workspace_scope": stamp.workspace_scope, "team_id": stamp.team_id, "workspace_id": stamp.workspace_id}
+            created_by_email = stamp.created_by_email or created_by_email
         event_id = await self._blackboard.create_event(
             source="slack",
             service="general",
             reason=text,
             evidence=EventEvidence(display_text=text, source_type="slack", triggered_by=display_name, domain="disorder", severity="info"),
-            created_by_email=email or None,
+            created_by_email=created_by_email,
             slack_channel_id=channel,
             slack_thread_ts=thread_ts,
             slack_user_id=user_id,
             initial_turns=[ConversationTurn(turn=1, actor="user", action="message", thoughts=text, source="slack", user_name=display_name)],
             title=fallback_title(text),
             title_source="fallback",
+            **tenant_kw,
         )
         try:
             spawn_event_namer_task(self._blackboard, self._brain, event_id, text, "slack")
@@ -849,11 +894,18 @@ class SlackChannel:
     async def _ingest_dm(
         self, text: str, user: str, channel: str, channel_type: str, thread_ts: str, event_ts: str, team_id: str = "", *, client: Any,
     ) -> None:
-        """Ingest a Slack DM or #darwin-infra thread message (create, active reply, or follow-up)."""
+        """Ingest a Slack DM or #darwin-infra/team thread message (create, active reply, or follow-up)."""
         event_id = await self._blackboard.get_event_by_slack_thread(channel, thread_ts)
         if not event_id and channel_type == "im":
             display_name = await self._resolve_display_name(client, user)
             user_email = self._get_cached_email(user)
+            created_by_email = user_email or None
+            tenant_kw: dict[str, Any] = {}
+            if is_tenancy_enforced():
+                principal = await resolve_slack_principal(self, user, client=client)
+                stamp = await resolve_slack_intake_stamp(principal, channel_id=channel, channel_type=channel_type)
+                tenant_kw = {"workspace_scope": stamp.workspace_scope, "team_id": stamp.team_id, "workspace_id": stamp.workspace_id}
+                created_by_email = stamp.created_by_email or created_by_email
             try:
                 await client.assistant_threads_setStatus(channel_id=channel, thread_ts=thread_ts, status="FRIDAY is thinking...")
             except Exception as e:
@@ -861,9 +913,10 @@ class SlackChannel:
             event_id = await self._blackboard.create_event(
                 source="slack", service="general", reason=text,
                 evidence=EventEvidence(display_text=text, source_type="slack", triggered_by=display_name, domain="disorder", severity="info"),
-                created_by_email=user_email or None, slack_channel_id=channel, slack_thread_ts=thread_ts, slack_user_id=user,
+                created_by_email=created_by_email, slack_channel_id=channel, slack_thread_ts=thread_ts, slack_user_id=user,
                 initial_turns=[ConversationTurn(turn=1, actor="user", action="message", thoughts=text, source="slack", user_name=display_name)],
                 title=fallback_title(text), title_source="fallback",
+                **tenant_kw,
             )
             try:
                 spawn_event_namer_task(self._blackboard, self._brain, event_id, text, "slack")
@@ -883,11 +936,18 @@ class SlackChannel:
         event_doc = await self._blackboard.get_event(event_id)
         if not event_doc:
             return
+        if is_tenancy_enforced() and not await can_slack_user_mutate_event(self, user, event_doc, min_team_role="member", client=client):
+            try:
+                if channel_type != "im": await asyncio.wait_for(client.chat_postEphemeral(channel=channel, user=user, thread_ts=thread_ts, text=":lock: You are not authorized to reply to this event."), timeout=_SLACK_API_TIMEOUT)
+                else: await client.chat_postMessage(channel=channel, thread_ts=thread_ts, text=":lock: You are not authorized to reply to this event.")
+            except Exception: pass
+            return
         display_name = await self._resolve_display_name(client, user)
         if channel_type == "im" and event_id not in self._dm_context:
             self._dm_context[event_id] = {"channel": channel, "thread_ts": thread_ts, "user_id": user, "team_id": team_id, "_last_status_at": 0}
         if event_doc.status == "closed":
             new_event_id = await self._create_followup_event(event_doc, event_id, text, channel, thread_ts, user, display_name)
+            if not new_event_id: await self._post_followup_denied(client, channel, user, thread_ts, is_im=(channel_type == "im")); return
             if channel_type == "im":
                 self._dm_context[new_event_id] = {"channel": channel, "thread_ts": thread_ts, "user_id": user, "team_id": team_id, "_last_status_at": 0}
             try:
@@ -914,7 +974,8 @@ class SlackChannel:
                     workspace = os.environ.get("SLACK_WORKSPACE_DOMAIN", "app.slack.com/client")
                     ts_nodot = event_doc.slack_thread_ts.replace(".", "")
                     thread_link = f"https://{workspace}/archives/{event_doc.slack_channel_id}/p{ts_nodot}"
-                    await client.chat_postMessage(channel=channel, thread_ts=thread_ts, text=f":white_check_mark: Message received. :point_right: <{thread_link}|Continue in #darwin-infra>")
+                    target_label = "#darwin-infra" if (event_doc.slack_channel_id == self._infra_channel or not is_tenancy_enforced()) else "thread"
+                    await client.chat_postMessage(channel=channel, thread_ts=thread_ts, text=f":white_check_mark: Message received. :point_right: <{thread_link}|Continue in {target_label}>")
                 except Exception as e:
                     logger.warning(f"DM ack failed for {event_id}: {e}")
             logger.info(f"DM reply on {event_id} from {display_name}")
@@ -924,12 +985,20 @@ class SlackChannel:
         clean = text.strip()
         display_name = await self._resolve_display_name(client, user_id)
         email = self._get_cached_email(user_id) or ""
+        created_by_email = email or None
+        tenant_kw: dict[str, Any] = {}
+        if is_tenancy_enforced():
+            principal = await resolve_slack_principal(self, user_id, client=client)
+            stamp = await resolve_slack_intake_stamp(principal, channel_type="modal")
+            tenant_kw = {"workspace_scope": stamp.workspace_scope, "team_id": stamp.team_id, "workspace_id": stamp.workspace_id}
+            created_by_email = stamp.created_by_email or created_by_email
         event_id = await self._blackboard.create_event(
             source="slack", service="general", reason=clean,
             evidence=EventEvidence(display_text=clean, source_type="slack", triggered_by=display_name, domain="disorder", severity="info"),
-            created_by_email=email or None,
+            created_by_email=created_by_email,
             initial_turns=[ConversationTurn(turn=1, actor="user", action="message", thoughts=clean, source="slack", user_name=display_name)],
             title=fallback_title(clean), title_source="fallback",
+            **tenant_kw,
         )
         try:
             spawn_event_namer_task(self._blackboard, self._brain, event_id, clean, "slack")
@@ -1007,20 +1076,29 @@ class SlackChannel:
             if re.match(r"<@[A-Z0-9]+>", text):
                 return
             channel_type, channel = event.get("channel_type", ""), event.get("channel", "")
-            if channel_type != "im" and channel != self._infra_channel:
-                return
             thread_ts, is_top_level_dm = event.get("thread_ts"), False
             if thread_ts is None:
                 if channel_type != "im":
                     return
                 thread_ts, is_top_level_dm = event["ts"], True
+            mapped_event_id: str | None = None
+            if channel_type != "im" and channel != self._infra_channel:
+                if not is_tenancy_enforced():
+                    return
+                team_channels = await get_all_team_slack_channels()
+                if channel not in team_channels:
+                    mapped_event_id = await self._blackboard.get_event_by_slack_thread(channel, thread_ts)
+                    if not mapped_event_id:
+                        return
             user = event["user"]
             if not await self._gate_check(client, user):
                 if is_top_level_dm:
                     await client.chat_postMessage(channel=channel, thread_ts=thread_ts, text=":lock: You don't have access to Darwin.")
                 return
-            if channel_type != "im" and not await self._blackboard.get_event_by_slack_thread(channel, thread_ts):
-                return
+            if channel_type != "im":
+                has_thread = mapped_event_id or await self._blackboard.get_event_by_slack_thread(channel, thread_ts)
+                if not has_thread:
+                    return
             if not await admit_slack_user(
                 self, client, user, channel, kind="dm", text=text, channel_type=channel_type,
                 thread_ts=thread_ts, event_ts=event["ts"], team_id=event.get("team", ""),
@@ -1244,6 +1322,14 @@ class SlackChannel:
                     authorized = await self._gate_check(client, user_id)
                     if authorized:
                         event_ids = await self._blackboard.get_active_events()
+                        if is_tenancy_enforced():
+                            principal = await resolve_slack_principal(self, user_id, client=client)
+                            if getattr(principal, "email", None):
+                                loaded = [ev for eid in event_ids if (ev := await self._blackboard.get_event(eid)) is not None]
+                                visible = await filter_slack_events_for_user(principal, loaded)
+                                event_ids = [ev.id for ev in visible]
+                            else:
+                                event_ids = []
                         if event_ids:
                             prompts.append({
                                 "title": f"What's happening with {event_ids[0]}?",
@@ -1335,73 +1421,65 @@ class SlackChannel:
             return
 
         from ..iam.authz_onboarding import classify_onboarding, is_onboarding_enforced
+        principal = None
+        if is_tenancy_enforced():
+            try: principal = await resolve_slack_principal(self, user_id, client=client)
+            except Exception as exc: logger.debug("Home tab principal check degraded for %s: %s", user_id, exc)
         if is_onboarding_enforced():
             try:
-                principal = await self._resolve_slack_principal(client, user_id)
+                if principal is None: principal = await self._resolve_slack_principal(client, user_id)
                 ob = classify_onboarding(principal, allow_degraded_read=True)
             except Exception as exc:
-                logger.debug("Home tab onboarding check degraded for %s: %s", user_id, exc)
-                ob = "allow"
+                logger.debug("Home tab onboarding check degraded for %s: %s", user_id, exc); ob = "allow"
             if ob == "unauthenticated":
                 from .formatter import build_access_denied_home_view
-                await client.views_publish(user_id=user_id, view=build_access_denied_home_view())
-                return
+                await client.views_publish(user_id=user_id, view=build_access_denied_home_view()); return
             if ob != "allow":
                 from .formatter import build_onboarding_home_tab_view
                 from .slack_signing import sign_onboarding_token
                 from .slack_stash import get_user_stash_nonce
-                try:
-                    nonce = await get_user_stash_nonce(getattr(getattr(self, "_blackboard", None), "redis", None), user_id)
-                except Exception:
-                    nonce = ""
-                await client.views_publish(user_id=user_id, view=build_onboarding_home_tab_view(nonce=sign_onboarding_token({"u": user_id, "n": nonce})))
-                return
+                try: nonce = await get_user_stash_nonce(getattr(getattr(self, "_blackboard", None), "redis", None), user_id)
+                except Exception: nonce = ""
+                await client.views_publish(user_id=user_id, view=build_onboarding_home_tab_view(nonce=sign_onboarding_token({"u": user_id, "n": nonce}))); return
 
         from .formatter import build_home_tab_view
-
-        event_ids = await self._blackboard.get_active_events()
-        active_events = []
-        for eid in event_ids:
-            event = await self._blackboard.get_event(eid)
-            if event:
-                active_events.append({
-                    "id": event.id,
-                    "source": event.source,
-                    "service": event.service,
-                    "subject_type": getattr(event, "subject_type", "service"),
-                    "status": event.status.value,
-                    "reason": event.event.reason,
-                    "turns": len(event.conversation),
-                })
+        active_docs = [ev for eid in await self._blackboard.get_active_events() if (ev := await self._blackboard.get_event(eid))]
+        if is_tenancy_enforced(): active_docs = await filter_slack_events_for_user(principal, active_docs)
+        visible_active_ids = {event.id for event in active_docs}
+        active_events = [{
+            "id": e.id, "source": e.source, "service": e.service, "subject_type": getattr(e, "subject_type", "service"),
+            "status": e.status.value, "reason": e.event.reason, "turns": len(e.conversation),
+        } for e in active_docs]
 
         import time as _time
-        cutoff = _time.time() - 86400
-        closed_ids = await self._blackboard.redis.zrangebyscore(
-            self._blackboard.EVENT_CLOSED, cutoff, "+inf",
-        )
-        recent_closed = []
+        closed_ids = await self._blackboard.redis.zrangebyscore(self._blackboard.EVENT_CLOSED, _time.time() - 86400, "+inf")
+        closed_docs = []
         if closed_ids:
             async with self._blackboard.redis.pipeline(transaction=False) as pipe:
-                for eid in closed_ids:
-                    pipe.get(f"{self._blackboard.EVENT_PREFIX}{eid}")
+                for eid in list(closed_ids)[-200:]: pipe.get(f"{self._blackboard.EVENT_PREFIX}{eid}")
                 raw = await pipe.execute()
             import json as _json
             for raw_doc in raw:
-                if not raw_doc:
-                    continue
+                if not raw_doc: continue
                 try:
-                    doc = _json.loads(raw_doc)
-                    last_turn = doc.get("conversation", [{}])[-1] if doc.get("conversation") else {}
-                    recent_closed.append({
-                        "id": doc.get("id", "?"),
-                        "service": doc.get("service", "general"),
-                        "summary": last_turn.get("thoughts") or last_turn.get("result") or "Closed",
-                    })
-                except Exception:
-                    continue
-        recent_closed = recent_closed[-8:]
+                    if isinstance((doc := _json.loads(raw_doc)), dict): closed_docs.append(doc)
+                except Exception: continue
+        if is_tenancy_enforced(): closed_docs = await filter_slack_events_for_user(principal, closed_docs)
+        recent_closed = [{
+            "id": d.get("id", "?"), "service": d.get("service", "general"),
+            "summary": ((d.get("conversation") or [{}])[-1].get("thoughts") or (d.get("conversation") or [{}])[-1].get("result") or "Closed"),
+        } for d in closed_docs[-8:]]
 
         agents = await self._brain.list_connected_agents()
+        if is_tenancy_enforced() and agents:
+            scoped_agents = []
+            for ag in agents:
+                cur_eid = ag.get("current_event_id") if isinstance(ag, dict) else None
+                if cur_eid and cur_eid not in visible_active_ids:
+                    ev = await self._blackboard.get_event(cur_eid)
+                    if not (ev and await filter_slack_events_for_user(principal, [ev])): ag = {**ag, "current_event_id": ""}
+                scoped_agents.append(ag)
+            agents = scoped_agents
 
         import os as _os
         dashboard_url = _os.getenv("DARWIN_DASHBOARD_URL", "")
@@ -1730,13 +1808,15 @@ class SlackChannel:
         if (
             not event_doc.slack_thread_ts
             and event_doc.source in ("aligner", "headhunter")
-            and self._infra_channel
+            and (self._infra_channel or is_tenancy_enforced())
             and turn.actor == "brain"
             and turn.action in ("triage", "route")
         ):
-            logger.info(f"Opening infra thread for {event_id} (source={event_doc.source}, channel={self._infra_channel})")
-            await self.open_infra_thread(event_doc, event_doc.event.reason)
-            event_doc = await self._blackboard.get_event(event_id)
+            target_channel = await resolve_slack_target_channel(event_doc, self._infra_channel)
+            if target_channel:
+                logger.info(f"Opening infra thread for {event_id} (source={event_doc.source}, channel={target_channel})")
+                await self.open_infra_thread(event_doc, event_doc.event.reason)
+                event_doc = await self._blackboard.get_event(event_id)
         elif not event_doc.slack_thread_ts and event_doc.source in ("aligner", "headhunter"):
             logger.warning(
                 f"Infra thread skipped for {event_id}: "
@@ -1913,27 +1993,31 @@ class SlackChannel:
             raise RuntimeError(f"Slack post failed: {error_detail or e}") from e
 
     async def open_infra_thread(self, event_doc: Any, summary: str) -> None:
-        """Post an event to #darwin-infra and store thread_ts (Phase 2)."""
-        if not self._infra_channel:
-            logger.warning("open_infra_thread: SLACK_INFRA_CHANNEL is empty, skipping")
+        """Post an event to its resolved team or #darwin-infra channel and store thread_ts (Phase 2)."""
+        target_channel = await resolve_slack_target_channel(event_doc, self._infra_channel)
+        if not target_channel:
+            if not self._infra_channel:
+                logger.warning("open_infra_thread: SLACK_INFRA_CHANNEL is empty, skipping")
+            else:
+                logger.info("open_infra_thread: skipping private event %s", getattr(event_doc, "id", "?"))
             return
         blocks = format_event_summary(event_doc)
+        post_channel = target_channel
         try:
-            result = await self._app.client.chat_postMessage(
-                channel=self._infra_channel,
-                text=f"Event `{event_doc.id}`: {summary[:200]}",
-                blocks=blocks,
-            )
+            try:
+                result = await asyncio.wait_for(self._app.client.chat_postMessage(channel=post_channel, text=f"Event `{event_doc.id}`: {summary[:200]}", blocks=blocks), timeout=_SLACK_API_TIMEOUT)
+            except SlackApiError as exc:
+                err = exc.response.get("error") if getattr(exc, "response", None) and hasattr(exc.response, "get") else ""
+                if err not in ("not_in_channel", "channel_not_found") or not self._infra_channel or post_channel == self._infra_channel: raise
+                logger.warning("Team Slack channel %s unavailable (%s); falling back to %s for %s", post_channel, err, self._infra_channel, event_doc.id)
+                post_channel = self._infra_channel
+                result = await asyncio.wait_for(self._app.client.chat_postMessage(channel=post_channel, text=f"Event `{event_doc.id}`: {summary[:200]}", blocks=blocks), timeout=_SLACK_API_TIMEOUT)
             thread_ts = result["ts"]
-            await self._blackboard.update_event_slack_context(
-                event_doc.id, self._infra_channel, thread_ts,
-            )
-            await self._blackboard.set_slack_mapping(
-                self._infra_channel, thread_ts, event_doc.id,
-            )
-            logger.info(f"Infra thread created: {event_doc.id} -> {self._infra_channel}/{thread_ts}")
+            await self._blackboard.update_event_slack_context(event_doc.id, post_channel, thread_ts)
+            await self._blackboard.set_slack_mapping(post_channel, thread_ts, event_doc.id)
+            logger.info(f"Infra thread created: {event_doc.id} -> {post_channel}/{thread_ts}")
         except Exception as e:
-            logger.error(f"Infra thread post FAILED for {event_doc.id} to {self._infra_channel}: {e}")
+            logger.error(f"Infra thread post FAILED for {event_doc.id} to {post_channel}: {e}")
 
     async def open_dm_thread(self, slack_user_id: str, event_doc: Any, summary: str) -> None:
         """Open a DM with a user for an event (Phase 3)."""

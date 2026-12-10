@@ -14,6 +14,8 @@ from src.iam.records import (
     ResourceBindingRecord, TeamMemberRecord, TeamRecord, UserRecord,
 )
 
+_UNSET: Any = object()
+
 
 class IAMRepositoryPort(IAMOnboardingPort, Protocol):
     """Outbound repository port for authoritative IAM state."""
@@ -32,11 +34,11 @@ class IAMRepositoryPort(IAMOnboardingPort, Protocol):
     async def ensure_team(self, *, slug: str, name: str, idp_groups: Sequence[str] = ()) -> TeamRecord: ...
     async def create_team(
         self, *, slug: str, name: str, description: str = "",
-        idp_groups: Sequence[str] = (), actor_email: str = "system",
+        idp_groups: Sequence[str] = (), slack_channel_id: str | None = None, actor_email: str = "system",
     ) -> TeamRecord: ...
     async def update_team(
         self, *, slug: str, name: str | None = None, description: str | None = None,
-        idp_groups: Sequence[str] | None = None, actor_email: str = "system",
+        idp_groups: Sequence[str] | None = None, slack_channel_id: Any = _UNSET, actor_email: str = "system",
     ) -> TeamRecord: ...
     async def list_teams(self) -> list[TeamRecord]: ...
     async def get_team(self, slug: str) -> TeamRecord | None: ...

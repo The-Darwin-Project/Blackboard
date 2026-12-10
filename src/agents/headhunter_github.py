@@ -1587,6 +1587,18 @@ class GitHubPlatform:
             clean_plan = clean_plan[:-3].rstrip()
         return clean_plan
 
+    async def create_event(self, work_item: dict, plan_text: str, context: dict) -> str:
+        """Alias for create_platform_event."""
+        return await self.create_platform_event(work_item, plan_text, context)
+
+    @staticmethod
+    async def _resolve_github_stamp_kwargs(owner: str, repo: str, service: str) -> dict[str, Any]:
+        from ..iam.binding_resolver import resolve_automated_stamp
+        from ..iam.runtime import is_tenancy_enforced
+        if not is_tenancy_enforced(): return {}
+        stamp = await resolve_automated_stamp([("github_repo", f"{owner}/{repo}"), ("service", service)])
+        return {"workspace_scope": stamp.workspace_scope, "team_id": stamp.team_id, "workspace_id": stamp.workspace_id}
+
     async def create_platform_event(
         self,
         work_item: dict,
@@ -1615,12 +1627,14 @@ class GitHubPlatform:
 
         service = repo or "general"
         clean_plan = self._clean_plan(plan_text)
+        create_kwargs = await self._resolve_github_stamp_kwargs(owner, repo, service)
 
         event_id = await self.blackboard.create_event(
             source="headhunter",
             service=service,
             reason=clean_plan,
             evidence=evidence,
+            **create_kwargs,
         )
         if hasattr(self, "_last_pending_prs"):
             self._last_pending_prs = [
@@ -1718,12 +1732,14 @@ class GitHubPlatform:
                 f"    summary: {summary_scalar}\n---"
             )
 
+        create_kwargs = await self._resolve_github_stamp_kwargs(owner, repo, service)
         event_id = await self.blackboard.create_event(
             source="headhunter",
             service=service,
             reason=plan_text,
             evidence=evidence,
             subject_type="github_issue",
+            **create_kwargs,
         )
         if hasattr(self, "_last_pending_issues"):
             self._last_pending_issues = [
@@ -2577,6 +2593,10 @@ class GitHubPlatform:
         logger.info(f"Appended {len(items)} review feedback item(s) to active event {event_id}")
         return True
 
+    async def _notify_feedback_cap(self, pr: dict, rounds: int, max_rounds: int) -> None:
+        """Alias for _handle_round_cap."""
+        await self._handle_round_cap(pr, rounds, max_rounds)
+
     async def _handle_round_cap(self, pr: dict, rounds: int, max_rounds: int) -> None:
         """Stop auto-responding: one PR comment + one maintainer-notification event (NX-guarded)."""
         owner, repo, number = pr["owner"], pr["repo"], pr["number"]
@@ -2615,8 +2635,10 @@ class GitHubPlatform:
             )
             # Event FIRST: if it fails nothing has been posted, so the rollback + retry next cycle cannot
             # duplicate the PR comment. The event is the authoritative maintainer notification.
+            create_kwargs = await self._resolve_github_stamp_kwargs(owner, repo, repo or "general")
             await self.blackboard.create_event(
                 source="headhunter", service=repo or "general", reason=plan, evidence=evidence,
+                **create_kwargs,
             )
         except Exception:
             # Roll back the NX key so the failed event emission is retried next cycle. Guarded so a
@@ -2691,8 +2713,10 @@ class GitHubPlatform:
             github_context=gh_ctx,
         )
         clean_plan = self._clean_plan(plan_text)
+        create_kwargs = await self._resolve_github_stamp_kwargs(owner, repo, repo or "general")
         event_id = await self.blackboard.create_event(
             source="headhunter", service=repo or "general", reason=clean_plan, evidence=evidence,
+            **create_kwargs,
         )
         logger.info(f"GitHub review-feedback event created: {event_id} ({action}) on #{pr_number} in {owner}/{repo}")
 

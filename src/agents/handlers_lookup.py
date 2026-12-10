@@ -13,16 +13,21 @@
 """Lookup and query tool handlers (service, deep memory, journal)."""
 from __future__ import annotations
 
+import inspect
 import logging
 import math
+import re
 import time
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
+from ..iam.authz_tenancy import infer_tenant_stamp
+from ..iam.runtime import is_tenancy_enforced
 from ..models import ConversationTurn
 from ..utils.jarvis_ack import safe_score as _safe_score
 from ..utils.pii_redaction import redact_pii
 from ..utils.prompt_sanitize import PROMPT_NAME_MAX_LEN, sanitize_prompt_text, strip_xml_fences, _CALL_TAG_RE
 from .handler_utils import _safe_int
+from .tenant_tail import is_cross_event_visible
 
 
 def _safe_seconds(val: object) -> int:
@@ -259,6 +264,8 @@ async def handle_consult_deep_memory(
         except Exception as e:
             logger.warning(f"Deep memory event search failed: {e}")
             results = None
+        if results and is_tenancy_enforced():
+            results = [r for r in results if is_cross_event_visible(ev_for_ctx, r.get("payload") or {})]
         if results:
             has_results = True
             memory_text += "### Past Events\n"
@@ -372,6 +379,50 @@ def _format_bounded_journal(
     return out[:_JOURNAL_MAX_CHARS]
 
 
+_JOURNAL_EID_RE = re.compile(r"\[([A-Za-z0-9_-]+)\]")
+
+
+async def _filter_journal_entries_for_caller(bb: Any, caller_event: Any, entries: list[Any], *, service_name: str) -> list[Any]:
+    """Hide private general and cross-tenant journal entries from unauthorized callers."""
+    if not entries or not is_tenancy_enforced(): return entries
+    priv_ids: set[str] = set()
+    priv_fn = getattr(bb, "_priv_journal_ids", None)
+    if callable(priv_fn):
+        try: priv_ids = await priv_fn()
+        except Exception: priv_ids = set()
+    elif (rc := getattr(bb, "redis", None)) is not None and (pk := getattr(bb, "JOURNAL_PRIVATE_IDS_KEY", None)):
+        try: priv_ids = {p.decode() if isinstance(p, bytes) else str(p) for p in ((await rc.zrange(pk, 0, -1)) or ())}
+        except Exception: priv_ids = set()
+    caller_is_private = caller_event is not None and infer_tenant_stamp(caller_event).workspace_scope == "private"
+    get_event_fn = getattr(bb, "get_event", None)
+    from ..state.blackboard import BlackboardState
+    filtered: list[Any] = []
+    for entry in entries:
+        out_entry = entry
+        if isinstance(entry, dict):
+            raw_eid = entry.get("event_id")
+            cand_ids = [str(raw_eid)] if raw_eid else []
+        else:
+            ws_id, clean_entry = BlackboardState._split_journal_ws(entry)
+            out_entry = clean_entry
+            if ws_id is not None:
+                entry_stamp = BlackboardState._stamp_from_ws_id(ws_id)
+                if (caller_is_private and service_name == "general" and entry_stamp.workspace_scope == "private") or caller_event is None or not is_cross_event_visible(caller_event, entry_stamp): continue
+                filtered.append(out_entry); continue
+            cand_ids = _JOURNAL_EID_RE.findall(clean_entry)
+        hidden = False
+        for eid in cand_ids:
+            if eid in priv_ids:
+                if caller_is_private and service_name == "general": hidden = True; break
+                target_ev = await get_event_fn(eid) if callable(get_event_fn) else None
+                if target_ev is None or caller_event is None or not is_cross_event_visible(caller_event, target_ev): hidden = True; break
+            elif callable(get_event_fn) and (isinstance(entry, dict) or eid.startswith("evt-")):
+                target_ev = await get_event_fn(eid)
+                if target_ev is None or caller_event is None or not is_cross_event_visible(caller_event, target_ev): hidden = True; break
+        if not hidden: filtered.append(out_entry)
+    return filtered
+
+
 async def handle_lookup_journal(
     ctx: ToolContext, event_id: str, args: dict, response_parts: list[dict] | None,
 ) -> bool:
@@ -387,8 +438,10 @@ async def handle_lookup_journal(
         _safe_int(args.get("limit"), default=_JOURNAL_DEFAULT_LIMIT) or _JOURNAL_DEFAULT_LIMIT,
     )
     bb = ctx.get_blackboard()
+    caller_event = await bb.get_event(event_id) if is_tenancy_enforced() and callable(getattr(bb, "get_event", None)) else None
     if service_name:
         entries = await ctx.get_cached_journal(service_name)
+        if entries and is_tenancy_enforced(): entries = await _filter_journal_entries_for_caller(bb, caller_event, list(entries), service_name=service_name)
         if entries:
             total = len(entries)
             selected = list(reversed(entries[-limit:]))
@@ -398,7 +451,14 @@ async def handle_lookup_journal(
         else:
             journal_text = f"## Ops Journal: {service_name}\n\nNo entries found."
     else:
-        entries = await bb.get_recent_journal_entries()
+        recent_fn = getattr(bb, "get_recent_journal_entries", None)
+        if is_tenancy_enforced() and callable(recent_fn):
+            try: supports_kw = "include_private_general" in inspect.signature(recent_fn).parameters
+            except (TypeError, ValueError): supports_kw = False
+            entries = await (recent_fn(include_private_general=False) if supports_kw else recent_fn())
+            if entries: entries = await _filter_journal_entries_for_caller(bb, caller_event, list(entries), service_name="")
+        else:
+            entries = await bb.get_recent_journal_entries()
         if entries:
             total = len(entries)
             selected = entries[:limit]
@@ -455,12 +515,15 @@ async def handle_google_web_search(
         from .llm import PRIORITY_NORMAL, derive_llm_priority
         from .llm.raw_genai_meter import acquire_raw_genai, finalize_raw_genai, rollback_raw_genai
         priority = PRIORITY_NORMAL
+        team_id: str | None = None
         bb = ctx.get_blackboard()
         if bb is not None:
             try:
                 ev = await bb.get_event(event_id)
                 if ev is not None:
                     priority = derive_llm_priority(ev)
+                    cand = getattr(ev, "team_id", None)
+                    team_id = cand if isinstance(cand, str) else None
             except Exception:
                 pass
         res_state = await acquire_raw_genai(query, priority=priority)
@@ -478,6 +541,7 @@ async def handle_google_web_search(
                 getattr(response, "usage_metadata", None),
                 res_state,
                 event_id=event_id,
+                team_id=team_id,
             )
             finalized = True
         finally:

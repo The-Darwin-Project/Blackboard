@@ -11,6 +11,7 @@ import os
 from typing import Any
 
 from src import auth
+from src.iam.binding_resolver import invalidate_binding_cache
 from src.iam.bootstrap import collect_extra_lookup_groups, on_iam_healthy
 from src.iam.cache import RedisAuthzCache
 from src.iam.pool import IAMDatabasePool
@@ -35,6 +36,7 @@ async def _health_supervisor_loop(pool: IAMDatabasePool, repo: Any, cache: Any, 
             await asyncio.sleep(8)
         try:
             await on_iam_healthy(pool, repo, cache=cache, ocp_group_gate=gate)
+            invalidate_binding_cache()
         except Exception as e:
             logger.error(f"IAM recovery failed: {e}")
             await asyncio.sleep(5)
@@ -91,4 +93,5 @@ async def shutdown_iam_lifespan(slack_access_gate: Any = None) -> None:
         if gate is not None and hasattr(gate, "set_on_groups_changed"): gate.set_on_groups_changed(None)
         if gate is not None and gate is not slack_access_gate: await _stop_step("gate", gate.stop)
     finally:
+        invalidate_binding_cache()
         reset_iam_runtime()

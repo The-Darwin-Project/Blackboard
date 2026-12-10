@@ -13,6 +13,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import re
 import time
 from typing import TYPE_CHECKING, Callable
 
@@ -28,6 +29,7 @@ if TYPE_CHECKING:
     from ..scheduling.reconciler import ReconcileScheduler
     from ..state.blackboard import BlackboardState
 
+from ..iam.authz_tenancy import TEAM_SLUG_RE
 from ..models import (
     FLOW_QUOTA_SHED_TIER1_KEY,
     FLOW_QUOTA_SHED_TIER2_KEY,
@@ -36,6 +38,28 @@ from ..models import (
 from ..state.wip_meta import count_interactive_sessions, fetch_active_events_meta, is_automated_wip_event
 
 logger = logging.getLogger(__name__)
+_TEAM_KEY_RE = re.compile(r"[^a-z0-9-]+")
+_MAX_WIP_TEAMS = 256
+
+
+def _norm_wip_team(raw: str | None, *, workspace_scope: str | None = None, source: str = "") -> str:
+    if workspace_scope == "private": return "private"
+    if not raw or not isinstance(raw, str):
+        return "private" if (workspace_scope is None and source in ("chat", "slack")) else "global"
+    cleaned = raw.strip().lower()
+    if TEAM_SLUG_RE.fullmatch(cleaned): return cleaned
+    cleaned = _TEAM_KEY_RE.sub("-", cleaned).strip("-")[:64].strip("-")
+    return cleaned if (cleaned and TEAM_SLUG_RE.fullmatch(cleaned)) else "global"
+
+
+def _aggregate_wip_by_team(meta_map: dict) -> dict[str, int]:
+    counts: dict[str, int] = {}
+    for m in meta_map.values():
+        if getattr(m, "status", "active") not in ("new", "active", "deferred", "waiting_approval"): continue
+        key = _norm_wip_team(getattr(m, "team_id", None), workspace_scope=getattr(m, "workspace_scope", None), source=str(getattr(m, "source", "") or ""))
+        if key in counts or key in ("global", "private") or len(counts) < _MAX_WIP_TEAMS: counts[key] = counts.get(key, 0) + 1
+        else: counts["_other"] = counts.get("_other", 0) + 1
+    return counts
 
 
 class FlowCollector:
@@ -124,6 +148,7 @@ class FlowCollector:
         meta_map = await fetch_active_events_meta(self._blackboard)
         deferred_count = sum(1 for m in meta_map.values() if m.status == "deferred")
         wip_used_raw = sum(1 for m in meta_map.values() if is_automated_wip_event(m, include_new=False))
+        wip_by_team = _aggregate_wip_by_team(meta_map)
         active_user_sessions = count_interactive_sessions(meta_map)
         wip_cap = int(os.getenv("MAX_ACTIVE_EVENTS", "20"))
 
@@ -335,6 +360,7 @@ class FlowCollector:
             enmaas_tpm_limit=enmaas_lim,
             claude_token_total_delta=claude_token_total_delta,
             sidecar_token_total_delta=sidecar_token_total_delta,
+            wip_by_team=wip_by_team,
         )
 
     def _collect_quota_stats(self) -> tuple[int, int, float, int, float, int, int, int, int, int, int]:

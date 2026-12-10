@@ -11,13 +11,18 @@ from fastapi import APIRouter, Depends, HTTPException, Query
 from src.iam.authz_identity import resolve_principal
 from src.iam.authz_onboarding import assert_onboarded, is_onboarding_enforced
 from src.iam.authz_privilege import require_iam_enabled, require_platform_admin
+from src.iam.binding_resolver import invalidate_binding_cache, normalize_resource_key
 from src.iam.models import IAMError, PrincipalContext
+from src.iam.runtime import get_iam_cache
 from src.routes.iam_schemas import (
     BindingCreateRequest, BindingUpdateRequest, active_repo_or_503, raise_iam_http, serialize_record,
 )
 
 bindings_router = APIRouter(prefix="/api/iam/bindings", tags=["iam"])
 
+async def _invalidate_bindings() -> None:
+    invalidate_binding_cache()
+    if (cache := get_iam_cache()) is not None: await cache.invalidate_global()
 
 @bindings_router.get("")
 async def list_bindings(
@@ -45,12 +50,15 @@ async def create_binding(
     principal: PrincipalContext = Depends(require_platform_admin),
 ) -> dict[str, Any]:
     """Bind a resource uniquely to a team (Platform Admin only; 409 on collision)."""
+    key = normalize_resource_key(body.resource_type, body.resource_key)
+    if not key: raise HTTPException(status_code=400, detail="Invalid resource_key")
     repo = active_repo_or_503()
     try:
         rec = await repo.create_binding(
             team_slug=body.team_slug, resource_type=body.resource_type,
-            resource_key=body.resource_key, actor_email=principal.email or "",
+            resource_key=key, actor_email=principal.email or "",
         )
+        await _invalidate_bindings()
         return serialize_record(rec)
     except IAMError as exc:
         raise_iam_http(exc)
@@ -68,6 +76,7 @@ async def update_binding(
         rec = await repo.update_binding(
             binding_id=binding_id, team_slug=body.team_slug, actor_email=principal.email or "",
         )
+        await _invalidate_bindings()
         return serialize_record(rec)
     except IAMError as exc:
         raise_iam_http(exc)
@@ -82,6 +91,7 @@ async def delete_binding(
     repo = active_repo_or_503()
     try:
         await repo.delete_binding(binding_id=binding_id, actor_email=principal.email or "")
+        await _invalidate_bindings()
         return {"status": "deleted", "deleted": binding_id, "id": binding_id}
     except IAMError as exc:
         raise_iam_http(exc)

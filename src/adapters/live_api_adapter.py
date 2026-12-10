@@ -155,6 +155,14 @@ _RESUME_REFS = _build_skill_refs(["shared-context", "darwin-ecosystem"])
 _STABILIZATION_WATCH_TIMEOUT_S = 30.0
 
 
+def _is_private_event(event: Any) -> bool:
+    from ..iam.authz_tenancy import infer_tenant_stamp
+    from ..iam.runtime import is_tenancy_enforced
+    if not is_tenancy_enforced() or event is None:
+        return False
+    return getattr(event, "workspace_scope", None) == "private" or infer_tenant_stamp(event).workspace_scope == "private"
+
+
 async def _is_event_closed_or_missing(blackboard: Any, event_id: str) -> bool:
     """Return True if the event does not exist or has a closed/resolved status."""
     import inspect
@@ -1039,10 +1047,10 @@ class LiveAPIAdapter:
         event_ids = await self._blackboard.get_active_events()
         if not event_ids:
             return "No active events."
-        lines = [f"Active events: {len(event_ids)}"]
+        event_lines: list[str] = []
         for eid in event_ids[:20]:
             event = await self._blackboard.get_event(eid)
-            if not event:
+            if not event or _is_private_event(event):
                 continue
             elapsed_m = 0
             if event.queued_at:
@@ -1050,16 +1058,18 @@ class LiveAPIAdapter:
             turns = len(event.conversation)
             phase = _resolve_phase(event.brain_phase)
             service = getattr(event, "service", "?")
-            lines.append(
+            event_lines.append(
                 f"  {eid} | {phase} | {elapsed_m}m | {service} | {turns} turns"
             )
-        return "\n".join(lines)
+        if not event_lines:
+            return "No active events."
+        return "\n".join([f"Active events: {len(event_lines)}", *event_lines])
 
     async def _tool_view_event_blackboard(self, event_id: str) -> str:
         if not event_id:
             return "Error: event_id required"
         event = await self._blackboard.get_event(event_id)
-        if not event:
+        if not event or _is_private_event(event):
             return f"Event {event_id} not found"
         elapsed_m = 0
         if event.queued_at:
@@ -1106,7 +1116,7 @@ class LiveAPIAdapter:
             return "Error: from_turn and to_turn must be integers"
 
         event = await self._blackboard.get_event(event_id)
-        if not event:
+        if not event or _is_private_event(event):
             return f"Event {event_id} not found"
 
         conversation = event.conversation
@@ -1148,6 +1158,11 @@ class LiveAPIAdapter:
     async def _tool_get_pulse_history(self, event_id: str, last_n_minutes: int = 10) -> str:
         if not event_id:
             return "Error: event_id required"
+        from ..iam.runtime import is_tenancy_enforced
+        prefetched_event = None
+        if is_tenancy_enforced():
+            if (prefetched_event := await self._blackboard.get_event(event_id)) is not None and _is_private_event(prefetched_event):
+                return f"No pulse batches for {event_id} in last {last_n_minutes} minutes."
         since_ts = time.time() - (last_n_minutes * 60)
         since_ms = int(since_ts * 1000)
         batches = await self._pulse_tracker.get_batches(
@@ -1290,7 +1305,13 @@ class LiveAPIAdapter:
         # Intentionally unscoped (no service_filter): JARVIS's meta-cognitive role
         # requires cross-service visibility to detect patterns spanning multiple services.
         knowledge = await self._archivist.search_knowledge(query, limit=3) if hasattr(self._archivist, "search_knowledge") else []
-        memories = await self._archivist.search(query, limit=3)
+        from ..iam.authz_tenancy import infer_tenant_stamp
+        from ..iam.runtime import is_tenancy_enforced
+        iam_on = is_tenancy_enforced()
+        memories = [
+            m for m in (await self._archivist.search(query, limit=3) or [])
+            if (infer_tenant_stamp(m.get("payload") or {}).workspace_scope == "global" if iam_on else not _is_private_event(m.get("payload") or {}))
+        ]
         lessons = await self._archivist.search_lessons(query, limit=3)
         lines = [f"## Deep Memory Search: '{query}'"]
         if knowledge:
@@ -1424,7 +1445,12 @@ class LiveAPIAdapter:
     async def _tool_send_event_message(self, event_id: str, message: str) -> str:
         if not event_id or not message:
             return "Error: event_id and message required"
-        current_turn = await self._get_event_turn_count(event_id)
+        event = await self._blackboard.get_event(event_id)
+        if not event:
+            return f"Error: event {event_id} not found or deleted."
+        if _is_private_event(event):
+            return f"Blocked: event {event_id} is private and inaccessible to JARVIS."
+        current_turn = len(event.conversation)
         # Rate limiter disabled -- trusting context-driven messaging SI to self-regulate.
         # Re-enable if JARVIS spams: rate_err = await self._check_rate_limit(event_id, current_turn)
         # if rate_err: return rate_err
@@ -1446,10 +1472,6 @@ class LiveAPIAdapter:
                 return f"Blocked: identical message already sent for {event_id} within the last hour."
 
         await self._record_intervention(event_id, current_turn)
-
-        event = await self._blackboard.get_event(event_id)
-        if not event:
-            return f"Error: event {event_id} not found or deleted."
         source = event.source
 
         if self._shadow:
@@ -1521,12 +1543,9 @@ class LiveAPIAdapter:
                 "Enhancement proposal stored: %s (severity=%s, event=%s)",
                 title, severity, event_id,
             )
-            await self._broadcast({
-                "type": "cortex_proposal",
-                "title": title,
-                "severity": severity,
-                "timestamp": time.time(),
-            })
+            broadcast_msg: dict[str, Any] = {"type": "cortex_proposal", "title": title, "severity": severity, "timestamp": time.time()}
+            if event_id: broadcast_msg["event_id"] = event_id
+            await self._broadcast(broadcast_msg)
             return f"Proposal '{title}' stored for operator review."
         except Exception as e:
             logger.warning("Proposal store failed: %s", e)
@@ -1651,6 +1670,11 @@ class LiveAPIAdapter:
     # Session lifecycle
     # -------------------------------------------------------------------------
 
+    async def _trigger_system_review(self, *, reason: str = "", from_tool: bool = False) -> str | None:
+        """Fetch active event IDs and delegate to _create_system_review_event."""
+        active_ids = await self._blackboard.get_active_events()
+        return await self._create_system_review_event(active_ids, reason=reason, from_tool=from_tool)
+
     async def _create_system_review_event(
         self, active_ids: list[str], *, reason: str = "", from_tool: bool = False,
     ) -> str | None:
@@ -1678,12 +1702,17 @@ class LiveAPIAdapter:
                 self._meta_event_parked_set = frozenset(eid for eid in active_normalized if eid != existing)
                 return None
 
-        summary_lines = []
-        for eid in active_ids[:10]:
+        from ..iam.authz_tenancy import infer_tenant_stamp
+        from ..iam.runtime import is_tenancy_enforced
+        iam_on = is_tenancy_enforced()
+        summary_lines, visible_active_ids = [], []
+        for eid in active_ids:
             eid_str = eid.decode("utf-8", errors="replace") if isinstance(eid, bytes) else str(eid)
             event = await self._blackboard.get_event(eid_str)
-            if not event:
-                continue
+            if not event: continue
+            if (infer_tenant_stamp(event).workspace_scope != "global") if iam_on else (getattr(event, "workspace_scope", None) in ("private", "team")): continue
+            visible_active_ids.append(eid_str)
+            if len(summary_lines) >= 10: continue
             defer_count = 0
             defer_total_s = 0
             last_defer_turn = None
@@ -1743,7 +1772,7 @@ class LiveAPIAdapter:
         )
         display_text = (
             preamble
-            + f"Here's what I see ({len(active_ids)} events still active):\n\n"
+            + f"Here's what I see ({len(visible_active_ids)} events still active):\n\n"
             + "\n".join(summary_lines)
             + skill_manifest
             + "\n\nSource: https://github.com/The-Darwin-Project/Blackboard"
@@ -1769,9 +1798,11 @@ class LiveAPIAdapter:
                 domain_confidence="assessed",
             ),
             subject_type="system",
+            workspace_scope="global",
+            workspace_id="global",
         )
         self._active_meta_event_id = event_id
-        self._meta_event_parked_set = frozenset(eid.decode("utf-8", errors="replace") if isinstance(eid, bytes) else str(eid) for eid in active_ids)
+        self._meta_event_parked_set = frozenset(visible_active_ids)
         logger.info("JARVIS created system_review event: %s", event_id)
 
         # Inform JARVIS Live session unless this was tool-initiated (JARVIS

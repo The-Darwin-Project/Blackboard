@@ -41,7 +41,10 @@ export const fetchIamTeams = (): Promise<IamTeam[]> => fetchApi('/api/iam/teams'
 export const createIamTeam = (body: { slug: string; name: string; description?: string; idp_groups?: string[] }): Promise<IamTeam> =>
   mut('/api/iam/teams', 'POST', body);
 
-export const updateIamTeam = (slug: string, body: { name?: string; description?: string; idp_groups?: string[] }): Promise<IamTeam> =>
+export const updateIamTeam = (
+  slug: string,
+  body: { name?: string; description?: string; idp_groups?: string[]; slack_channel_id?: string | null },
+): Promise<IamTeam> =>
   mut(`/api/iam/teams/${enc(slug)}`, 'PATCH', body);
 
 export const deleteIamTeam = (slug: string): Promise<{ deleted: string }> =>

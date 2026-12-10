@@ -5,9 +5,10 @@
 """In-memory team, membership, and SQL D2 reconciliation mixin."""
 from __future__ import annotations
 from dataclasses import replace
-from typing import Sequence
+from typing import Any, Sequence
 from src.iam.memory_store import MemoryIAMStore, now_utc, require_email
-from src.iam.models import IAMError, IAMNotFoundError, MembershipSource, TeamRole
+from src.iam.models import IAMError, IAMNotFoundError, MembershipSource, ResourceAlreadyBoundError, TeamRole
+from src.iam.ports import _UNSET
 from src.iam.records import TeamMemberRecord, TeamRecord, validate_membership_change
 class MemoryTeamsMixin:
     """Team and membership operations sharing validate_membership_change with Postgres."""
@@ -30,21 +31,22 @@ class MemoryTeamsMixin:
         for k, r in list(self._store.assistance_requests.items()):
             if r.assigned_team_slug == slug: self._store.assistance_requests[k] = replace(r, assigned_team_slug=None)
         self._store.append_audit(actor_email, "delete_team", "team", slug)
-    async def create_team(self, *, slug: str, name: str, description: str = "", idp_groups: Sequence[str] = (), actor_email: str = "system") -> TeamRecord:
-        if slug in self._store.teams:
-            raise IAMError(f"Team already exists: {slug}")
-        rec = TeamRecord(slug, name, description, tuple(idp_groups), now_utc())
+    async def create_team(self, *, slug: str, name: str, description: str = "", idp_groups: Sequence[str] = (), slack_channel_id: str | None = None, actor_email: str = "system") -> TeamRecord:
+        if slug in self._store.teams: raise IAMError(f"Team already exists: {slug}")
+        cid = slack_channel_id or None
+        if cid is not None and any(t.slack_channel_id == cid for t in self._store.teams.values()): raise ResourceAlreadyBoundError(f"Slack channel already bound: {cid}")
+        rec = TeamRecord(slug, name, description, tuple(idp_groups), now_utc(), cid)
         self._store.teams[slug] = rec
         self._store.workspaces[f"team:{slug}"] = {"id": f"team:{slug}", "scope": "team", "team_slug": slug, "name": name}
-        self._store.append_audit(actor_email, "create_team", "team", slug)
+        self._store.append_audit(actor_email, "create_team", "team", slug, {"slack_channel_id": cid} if cid else None)
         return rec
-    async def update_team(self, *, slug: str, name: str | None = None, description: str | None = None, idp_groups: Sequence[str] | None = None, actor_email: str = "system") -> TeamRecord:
-        cur = self._store.teams.get(slug)
-        if cur is None:
-            raise IAMNotFoundError(f"Team not found: {slug}")
-        updated = replace(cur, name=name if name is not None else cur.name, description=description if description is not None else cur.description, idp_groups=tuple(idp_groups) if idp_groups is not None else cur.idp_groups)
+    async def update_team(self, *, slug: str, name: str | None = None, description: str | None = None, idp_groups: Sequence[str] | None = None, slack_channel_id: Any = _UNSET, actor_email: str = "system") -> TeamRecord:
+        if (cur := self._store.teams.get(slug)) is None: raise IAMNotFoundError(f"Team not found: {slug}")
+        new_cid = cur.slack_channel_id if slack_channel_id is _UNSET else (slack_channel_id or None)
+        if new_cid is not None and any(s != slug and t.slack_channel_id == new_cid for s, t in self._store.teams.items()): raise ResourceAlreadyBoundError(f"Slack channel already bound: {new_cid}")
+        updated = replace(cur, name=name if name is not None else cur.name, description=description if description is not None else cur.description, idp_groups=tuple(idp_groups) if idp_groups is not None else cur.idp_groups, slack_channel_id=new_cid)
         self._store.teams[slug] = updated
-        self._store.append_audit(actor_email, "update_team", "team", slug)
+        self._store.append_audit(actor_email, "update_team", "team", slug, ({"slack_channel_id": {"old": cur.slack_channel_id, "new": new_cid}} if new_cid != cur.slack_channel_id else None))
         return updated
     async def list_teams(self) -> list[TeamRecord]:
         return [self._store.teams[k] for k in sorted(self._store.teams)]

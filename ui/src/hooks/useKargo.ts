@@ -6,12 +6,15 @@
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { getKargoStages } from '../api/client';
 import type { KargoStageStatus } from '../api/types';
+import { useWorkspaceScope } from '../contexts/WorkspaceScopeContext';
+import { scopedKey } from '../utils/workspaceScope';
 
 export const KARGO_STAGES_KEY = ['kargoStages'] as const;
 
 export function useKargoStages() {
+  const { queryScopeKey } = useWorkspaceScope();
   return useQuery({
-    queryKey: KARGO_STAGES_KEY,
+    queryKey: scopedKey(KARGO_STAGES_KEY, queryScopeKey),
     queryFn: getKargoStages,
     initialData: [] as KargoStageStatus[],
     refetchInterval: 30_000,
@@ -21,9 +24,10 @@ export function useKargoStages() {
 
 export function useKargoStagesInvalidation() {
   const queryClient = useQueryClient();
+  const { queryScopeKey } = useWorkspaceScope();
   return {
     setKargoStages: (stages: KargoStageStatus[]) =>
-      queryClient.setQueryData<KargoStageStatus[]>(KARGO_STAGES_KEY, stages),
+      queryClient.setQueryData<KargoStageStatus[]>(scopedKey(KARGO_STAGES_KEY, queryScopeKey), stages),
     invalidateKargoStages: () =>
       queryClient.invalidateQueries({ queryKey: KARGO_STAGES_KEY }),
   };

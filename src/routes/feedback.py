@@ -14,6 +14,7 @@ from pydantic import BaseModel, Field
 from ..dependencies import get_blackboard, get_archivist
 from ..iam.authz_identity import require_onboarded_mutation
 from ..state.blackboard import BlackboardState
+from .tenant_http_helpers import assert_can_view_item_or_403
 
 logger = logging.getLogger(__name__)
 
@@ -32,12 +33,11 @@ async def submit_feedback(
     req: FeedbackRequest,
     blackboard: BlackboardState = Depends(get_blackboard),
     archivist=Depends(get_archivist),
-    _user=Depends(require_onboarded_mutation),
+    user=Depends(require_onboarded_mutation),
 ) -> dict:
     """Store user feedback on an AI-generated response."""
     event = await blackboard.get_event(req.event_id)
-    if not event:
-        raise HTTPException(status_code=404, detail="Event not found")
+    assert_can_view_item_or_403(user, event, not_found_detail="Event not found")
 
     turn_text = ""
     for turn in event.conversation:

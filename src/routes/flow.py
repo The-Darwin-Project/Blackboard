@@ -10,11 +10,14 @@ from __future__ import annotations
 import logging
 import os
 
-from fastapi import APIRouter, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Query
 
 from .. import dependencies
+from ..iam.authz_tenant_deps import require_tenant_read
+from ..iam.models import PrincipalContext
 from ..models import FlowMetricsResponse, FlowSnapshot
 from ..state.wip_meta import count_interactive_sessions, fetch_active_events_meta
+from .tenant_http_helpers import assert_can_view_item_or_403, authorized_team_slugs
 
 logger = logging.getLogger(__name__)
 
@@ -22,7 +25,9 @@ router = APIRouter(tags=["flow"])
 
 
 @router.get("/flow", response_model=FlowMetricsResponse)
-async def get_flow_metrics() -> FlowMetricsResponse:
+async def get_flow_metrics(
+    _caller: PrincipalContext = Depends(require_tenant_read),
+) -> FlowMetricsResponse:
     """Flow health metrics -- leading indicators for system throughput.
 
     Separate from /health (which stays zero-Redis for K8s probes).
@@ -145,6 +150,10 @@ async def get_flow_metrics() -> FlowMetricsResponse:
     except Exception:
         pass
 
+    raw_wip = dict(getattr(latest, "wip_by_team", None) or {}) if latest else {}
+    allowed_teams = authorized_team_slugs(_caller)
+    wip_by_team = raw_wip if allowed_teams is None else {k: v for k, v in raw_wip.items() if k in allowed_teams}
+
     return FlowMetricsResponse(
         queue_depth=flow["queue_depth"],
         active_events=flow["active_events"],
@@ -185,30 +194,30 @@ async def get_flow_metrics() -> FlowMetricsResponse:
         claude_tpm_limit=claude_lim,
         enmaas_tpm_used=enmaas_used,
         enmaas_tpm_limit=enmaas_lim,
+        wip_by_team=wip_by_team,
     )
 
 
 @router.get("/flow/history", response_model=list[FlowSnapshot])
 async def get_flow_history(
     range_seconds: int = Query(3600, ge=60, le=604800),
+    caller: PrincipalContext = Depends(require_tenant_read),
 ) -> list[FlowSnapshot]:
     """Time-series flow snapshots with server-side downsampling for large ranges."""
     blackboard = dependencies._blackboard
     if blackboard is None:
         return []
-    return await blackboard.get_flow_history(range_seconds=range_seconds)
+    snapshots, allowed = await blackboard.get_flow_history(range_seconds=range_seconds), authorized_team_slugs(caller)
+    if allowed is None: return snapshots
+    return [s.model_copy(update={"wip_by_team": {k: v for k, v in s.wip_by_team.items() if k in allowed}}) if getattr(s, "wip_by_team", None) else s for s in snapshots]
 
 
 @router.get("/flow/{event_id}")
-async def get_event_flow(event_id: str) -> dict:
-    """Value stream breakdown for a single event."""
+async def get_event_flow(event_id: str, caller: PrincipalContext = Depends(require_tenant_read)) -> dict:
+    """Value stream breakdown for a single event (404-then-403)."""
     blackboard = dependencies._blackboard
-    if blackboard is None:
-        raise HTTPException(status_code=503, detail="Blackboard not initialized")
-
-    event = await blackboard.get_event(event_id)
-    if not event:
-        raise HTTPException(status_code=404, detail=f"Event {event_id} not found")
+    if blackboard is None: raise HTTPException(status_code=503, detail="Blackboard not initialized")
+    event = assert_can_view_item_or_403(caller, await blackboard.get_event(event_id), not_found_detail=f"Event {event_id} not found")
 
     t = {
         "queued_at": event.queued_at,

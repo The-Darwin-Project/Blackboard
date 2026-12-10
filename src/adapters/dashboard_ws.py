@@ -31,10 +31,13 @@ from ..auth import (
     can_append_message, can_approve_event, get_user_from_websocket, prompt_display_name,
     resolve_approval_identity,
 )
+from ..iam import binding_resolver as _binding_resolver
 from ..iam.authz_identity import has_stateless_admin, has_stateless_approver, resolve_principal_from_user
 from ..iam.authz_onboarding import classify_onboarding, is_onboarding_enforced
-from ..iam.models import PrincipalContext
+from ..iam.authz_tenancy import TEAM_SLUG_RE, can_mutate_tenant_item, can_view_tenant_item, resolve_interactive_scope
+from ..iam.models import IAMForbiddenError, PrincipalContext
 from ..iam.runtime import get_iam_pool, is_iam_enabled
+from .ws_tenancy import BoundedEventStampCache, WSClientSession, extract_event_id_from_frame, filter_ws_frame_for_client
 from ..agents.event_namer import spawn_event_namer_task
 from ..models import ConversationTurn, EventEvidence, TurnAttachment
 from ..utils.attachments import (
@@ -85,6 +88,14 @@ def _parse_ws_attachments(raw_atts: Any, image: str | None) -> tuple[list[TurnAt
     parsed_atts = [TurnAttachment.model_validate(item) for item in (raw_atts or [])]
     return validate_turn_attachments(parsed_atts, legacy_image=image)
 
+def _cache_gen() -> tuple[int, int]:
+    fn = getattr(_binding_resolver, "current_cache_gen", None) or getattr(_binding_resolver, "_current_gen", None)
+    return fn() if callable(fn) else (0, 0)
+
+
+def _split_bindings(bindings: dict[tuple[str, str], str]) -> tuple[dict[str, str], dict[str, str], dict[str, str]]:
+    return {k: v for (rt, k), v in bindings.items() if rt == "argocd_app"}, {k: v for (rt, k), v in bindings.items() if rt == "kargo_project"}, {k: v for (rt, k), v in bindings.items() if rt == "service"}
+
 
 class DashboardWSAdapter:
     """Dashboard WebSocket adapter.
@@ -104,6 +115,34 @@ class DashboardWSAdapter:
         self._kargo_observer = None
         self._argocd_observer = None
         self._iam_resolver = None
+        self._stamp_cache, self._stamp_cache_warmed = BoundedEventStampCache(max_entries=2048), False
+        self._sessions: dict[WebSocket, WSClientSession] = {}; self._session_meta: dict[WebSocket, dict[str, Any]] = {}
+        self._hydrating_eids: set[str] = set(); self._refreshing_ws: set[WebSocket] = set()
+        self._reverify_cooldowns: dict[WebSocket, float] = {}
+        self._argocd_app_teams: dict[str, str] = {}; self._kargo_project_teams: dict[str, str] = {}; self._service_teams: dict[str, str] = {}
+        reg = getattr(blackboard, "register_stamp_listener", None)
+        if callable(reg) and not inspect.iscoroutinefunction(reg): reg(self._stamp_cache.put_from_event)
+    def _on_bg_task_done(self, task: asyncio.Task[Any]) -> None:
+        self._bg_tasks.discard(task)
+        if not task.cancelled() and (exc := task.exception()) is not None: logger.warning("WS background task failed: %s", exc)
+    def _spawn_bg(self, coro) -> asyncio.Task[Any]:
+        task = asyncio.create_task(coro); self._bg_tasks.add(task); task.add_done_callback(self._on_bg_task_done); return task
+    async def stop(self) -> None:
+        """Cancel any pending background WS tasks on shutdown."""
+        tasks = list(self._bg_tasks)
+        for t in tasks: t.cancel()
+        if tasks: await asyncio.gather(*tasks, return_exceptions=True)
+        self._bg_tasks.clear()
+    @staticmethod
+    async def _close_ws(ws: WebSocket, code: int = 4001) -> None:
+        try: await ws.close(code=code)
+        except Exception: pass
+    @staticmethod
+    async def _ws_err(ws: WebSocket, kind: str, event_id: str, message: str) -> None:
+        await ws.send_json({"type": "error", "kind": kind, "event_id": event_id, "message": message})
+    def _drop_ws_state(self, ws: WebSocket) -> None:
+        for s in (self._clients, self._unonboarded_clients, self._refreshing_ws): s.discard(ws)
+        for m in (self._degraded_clients, self._sessions, self._session_meta, self._reverify_cooldowns): m.pop(ws, None)
 
     def set_iam_resolver(self, resolver) -> None:
         """Inject async IAM principal resolver post-init."""
@@ -146,43 +185,141 @@ class DashboardWSAdapter:
     def client_count(self) -> int:
         return len(self._clients)
 
+    @staticmethod
+    def _parse_ws_scope(websocket: WebSocket) -> tuple[str | None, str | None]:
+        q = getattr(websocket, "query_params", {}) or {}
+        raw_scope = (q.get("scope") or "").strip().lower() or None
+        scope = raw_scope if raw_scope in ("private", "team", "global") else None
+        raw_team = (q.get("team_id") or "").strip() or None
+        return scope, (raw_team if scope == "team" and raw_team else None)
+    def _current_binding_maps(self) -> tuple[dict[str, str] | None, dict[str, str] | None, dict[str, str] | None]:
+        snap = getattr(_binding_resolver, "_CACHE", None)
+        if snap is not None: return _split_bindings(snap.bindings)
+        get_cached = getattr(_binding_resolver, "get_cached_bindings", None)
+        if callable(get_cached) and (cached := get_cached()): return _split_bindings(cached)
+        if self._argocd_app_teams or self._kargo_project_teams or self._service_teams: return self._argocd_app_teams, self._kargo_project_teams, self._service_teams
+        return None, None, None
+    async def _refresh_kargo_bindings(self, session: WSClientSession | None = None) -> tuple[dict[str, str] | None, dict[str, str] | None]:
+        if not (is_iam_enabled() and self._auth_enabled): return {}, {}
+        snap = await _binding_resolver._load_snapshot()
+        if snap is not None: self._argocd_app_teams, self._kargo_project_teams, self._service_teams = _split_bindings(snap.bindings)
+        elif not (self._argocd_app_teams or self._kargo_project_teams or self._service_teams): return None, None
+        kargo_teams, svc_teams = self._kargo_project_teams, self._service_teams
+        if session is not None:
+            p, is_pa = session.principal, getattr(session.principal, "is_platform_admin", False) is True
+            session.bound_kargo_projects = frozenset(k for m in (kargo_teams, svc_teams) for k, slug in m.items() if is_pa or (hasattr(p, "has_team_role") and p.has_team_role(slug, "viewer")))
+        return kargo_teams, svc_teams
+    def _apply_verified_user(self, ws: WebSocket, live_user: Any) -> WSClientSession | None:
+        session, meta = self._sessions.get(ws), self._session_meta.get(ws)
+        if session is not None: session.principal, session.jwt_exp = live_user, getattr(live_user, "jwt_exp", session.jwt_exp)
+        if meta is not None: meta["gen"], meta["resolved_at"] = _cache_gen(), time.monotonic()
+        return session
+
+    async def _warm_stamp_cache(self) -> None:
+        if self._stamp_cache_warmed: return
+        get_active, get_waiting, get_event = (getattr(self._blackboard, n, None) for n in ("get_active_events", "get_waiting_approval_events", "get_event"))
+        if not callable(get_event) or (not callable(get_active) and not callable(get_waiting)):
+            self._stamp_cache_warmed = True; return
+        try:
+            all_eids: list[str] = []
+            for getter in (get_active, get_waiting):
+                if callable(getter):
+                    res = getter()
+                    eids = await res if inspect.isawaitable(res) else res
+                    if isinstance(eids, (list, tuple, set)): all_eids.extend(e for e in eids if isinstance(e, str) and e)
+            for eid in dict.fromkeys(all_eids):
+                if self._stamp_cache.get(eid) is None:
+                    ev_res = get_event(eid)
+                    if (ev := await ev_res if inspect.isawaitable(ev_res) else ev_res) is not None: self._stamp_cache.put_from_event(ev)
+            self._stamp_cache_warmed = True
+        except Exception as exc: logger.warning("WS stamp cache warm-up failed: %s", exc)
+
+    async def _hydrate_stamp(self, eid: str) -> None:
+        try:
+            if callable(get_event := getattr(self._blackboard, "get_event", None)):
+                res = get_event(eid)
+                if (ev := await res if inspect.isawaitable(res) else res) is not None: self._stamp_cache.put_from_event(ev)
+        except Exception as exc: logger.warning("WS stamp hydration failed for %s: %s", eid, exc)
+        finally: self._hydrating_eids.discard(eid)
+
+    async def _refresh_session(self, ws: WebSocket) -> None:
+        meta = self._session_meta.get(ws)
+        try:
+            session = self._sessions.get(ws)
+            if meta is None or session is None or ws not in self._clients or (raw_user := meta.get("raw_user")) is None: return
+            live_user = await self._resolve_live_user(raw_user)
+            if ws not in self._clients or ws not in self._sessions: return
+            if _is_jwt_expired(live_user) or not getattr(live_user, "email", None): await self._close_ws(ws, 4001); self._drop_ws_state(ws); return
+            if getattr(live_user, "iam_degraded", False) is not True: await self._refresh_kargo_bindings(self._apply_verified_user(ws, live_user))
+        except Exception as exc: logger.warning("WS session refresh failed: %s", exc)
+        finally:
+            if meta is not None and ws in self._session_meta: meta["resolved_at"] = time.monotonic()
+            self._refreshing_ws.discard(ws)
+
     async def __call__(self, message: dict) -> None:
         """BroadcastPort implementation -- fan out to all onboarded UI clients (zero I/O)."""
-        if not self._clients:
-            return
-        if self._degraded_clients and is_onboarding_enforced() and getattr(get_iam_pool(), "is_healthy", False) is True:
-            recovered = dict(self._degraded_clients)
-            self._degraded_clients.clear()
-            self._unonboarded_clients.update(recovered.keys())
-            task = asyncio.create_task(self._reverify_recovered_clients(recovered))
-            self._bg_tasks.add(task)
-            task.add_done_callback(self._bg_tasks.discard)
-        data = json.dumps(message)
+        if not self._clients: return
+        if self._degraded_clients and getattr(get_iam_pool(), "is_healthy", False) is True:
+            now, enforced = time.monotonic(), is_onboarding_enforced()
+            due = {ws: u for ws, u in list(self._degraded_clients.items()) if now - self._reverify_cooldowns.get(ws, -999.0) >= 5.0}
+            if due:
+                for ws in due: self._reverify_cooldowns[ws] = now; self._degraded_clients.pop(ws, None)
+                if enforced: self._unonboarded_clients.update(due.keys())
+                self._spawn_bg(self._reverify_recovered_clients(due))
+        iam_active, msg_type = bool(is_iam_enabled() and self._auth_enabled), message.get("type")
+        is_bound_frame = msg_type in ("kargo_stages_update", "argocd_health_update")
+        argocd_teams, kargo_teams, svc_teams = self._current_binding_maps() if (iam_active and is_bound_frame) else (None, None, None)
+        if iam_active and not is_bound_frame:
+            eid = extract_event_id_from_frame(message)
+            if eid and not eid.startswith("nw-sweep-") and self._stamp_cache.get(eid) is None and eid not in self._hydrating_eids and len(self._hydrating_eids) < 64:
+                self._hydrating_eids.add(eid); self._spawn_bg(self._hydrate_stamp(eid))
+        default_json: str | None = None
+        bound_json_cache: dict[tuple[Any, ...], str] = {}
         disconnected: set[WebSocket] = set()
+        now_wall, now_mono, cur_gen = time.time(), time.monotonic(), (_cache_gen() if iam_active else (0, 0))
         for client in tuple(self._clients):
-            if client in self._unonboarded_clients:
-                continue
-            try:
-                await client.send_text(data)
-            except Exception:
-                disconnected.add(client)
-        self._clients.difference_update(disconnected)
-        self._unonboarded_clients.difference_update(disconnected)
-        for dc in disconnected:
-            self._degraded_clients.pop(dc, None)
-
+            session = self._sessions.get(client)
+            if iam_active and session is not None and session.jwt_exp is not None and now_wall >= session.jwt_exp:
+                disconnected.add(client); self._spawn_bg(self._close_ws(client, 4001)); continue
+            if client in self._unonboarded_clients: continue
+            if not iam_active:
+                if default_json is None: default_json = json.dumps(message)
+                payload_json = default_json
+            else:
+                if session is None: continue
+                if (meta := self._session_meta.get(client)) is not None and client not in self._refreshing_ws and (cur_gen != meta["gen"] or (now_mono - meta["resolved_at"]) >= 60.0):
+                    self._refreshing_ws.add(client); self._spawn_bg(self._refresh_session(client))
+                if (filtered := filter_ws_frame_for_client(session, message, self._stamp_cache, iam_enabled=True, kargo_project_teams=kargo_teams, service_teams=svc_teams, argocd_app_teams=argocd_teams)) is None: continue
+                if filtered is message:
+                    if default_json is None: default_json = json.dumps(message)
+                    payload_json = default_json
+                else:
+                    items = filtered.get("stages") if msg_type == "kargo_stages_update" else filtered.get("applications", ())
+                    if (payload_json := bound_json_cache.get(cache_key := (msg_type, *(id(s) for s in (items or ()))))) is None:
+                        payload_json = bound_json_cache[cache_key] = json.dumps(filtered)
+            try: await client.send_text(payload_json)
+            except Exception: disconnected.add(client)
+        for dc in disconnected: self._drop_ws_state(dc)
     async def _reverify_recovered_clients(self, recovered: dict[WebSocket, Any]) -> None:
         """Re-verify degraded-connect WS clients after PG16 recovery and re-promote onboarded ones."""
+        enforced = is_onboarding_enforced()
         for ws, u in recovered.items():
-            if ws not in self._clients or ws not in self._unonboarded_clients:
-                continue
-            try:
-                live_user = await self._resolve_live_user(u)
+            if ws not in self._clients: continue
+            if _is_jwt_expired(u): await self._close_ws(ws, 4001); self._drop_ws_state(ws); continue
+            try: live_user = await self._resolve_live_user(u)
             except Exception as exc:
                 logger.warning("WS degraded recovery re-verify failed: %s", exc)
+                if ws in self._clients: self._degraded_clients[ws], self._reverify_cooldowns[ws] = u, time.monotonic()
                 continue
-            if classify_onboarding(live_user, stateless_break_glass=False) == "allow":
+            if ws not in self._clients: continue
+            if _is_jwt_expired(live_user) or not getattr(live_user, "email", None): await self._close_ws(ws, 4001); self._drop_ws_state(ws); continue
+            if getattr(live_user, "iam_degraded", False) is True: self._degraded_clients[ws], self._reverify_cooldowns[ws] = u, time.monotonic(); continue
+            session, was_unonboarded = self._apply_verified_user(ws, live_user), (ws in self._unonboarded_clients)
+            if not enforced or classify_onboarding(live_user, stateless_break_glass=False) == "allow":
+                await self._refresh_kargo_bindings(session)
+                if ws not in self._clients: continue
                 self._unonboarded_clients.discard(ws)
+                if enforced or was_unonboarded: await self._send_initial_kargo_state(ws)
 
     async def websocket_handler(self, websocket: WebSocket) -> None:
         """Handle a single Dashboard WebSocket lifecycle.
@@ -208,15 +345,25 @@ class DashboardWSAdapter:
                 pass
             return
 
-        is_unonboarded = False
-        is_degraded_connect = False
-        if is_onboarding_enforced():
-            live_user = await self._resolve_live_user(user)
-            is_unonboarded = classify_onboarding(live_user, allow_degraded_read=True) != "allow"
-            if not is_unonboarded and classify_onboarding(live_user, stateless_break_glass=False) != "allow":
+        is_unonboarded = is_degraded_connect = False
+        iam_active = bool(self._auth_enabled and is_iam_enabled())
+        if iam_active:
+            principal = live_user = await self._resolve_live_user(user)
+            if is_onboarding_enforced():
+                is_unonboarded = classify_onboarding(live_user, allow_degraded_read=True) != "allow"
+                if not is_unonboarded and classify_onboarding(live_user, stateless_break_glass=False) != "allow": is_degraded_connect = True
+            elif getattr(live_user, "iam_degraded", False) is True:
                 is_degraded_connect = True
+        else:
+            bg = has_stateless_admin(user)
+            principal = PrincipalContext.from_user(user, resolution="stateless", is_platform_admin=(not self._auth_enabled or bg), break_glass_eligible=bg)
+        scope, team = self._parse_ws_scope(websocket)
+        session = WSClientSession(websocket=websocket, principal=principal, active_scope=scope, active_team=team, jwt_exp=getattr(user, "jwt_exp", None))
 
         try:
+            self._sessions[websocket] = session
+            self._session_meta[websocket] = {"gen": _cache_gen(), "resolved_at": time.monotonic(), "raw_user": user}
+            if iam_active: await self._warm_stamp_cache(); await self._refresh_kargo_bindings(session)
             if is_unonboarded:
                 self._unonboarded_clients.add(websocket)
             elif is_degraded_connect:
@@ -243,15 +390,17 @@ class DashboardWSAdapter:
                     await self._handle_emergency_stop(websocket, user)
                 elif msg_type == "create_kargo_event":
                     await self._handle_create_kargo_event(websocket, data, user)
+                elif msg_type == "set_scope":
+                    await self._handle_set_scope(websocket, data, user)
+                elif msg_type == "subscribe":
+                    await self._handle_subscribe(websocket, data, user)
 
         except WebSocketDisconnect:
             pass
         except Exception as e:
             logger.error("WebSocket error: %s", e)
         finally:
-            self._clients.discard(websocket)
-            self._unonboarded_clients.discard(websocket)
-            self._degraded_clients.pop(websocket, None)
+            self._drop_ws_state(websocket)
             logger.info("UI WebSocket disconnected (%d clients)", len(self._clients))
 
     async def _check_ws_onboarded(
@@ -268,9 +417,9 @@ class DashboardWSAdapter:
         if not self._auth_enabled:
             return user
         if not is_onboarding_enforced():
-            if require_email:
-                return await self._require_live_ws_email(ws, user, event_id=event_id, auth_msg=auth_msg)
-            return await self._resolve_live_user(user)
+            live_user = await (self._require_live_ws_email(ws, user, event_id=event_id, auth_msg=auth_msg) if require_email else self._resolve_live_user(user))
+            if live_user is not None and ws in self._sessions: self._sessions[ws].principal = live_user
+            return live_user
         live_user = await self._resolve_live_user(user)
         outcome = classify_onboarding(live_user, stateless_break_glass=stateless_break_glass)
         if outcome != "allow":
@@ -285,9 +434,12 @@ class DashboardWSAdapter:
             )
             await ws.send_json({"type": "error", "kind": kind, "event_id": event_id, "message": msg})
             return None
+        if ws in self._sessions:
+            self._sessions[ws].principal = live_user
         if classify_onboarding(live_user, stateless_break_glass=False) == "allow":
             self._degraded_clients.pop(ws, None)
         if ws in self._unonboarded_clients and classify_onboarding(live_user, stateless_break_glass=False) == "allow":
+            await self._refresh_kargo_bindings(self._sessions.get(ws))
             self._unonboarded_clients.discard(ws)
             await self._send_initial_kargo_state(ws)
         return live_user
@@ -310,6 +462,14 @@ class DashboardWSAdapter:
             user = await self._check_ws_onboarded(ws, user, require_email=True)
             if user is None:
                 return
+        stamp = None
+        if self._auth_enabled and is_iam_enabled():
+            if getattr(user, "iam_degraded", False) is True: await self._ws_err(ws, "iam_unavailable", "", "IAM service temporarily unavailable"); return
+            session, raw_scope, raw_team = self._sessions.get(ws), data.get("scope"), data.get("team_id")
+            req_scope = raw_scope if isinstance(raw_scope, str) and raw_scope.strip() else (session.active_scope if session else None)
+            req_team = raw_team if isinstance(raw_team, str) and raw_team.strip() else (session.active_team if session else None)
+            try: stamp = resolve_interactive_scope(user, requested_scope=req_scope, requested_team=req_team)
+            except IAMForbiddenError as exc: await self._ws_err(ws, "auth_rejected", "", str(exc)); return
         raw_msg = data.get("message")
         message = raw_msg if isinstance(raw_msg, str) else str(raw_msg or "")
         service = data.get("service", "general")
@@ -380,6 +540,7 @@ class DashboardWSAdapter:
             user_name=prompt_display_name(user),
         )
         fallback = fallback_title(seed_text)
+        create_kwargs: dict[str, Any] = {"workspace_scope": stamp.workspace_scope, "team_id": stamp.team_id, "workspace_id": stamp.workspace_id} if stamp is not None else {}
         event_id = await self._blackboard.create_event(
             source="chat",
             service=service,
@@ -391,10 +552,11 @@ class DashboardWSAdapter:
                 domain="disorder",
                 severity="info",
             ),
-            created_by_email=user.email,
+            created_by_email=(stamp.created_by_email or user.email) if stamp is not None else user.email,
             initial_turns=[user_turn],
             title=fallback,
             title_source="fallback",
+            **create_kwargs,
         )
         try:
             spawn_event_namer_task(self._blackboard, self._brain, event_id, seed_text, "chat")
@@ -453,14 +615,21 @@ class DashboardWSAdapter:
                 first_image = image
         if not event_id or (not message.strip() and not scrubbed_atts and not first_image):
             return
+        if self._auth_enabled and is_iam_enabled():
+            if getattr(user, "iam_degraded", False) is True: await self._ws_err(ws, "iam_unavailable", event_id, "IAM service temporarily unavailable"); return
+            cached_stamp = self._stamp_cache.get(event_id)
+            if cached_stamp is not None and not can_mutate_tenant_item(user, cached_stamp, min_team_role="member"):
+                logger.warning("[Audit] Denied WS append (cached stamp): event_id=%s caller_email=%s workspace_id=%s", event_id, user.email, cached_stamp.workspace_id)
+                await self._ws_err(ws, "auth_rejected", event_id, "Not authorized to post to this event"); return
         event = await self._blackboard.get_event(event_id)
         if not event:
-            await ws.send_json({
-                "type": "error", "kind": "not_found",
-                "event_id": event_id, "message": f"Event {event_id} not found",
-            })
-            return
-        if not can_append_message(event.created_by_email, user.email, auth_enabled=self._auth_enabled):
+            await self._ws_err(ws, "not_found", event_id, f"Event {event_id} not found"); return
+        if self._auth_enabled and is_iam_enabled():
+            if getattr(user, "iam_degraded", False) is True: await self._ws_err(ws, "iam_unavailable", event_id, "IAM service temporarily unavailable"); return
+            allowed = can_mutate_tenant_item(user, event, min_team_role="member")
+        else:
+            allowed = can_append_message(event.created_by_email, user.email, auth_enabled=self._auth_enabled)
+        if not allowed:
             logger.warning(
                 "[Audit] Denied WS append: event_id=%s caller_email=%s owner_email=%s",
                 event_id, user.email, event.created_by_email,
@@ -770,18 +939,50 @@ class DashboardWSAdapter:
         })
         logger.critical("WS emergency stop: %d tasks cancelled", cancelled)
 
+    async def _handle_set_scope(self, ws: WebSocket, data: dict, user=None) -> None:
+        raw_scope, raw_team = (data.get("scope") or "").strip().lower() or None, (data.get("team_id") or "").strip() or None
+        if raw_scope not in ("private", "team", "global"): await self._ws_err(ws, "invalid_payload", "", f"Invalid scope: {raw_scope}"); return
+        if raw_scope == "team" and not raw_team: await self._ws_err(ws, "invalid_payload", "", "team_id required for team scope"); return
+        live_user = user
+        if self._auth_enabled and is_iam_enabled():
+            if (live_user := await self._check_ws_onboarded(ws, user, require_email=True)) is None: return
+            if getattr(live_user, "iam_degraded", False) is True: await self._ws_err(ws, "iam_unavailable", "", "IAM service temporarily unavailable"); return
+            if raw_scope == "team":
+                is_pa = getattr(live_user, "is_platform_admin", False) is True
+                if not (raw_team and TEAM_SLUG_RE.match(raw_team) and (is_pa or (hasattr(live_user, "has_team_role") and live_user.has_team_role(raw_team, "viewer")))):
+                    await self._ws_err(ws, "auth_rejected", "", f"Not authorized for team: {raw_team}"); return
+        if (session := self._sessions.get(ws)) is not None:
+            session.principal, session.active_scope, session.active_team = live_user, raw_scope, (raw_team if raw_scope == "team" else None)
+            if raw_scope == "team" and self._auth_enabled and is_iam_enabled(): await self._refresh_kargo_bindings(session)
+
+    async def _handle_subscribe(self, ws: WebSocket, data: dict, user=None) -> None:
+        if not (event_id := data.get("event_id", "")): return
+        live_user = user
+        if self._auth_enabled and (live_user := await self._check_ws_onboarded(ws, user, event_id=event_id)) is None: return
+        if not (event := await self._blackboard.get_event(event_id)): await self._ws_err(ws, "not_found", event_id, f"Event {event_id} not found"); return
+        if self._auth_enabled and is_iam_enabled():
+            if getattr(live_user, "iam_degraded", False) is True: await self._ws_err(ws, "iam_unavailable", event_id, "IAM service temporarily unavailable"); return
+            if not can_view_tenant_item(live_user, event): await self._ws_err(ws, "auth_rejected", event_id, "Not authorized to view this event"); return
+        await ws.send_json({"type": "subscribed", "event_id": event_id})
+
     async def _handle_create_kargo_event(self, ws: WebSocket, data: dict, user=None) -> None:
-        if self._auth_enabled and await self._check_ws_onboarded(ws, user, require_email=True, auth_msg="Authentication required") is None:
-            return
-        project = data.get("project", "")
-        stage = data.get("stage", "")
-        directive = data.get("directive", "")
-        if not project or not stage:
-            await ws.send_json({"type": "kargo_event_result", "status": "error", "detail": "Missing project or stage"})
-            return
+        live_user = user
+        if self._auth_enabled and (live_user := await self._check_ws_onboarded(ws, user, require_email=True, auth_msg="Authentication required")) is None: return
+        project, stage, directive = data.get("project", ""), data.get("stage", ""), data.get("directive", "")
+        if not project or not stage: await ws.send_json({"type": "kargo_event_result", "status": "error", "detail": "Missing project or stage"}); return
+        if self._auth_enabled and is_iam_enabled():
+            if getattr(live_user, "iam_degraded", False) is True: await self._ws_err(ws, "iam_unavailable", "", "IAM service temporarily unavailable"); return
+            auto_stamp = await _binding_resolver.resolve_automated_stamp([("kargo_project", project), ("service", f"{stage}@{project}")])
+            if not can_mutate_tenant_item(live_user, auto_stamp, min_team_role="member"):
+                await ws.send_json({"type": "kargo_event_result", "status": "forbidden", "detail": "Insufficient permissions for Kargo project"}); return
         try:
-            result = await self._brain.create_kargo_event(project, stage, directive=directive)
-            await ws.send_json({"type": "kargo_event_result", **result})
+            kwargs: dict[str, Any] = {"directive": directive}
+            if live_user is not None:
+                try:
+                    sig = inspect.signature(self._brain.create_kargo_event)
+                    if "user" in sig.parameters or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()): kwargs["user"] = live_user
+                except (TypeError, ValueError): pass
+            await ws.send_json({"type": "kargo_event_result", **await self._brain.create_kargo_event(project, stage, **kwargs)})
         except Exception as e:
             logger.error("create_kargo_event WS handler error: %s", e)
             await ws.send_json({"type": "kargo_event_result", "status": "error", "detail": str(e)})
@@ -789,7 +990,10 @@ class DashboardWSAdapter:
     async def _send_initial_kargo_state(self, ws: WebSocket) -> None:
         """Send current Kargo failed stages snapshot on new WS connection."""
         stages = self._kargo_observer.get_failed_stages() if self._kargo_observer else []
-        try:
-            await ws.send_json({"type": "kargo_stages_update", "stages": stages})
-        except Exception as e:
-            logger.error("Failed to send initial kargo state: %s", e)
+        frame: dict[str, Any] = {"type": "kargo_stages_update", "stages": stages}
+        if is_iam_enabled() and self._auth_enabled and (session := self._sessions.get(ws)) is not None:
+            kargo_teams, svc_teams = await self._refresh_kargo_bindings(session)
+            filtered = filter_ws_frame_for_client(session, frame, self._stamp_cache, iam_enabled=True, kargo_project_teams=kargo_teams, service_teams=svc_teams)
+            if filtered is not None: frame = filtered
+        try: await ws.send_json(frame)
+        except Exception as e: logger.error("Failed to send initial kargo state: %s", e)

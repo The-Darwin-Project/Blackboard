@@ -11,7 +11,7 @@ global:
 # =============================================================================
 image:
   repository: ghcr.io/the-darwin-project/blackboard
-  tag: "a50623a" # Updated by CI to commit SHA
+  tag: "3942f4f" # Updated by CI to commit SHA
   pullPolicy: IfNotPresent
 replicaCount: 1
 # =============================================================================
@@ -160,7 +160,7 @@ sidecars:
   # Shared image for all sidecars
   image:
     repository: ghcr.io/the-darwin-project/gemini-sidecar
-    tag: "41f0b73" # Reverted: 0c17603 sidecars crashing
+    tag: "33b0a66" # Reverted: 0c17603 sidecars crashing
   resources:
     requests:
       memory: 256Mi
@@ -254,8 +254,19 @@ route:
     haproxy.router.openshift.io/timeout-tunnel: 3600s
   tls:
     enabled: true
-    termination: edge # edge, passthrough, or reencrypt
+    termination: edge # edge or reencrypt (passthrough rejected when auth/IAM enabled)
     insecureEdgeTerminationPolicy: Redirect # Allow, Redirect, or None
+# =============================================================================
+# NetworkPolicy Configuration
+# =============================================================================
+networkPolicy:
+  brain:
+    enabled: true
+    # Required at render time whenever trustedProxy.existingSecret is set (unless sameNamespaceTrustedProxy=true)
+    allowedNamespaces: [] # e.g. ["bff-namespace"]
+    # Required at render time when ingress.enabled=true
+    ingressNamespaceLabels: {}
+    sameNamespaceTrustedProxy: false
 # =============================================================================
 # Ingress Configuration (vanilla Kubernetes -- alternative to OpenShift Route)
 # =============================================================================
