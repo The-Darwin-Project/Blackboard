@@ -650,15 +650,46 @@ class TestChatRouteAttachments:
         from src.utils.attachments import AttachmentValidationError
         from src.models import ConversationTurn
         from unittest.mock import AsyncMock
+        import pytest
         
         bb = AsyncMock()
-        brain = Brain(bb)
+        broadcast = AsyncMock()
+        brain = Brain(bb, broadcast=broadcast)
         bb.append_turn.side_effect = AttachmentValidationError("Event attachments exceed 10 MiB limit", status_code=413)
         turn = ConversationTurn(turn=1, actor="user", action="message", message="test")
         
         res1 = await brain._append_and_broadcast("evt-1", turn)
         assert res1 == 0
+        broadcast.assert_not_awaited()
         
         bb.append_turn.side_effect = RuntimeError("WATCH_MAX_RETRIES exceeded in append_turn")
-        res2 = await brain._append_and_broadcast("evt-1", turn)
-        assert res2 == 0
+        with pytest.raises(RuntimeError):
+            await brain._append_and_broadcast("evt-1", turn)
+        broadcast.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_brain_append_and_broadcast_returns_zero_skips_broadcast_and_sidecar(self):
+        from src.agents.brain import Brain
+        from src.models import ConversationTurn
+        from unittest.mock import AsyncMock, patch
+        
+        bb = AsyncMock()
+        bb.append_turn.return_value = 0
+        broadcast = AsyncMock()
+        brain = Brain(bb, broadcast=broadcast)
+        
+        turn = ConversationTurn(turn=1, actor="user", action="message", message="test")
+        
+        with patch("src.dependencies.get_registry_and_bridge") as mock_get_registry:
+            mock_registry = AsyncMock()
+            mock_conn = AsyncMock()
+            mock_conn.current_role = "coder"
+            mock_conn.ws.send_json = AsyncMock()
+            mock_registry.get_by_event = AsyncMock(return_value=mock_conn)
+            mock_get_registry.return_value = (mock_registry, None)
+            
+            res = await brain._append_and_broadcast("evt-1", turn)
+            
+            assert res == 0
+            broadcast.assert_not_awaited()
+            mock_conn.ws.send_json.assert_not_awaited()

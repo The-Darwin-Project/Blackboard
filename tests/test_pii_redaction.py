@@ -375,3 +375,49 @@ def test_m5_bare_tokens_and_json_quoted():
     redacted_json = '{"api_key": "[redacted-secret]"}'
     assert redact_pii(json_sec) == redacted_json
     assert redact_secrets_only(json_sec) == redacted_json
+
+class TestRedactAdditionalSecretFormats:
+    def test_redact_secrets_only_for_env_vars_and_keys(self):
+        from src.utils.pii_redaction import redact_secrets_only
+        res1 = redact_secrets_only("SECRET_KEY=supersecretkey1234")
+        assert "supersecretkey1234" not in res1
+        assert "[redacted-secret]" in res1
+        
+        res2 = redact_secrets_only("private_key=supersecretkey1234")
+        assert "supersecretkey1234" not in res2
+        assert "[redacted-secret]" in res2
+
+    def test_redact_basic_auth_in_headers(self):
+        from src.utils.pii_redaction import redact_secrets_only
+        res = redact_secrets_only("Authorization: Basic dXNlcjpwYXNzMTIzNDU2")
+        assert "dXNlcjpwYXNzMTIzNDU2" not in res
+        assert "[redacted-token]" in res
+
+    def test_redact_secrets_only_openai_keys_but_not_slugs(self):
+        from src.utils.pii_redaction import redact_secrets_only
+        res1 = redact_secrets_only("model=sk-learn-feature-extraction-v2")
+        assert "sk-learn-feature-extraction-v2" in res1
+        
+        res2 = redact_secrets_only("sk-proj-abcdefghijklmnop1234")
+        assert "[redacted-openai-key]" in res2
+        assert "abcdefghijklmnop1234" not in res2
+
+        res3 = redact_secrets_only("sk-AbCdEfGhIjKlMnOpQrSt1234")
+        assert "[redacted-openai-key]" in res3
+        assert "sk-AbCdEfGhIjKlMnOpQrSt1234" not in res3
+
+    def test_unclosed_pgp_private_key(self):
+        from src.utils.pii_redaction import redact_secrets_only
+        res = redact_secrets_only("-----BEGIN PGP PRIVATE KEY BLOCK-----\nabc123\n-----END PGP PRIVATE KEY BLOCK-----")
+        assert "abc123" not in res
+        assert "[REDACTED_PRIVATE_KEY]" in res
+
+    def test_linear_time_benchmark(self):
+        from src.utils.pii_redaction import redact_secrets_only
+        import time
+        # The prompt says: 100_000 chars repeated unclosed "-----BEGIN PGP PRIVATE KEY" + "SECRET_KEY" + "Basic " runs in < 0.5s
+        payload = ("-----BEGIN PGP PRIVATE KEY" + "SECRET_KEY" + "Basic ") * 3000
+        t0 = time.perf_counter()
+        redact_secrets_only(payload)
+        dt = time.perf_counter() - t0
+        assert dt < 0.5

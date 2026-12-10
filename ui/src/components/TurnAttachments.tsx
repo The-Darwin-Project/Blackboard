@@ -1,7 +1,7 @@
 // ui/src/components/TurnAttachments.tsx
 // @ai-rules:
 // 1. [Constraint]: <= 100 lines. Deduplicates legacy image when attachments exist; opens binary via Blob URL (60s + unmount revoke).
-// 2. [Security]: Strictly allowlists data:image/(png|jpeg|jpg|webp|gif);base64, and data:application/pdf;base64, for blobs & img src; always emits fixed text fence.
+// 2. [Security]: DATA_URL_RE strictly allowlists data:image/(png|jpeg|jpg|webp|gif);base64, and data:application/pdf;base64,. isSafeImageSrc allowlists data:image/...;base64,, https?://, and blob:. Always emits fixed text fence.
 import { useEffect, useRef, useState } from 'react';
 import { FileCode, FileText } from 'lucide-react';
 import type { TurnAttachment } from '../api/types';

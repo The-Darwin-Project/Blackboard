@@ -720,7 +720,7 @@ class TestDashboardWsAttachments:
         adapter._brain.clear_waiting.assert_not_called()
 
     @pytest.mark.asyncio
-    async def test_handle_user_message_and_approve_watch_max_retries(self):
+    async def test_handle_user_message_watch_max_retries(self):
         adapter, bb, _ = _WsAttachmentDSL.make_reply_adapter("evt-err-watch")
         ws = AsyncMock()
         user = auth.UserContext(user_id="u1", display_name="dev@example.com", email="dev@example.com")
@@ -731,11 +731,22 @@ class TestDashboardWsAttachments:
         assert frames[-1].get("type") == "error"
         assert frames[-1].get("kind") == "error"
         adapter._brain.resume_if_parked.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_ws_approve_runtime_error_resumes_brain_and_sends_error(self):
+        adapter, bb, brain = _WsAttachmentDSL.make_reply_adapter("evt-err-appr")
+        ws = AsyncMock()
+        user = auth.UserContext(user_id="u1", display_name="dev@example.com", email="dev@example.com")
         
-        ws.reset_mock()
-        adapter._brain.resume_event.reset_mock()
-        await adapter._handle_approve(ws, {"event_id": "evt-err-watch", "message": "msg"}, user)
+        bb.stamp_event = AsyncMock(return_value=True)
+        bb.append_turn.side_effect = RuntimeError("WATCH_MAX_RETRIES")
+        
+        await adapter._handle_approve(ws, {"event_id": "evt-err-appr"}, user)
+        
+        brain.clear_waiting.assert_called_once_with("evt-err-appr")
+        brain.resume_if_parked.assert_called_once_with("evt-err-appr")
+        brain.enqueue_for_processing.assert_called_once_with("evt-err-appr")
+        
         frames = _WsAttachmentDriver.sent_frames(ws)
         assert frames[-1].get("type") == "error"
         assert frames[-1].get("kind") == "error"
-        adapter._brain.resume_if_parked.assert_not_called()

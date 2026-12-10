@@ -13,7 +13,7 @@
 #    ASGI close() before accept() is treated as a rejected handshake -> browser gets HTTP 403 / code 1006, never 4001.
 # 10. [Pattern]: _handle_user_message uses auth.can_append_message for ownership checks. Structured [Audit]
 #     logs emitted at call site, not inside auth.py.
-# 11. [Pattern]: WS error envelope schema: {"type": "error", "kind": "auth_rejected"|"iam_unavailable"|"onboarding_required"|"rate_limited"|"invalid_payload"|"invalid_option"|"invalid_image"|"image_too_large"|"stale_approval"|"not_waiting"|"sha_drift"|"sha_unresolvable"|"closed"|"error", "event_id": str, "message": str}.
+# 11. [Pattern]: WS error envelope schema: {"type": "error", "kind": "auth_rejected"|"iam_unavailable"|"onboarding_required"|"rate_limited"|"invalid_payload"|"invalid_option"|"invalid_image"|"image_too_large"|"payload_too_large"|"stale_approval"|"not_waiting"|"sha_drift"|"sha_unresolvable"|"closed"|"error", "event_id": str, "message": str}.
 """Dashboard WebSocket adapter -- manages UI client connections and broadcast."""
 from __future__ import annotations
 
@@ -816,12 +816,12 @@ class DashboardWSAdapter:
         )
         try:
             await self._blackboard.append_turn(event_id, turn)
-        except AttachmentValidationError as exc:
-            await ws.send_json({"type": "error", "kind": "payload_too_large", "event_id": event_id, "message": str(exc)})
-            return
         except RuntimeError as exc:
-            logger.warning("WS user_message append_turn failed on %s: %s", event_id, exc)
-            await ws.send_json({"type": "error", "kind": "error", "event_id": event_id, "message": "Concurrent update conflict; please retry."})
+            logger.warning("WS approve append_turn failed on %s (stamp committed): %s", event_id, exc)
+            self._brain.clear_waiting(event_id)
+            await self._brain.resume_if_parked(event_id)
+            self._brain.enqueue_for_processing(event_id)
+            await ws.send_json({"type": "error", "kind": "error", "event_id": event_id, "message": "Approval recorded, but turn log hit a concurrent update; processing resumed."})
             return
         self._brain.clear_waiting(event_id)
         await self._brain.resume_if_parked(event_id)

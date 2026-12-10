@@ -3,16 +3,16 @@
 # 1. [Constraint]: No project imports here -- this module must be importable from both
 #    src/agents/ and src/adapters/ without creating a cross-layer dependency in either direction.
 # 2. [Constraint]: NOT exhaustive. Covers emails, IPv4 addresses, JWTs, and named-prefix secrets
-#    (Bearer tokens, AWS/GitHub/Slack/Google API-key formats, generic key=value/key: value pairs
+#    (Bearer tokens, AWS/GitHub/GitLab/Slack/Google/Anthropic/Stripe/OpenAI API-key formats, generic key=value/key: value pairs
 #    for api_key/secret/password/token fields with optional whitespace around the ':'/'=',
-#    URL basic-auth credentials, and PEM private key blocks (an unclosed BEGIN header
+#    URL and Basic auth credentials, and PEM/PGP PRIVATE KEY BLOCKs (an unclosed BEGIN header
 #    redacts to end of string), matched via negative lookbehind so
 #    SCREAMING_SNAKE_CASE names like DB_PASSWORD= are caught, not just space/start-prefixed
 #    ones) -- categories with distinctive patterns and low false-positive rates. Value charset
 #    intentionally excludes whitespace (unbounded on the right with no terminator otherwise) but
 #    includes common password punctuation. Does NOT cover unrecognized/unnamed high-entropy
 #    strings or free-text PII (names, addresses, space-containing secret values). Full
-#    arbitrary-secret detection is a separately-scoped effort.
+#    arbitrary-secret detection is a separately-scoped effort. Both redact_pii and redact_secrets_only are provided.
 # 3. [Pattern]: Consolidated from two independent fixes for the same codereview HIGH finding on
 #    PR #151 -- this repo's own Darwin agent (darwin-agent@darwin-project.io) autonomously pushed
 #    a fix to live_api_adapter.py in parallel with a manually-driven session fix that additionally
@@ -45,8 +45,9 @@ _SLACK_TOKEN_RE = re.compile(r"(?<![A-Za-z0-9])xox[baprs]-[A-Za-z0-9-]{10,}+(?![
 _GITLAB_TOKEN_RE = re.compile(r"(?<![A-Za-z0-9_-])glpat-[A-Za-z0-9_-]{14,}+(?![A-Za-z0-9_-])")
 _ANTHROPIC_KEY_RE = re.compile(r"(?<![A-Za-z0-9_-])sk-ant-[A-Za-z0-9_-]{16,}+(?![A-Za-z0-9_-])")
 _STRIPE_KEY_RE = re.compile(r"(?<![A-Za-z0-9_-])sk_(?:live|test)_[A-Za-z0-9]{16,}+(?![A-Za-z0-9_-])")
-_OPENAI_KEY_RE = re.compile(r"(?<![A-Za-z0-9_-])sk-(?!ant-)[A-Za-z0-9_-]{20,}+(?![A-Za-z0-9_-])")
+_OPENAI_KEY_RE = re.compile(r"(?<![A-Za-z0-9_-])sk-(?:(?:proj|svcacct|admin|None)-[A-Za-z0-9_-]{16,}+|[A-Za-z0-9]{20,}+)(?![A-Za-z0-9_-])")
 _BEARER_TOKEN_RE = re.compile(r"\bBearer\s++[A-Za-z0-9\-._~+/!@#$%^&*]{8,}+=*+", re.IGNORECASE)
+_BASIC_AUTH_RE = re.compile(r"\bBasic[ \t]++[A-Za-z0-9+/]{8,}={0,2}(?![A-Za-z0-9+/=])", re.IGNORECASE)
 # Catch-all for "key=value"/"key: value" secrets (api_key, token, secret, password, ...).
 # Codereview finding: `\b` before the keyword failed on SCREAMING_SNAKE_CASE names
 # (DB_PASSWORD=, AWS_SECRET_ACCESS_KEY=) because '_' and the keyword's first letter are
@@ -57,7 +58,7 @@ _BEARER_TOKEN_RE = re.compile(r"\bBearer\s++[A-Za-z0-9\-._~+/!@#$%^&*]{8,}+=*+",
 # Value charset widened (space excluded -- unbounded on the right with no terminator --
 # but common password punctuation included) per codereview finding on charset coverage.
 _KEYED_SECRET_RE = re.compile(
-    r"(?<![A-Za-z0-9])(api[_-]?key|access[_-]?key|secret|password|passwd|token|authorization)"
+    r"(?<![A-Za-z0-9])(api[_-]?key|access[_-]?key|secret[_-]?key|private[_-]?key|secret|password|passwd|token|authorization)"
     r"([\"']?)([ \t]*+[:=][ \t]*+)(?:\"([A-Za-z0-9\-._~+/!@#$%^&*=]{8,}+)\"|'([A-Za-z0-9\-._~+/!@#$%^&*=]{8,}+)'|([A-Za-z0-9\-._~+/!@#$%^&*]{8,}+=*+))",
     re.IGNORECASE,
 )
@@ -75,13 +76,13 @@ _URL_CREDENTIALS_RE = re.compile(
 # PEM private key blocks. Strictly O(n) linear scanner: a regex like `BEGIN...[\s\S]*?END...` is O(n^2)
 # when repeated BEGIN markers appear without an END marker (5.7s at 100k, ~90s at 400k on the asyncio loop).
 # Unclosed BEGIN headers (e.g. tail-truncated text) redact through EOF since the following body is the secret.
-_PEM_BEGIN_RE = re.compile(r"-----BEGIN [A-Z0-9 ]{0,64}PRIVATE KEY-----")
-_PEM_END_RE = re.compile(r"-----END [A-Z0-9 ]{0,64}PRIVATE KEY-----")
+_PEM_BEGIN_RE = re.compile(r"-----BEGIN (?:[A-Z0-9 ]{0,64} )?PRIVATE KEY(?: BLOCK)?-----")
+_PEM_END_RE = re.compile(r"-----END (?:[A-Z0-9 ]{0,64} )?PRIVATE KEY(?: BLOCK)?-----")
 
 
 def _redact_pem_private_keys(text: str) -> str:
     """Redact closed and unclosed PEM private key blocks in strictly O(n) linear time."""
-    if "PRIVATE KEY-----" not in text:
+    if "PRIVATE KEY" not in text:
         return text
     out: list[str] = []
     pos = 0
@@ -106,7 +107,8 @@ def _redact_token_secrets(text: str) -> str:
     text = _GITHUB_TOKEN_RE.sub("[redacted-github-token]", text)
     text = _SLACK_TOKEN_RE.sub("[redacted-slack-token]", text)
     text = _BEARER_TOKEN_RE.sub("Bearer [redacted-token]", text)
-    
+    text = _BASIC_AUTH_RE.sub("Basic [redacted-token]", text)
+
     # Preserve the original separator (':' or '=') instead of always rewriting to '='.
     def keyed_repl(m):
         key = m.group(1)
@@ -115,7 +117,7 @@ def _redact_token_secrets(text: str) -> str:
         if kq:
             return f'{key}{kq}{sep}{kq}[redacted-secret]{kq}'
         return f"{key}{sep.strip()}[redacted-secret]"
-    
+
     text = _KEYED_SECRET_RE.sub(keyed_repl, text)
 
     text = _GITLAB_TOKEN_RE.sub("[redacted-gitlab-token]", text)

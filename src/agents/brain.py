@@ -6730,8 +6730,11 @@ class Brain:
         try:
             from ..utils.attachment_limits import AttachmentValidationError
             assigned = await self.blackboard.append_turn(event_id, turn)
-        except (AttachmentValidationError, RuntimeError) as exc:
+        except AttachmentValidationError as exc:
             logger.warning("append_turn failed for %s: %s", event_id, exc)
+            return 0
+        if assigned == 0:
+            logger.warning("append_turn returned 0 for %s (event missing or closed); skipping broadcast", event_id)
             return 0
         await self._broadcast_turn(event_id, turn)
         try:
