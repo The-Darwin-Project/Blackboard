@@ -856,10 +856,10 @@ class SlackChannel:
                 turn = ConversationTurn(turn=len(event_doc.conversation) + 1, actor="user", action="message", thoughts=text, source="slack", user_name=display_name)
                 try:
                     await self._blackboard.append_turn(existing_event_id, turn)
-                except Exception as exc: # catches RuntimeError and AttachmentValidationError
+                except RuntimeError as exc: # catches RuntimeError and AttachmentValidationError
                     logger.warning(f"Slack app_mention append_turn failed on {existing_event_id}: {exc}")
                     try:
-                        await client.chat_postEphemeral(channel=channel, user=user_id, text=f"Failed to record message due to concurrent update error or limit: {exc}", timeout=_SLACK_API_TIMEOUT)
+                        await client.chat_postEphemeral(channel=channel, user=user_id, text="Failed to record message due to a concurrent update error; please retry.", timeout=_SLACK_API_TIMEOUT)
                     except Exception:
                         pass
                     return

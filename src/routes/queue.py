@@ -58,6 +58,7 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 from redis.exceptions import RedisError, WatchError
 
+from ..utils.attachment_limits import enforce_event_attachment_budget, AttachmentValidationError
 from ..dependencies import get_archivist, get_blackboard, get_brain
 from ..auth import (
     UserContext,
@@ -306,7 +307,6 @@ class PlanStepRequest(BaseModel):
 
 
 async def _wake_brain_after_decision(event_id: str, action: str) -> None:
-    from ..dependencies import get_brain
     try:
         brain = await get_brain()
         brain.clear_waiting(event_id)
@@ -330,7 +330,6 @@ async def update_plan_step(
     (WS push to UI, Slack mirror, agent blackboard_update).
     """
     caller = await resolve_d8_caller(request)
-    from ..dependencies import get_brain
     try: brain = await get_brain()
     except RuntimeError: brain = None
     event = assert_d8_item_access(request, caller, await blackboard.get_event(event_id), mutate=True, not_found_detail=f"Event {event_id} not found")
@@ -471,7 +470,6 @@ async def get_event_approval(
     }
 
 
-from ..utils.attachment_limits import enforce_event_attachment_budget, AttachmentValidationError
 from .approval_decision_helpers import ApprovalDecisionOutcome, DecisionRequest, validate_image_attachment
 from .approval_decision import execute_approval_decision
 
@@ -723,6 +721,7 @@ async def reject_event(
     # A rejection supersedes any prior approval stamp on this event -- otherwise
     # GET /{event_id}/approval keeps reporting approved=true with a stale approved_mr_sha
     # from an earlier (now-superseded) plan revision at the same commit SHA.
+    was_cleared = False
     if (
         event.approved_by
         or event.approved_mr_id
@@ -738,6 +737,7 @@ async def reject_event(
         )
         if inspect.isawaitable(clear_res):
             await clear_res
+        was_cleared = True
 
     turn = ConversationTurn(
         turn=len(event.conversation) + 1,
@@ -749,6 +749,8 @@ async def reject_event(
     try:
         await blackboard.append_turn(event_id, turn)
     except AttachmentValidationError as exc:
+        if was_cleared:
+            await _wake_brain_after_decision(event_id, "reject_event")
         raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
     except RuntimeError as exc:
         logger.warning(f"reject_event append_turn failed on {event_id} (stamp cleared): {exc}")
