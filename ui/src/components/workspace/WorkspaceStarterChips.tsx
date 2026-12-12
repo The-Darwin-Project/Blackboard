@@ -14,7 +14,7 @@ interface WorkspaceStarterChipsProps {
 
 export default function WorkspaceStarterChips({ onSelectPrompt, disabled }: WorkspaceStarterChipsProps) {
   return (
-    <div className="grid grid-cols-2 gap-2.5 w-full max-w-lg mb-6">
+    <div className="grid grid-cols-2 gap-2.5 w-full max-w-2xl mb-6">
       {STARTER_CHIPS.map((chip) => {
         const Icon = chip.icon;
         return (

@@ -9,7 +9,7 @@
 import { useEffect, useRef } from 'react';
 import mermaid from 'mermaid';
 
-mermaid.initialize({ startOnLoad: false, theme: 'dark' });
+mermaid.initialize({ startOnLoad: false, theme: 'dark', securityLevel: 'strict' });
 
 let renderCounter = 0;
 
@@ -26,9 +26,11 @@ export default function MermaidBlock({ code }: { code: string }) {
       if (!cancelled && container) container.innerHTML = svg;
     }).catch(() => {
       if (!cancelled && container) {
-        container.innerHTML = `<pre style="color:#94a3b8;font-size:12px;white-space:pre-wrap">${
-          code.length > 500 ? code.slice(0, 500) + '\n...' : code
-        }</pre>`;
+        container.textContent = '';
+        const pre = document.createElement('pre');
+        pre.style.cssText = 'color:#94a3b8;font-size:12px;white-space:pre-wrap';
+        pre.textContent = code.length > 500 ? code.slice(0, 500) + '\n...' : code;
+        container.appendChild(pre);
       }
     });
 

@@ -287,6 +287,37 @@ def event_to_markdown(event: EventDocument, service_meta=None, mermaid: str = ""
                 lines.append(f"**Thoughts:** {_esc(turn.thoughts)}")
             if turn.result:
                 lines.append(f"**Result:** {_esc(turn.result)}")
+        raw_atts = getattr(turn, "attachments", None)
+        if isinstance(raw_atts, (list, tuple)) and raw_atts:
+            for att in raw_atts:
+                name = att.get("name", "") if isinstance(att, dict) else getattr(att, "name", "")
+                mime = att.get("mime_type", "") if isinstance(att, dict) else getattr(att, "mime_type", "")
+                size_bytes = int((att.get("size_bytes", 0) if isinstance(att, dict) else getattr(att, "size_bytes", 0)) or 0)
+                kind = att.get("kind", "") if isinstance(att, dict) else getattr(att, "kind", "")
+                text_body = att.get("text_content", "") if isinstance(att, dict) else (getattr(att, "text_content", None) or "")
+                safe_name = _esc(str(name).replace("`", "'"))
+                safe_mime = _esc(mime)
+                if kind == "text":
+                    lines.append(f"- **Attached:** `{safe_name}` ({safe_mime}, {size_bytes} bytes):")
+                    lines.append("")
+                    escaped_body = _esc(text_body).replace("\r\n", "\n").replace("\r", "\n")
+                    if len(escaped_body) > 20_000:
+                        escaped_body = escaped_body[:20_000] + "\n... [truncated]"
+                    max_b = 0
+                    current_b = 0
+                    for c in escaped_body:
+                        if c == "`":
+                            current_b += 1
+                            if current_b > max_b: max_b = current_b
+                        else:
+                            current_b = 0
+                    fence = "`" * max(4, max_b + 1)
+                    lines.append(f"    {fence}text")
+                    for body_line in escaped_body.split("\n"):
+                        lines.append(f"    {body_line}")
+                    lines.append(f"    {fence}")
+                else:
+                    lines.append(f"- **Attached:** `{safe_name}` ({safe_mime}, {size_bytes} bytes)")
         if turn.plan:
             lines.append(f"**Plan:**\n{_esc(turn.plan)}")
         if turn.evidence:

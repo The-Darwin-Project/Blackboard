@@ -291,6 +291,66 @@ async def test_reject_event_enqueues_for_processing():
 
 
 @pytest.mark.asyncio
+async def test_approve_event_returns_503_on_append_turn_runtime_error():
+    event = _make_event_document("evt-appr-err")
+    mock_bb = AsyncMock()
+    mock_bb.get_event = AsyncMock(return_value=event)
+    mock_bb.append_turn = AsyncMock(side_effect=RuntimeError("redis down"))
+
+    mock_brain = MagicMock()
+    mock_brain.clear_waiting = MagicMock()
+    mock_brain.resume_if_parked = AsyncMock(return_value=True)
+    mock_brain.enqueue_for_processing = MagicMock(return_value=True)
+
+    resp = await _post_with_mocked_deps("/queue/evt-appr-err/approve", mock_bb, mock_brain)
+
+    assert resp.status_code == 503
+    mock_brain.clear_waiting.assert_called_once_with("evt-appr-err")
+    mock_brain.resume_if_parked.assert_awaited_once_with("evt-appr-err")
+    mock_brain.enqueue_for_processing.assert_called_once_with("evt-appr-err")
+
+
+@pytest.mark.asyncio
+async def test_reject_event_returns_503_on_append_turn_runtime_error():
+    event = _make_event_document("evt-rej-err")
+    mock_bb = AsyncMock()
+    mock_bb.get_event = AsyncMock(return_value=event)
+    mock_bb.append_turn = AsyncMock(side_effect=RuntimeError("redis down"))
+
+    mock_brain = MagicMock()
+    mock_brain.clear_waiting = MagicMock()
+    mock_brain.resume_if_parked = AsyncMock(return_value=True)
+    mock_brain.enqueue_for_processing = MagicMock(return_value=True)
+
+    resp = await _post_with_mocked_deps(
+        "/queue/evt-rej-err/reject", mock_bb, mock_brain, json_body={"reason": "no"}
+    )
+
+    assert resp.status_code == 503
+    assert "retry" in resp.text.lower() or "not recorded" in resp.text.lower()
+    mock_brain.clear_waiting.assert_not_called()
+    mock_brain.resume_if_parked.assert_not_awaited()
+    mock_brain.enqueue_for_processing.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_update_plan_step_returns_503_on_append_turn_runtime_error():
+    event = _make_event_document("evt-plan-err")
+    mock_bb = AsyncMock()
+    mock_bb.get_event = AsyncMock(return_value=event)
+    
+    mock_brain = MagicMock()
+    mock_brain.next_turn_number = AsyncMock(return_value=1)
+    mock_brain.append_and_broadcast = AsyncMock(side_effect=RuntimeError("redis down"))
+    mock_brain.enqueue_for_processing = MagicMock(return_value=True)
+    
+    resp = await _post_with_mocked_deps(
+        "/queue/evt-plan-err/plan-step", mock_bb, mock_brain, json_body={"step_id": "1", "status": "red_locked"}
+    )
+    assert resp.status_code == 503
+
+
+@pytest.mark.asyncio
 async def test_approve_event_404_skips_enqueue():
     """Unknown event_id returns 404 and never reaches brain.enqueue_for_processing."""
     mock_bb = AsyncMock()
@@ -2841,4 +2901,191 @@ class TestATDDT14OperatorControlsAndRBAC:
 
         warnings = "\n".join(r.getMessage() for r in caplog.records)
         assert "non-fatal" in warnings.lower()
+
+
+# =============================================================================
+# Step 2 (T-6): Sidecar Binary Stripping (/queue/{id}/turns & blackboard_update) & Helm Body Limit
+# =============================================================================
+
+
+class _SidecarPayloadDriver:
+    """Layer 3 driver building ConversationTurn fixtures with image/PDF/text attachments."""
+
+    PNG_BYTES = b"\x89PNG\r\n\x1a\n" + b"\x00" * 16
+    PDF_BYTES = b"%PDF-1.7\n%payload\n"
+
+    @staticmethod
+    def data_url(mime: str, raw: bytes) -> str:
+        import base64
+
+        return f"data:{mime};base64,{base64.b64encode(raw).decode('ascii')}"
+
+    @classmethod
+    def make_media_turn(cls, turn_num: int = 1):
+        from src.models import ConversationTurn, TurnAttachment
+
+        png_url = cls.data_url("image/png", cls.PNG_BYTES)
+        pdf_url = cls.data_url("application/pdf", cls.PDF_BYTES)
+        atts = [
+            TurnAttachment(
+                name="shot.png",
+                mime_type="image/png",
+                kind="image",
+                size_bytes=len(png_url),
+                data_url=png_url,
+            ),
+            TurnAttachment(
+                name="runbook.pdf",
+                mime_type="application/pdf",
+                kind="pdf",
+                size_bytes=len(pdf_url),
+                data_url=pdf_url,
+            ),
+            TurnAttachment(
+                name="pod.log",
+                mime_type="text/plain",
+                kind="text",
+                size_bytes=18,
+                text_content="pod=10.128.0.5 ok\n",
+            ),
+        ]
+        turn = ConversationTurn(
+            turn=turn_num,
+            actor="user",
+            action="message",
+            thoughts="check media",
+            image=png_url,
+            attachments=atts,
+        )
+        return turn, png_url, pdf_url
+
+
+class TestSidecarBinaryStrippingAndHelmLimits:
+    """Layer 1: Sidecar turn feeds & Brain blackboard_update strip binary base64 without mutating persisted state."""
+
+    @pytest.mark.asyncio
+    async def test_get_event_turns_strips_binary_payloads_without_mutating_redis_doc(self):
+        """
+        Given an EventDocument whose ConversationTurn has legacy image + PNG, PDF, and text attachments
+        When a sidecar fetches GET /queue/{event_id}/turns
+        Then binary image and binary attachments[].data_url are None, metadata & text_content are preserved,
+             and the in-memory persisted EventDocument remains unmutated.
+        """
+        event = _make_event_document("evt-turns-strip-01")
+        turn, png_url, pdf_url = _SidecarPayloadDriver.make_media_turn(1)
+        event.conversation = [turn]
+
+        mock_bb = AsyncMock()
+        mock_bb.get_event = AsyncMock(return_value=event)
+
+        with patch("src.main.lifespan") as mock_lifespan:
+            mock_lifespan.return_value.__aenter__ = AsyncMock()
+            mock_lifespan.return_value.__aexit__ = AsyncMock()
+            from src import dependencies
+            from src.main import app
+
+            original_bb = dependencies._blackboard
+            dependencies._blackboard = mock_bb
+            try:
+                transport = ASGITransport(app=app)
+                async with AsyncClient(transport=transport, base_url="http://test") as client:
+                    resp = await client.get("/queue/evt-turns-strip-01/turns")
+            finally:
+                dependencies._blackboard = original_bb
+
+        assert resp.status_code == 200
+        turns = resp.json()["turns"]
+        assert len(turns) == 1
+        t0 = turns[0]
+        assert t0["image"] is None
+        assert len(t0["attachments"]) == 3
+
+        img_att, pdf_att, txt_att = t0["attachments"]
+        assert img_att["name"] == "shot.png"
+        assert img_att["mime_type"] == "image/png"
+        assert img_att["kind"] == "image"
+        assert img_att["size_bytes"] == len(png_url)
+        assert img_att["data_url"] is None
+
+        assert pdf_att["name"] == "runbook.pdf"
+        assert pdf_att["mime_type"] == "application/pdf"
+        assert pdf_att["kind"] == "pdf"
+        assert pdf_att["size_bytes"] == len(pdf_url)
+        assert pdf_att["data_url"] is None
+
+        assert txt_att["name"] == "pod.log"
+        assert txt_att["kind"] == "text"
+        assert txt_att["text_content"] == "pod=10.128.0.5 ok\n"
+
+        # Persisted EventDocument must NOT be mutated
+        assert event.conversation[0].image == png_url
+        assert event.conversation[0].attachments[0].data_url == png_url
+        assert event.conversation[0].attachments[1].data_url == pdf_url
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("path_mode", ["single_append", "batch_append"])
+    async def test_brain_blackboard_update_strips_binary_payloads_for_sidecar_ws(self, path_mode):
+        """
+        Given Brain broadcasting a turn with image/PDF/text attachments over /agent/ws
+        When _append_and_broadcast or _append_turns_and_broadcast pushes blackboard_update
+        Then sidecar WS receives stripped binary fields (image=None, data_url=None) with text_content intact,
+             while UI broadcast retains full media and the ConversationTurn model stays unmutated.
+        """
+        from src.agents.brain import Brain
+
+        turn, png_url, pdf_url = _SidecarPayloadDriver.make_media_turn(2)
+        mock_bb = AsyncMock()
+        mock_bb.append_turn = AsyncMock(return_value=2)
+        if path_mode == "batch_append":
+            mock_bb.append_turns = AsyncMock(return_value=[2])
+        else:
+            mock_bb.append_turns = None
+
+        ui_broadcast = AsyncMock()
+        brain = Brain(blackboard=mock_bb, broadcast=ui_broadcast)
+
+        agent_ws = AsyncMock()
+        agent_conn = SimpleNamespace(current_role="developer", ws=agent_ws)
+        mock_registry = AsyncMock()
+        mock_registry.get_by_event = AsyncMock(return_value=agent_conn)
+
+        with patch("src.dependencies.get_registry_and_bridge", return_value=(mock_registry, None)):
+            if path_mode == "batch_append":
+                ok = await brain._append_turns_and_broadcast("evt-wsstrip01", [turn])
+                assert ok is True
+            else:
+                assigned = await brain._append_and_broadcast("evt-wsstrip01", turn)
+                assert assigned == 2
+
+        agent_ws.send_json.assert_awaited_once()
+        pushed = agent_ws.send_json.await_args.args[0]
+        assert pushed["type"] == "blackboard_update"
+        pushed_turn = pushed["turn"]
+        assert pushed_turn["image"] is None
+        assert pushed_turn["attachments"][0]["data_url"] is None
+        assert pushed_turn["attachments"][0]["name"] == "shot.png"
+        assert pushed_turn["attachments"][1]["data_url"] is None
+        assert pushed_turn["attachments"][1]["name"] == "runbook.pdf"
+        assert pushed_turn["attachments"][2]["text_content"] == "pod=10.128.0.5 ok\n"
+
+        # UI broadcast keeps full media, and original turn object is unmutated
+        ui_turn = ui_broadcast.await_args.args[0]["turn"]
+        assert ui_turn["image"] == png_url
+        assert turn.image == png_url
+        assert turn.attachments[0].data_url == png_url
+        assert turn.attachments[1].data_url == pdf_url
+
+    def test_helm_values_sets_nginx_proxy_body_size_10m(self):
+        """
+        Given Blackboard Helm chart values.yaml
+        When inspecting ingress.annotations
+        Then nginx.ingress.kubernetes.io/proxy-body-size is set to '10m'.
+        """
+        from pathlib import Path
+        import yaml
+
+        values_path = Path(__file__).resolve().parents[1] / "helm" / "values.yaml"
+        values = yaml.safe_load(values_path.read_text(encoding="utf-8"))
+        annotations = values["ingress"]["annotations"]
+        assert annotations.get("nginx.ingress.kubernetes.io/proxy-body-size") == "10m"
 

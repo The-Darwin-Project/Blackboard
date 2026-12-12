@@ -81,7 +81,7 @@ _FENCE_TAGS = (
 # pass on '<context<context>>' leaves at most a harmless stray '>' with zero '<' or tag reassembly.
 _BRAIN_FENCE_PATTERN = (
     r"<\s*(?:/\s*)?(?:functionResponse|functionCall|context|blackboard_evidence_reference"
-    r"|event_state|skill_overlay|prior_knowledge|memory_recall)\b"
+    r"|event_state|skill_overlay|prior_knowledge|memory_recall|user_attachment)\b"
     r"(?:[^<>]{0,512}>)?"
 )
 # Decay-reference OPEN tag is also removed if unclosed (bounded, linear).

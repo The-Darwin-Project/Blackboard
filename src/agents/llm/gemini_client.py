@@ -567,8 +567,9 @@ class GeminiAdapter:
 
     @staticmethod
     def _estimate_tokens(contents: str | list) -> int:
-        """Rough pre-request token estimate (char count / 4)."""
-        return max(1, len(str(contents)) // 4)
+        """Estimate request tokens without stringifying binary media payloads."""
+        from ..context_parts import estimate_content_tokens
+        return estimate_content_tokens(contents)
 
     async def acquire_stream_reservation(
         self, contents: str | list, priority: int = PRIORITY_NORMAL

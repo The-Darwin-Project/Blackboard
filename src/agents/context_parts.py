@@ -10,9 +10,9 @@
 #    _apply_sibling_signature propagates standalone carrier signatures onto unsigned FCs or the last thought=True part
 #    without mutating caller dicts or emitting empty {} dicts; turn_to_parts filters thought=True and empty "" text.
 # 7. [Budget]: Default _CONTENT_BUDGET=60000, _TAIL_BUDGET=40000 tokens (env-configurable, clamped [2000, 1000000]).
-# 8. [Decay]: Tool turns older than DEFAULT_TURN_DECAY_DISTANCE (10, src/utils/turn_decay.py) turns whose payload is
-#    > DECAY_MIN_CHARS (400) decay into XML-fenced reference tags (<blackboard_evidence_reference>) to shed context
-#    while preserving skill prefixes and recall pointers. Callers decide `decay`; recall_pruned_turns results are
+# 8. [Decay]: Tool turns and user attachment payloads (text > DECAY_MIN_CHARS or images) decay into XML-fenced reference tags
+#    (<blackboard_evidence_reference>) to shed context while preserving skill prefixes and recall pointers.
+#    Callers decide `decay`/`decay_evidence`; recall_pruned_turns results are
 #    exempted by brain.py (they must not ping-pong back into decay).
 # 9. [Security]: ALL untrusted turn text goes through prompt_sanitize.strip_xml_fences (looped, full tag union).
 #    Do NOT reintroduce a local fence list. contents_have_pruned_or_decayed relies on that: a decay tag outside the
@@ -35,6 +35,7 @@ import re
 from typing import TYPE_CHECKING
 
 from src.utils.jarvis_ack import is_jarvis_acknowledgment
+from src.utils.pii_redaction import redact_secrets_only
 from src.utils.prompt_sanitize import (
     PROMPT_NAME_MAX_LEN,
     sanitize_prompt_text,
@@ -183,11 +184,13 @@ def extract_model_parts(response_parts: list[dict] | None) -> list[dict]:
     return [p for p in signed if p.get("functionCall") or p.get("thought")]
 
 
-def format_evidence_decay_reference(turn_index: int, tool_name: str, char_count: int) -> str:
+def format_evidence_decay_reference(turn_index: int, tool_name: str, char_count: int, *, recoverable: bool = True) -> str:
     """Format XML-fenced reference for decayed historical tool evidence."""
     raw_tool = str(tool_name or "tool")
     safe_tool = html.escape(sanitize_prompt_text(raw_tool, max_len=PROMPT_NAME_MAX_LEN), quote=True)
-    if raw_tool.strip() == "recall_pruned_turns":
+    if not recoverable:
+        body = f"Binary media archived in Blackboard Turn {turn_index} (omitted due to context decay; binary payloads cannot be recalled)."
+    elif raw_tool.strip() == "recall_pruned_turns":
         body = (
             f"Prior recall output archived in Blackboard Turn {turn_index}. "
             f"Do NOT recall Turn {turn_index}; use recall_pruned_turns on the original source turn number only if an exact omitted detail is strictly required."
@@ -271,11 +274,21 @@ def build_single_function_response(
     return {"functionResponse": {"name": tool_name, "response": {"result": response_text}}}
 
 
+def _part_char_size(part: dict) -> int:
+    """Char-equivalent budget weight for a single Content part (text + binary media)."""
+    chars = len(str(part.get("text", "")))
+    if "bytes" in part:
+        raw_b = part.get("bytes")
+        b_len = len(raw_b) if isinstance(raw_b, (bytes, bytearray)) else 0
+        chars += max(2000, (b_len // 100) * 4) if part.get("mime_type") == "application/pdf" else 4000
+    return chars
+
+
 def estimate_msg_tokens(msg: dict) -> int:
-    """Char count for a single Content message (text + FC args + FR response + sig)."""
+    """Char count for a single Content message (text + media + FC args + FR response + sig)."""
     chars = 0
     for part in msg.get("parts", []):
-        chars += len(str(part.get("text", "")))
+        chars += _part_char_size(part)
         fc = part.get("functionCall")
         if fc:
             chars += len(str(fc.get("args", {}))) + len(fc.get("name", ""))
@@ -289,6 +302,38 @@ def estimate_msg_tokens(msg: dict) -> int:
         sig = _get_part_sig(part) or ""
         chars += len(str(sig))
     return chars
+
+
+def estimate_content_tokens(contents: str | list) -> int:
+    """Estimate request tokens without stringifying binary media payloads."""
+    def _walk(node) -> tuple[int, int]:
+        if isinstance(node, str):
+            return len(node), 0
+        if isinstance(node, (bytes, bytearray)):
+            return 0, 0
+        if isinstance(node, (list, tuple)):
+            chars, media = 0, 0
+            for item in node:
+                c, m = _walk(item)
+                chars += c
+                media += m
+            return chars, media
+        if isinstance(node, dict):
+            if "bytes" in node:
+                raw_b = node.get("bytes")
+                b_len = len(raw_b) if isinstance(raw_b, (bytes, bytearray)) else 0
+                media = max(500, b_len // 100) if node.get("mime_type") == "application/pdf" else 1000
+                return 0, media
+            chars, media = 0, 0
+            for v in node.values():
+                c, m = _walk(v)
+                chars += c
+                media += m
+            return chars, media
+        return len(str(node)), 0
+
+    chars, media = _walk(contents)
+    return max(1, (chars // 4) + media)
 
 
 def estimate_tokens(contents: list[dict]) -> int:
@@ -406,10 +451,10 @@ def _compress_single_msg_parts(
         return None, 0
 
     tail_budget_chars = min(resolved_tail, resolved_max) * 4
-    running_chars = extra_reserved_chars + sum(len(str(p.get("text", ""))) for p in header_parts + action_parts)
+    running_chars = extra_reserved_chars + sum(_part_char_size(p) for p in header_parts + action_parts)
     kept_parts: list[dict] = []
     for p in reversed(conv_parts):
-        p_chars = len(str(p.get("text", "")))
+        p_chars = _part_char_size(p)
         if running_chars + p_chars > tail_budget_chars and kept_parts:
             break
         kept_parts.append(p)
@@ -820,15 +865,71 @@ def turn_to_parts(
             raw = strip_xml_fences(raw)
         text = f"[AGENT {safe_actor}]: {raw}" if raw else f"[AGENT {safe_actor}]"
 
+    raw_atts = getattr(turn, "attachments", None)
+    has_atts = isinstance(raw_atts, (list, tuple)) and len(raw_atts) > 0
+    att_blocks: list[str] = []
+    media_parts: list[dict] = []
+    if has_atts:
+        turn_idx = turn_index or getattr(turn, "turn", 0)
+        for att in raw_atts:
+            kind = getattr(att, "kind", None)
+            if kind == "text" and getattr(att, "text_content", None):
+                safe_att_name = html.escape(re.sub(r"[\r\n]+", " ", str(getattr(att, "name", ""))), quote=True)
+                safe_mime = html.escape(re.sub(r"[\r\n]+", " ", str(getattr(att, "mime_type", ""))), quote=True)
+                size_bytes = getattr(att, "size_bytes", 0)
+                raw_body = sanitize_user_input_text(att.text_content, max_len=None)
+                if decay_evidence and len(raw_body) > DECAY_MIN_CHARS:
+                    body = format_evidence_decay_reference(
+                        turn_idx, f"attachment:{getattr(att, 'name', '')}", len(raw_body)
+                    )
+                else:
+                    body = redact_secrets_only(raw_body)
+                att_blocks.append(
+                    f'\n<user_attachment name="{safe_att_name}" mime="{safe_mime}" bytes="{size_bytes}">\n'
+                    f"{body}\n"
+                    f"</user_attachment>"
+                )
+            elif kind in ("image", "pdf") and getattr(att, "data_url", None):
+                if decay_evidence:
+                    safe_att_name = html.escape(re.sub(r"[\r\n]+", " ", str(getattr(att, "name", ""))), quote=True)
+                    safe_mime = html.escape(re.sub(r"[\r\n]+", " ", str(getattr(att, "mime_type", ""))), quote=True)
+                    size_bytes = getattr(att, "size_bytes", 0) or len(att.data_url)
+                    ref = format_evidence_decay_reference(turn_idx, f"attachment:{getattr(att, 'name', '') or kind}", size_bytes, recoverable=False)
+                    att_blocks.append(
+                        f'\n<user_attachment name="{safe_att_name}" mime="{safe_mime}" bytes="{size_bytes}">\n'
+                        f"{ref}\n"
+                        f"</user_attachment>"
+                    )
+                else:
+                    try:
+                        _, b64data = att.data_url.split(",", 1)
+                        raw_bytes = base64.b64decode(b64data)
+                        media_parts.append({"bytes": raw_bytes, "mime_type": att.mime_type})
+                    except Exception:
+                        pass
+
+    if att_blocks:
+        text = f"{text}{''.join(att_blocks)}" if text else "".join(att_blocks).lstrip("\n")
+
     parts: list[dict] = [{"text": text}]
 
-    if turn.image:
-        try:
-            header, b64data = turn.image.split(",", 1)
-            mime_type = header.split(":")[1].split(";")[0]
-            image_bytes = base64.b64decode(b64data)
-            parts.append({"bytes": image_bytes, "mime_type": mime_type})
-        except Exception:
-            pass
+    if has_atts:
+        parts.extend(media_parts)
+        
+    has_image_att = has_atts and any(getattr(a, "kind", None) == "image" for a in raw_atts)
+    if turn.image and not has_image_att:
+        if decay_evidence:
+            turn_idx = turn_index or getattr(turn, "turn", 0)
+            ref = format_evidence_decay_reference(turn_idx, "attachment:image", len(turn.image), recoverable=False)
+            if parts and "text" in parts[0]:
+                parts[0]["text"] = f"{parts[0]['text']}\n{ref}" if parts[0]["text"] else ref
+        else:
+            try:
+                header, b64data = turn.image.split(",", 1)
+                mime_type = header.split(":")[1].split(";")[0]
+                image_bytes = base64.b64decode(b64data)
+                parts.append({"bytes": image_bytes, "mime_type": mime_type})
+            except Exception:
+                pass
 
     return parts

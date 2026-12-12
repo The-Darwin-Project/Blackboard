@@ -47,6 +47,7 @@ from redis.exceptions import ResponseError, WatchError
 
 from ..utils.jira_context import is_valid_jira_key
 from ..utils.vcs_approval import HEX_SHA_RE
+from ..utils.attachment_limits import enforce_event_attachment_budget, AttachmentValidationError
 from .wip_meta import ActiveEventMeta
 
 from .approval_ops import sweep_dangling_approvals
@@ -1293,6 +1294,8 @@ return 1
         self,
         event_id: str,
         turn: ConversationTurn,
+        *,
+        max_retries: int = _WATCH_MAX_RETRIES,
     ) -> int:
         """Append a conversation turn to an event document.
 
@@ -1302,14 +1305,20 @@ return 1
         """
         key = f"{self.EVENT_PREFIX}{event_id}"
         async with self.redis.pipeline(transaction=True) as pipe:
-            while True:
+            retries = 0
+            while retries < max_retries:
                 try:
                     await pipe.watch(key)
                     data = await pipe.get(key)
                     if not data:
                         logger.warning(f"Event {event_id} not found for append_turn")
+                        await pipe.unwatch()
                         return 0
                     event = EventDocument(**json.loads(data))
+                    has_atts = bool(isinstance(getattr(turn, "attachments", None), (list, tuple)) and turn.attachments)
+                    has_img = isinstance(getattr(turn, "image", None), str) and bool(turn.image)
+                    if has_atts or has_img:
+                        enforce_event_attachment_budget(event.conversation, getattr(turn, "attachments", []) or [], legacy_image=turn.image if has_img else None)
                     turn.turn = len(event.conversation) + 1
                     event.conversation.append(turn)
                     pipe.multi()
@@ -1318,11 +1327,14 @@ return 1
                         slack_key = f"{self.SLACK_THREAD_PREFIX}{event.slack_channel_id}:{event.slack_thread_ts}"
                         pipe.expire(slack_key, self.SLACK_MAPPING_TTL)
                     await pipe.execute()
-                    break
+                    logger.debug(f"Appended turn {turn.turn} ({turn.actor}.{turn.action}) to event {event_id}")
+                    return turn.turn
                 except WatchError:
+                    retries += 1
+                    if retries < max_retries:
+                        await asyncio.sleep(random.uniform(0.002, 0.015))
                     continue
-        logger.debug(f"Appended turn {turn.turn} ({turn.actor}.{turn.action}) to event {event_id}")
-        return turn.turn
+            raise RuntimeError("WATCH_MAX_RETRIES exceeded in append_turn")
 
     async def append_turns(
         self,
@@ -1346,6 +1358,14 @@ return 1
                         await pipe.unwatch()
                         return []
                     event = EventDocument(**json.loads(data))
+                    has_atts = any(bool(isinstance(getattr(t, "attachments", None), (list, tuple)) and t.attachments) for t in turns)
+                    has_img = any(isinstance(getattr(t, "image", None), str) and bool(t.image) for t in turns)
+                    if has_atts or has_img:
+                        sim_conv = list(event.conversation)
+                        for t in turns:
+                            if getattr(t, "attachments", None) or getattr(t, "image", None):
+                                enforce_event_attachment_budget(sim_conv, getattr(t, "attachments", []) or [], legacy_image=t.image if isinstance(getattr(t, "image", None), str) else None)
+                            sim_conv.append(t)
                     start_turn = len(event.conversation) + 1
                     assigned = []
                     for i, t in enumerate(turns):
@@ -1362,6 +1382,8 @@ return 1
                     return assigned
                 except WatchError:
                     retries += 1
+                    if retries < max_retries:
+                        await asyncio.sleep(random.uniform(0.002, 0.015))
                     continue
             logger.error(f"Failed to append_turns to {event_id} after {max_retries} retries")
             raise RuntimeError("WATCH_MAX_RETRIES exceeded in append_turns")
@@ -3038,6 +3060,13 @@ return 1
                     eff_turn.turn = len(event.conversation) + 1
                     if approval_id:
                         eff_turn.approval_id = approval_id
+
+                    if getattr(eff_turn, "attachments", None) or (isinstance(getattr(eff_turn, "image", None), str) and eff_turn.image):
+                        try:
+                            enforce_event_attachment_budget(event.conversation, getattr(eff_turn, "attachments", []) or [], legacy_image=eff_turn.image if isinstance(getattr(eff_turn, "image", None), str) else None)
+                        except AttachmentValidationError:
+                            await pipe.unwatch()
+                            return ApprovalCommitResult(code="image_too_large", request_turn=req_turn, user_turn=eff_turn, event_doc=event)
 
                     if effect == "approve":
                         if expected_sha is not None:

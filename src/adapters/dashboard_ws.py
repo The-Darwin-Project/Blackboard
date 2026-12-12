@@ -13,7 +13,7 @@
 #    ASGI close() before accept() is treated as a rejected handshake -> browser gets HTTP 403 / code 1006, never 4001.
 # 10. [Pattern]: _handle_user_message uses auth.can_append_message for ownership checks. Structured [Audit]
 #     logs emitted at call site, not inside auth.py.
-# 11. [Pattern]: WS error envelope schema: {"type": "error", "kind": "auth_rejected"|"iam_unavailable"|"onboarding_required"|"rate_limited"|"invalid_payload"|"invalid_option"|"invalid_image"|"image_too_large"|"stale_approval"|"not_waiting"|"sha_drift"|"sha_unresolvable"|"closed"|"error", "event_id": str, "message": str}.
+# 11. [Pattern]: WS error envelope schema: {"type": "error", "kind": "auth_rejected"|"iam_unavailable"|"onboarding_required"|"rate_limited"|"invalid_payload"|"invalid_option"|"invalid_image"|"image_too_large"|"payload_too_large"|"stale_approval"|"not_waiting"|"sha_drift"|"sha_unresolvable"|"closed"|"error", "event_id": str, "message": str}.
 """Dashboard WebSocket adapter -- manages UI client connections and broadcast."""
 from __future__ import annotations
 
@@ -25,6 +25,7 @@ import time
 from typing import TYPE_CHECKING, Any
 
 from fastapi import WebSocket, WebSocketDisconnect
+from pydantic import ValidationError
 
 from ..auth import (
     can_append_message, can_approve_event, get_user_from_websocket, prompt_display_name,
@@ -38,7 +39,14 @@ from ..iam.models import IAMForbiddenError, PrincipalContext
 from ..iam.runtime import get_iam_pool, is_iam_enabled
 from .ws_tenancy import BoundedEventStampCache, WSClientSession, extract_event_id_from_frame, filter_ws_frame_for_client
 from ..agents.event_namer import spawn_event_namer_task
-from ..models import ConversationTurn, EventEvidence
+from ..models import ConversationTurn, EventEvidence, TurnAttachment
+from ..utils.attachments import (
+    AttachmentValidationError,
+    synthesize_attachment_seed_text,
+    validate_image_attachment,
+    validate_turn_attachments,
+)
+from ..utils.attachment_limits import enforce_event_attachment_budget
 from ..utils.prompt_sanitize import fallback_title
 from ..utils.vcs_approval import check_approval_sha_drift, resolve_live_head_sha
 
@@ -73,6 +81,12 @@ def _strip_expired_roles(user):
         return _expired_principal(user)
     return user
 
+
+def _parse_ws_attachments(raw_atts: Any, image: str | None) -> tuple[list[TurnAttachment], str | None]:
+    if raw_atts is not None and not isinstance(raw_atts, list):
+        raise AttachmentValidationError("attachments must be a list", status_code=422)
+    parsed_atts = [TurnAttachment.model_validate(item) for item in (raw_atts or [])]
+    return validate_turn_attachments(parsed_atts, legacy_image=image)
 
 def _cache_gen() -> tuple[int, int]:
     fn = getattr(_binding_resolver, "current_cache_gen", None) or getattr(_binding_resolver, "_current_gen", None)
@@ -464,10 +478,56 @@ class DashboardWSAdapter:
             if getattr(user, "label", None) and user.label != "anonymous"
             else user.source
         )
+        raw_atts = data.get("attachments")
         image = data.get("image")
-        image_rejected = bool(image and len(image) > 1_400_000)
-        if image_rejected:
-            image = None
+        if image is not None and not isinstance(image, str):
+            await ws.send_json({"type": "error", "kind": "invalid_payload", "event_id": "", "message": "image must be a string"})
+            return
+        if raw_atts is not None and not isinstance(raw_atts, list):
+            await ws.send_json({"type": "error", "kind": "invalid_payload", "event_id": "", "message": "attachments must be a list"})
+            return
+        scrubbed_atts: list[TurnAttachment] = []
+        first_image: str | None = None
+        image_rejected = False
+        legacy_err_msg = "Image too large (max 1MB). Image was not attached."
+        if not raw_atts and message.strip() and (raw_atts is None or isinstance(raw_atts, list)):
+            err = validate_image_attachment(image) if image else None
+            if err:
+                image_rejected = True
+                if err != "image_too_large":
+                    legacy_err_msg = err
+            else:
+                first_image = image or None
+        else:
+            try:
+                scrubbed_atts, first_image = _parse_ws_attachments(raw_atts, image)
+            except (AttachmentValidationError, ValidationError) as exc:
+                await ws.send_json({
+                    "type": "error", "kind": "invalid_payload",
+                    "event_id": "", "message": str(exc),
+                })
+                return
+            if not message.strip() and not scrubbed_atts and not first_image:
+                await ws.send_json({
+                    "type": "error", "kind": "invalid_payload",
+                    "event_id": "", "message": "Message or attachment required",
+                })
+                return
+
+        try:
+            enforce_event_attachment_budget([], scrubbed_atts, legacy_image=first_image)
+        except AttachmentValidationError as exc:
+            await ws.send_json({
+                "type": "error", "kind": "payload_too_large",
+                "event_id": "", "message": str(exc),
+            })
+            return
+
+        seed_text = (
+            message
+            if message.strip()
+            else (synthesize_attachment_seed_text(scrubbed_atts) or "Attached: image")
+        )
         # Seed the first user turn WITH the event (create_event persists it before LPUSH)
         # so the Brain can never pop a blank chat event (evt-996e33ec).
         user_turn = ConversationTurn(
@@ -475,17 +535,18 @@ class DashboardWSAdapter:
             actor="user",
             action="message",
             thoughts=message,
-            image=image,
+            image=first_image,
+            attachments=scrubbed_atts or None,
             user_name=prompt_display_name(user),
         )
-        fallback = fallback_title(message)
+        fallback = fallback_title(seed_text)
         create_kwargs: dict[str, Any] = {"workspace_scope": stamp.workspace_scope, "team_id": stamp.team_id, "workspace_id": stamp.workspace_id} if stamp is not None else {}
         event_id = await self._blackboard.create_event(
             source="chat",
             service=service,
-            reason=message,
+            reason=seed_text,
             evidence=EventEvidence(
-                display_text=message,
+                display_text=seed_text,
                 source_type="chat",
                 triggered_by=prompt_display_name(user) or display_label,
                 domain="disorder",
@@ -498,19 +559,19 @@ class DashboardWSAdapter:
             **create_kwargs,
         )
         try:
-            spawn_event_namer_task(self._blackboard, self._brain, event_id, message, "chat")
+            spawn_event_namer_task(self._blackboard, self._brain, event_id, seed_text, "chat")
         except Exception as e:
             logger.warning("Failed to spawn event namer task for %s: %s", event_id, e)
         if image_rejected:
             await ws.send_json({
                 "type": "error", "kind": "invalid_payload",
-                "event_id": event_id, "message": "Image too large (max 1MB). Image was not attached.",
+                "event_id": event_id, "message": legacy_err_msg,
             })
         await ws.send_json({
             "type": "event_created",
             "event_id": event_id,
             "service": service,
-            "reason": message,
+            "reason": seed_text,
         })
         logger.info("WS chat event created: %s", event_id)
 
@@ -520,15 +581,39 @@ class DashboardWSAdapter:
             user = await self._check_ws_onboarded(ws, user, event_id=event_id, require_email=True)
             if user is None:
                 return
-        message = data.get("message", "")
+        raw_msg = data.get("message", "")
+        message = raw_msg if isinstance(raw_msg, str) else str(raw_msg or "")
+        raw_atts = data.get("attachments")
         image = data.get("image")
-        if image and len(image) > 1_400_000:
-            await ws.send_json({
-                "type": "error", "kind": "invalid_payload",
-                "event_id": event_id, "message": "Image too large (max 1MB). Image was not attached.",
-            })
-            image = None
-        if not event_id or not message:
+        if image is not None and not isinstance(image, str):
+            await ws.send_json({"type": "error", "kind": "invalid_payload", "event_id": event_id, "message": "image must be a string"})
+            return
+        if raw_atts is not None and not isinstance(raw_atts, list):
+            await ws.send_json({"type": "error", "kind": "invalid_payload", "event_id": event_id, "message": "attachments must be a list"})
+            return
+        scrubbed_atts: list[TurnAttachment] = []
+        first_image: str | None = None
+        if raw_atts is not None and raw_atts != []:
+            try:
+                scrubbed_atts, first_image = _parse_ws_attachments(raw_atts, image)
+            except (AttachmentValidationError, ValidationError) as exc:
+                await ws.send_json({
+                    "type": "error", "kind": "invalid_payload",
+                    "event_id": event_id, "message": str(exc),
+                })
+                return
+        elif image:
+            err = validate_image_attachment(image)
+            if err:
+                await ws.send_json({
+                    "type": "error", "kind": "invalid_payload",
+                    "event_id": event_id,
+                    "message": "Image too large (max 1MB). Image was not attached." if err == "image_too_large" else err,
+                })
+                image = None
+            else:
+                first_image = image
+        if not event_id or (not message.strip() and not scrubbed_atts and not first_image):
             return
         if self._auth_enabled and is_iam_enabled():
             if getattr(user, "iam_degraded", False) is True: await self._ws_err(ws, "iam_unavailable", event_id, "IAM service temporarily unavailable"); return
@@ -554,6 +639,16 @@ class DashboardWSAdapter:
                 "event_id": event_id, "message": "Not authorized to post to this event",
             })
             return
+        
+        try:
+            enforce_event_attachment_budget(event.conversation, scrubbed_atts, legacy_image=first_image)
+        except AttachmentValidationError as exc:
+            await ws.send_json({
+                "type": "error", "kind": "payload_too_large",
+                "event_id": event_id, "message": str(exc),
+            })
+            return
+        
         logger.info(
             "[Audit] Allowed WS append: event_id=%s caller_email=%s owner_email=%s",
             event_id, user.email, event.created_by_email,
@@ -563,10 +658,19 @@ class DashboardWSAdapter:
             actor="user",
             action="message",
             thoughts=message,
-            image=image,
+            image=first_image,
+            attachments=scrubbed_atts or None,
             user_name=prompt_display_name(user),
         )
-        await self._blackboard.append_turn(event_id, turn)
+        try:
+            await self._blackboard.append_turn(event_id, turn)
+        except AttachmentValidationError as exc:
+            await ws.send_json({"type": "error", "kind": "payload_too_large", "event_id": event_id, "message": str(exc)})
+            return
+        except RuntimeError as exc:
+            logger.warning("WS user_message append_turn failed on %s: %s", event_id, exc)
+            await ws.send_json({"type": "error", "kind": "error", "event_id": event_id, "message": "Concurrent update conflict; please retry."})
+            return
         self._brain.clear_waiting(event_id)
         await self._brain.resume_if_parked(event_id)
         self._brain.enqueue_for_processing(event_id)
@@ -710,7 +814,15 @@ class DashboardWSAdapter:
             approved_mr_id=mr_id,
             approved_mr_sha=mr_sha,
         )
-        await self._blackboard.append_turn(event_id, turn)
+        try:
+            await self._blackboard.append_turn(event_id, turn)
+        except RuntimeError as exc:
+            logger.warning("WS approve append_turn failed on %s (stamp committed): %s", event_id, exc)
+            self._brain.clear_waiting(event_id)
+            await self._brain.resume_if_parked(event_id)
+            self._brain.enqueue_for_processing(event_id)
+            await ws.send_json({"type": "error", "kind": "error", "event_id": event_id, "message": "Approval recorded, but turn log hit a concurrent update; processing resumed."})
+            return
         self._brain.clear_waiting(event_id)
         await self._brain.resume_if_parked(event_id)
         self._brain.enqueue_for_processing(event_id)

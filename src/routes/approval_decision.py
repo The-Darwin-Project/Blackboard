@@ -14,6 +14,7 @@ from ..state.approval_ops import synthesize_default_options
 from ..utils import vcs_approval as _vcs_approval
 from ..utils.prompt_sanitize import sanitize_user_input_text
 from ..utils.vcs_approval import check_approval_sha_drift
+from ..utils.attachment_limits import enforce_event_attachment_budget, AttachmentValidationError
 from .approval_decision_helpers import ApprovalDecisionOutcome, DecisionRequest, resolve_selected_option, validate_image_attachment
 
 if TYPE_CHECKING:
@@ -42,6 +43,9 @@ async def execute_approval_decision(*, blackboard: "BlackboardState | EventRepos
     img_err = validate_image_attachment(img)
     if img_err == "image_too_large": return ApprovalDecisionOutcome(kind="image_too_large", message="Image too large (max 1MB)")
     elif img_err: return ApprovalDecisionOutcome(kind="invalid_image", message=img_err)
+    if img:
+        try: enforce_event_attachment_budget(event.conversation, [], legacy_image=img)
+        except AttachmentValidationError as exc: return ApprovalDecisionOutcome(kind="image_too_large", message=str(exc))
     clean_msg = sanitize_user_input_text(msg) if msg else None
     ident, label = resolve_approval_identity(user.email, user.display_name, fallback=user.user_id)
     live_mr_id, live_sha_str = None, None
@@ -78,6 +82,7 @@ async def execute_approval_decision(*, blackboard: "BlackboardState | EventRepos
     except WatchError:
         return ApprovalDecisionOutcome(kind="stale_approval", message="Concurrent approval modification; refresh and retry")
     if commit.code == "sha_conflict": return ApprovalDecisionOutcome(kind="sha_drift", message="Live HEAD SHA differs from requested SHA", expected_sha=event.approval_requested_sha, actual_sha=live_sha_str)
+    if commit.code == "image_too_large": return ApprovalDecisionOutcome(kind="image_too_large", message="Event attachments exceed 10 MiB limit")
     if commit.code != "ok": return ApprovalDecisionOutcome(kind=commit.code, message=f"Commit failed: {commit.code}")
     logger.info("[Audit] Approval decision on %s by %s: option=%s effect=%s source=%s", event_id, ident or label or "system", selected["id"], selected["effect"], source)
     if brain: await brain.complete_approval_resume(event_id, commit.request_turn, commit.user_turn)

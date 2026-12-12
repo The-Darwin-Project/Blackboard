@@ -367,6 +367,16 @@ class ApprovalResolution(BaseModel):
     resolved_by: Optional[str] = None
     resolved_at: float
 
+class TurnAttachment(BaseModel):
+    """A validated multimodal or text attachment attached to a conversation turn."""
+    name: str
+    mime_type: str
+    kind: Literal["image", "pdf", "text"]
+    size_bytes: int = 0
+    data_url: Optional[str] = None
+    text_content: Optional[str] = None
+
+
 class ConversationTurn(BaseModel):
     """A single turn in an event conversation."""
     turn: int = Field(..., description="Turn number in conversation")
@@ -391,6 +401,7 @@ class ConversationTurn(BaseModel):
     selected_option_id: Optional[str] = None
     selected_option_label: Optional[str] = None
     image: Optional[str] = Field(None, description="Base64 data URI of an attached image")
+    attachments: Optional[list[TurnAttachment]] = Field(None, description="Validated multimodal/text turn attachments")
     status: "MessageStatus" = Field(default=MessageStatus.SENT, description="Message delivery status")
     source: Optional[str] = Field(None, description="Origin channel: 'dashboard' | 'slack' | None (legacy)")
     user: Optional[str] = Field(None, description="Username or display name of the user")
@@ -940,7 +951,7 @@ class ChatResponse(BaseModel):
 
 
 class ApprovalCommitResult(BaseModel):
-    code: Literal["ok", "not_found", "closed", "not_waiting", "stale_approval", "sha_conflict"]
+    code: Literal["ok", "not_found", "closed", "not_waiting", "stale_approval", "sha_conflict", "image_too_large"]
     request_turn: Optional[ConversationTurn] = None
     user_turn: Optional[ConversationTurn] = None
     event_doc: Optional[EventDocument] = None

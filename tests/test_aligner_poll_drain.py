@@ -408,6 +408,29 @@ async def test_progressing_commits_without_notify():
     bb.create_event.assert_not_called()
 
 
+@pytest.mark.asyncio
+async def test_notify_active_events_continues_on_append_turn_error(caplog):
+    """F2: when blackboard.append_turn raises RuntimeError on the first event, _notify_active_events continues to the second event cleanly."""
+    from src.models import EventDocument, EventInput, EventEvidence
+    
+    bb = _mock_blackboard()
+    bb.get_active_events.return_value = ["evt-1", "evt-2"]
+    bb.get_event = AsyncMock(side_effect=[
+        EventDocument(id="evt-1", source="aligner", status="active", service="svc-test", event=EventInput(reason="test", evidence=EventEvidence(display_text="test", source_type="kubernetes"))),
+        EventDocument(id="evt-2", source="aligner", status="active", service="svc-test", event=EventInput(reason="test", evidence=EventEvidence(display_text="test", source_type="kubernetes"))),
+    ])
+    bb.append_turn.side_effect = [RuntimeError("redis down 1"), 2]
+    
+    aligner = _make_aligner(bb)
+    
+    import logging
+    with caplog.at_level(logging.WARNING):
+        await aligner._notify_active_events("svc-test", "Health is now Healthy")
+        
+    assert bb.append_turn.call_count == 2
+    assert "redis down 1" in caplog.text
+
+
 # =========================================================================
 # T-F1: Flood consolidation — >threshold from same app → 1 event
 # =========================================================================

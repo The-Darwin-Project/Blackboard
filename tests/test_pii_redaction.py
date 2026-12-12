@@ -13,7 +13,7 @@ from __future__ import annotations
 
 import pytest
 
-from src.utils.pii_redaction import redact_pii
+from src.utils.pii_redaction import redact_pii, redact_secrets_only
 
 
 class TestRedactEmails:
@@ -268,19 +268,37 @@ class TestRedactionIsNotQuadratic:
 
     @pytest.mark.parametrize(
         "payload",
-        ["a" * 60_000, "://x" * 15_000, "a.b" * 20_000, "@" * 60_000, "user:" + "p" * 60_000],
-        ids=["alnum-run", "repeated-scheme", "dotted", "at-signs", "long-password"],
+        ["a" * 60_000, "://x" * 15_000, "a.b" * 20_000, "@" * 60_000, "user:" + "p" * 60_000, "eyJaaaaa-" * 12_000, 
+         "Bearer " + "a$" * 25_000, "ghp_" + "a-" * 25_000, 'token="' + "a" * 50_000, 'token' + ' ' * 100_000, 'token"' + ' ' * 100_000],
+        ids=["alnum-run", "repeated-scheme", "dotted", "at-signs", "long-password", "long-jwt-quad", 
+             "long-bearer", "long-ghp", "long-token-quote", "long-token-space", "long-token-quote-space"],
     )
     def test_adversarial_input_completes_quickly(self, payload):
         import time
 
         started = time.monotonic()
         redact_pii(payload)
-        assert time.monotonic() - started < 1.5
+        assert time.monotonic() - started < 0.5
 
     def test_bounded_quantifiers_still_redact_realistic_values(self):
         assert redact_pii("mail alice.smith+tag@mail.example.co.uk now") == "mail [redacted-email] now"
         assert "[REDACTED]" in redact_pii("https://user:s3cretpass@host.example.com/path")
+
+    @pytest.mark.parametrize(
+        "payload",
+        [
+            "eyJ" + "a" * 100_000,
+            "Bearer " + "a" * 100_000,
+            "token=" + "a" * 100_000,
+        ],
+        ids=["long-jwt-prefix", "long-bearer-prefix", "long-token-prefix"],
+    )
+    def test_adversarial_token_inputs_complete_quickly(self, payload):
+        import time
+        t0 = time.perf_counter()
+        redact_pii(payload)
+        dt = time.perf_counter() - t0
+        assert dt < 0.5, f"redact_pii took {dt:.4f}s on {len(payload)} chars, expected < 0.5s"
 
     @pytest.mark.parametrize("repeats", [4_000, 15_000], ids=["108KB-pem-begin", "405KB-pem-begin"])
     def test_repeated_unclosed_pem_begin_is_linear_and_fast(self, repeats):
@@ -302,3 +320,136 @@ class TestRedactionIsNotQuadratic:
         dt_block = time.perf_counter() - t1
         assert dt_block < 0.2, f"sanitize_untrusted_block took {dt_block:.4f}s on {len(payload)} chars"
         assert out_block == "[REDACTED_PRIVATE_KEY]"
+
+
+    def test_long_secret_redaction_zero_leakage(self):
+        # JWT segment limits
+        for size in [2049, 3500]:
+            jwt = "eyJhbGciOiJIUzI1NiJ9." + "a" * size + ".sig12345"
+            res_pii = redact_pii(f"jwt={jwt}")
+            res_sec = redact_secrets_only(f"jwt={jwt}")
+            assert jwt not in res_pii
+            assert jwt not in res_sec
+            assert "aaaaa" not in res_pii
+            assert "aaaaa" not in res_sec
+
+        for token_prefix in ["ghp_", "xoxb-", "Bearer "]:
+            token = token_prefix + "a" * 3000
+            res_pii = redact_pii(f"val={token}")
+            res_sec = redact_secrets_only(f"val={token}")
+            assert "aaaaa" not in res_pii
+            assert "aaaaa" not in res_sec
+
+        for payload in ['api_key = "' + "b"*4000 + '"', "secret: '" + "c"*4000 + "'", "token=" + "d"*4000]:
+            res_pii = redact_pii(payload)
+            res_sec = redact_secrets_only(payload)
+            assert "bbbbb" not in res_pii and "bbbbb" not in res_sec
+            assert "ccccc" not in res_pii and "ccccc" not in res_sec
+            assert "ddddd" not in res_pii and "ddddd" not in res_sec
+
+class TestRedactPassOrder:
+    def test_email_redacted_before_tokens(self):
+        assert redact_pii("token=alice@example.com") == "token=[redacted-email]"
+
+    def test_redact_secrets_only_preserves_email_and_ip(self):
+        assert redact_secrets_only("user alice@example.com ip 10.0.0.1 token=secret123") == "user alice@example.com ip 10.0.0.1 token=[redacted-secret]"
+
+def test_l4_slack_token_boundary():
+    from src.utils.pii_redaction import redact_pii, redact_secrets_only
+    assert redact_pii("-xoxb-1234567890-abcdef_") == "-[redacted-slack-token]_"
+    assert redact_secrets_only("-xoxb-1234567890-abcdef_") == "-[redacted-slack-token]_"
+
+def test_m5_bare_tokens_and_json_quoted():
+    from src.utils.pii_redaction import redact_pii, redact_secrets_only
+    tokens = [
+        ("glpat-abcdef12345678901234", "[redacted-gitlab-token]"),
+        ("sk-ant-api03-abcdef1234567890", "[redacted-anthropic-key]"),
+        ("sk_live_abcdefghijklmnop", "[redacted-stripe-key]"),
+        ("sk-proj-abcdefghijklmnop1234", "[redacted-openai-key]"),
+    ]
+    for token, redacted in tokens:
+        assert redact_pii(token) == redacted
+        assert redact_secrets_only(token) == redacted
+        
+    json_sec = '{"api_key": "mysecretjsonkey99"}'
+    redacted_json = '{"api_key": "[redacted-secret]"}'
+    assert redact_pii(json_sec) == redacted_json
+    assert redact_secrets_only(json_sec) == redacted_json
+
+class TestRedactAdditionalSecretFormats:
+    def test_basic_auth_preserves_english_prose_and_redacts_valid_creds(self):
+        from src.utils.pii_redaction import redact_secrets_only, redact_pii
+        import base64
+        
+        prose_list = ["Basic configuration", "Basic authentication", "Basic Authentication", "Basic installation", "Basic documentation"]
+        for p in prose_list:
+            assert redact_secrets_only(p) == p
+            assert redact_pii(p) == p
+            
+        res1 = redact_secrets_only("Authorization: Basic dXNlcjpwYXNzMTIzNDU2")
+        assert res1 == "Authorization: Basic [redacted-token]"
+        
+        res2 = redact_secrets_only("Basic YWRtaW46c2VjcmV0")
+        assert res2 == "Basic [redacted-token]"
+
+        # N1: Truncated basic creds (len % 4 == 1)
+        res_trunc = redact_secrets_only("Basic YWRtaW46c3VwZXJzZWNyZXRwYXNzd")
+        assert res_trunc == "Basic [redacted-token]"
+
+        # N1: Latin-1 base64 creds
+        b64_latin1 = base64.b64encode(b"user:\xe9").decode()
+        res_latin1 = redact_secrets_only(f"Basic {b64_latin1}")
+        assert res_latin1 == "Basic [redacted-token]"
+
+        # N1: Control/tab-containing base64 creds
+        b64_tab = base64.b64encode(b"user:\tpass").decode()
+        res_tab = redact_secrets_only(f"Basic {b64_tab}")
+        assert res_tab == "Basic [redacted-token]"
+
+        # N1: Colon-less opaque Basic token
+        res_opaque = redact_secrets_only("Basic YWJjZGVmZ2hpamtsbW5vcA==")
+        assert res_opaque == "Basic [redacted-token]"
+
+    def test_redact_secrets_only_for_env_vars_and_keys(self):
+        from src.utils.pii_redaction import redact_secrets_only
+        res1 = redact_secrets_only("SECRET_KEY=supersecretkey1234")
+        assert "supersecretkey1234" not in res1
+        assert "[redacted-secret]" in res1
+        
+        res2 = redact_secrets_only("private_key=supersecretkey1234")
+        assert "supersecretkey1234" not in res2
+        assert "[redacted-secret]" in res2
+
+    def test_redact_basic_auth_in_headers(self):
+        from src.utils.pii_redaction import redact_secrets_only
+        res = redact_secrets_only("Authorization: Basic dXNlcjpwYXNzMTIzNDU2")
+        assert "dXNlcjpwYXNzMTIzNDU2" not in res
+        assert "[redacted-token]" in res
+
+    def test_redact_secrets_only_openai_keys_but_not_slugs(self):
+        from src.utils.pii_redaction import redact_secrets_only
+        res1 = redact_secrets_only("model=sk-learn-feature-extraction-v2")
+        assert "sk-learn-feature-extraction-v2" in res1
+        
+        res2 = redact_secrets_only("sk-proj-abcdefghijklmnop1234")
+        assert "[redacted-openai-key]" in res2
+        assert "abcdefghijklmnop1234" not in res2
+
+        res3 = redact_secrets_only("sk-AbCdEfGhIjKlMnOpQrSt1234")
+        assert "[redacted-openai-key]" in res3
+        assert "sk-AbCdEfGhIjKlMnOpQrSt1234" not in res3
+
+    def test_unclosed_pgp_private_key(self):
+        from src.utils.pii_redaction import redact_secrets_only
+        res = redact_secrets_only("-----BEGIN PGP PRIVATE KEY BLOCK-----\nabc123\n-----END PGP PRIVATE KEY BLOCK-----")
+        assert "abc123" not in res
+        assert "[REDACTED_PRIVATE_KEY]" in res
+
+    def test_linear_time_benchmark(self):
+        from src.utils.pii_redaction import redact_secrets_only
+        import time
+        payload = ("-----BEGIN PGP PRIVATE KEY BLOCK-----abc\n" * 2000) + ("SECRET_KEY=" + " " * 100_000) + ("Basic " + "A" * 100_000) + ("sk-learn-" + "a-" * 50_000)
+        t0 = time.perf_counter()
+        redact_secrets_only(payload)
+        dt = time.perf_counter() - t0
+        assert dt < 0.5

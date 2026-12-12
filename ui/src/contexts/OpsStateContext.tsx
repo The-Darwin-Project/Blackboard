@@ -33,7 +33,7 @@ const SELECTED_EVENT_STORAGE_KEY = 'darwin:selectedEventId';
 const VALID_ERROR_KINDS: readonly ApprovalErrorKind[] = [
   'sha_drift', 'sha_unresolvable', 'closed', 'stale_approval', 'not_waiting',
   'invalid_option', 'invalid_image', 'image_too_large', 'ambiguous_options',
-  'auth_rejected', 'iam_unavailable',
+  'auth_rejected', 'iam_unavailable', 'payload_too_large', 'invalid_payload', 'error',
 ];
 
 export const AGENTS = ['architect', 'sysadmin', 'developer', 'qe'] as const;

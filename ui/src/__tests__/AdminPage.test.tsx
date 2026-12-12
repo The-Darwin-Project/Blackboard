@@ -239,6 +239,11 @@ describe('Header /admin visibility, ActivityPanel break-glass STOP & OpsStateCon
       expect(screen.getByRole('alert').textContent).toContain('IAM DB unreachable');
     });
 
+    wsMessageCb!({ type: 'error', kind: 'payload_too_large', event_id: 'evt-1', message: 'Event attachments exceed 10 MiB limit' });
+    await waitFor(() => {
+      expect(screen.getByRole('alert').textContent).toContain('Event attachments exceed 10 MiB limit');
+    });
+
     window.dispatchEvent(
       new CustomEvent('darwin:opsError', {
         detail: { kind: 'auth_rejected', message: 'Force Close forbidden (403)' },

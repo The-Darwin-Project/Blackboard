@@ -341,6 +341,7 @@ from ..models import (
 from ..iam.authz_tenancy import infer_tenant_stamp
 from ..iam.runtime import is_tenancy_enforced
 from ..ports import BroadcastPort, JarvisPeerPort
+from ..utils.attachments import strip_binary_turn_payloads
 from ..utils.event_markdown import event_to_markdown
 from ..utils.jira_context import extract_jira_context
 from ..utils.maintainers import maintainer_env_key, resolve_maintainer_emails
@@ -6700,7 +6701,7 @@ class Brain:
                                 await agent_conn.ws.send_json({
                                     "type": "blackboard_update",
                                     "event_id": event_id,
-                                    "turn": t.model_dump(),
+                                    "turn": strip_binary_turn_payloads(t.model_dump()),
                                     "event_status": "active",
                                     "total_turns": t.turn,
                                 })
@@ -6726,9 +6727,14 @@ class Brain:
         Returns the atomically assigned turn number, or 0 if the event
         was not found (fail-closed: broadcast is skipped).
         """
-        assigned = await self.blackboard.append_turn(event_id, turn)
+        try:
+            from ..utils.attachment_limits import AttachmentValidationError
+            assigned = await self.blackboard.append_turn(event_id, turn)
+        except AttachmentValidationError as exc:
+            logger.warning("append_turn failed for %s: %s", event_id, exc)
+            return 0
         if assigned == 0:
-            logger.warning("append_turn failed for %s (event not found)", event_id)
+            logger.warning("append_turn returned 0 for %s (event missing or closed); skipping broadcast", event_id)
             return 0
         await self._broadcast_turn(event_id, turn)
         try:
@@ -6742,7 +6748,7 @@ class Brain:
                     await agent_conn.ws.send_json({
                         "type": "blackboard_update",
                         "event_id": event_id,
-                        "turn": turn.model_dump(),
+                        "turn": strip_binary_turn_payloads(turn.model_dump()),
                         "event_status": status,
                         "total_turns": total,
                     })

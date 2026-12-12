@@ -316,14 +316,29 @@ async def handle_recall_pruned_turns(
     ][:_RECALL_MAX_RANGE_TURNS]
     blocks = []
     for t in turns:
+        raw_base = (t.evidence or t.result or t.thoughts or "") if is_single_turn else (t.thoughts or t.evidence or t.result or "")
+        raw_atts = getattr(t, "attachments", None)
+        att_parts: list[str] = []
+        if isinstance(raw_atts, (list, tuple)) and raw_atts:
+            for att in raw_atts:
+                att_name = getattr(att, "name", "") or "attachment"
+                att_mime = getattr(att, "mime_type", "") or ""
+                att_size = getattr(att, "size_bytes", 0) or 0
+                if getattr(att, "kind", None) == "text" and getattr(att, "text_content", None):
+                    att_parts.append(
+                        f"[Attachment {att_name} ({att_mime}, {att_size} bytes)]:\n{att.text_content}"
+                    )
+                else:
+                    att_parts.append(f"[Attachment {att_name} ({att_mime}, {att_size} bytes)]")
+        combined_raw = "\n".join(p for p in [raw_base, *att_parts] if p)
         if is_single_turn:
             content = _sanitize_recalled(
-                t.evidence or t.result or t.thoughts or "",
+                combined_raw,
                 _RECALL_SINGLE_TURN_MAX_CHARS, "\n...(truncated)",
             )
         else:
             content = _sanitize_recalled(
-                t.thoughts or t.evidence or t.result or "",
+                combined_raw,
                 _RECALL_RANGE_TURN_MAX_CHARS, "...(truncated)",
             )
         blocks.append(f"[T{t.turn} {t.actor}.{t.action}]: {content}")

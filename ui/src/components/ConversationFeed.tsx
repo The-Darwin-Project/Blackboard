@@ -16,14 +16,23 @@ import MarkdownViewer from './MarkdownViewer';
 import SourceIcon from './SourceIcon';
 import { DOMAIN_COLORS, SEVERITY_COLORS, PHASE_COLORS } from '../constants/colors';
 
+function _escHtml(s: string): string {
+  return s
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
 function eventToMarkdown(event: { id: string; source: string; status: string; service: string; subject_type?: string; event: { reason: string; evidence: unknown; timeDate: string }; conversation: ConversationTurn[] }): string {
   const evidence = event.event.evidence;
   const evidenceText = typeof evidence === 'string' ? evidence : (evidence as Record<string, string>)?.display_text || '';
   const lines: string[] = [
     `# Event: ${event.id}`, '',
     `- **Source:** ${event.source}`, `- **${event.subject_type === 'kargo_stage' ? 'Stage' : event.subject_type === 'ci_gating' ? 'CI Job' : 'Service'}:** ${event.service}`,
-    `- **Status:** ${event.status}`, `- **Reason:** ${event.event.reason}`,
-    `- **Evidence:** ${evidenceText}`, `- **Time:** ${event.event.timeDate}`,
+    `- **Status:** ${event.status}`, `- **Reason:** ${_escHtml(event.event.reason)}`,
+    `- **Evidence:** ${_escHtml(evidenceText)}`, `- **Time:** ${event.event.timeDate}`,
     '', '## Conversation', '',
   ];
   let prevTs = event.conversation[0]?.timestamp || 0;
@@ -35,16 +44,27 @@ function eventToMarkdown(event: { id: string; source: string; status: string; se
     prevTs = turn.timestamp;
     if (turn.actor === 'user') {
       const text = turn.thoughts || turn.result || '';
-      if (text) lines.push(`**Message:** ${text}`);
+      if (text) lines.push(`**Message:** ${_escHtml(text)}`);
     } else if (turn.action === 'tool_result') {
       const text = turn.result || turn.thoughts || '';
-      if (text) lines.push(`**Evidence:** ${text}`);
+      if (text) lines.push(`**Evidence:** ${_escHtml(text)}`);
     } else {
-      if (turn.thoughts) lines.push(`**Thoughts:** ${turn.thoughts}`);
-      if (turn.result) lines.push(`**Result:** ${turn.result}`);
+      if (turn.thoughts) lines.push(`**Thoughts:** ${_escHtml(turn.thoughts)}`);
+      if (turn.result) lines.push(`**Result:** ${_escHtml(turn.result)}`);
     }
-    if (turn.plan) lines.push(`**Plan:**\n${turn.plan}`);
-    if (turn.evidence) lines.push(`**Evidence:** ${turn.evidence}`);
+    if (turn.plan) lines.push(`**Plan:**\n${_escHtml(turn.plan)}`);
+    if (turn.evidence) lines.push(`**Evidence:** ${_escHtml(turn.evidence)}`);
+    if (turn.attachments?.length) {
+      lines.push(`**Attachments:** ${turn.attachments.map((a) => _escHtml(a.name)).join(', ')}`);
+      for (const att of turn.attachments) {
+        if (att.kind === 'text' && att.text_content) {
+          const escaped = _escHtml(att.text_content).replace(/\n$/, '');
+          const maxTicks = (escaped.match(/`+/g) ?? []).reduce((m, r) => Math.max(m, r.length), 0);
+          const fence = '`'.repeat(Math.max(4, maxTicks + 1));
+          lines.push(`**Attachment (${_escHtml(att.name)}):**\n${fence}\n${escaped}\n${fence}`);
+        }
+      }
+    }
     if (turn.selectedAgents) lines.push(`**Selected Agents:** ${turn.selectedAgents.join(', ')}`);
     if (turn.pendingApproval) lines.push('**Pending Approval:** YES');
     if (turn.waitingFor) lines.push(`**Waiting For:** ${turn.waitingFor}`);

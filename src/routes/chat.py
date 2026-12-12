@@ -39,8 +39,14 @@ from ..iam.authz_tenancy import can_mutate_tenant_item, resolve_interactive_scop
 from ..iam.authz_tenant_deps import extract_requested_scope
 from ..iam.models import IAMForbiddenError
 from ..iam.runtime import is_iam_enabled
-from ..models import ConversationTurn, EventEvidence
+from ..models import ConversationTurn, EventEvidence, TurnAttachment
 from ..state.blackboard import BlackboardState
+from ..utils.attachment_limits import enforce_event_attachment_budget
+from ..utils.attachments import (
+    AttachmentValidationError,
+    synthesize_attachment_seed_text,
+    validate_turn_attachments,
+)
 from ..utils.prompt_sanitize import fallback_title
 
 logger = logging.getLogger(__name__)
@@ -50,10 +56,14 @@ router = APIRouter(prefix="/chat", tags=["chat"])
 
 class ChatEventRequest(BaseModel):
     """Request to create a chat event, or reply to an existing one."""
-    message: str = Field(..., description="User message or request")
+    message: str = Field("", description="User message or request")
     service: str = Field("general", description="Target service (or 'general')")
     event_id: str | None = Field(
         None, description="If set, append to this event instead of creating a new one"
+    )
+    image: str | None = Field(None, description="Optional legacy base64 image data URI")
+    attachments: list[TurnAttachment] | None = Field(
+        None, description="Optional multimodal/text turn attachments"
     )
 
 
@@ -85,6 +95,15 @@ async def create_chat_event(
     auth_enabled = auth.is_auth_enabled()
     iam_active = auth_enabled and is_iam_enabled()
     try:
+        try:
+            scrubbed_atts, first_image = validate_turn_attachments(
+                request.attachments, legacy_image=request.image
+            )
+        except AttachmentValidationError as exc:
+            raise HTTPException(status_code=exc.status_code, detail=str(exc))
+        if not request.message.strip() and not scrubbed_atts and not first_image:
+            raise HTTPException(status_code=422, detail="Message or attachment required")
+
         if request.event_id:
             existing = await blackboard.get_event(request.event_id)
             if existing:
@@ -104,6 +123,11 @@ async def create_chat_event(
                         logger.warning("[Audit] Denied chat append: event_id=%s caller_email=%s owner_email=%s", request.event_id, user.email, existing.created_by_email)
                         raise HTTPException(status_code=403, detail="Not authorized to post to this event")
                     if auth_enabled and not user.email: raise HTTPException(status_code=401, detail="Authentication required")
+
+                try:
+                    enforce_event_attachment_budget(existing.conversation, scrubbed_atts, legacy_image=first_image)
+                except AttachmentValidationError as exc:
+                    raise HTTPException(status_code=exc.status_code, detail=str(exc))
                 logger.info(
                     "[Audit] Allowed chat append: event_id=%s caller_email=%s owner_email=%s",
                     request.event_id, user.email, existing.created_by_email,
@@ -113,9 +137,16 @@ async def create_chat_event(
                     actor="user",
                     action="message",
                     thoughts=request.message,
+                    image=first_image,
+                    attachments=scrubbed_atts or None,
                     user_name=prompt_display_name(user),
                 )
-                await blackboard.append_turn(request.event_id, turn)
+                try:
+                    await blackboard.append_turn(request.event_id, turn)
+                except AttachmentValidationError as exc:
+                    raise HTTPException(status_code=exc.status_code, detail=str(exc))
+                except RuntimeError as exc:
+                    raise HTTPException(status_code=503, detail="Concurrent update conflict; please retry.") from exc
                 try:
                     brain = await get_brain()
                     brain.clear_waiting(request.event_id)
@@ -155,16 +186,23 @@ async def create_chat_event(
             actor="user",
             action="message",
             thoughts=request.message,
+            image=first_image,
+            attachments=scrubbed_atts or None,
             user_name=prompt_display_name(user),
         )
-        fallback = fallback_title(request.message)
+        seed_text = (
+            request.message
+            if request.message.strip()
+            else (synthesize_attachment_seed_text(scrubbed_atts) or "Attached: image")
+        )
+        fallback = fallback_title(seed_text)
         create_kwargs = {"workspace_scope": stamp.workspace_scope, "team_id": stamp.team_id, "workspace_id": stamp.workspace_id} if stamp is not None else {}
         event_id = await blackboard.create_event(
             source="chat",
             service=request.service,
-            reason=request.message,
+            reason=seed_text,
             evidence=EventEvidence(
-                display_text=request.message,
+                display_text=seed_text,
                 source_type="chat",
                 triggered_by=prompt_display_name(user) or display_label,
                 domain="disorder",
@@ -178,7 +216,7 @@ async def create_chat_event(
         )
         try:
             brain = await get_brain()
-            spawn_event_namer_task(blackboard, brain, event_id, request.message, "chat")
+            spawn_event_namer_task(blackboard, brain, event_id, seed_text, "chat")
         except Exception as e:
             logger.warning("Failed to spawn event namer task for %s: %s", event_id, e)
         logger.info(f"Chat event created: {event_id} for service {request.service}")

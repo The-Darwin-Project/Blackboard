@@ -551,3 +551,69 @@ class TestJiraIssueDiffers:
         assert Brain._extract_jira_context(ctrl_doc) == (True, "VMER-2464FAKE")
         assert Brain._extract_jira_context(whitespace_ctrl_doc) == (True, "VMER-2464")
         assert Brain._extract_jira_context(only_ctrl_doc) == (True, None)
+
+
+class TestTurnToPartsImageAttachmentDedup:
+    """Step 3: turn_to_parts treats turn.attachments as authoritative and falls back to turn.image only when empty."""
+
+    def test_deduplicates_legacy_image_when_attachments_non_empty(self):
+        """Given a user turn with both turn.attachments (authoritative image) and legacy turn.image,
+        When Brain._turn_to_parts runs,
+        Then only 1 image bytes part is emitted from turn.attachments (legacy turn.image is not duplicated).
+        """
+        import base64
+        from src.models import ConversationTurn, TurnAttachment
+
+        att_png_raw = b"\x89PNG\r\n\x1a\n" + b"AUTH" * 4
+        legacy_png_raw = b"\x89PNG\r\n\x1a\n" + b"OLD!" * 4
+        att_png_url = f"data:image/png;base64,{base64.b64encode(att_png_raw).decode('ascii')}"
+        legacy_png_url = f"data:image/png;base64,{base64.b64encode(legacy_png_raw).decode('ascii')}"
+        turn = ConversationTurn(
+            turn=1,
+            actor="user",
+            action="message",
+            thoughts="See screenshot",
+            image=legacy_png_url,
+            attachments=[
+                TurnAttachment(
+                    name="shot.png",
+                    mime_type="image/png",
+                    kind="image",
+                    size_bytes=len(att_png_url),
+                    data_url=att_png_url,
+                )
+            ],
+        )
+
+        parts = Brain._turn_to_parts(turn)
+        byte_parts = [p for p in parts if "bytes" in p]
+        assert len(byte_parts) == 1
+        assert byte_parts[0]["bytes"] == att_png_raw
+        assert byte_parts[0]["mime_type"] == "image/png"
+
+    def test_falls_back_to_legacy_image_when_attachments_none_or_empty(self):
+        """Given a user turn with legacy turn.image and attachments=None or [],
+        When Brain._turn_to_parts runs,
+        Then 1 image bytes part is emitted from turn.image.
+        """
+        import base64
+        from src.models import ConversationTurn
+
+        png_raw = b"\x89PNG\r\n\x1a\n" + b"\x00" * 16
+        png_url = f"data:image/png;base64,{base64.b64encode(png_raw).decode('ascii')}"
+
+        for att_val in (None, []):
+            turn = ConversationTurn(
+                turn=1,
+                actor="user",
+                action="message",
+                thoughts="Legacy screenshot",
+                image=png_url,
+                attachments=att_val,
+            )
+            parts = Brain._turn_to_parts(turn)
+            byte_parts = [p for p in parts if "bytes" in p]
+            assert len(byte_parts) == 1
+            assert byte_parts[0]["bytes"] == png_raw
+            assert byte_parts[0]["mime_type"] == "image/png"
+

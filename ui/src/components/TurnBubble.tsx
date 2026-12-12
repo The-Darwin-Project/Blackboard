@@ -19,6 +19,7 @@ import MarkdownViewer from './MarkdownViewer';
 import { ApprovalDecisionCard } from './approval/ApprovalDecisionCard';
 import { ApprovalResolvedSummary } from './approval/ApprovalResolvedSummary';
 import ExtendedThinkingAccordion from './workspace/ExtendedThinkingAccordion';
+import TurnAttachments from './TurnAttachments';
 
 export function StatusBadge({ status }: { status: string }) {
   const s = STATUS_COLORS[status] || STATUS_COLORS.closed;
@@ -320,19 +321,7 @@ export default function TurnBubble({ turn, eventId, attachment, recallApplied, o
       </div>
       <div data-testid="turn-bubble-body" style={{ overflowX: 'auto' }}>
         {turn.thoughts && <MarkdownPreview source={turn.thoughts} style={{ margin: '4px 0', fontSize: 14, background: 'transparent', color: '#e2e8f0' }} wrapperElement={{ 'data-color-mode': 'dark' }} />}
-        {turn.image && (
-          <img
-            src={turn.image}
-            alt="User attachment"
-            style={{ maxWidth: 400, maxHeight: 300, borderRadius: 8, border: '1px solid #334155', marginTop: 4, cursor: 'pointer', marginLeft: 0, display: 'block' }}
-            onClick={(e) => {
-              const src = (e.target as HTMLImageElement).src;
-              if (src && (src.startsWith('data:image/') || src.startsWith('blob:') || src.startsWith('http://') || src.startsWith('https://'))) {
-                window.open(src, '_blank', 'noopener,noreferrer');
-              }
-            }}
-          />
-        )}
+        <TurnAttachments attachments={turn.attachments} legacyImage={turn.image} />
         {turn.result && (
           turn.actor === 'developer' && turn.result.includes('## Developer Result') && turn.result.includes('## QE Assessment') ? (
             <HuddleResultViewer result={turn.result} />

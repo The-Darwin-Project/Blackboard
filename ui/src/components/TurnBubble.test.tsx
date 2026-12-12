@@ -18,7 +18,7 @@
  */
 import type { ComponentProps } from 'react';
 import { render, screen, fireEvent, waitFor } from '@testing-library/react';
-import { describe, it, expect, beforeEach, vi } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import TurnBubble from './TurnBubble';
 import type { ConversationTurn, MessageStatus } from '../api/types';
 
@@ -117,6 +117,76 @@ function renderTurnBubble(
 // Layer 1 & 2: Domain Scenarios & DSL
 // =============================================================================
 describe('TurnBubble: Unified Actor Bubble Cards (ATDD T-1 - T-9)', () => {
+  it('H-1 Test A: .mermaid attachment -> fixed text fence (NO mermaid fence)', () => {
+    const attachments = [{
+      name: 'diagram.mermaid',
+      mime_type: 'text/plain',
+      kind: 'text' as const,
+      size_bytes: 50,
+      text_content: 'graph TD\n<img src=x onerror="window.__xss=1">',
+    }];
+    // NOTE: Type cast if needed, but should match ConversationTurn's attachments array.
+    renderTurnBubble({ actor: 'developer', action: 'message', thoughts: 'diagram', attachments });
+    
+    const chip = screen.getByText('diagram.mermaid');
+    fireEvent.click(chip);
+    
+    const content = screen.getByTestId('markdown-viewer-content').textContent;
+    expect(content).toContain('````text\ngraph TD\n<img src=x onerror="window.__xss=1">\n````');
+    expect(content).not.toContain('````mermaid');
+  });
+
+  it('H-1 Test B: MermaidBlock safe .catch fallback', async () => {
+    // We need the actual MermaidBlock for this test
+    const { default: ActualMermaidBlock } = await vi.importActual<{ default: React.ComponentType<{ code: string }> }>('./MermaidBlock');
+    const actualMermaid = await vi.importActual<{ default: { render: (id: string, text: string) => Promise<{ svg: string }> } }>('mermaid');
+    
+    const renderSpy = vi.spyOn(actualMermaid.default, 'render').mockRejectedValueOnce(new Error('parse err'));
+
+    const { container } = render(<ActualMermaidBlock code={'graph TD\n<img src=x onerror="window.__xss=1">'} />);
+    
+    await waitFor(() => {
+      expect(container.querySelector('pre')).toBeInTheDocument();
+    });
+    
+    expect(container.querySelector('img')).toBeNull();
+    expect(container.querySelector('pre')?.textContent).toContain('<img src=x');
+    renderSpy.mockRestore();
+  });
+
+  it('M-12: rejects unsafe image URIs while allowing safe ones', () => {
+    const unsafeUris = [
+      'data:image/svg+xml;base64,PHN2Zz4=',
+      'javascript:alert(1)',
+      'data:text/html;base64,PHNjcmlwdD4=',
+    ];
+    
+    for (const uri of unsafeUris) {
+      const { container, unmount } = renderTurnBubble({
+        actor: 'user',
+        action: 'message',
+        image: uri,
+      });
+      expect(container.querySelectorAll('img')).toHaveLength(0);
+      unmount();
+    }
+    
+    const safeUris = [
+      'https://example.com/test.png',
+      'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII='
+    ];
+    
+    for (const uri of safeUris) {
+      const { container, unmount } = renderTurnBubble({
+        actor: 'user',
+        action: 'message',
+        image: uri,
+      });
+      expect(container.querySelectorAll('img')).toHaveLength(1);
+      unmount();
+    }
+  });
+
   it('T-1: Given a user message turn, When rendered in TurnBubble, Then it renders strictly left-aligned with operator styling', () => {
     renderTurnBubble({
       actor: 'user',
@@ -912,5 +982,213 @@ describe('TurnBubble: ResultViewer Expand/Collapse (T-18)', () => {
   it('T-18b: Given an execute turn with result <= 500 chars, When rendered, Then no Expand control is shown', () => {
     renderTurnBubble({ actor: 'developer', action: 'execute', result: 'short result' });
     expect(screen.queryByRole('button', { name: 'Expand' })).toBeNull();
+  });
+});
+
+// =============================================================================
+// T-6: TurnAttachments deduplication, Blob URLs, unmount revoke & dynamic fence
+// =============================================================================
+describe('TurnBubble & TurnAttachments safe viewer (T-6)', () => {
+  const TINY_PNG_DATA_URL =
+    'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=';
+  const TINY_PDF_DATA_URL = 'data:application/pdf;base64,JVBERi0xLjQK';
+
+  let origCreateObjectURL: typeof URL.createObjectURL;
+  let origRevokeObjectURL: typeof URL.revokeObjectURL;
+  let createObjectUrlMock: ReturnType<typeof vi.fn>;
+  let revokeObjectUrlMock: ReturnType<typeof vi.fn>;
+  let windowOpenSpy: ReturnType<typeof vi.spyOn>;
+
+  beforeEach(() => {
+    origCreateObjectURL = URL.createObjectURL;
+    origRevokeObjectURL = URL.revokeObjectURL;
+    let urlCounter = 0;
+    createObjectUrlMock = vi.fn(() => `blob:http://localhost/mock-${++urlCounter}`);
+    revokeObjectUrlMock = vi.fn();
+    URL.createObjectURL = createObjectUrlMock as unknown as typeof URL.createObjectURL;
+    URL.revokeObjectURL = revokeObjectUrlMock as unknown as typeof URL.revokeObjectURL;
+    windowOpenSpy = vi.spyOn(window, 'open').mockImplementation(() => null);
+  });
+
+  afterEach(() => {
+    URL.createObjectURL = origCreateObjectURL;
+    URL.revokeObjectURL = origRevokeObjectURL;
+    windowOpenSpy.mockRestore();
+  });
+
+  it('T-6a: Given turn.attachments with an image AND legacy turn.image, When rendered, Then only 1 image preview renders', () => {
+    const { container } = renderTurnBubble({
+      actor: 'user',
+      action: 'message',
+      thoughts: 'screenshot attached',
+      image: TINY_PNG_DATA_URL,
+      attachments: [
+        {
+          name: 'screenshot.png',
+          mime_type: 'image/png',
+          kind: 'image',
+          size_bytes: 96,
+          data_url: TINY_PNG_DATA_URL,
+        },
+      ],
+    });
+
+    const imgs = container.querySelectorAll('img');
+    expect(imgs).toHaveLength(1);
+    expect(imgs[0].alt).toBe('screenshot.png');
+  });
+
+  it('M4: Given turn.attachments with a text item AND legacy turn.image, When rendered, Then BOTH the text chip and the image preview render', () => {
+    const { container } = renderTurnBubble({
+      actor: 'user',
+      action: 'message',
+      thoughts: 'text and legacy image',
+      image: TINY_PNG_DATA_URL,
+      attachments: [
+        {
+          name: 'notes.txt',
+          mime_type: 'text/plain',
+          kind: 'text',
+          size_bytes: 5,
+          text_content: 'hello',
+        },
+      ],
+    });
+
+    const imgs = container.querySelectorAll('img');
+    expect(imgs).toHaveLength(1);
+    expect(imgs[0].alt).toBe('User attachment');
+    expect(screen.getByText('notes.txt')).toBeInTheDocument();
+  });
+
+  it('T-6b: Given image and PDF attachments, When clicked, Then they open via Blob + URL.createObjectURL (not data: URI) and unmount revokes object URLs', () => {
+    const { unmount } = renderTurnBubble({
+      actor: 'user',
+      action: 'message',
+      thoughts: 'files',
+      attachments: [
+        {
+          name: 'diag.png',
+          mime_type: 'image/png',
+          kind: 'image',
+          size_bytes: 96,
+          data_url: TINY_PNG_DATA_URL,
+        },
+        {
+          name: 'runbook.pdf',
+          mime_type: 'application/pdf',
+          kind: 'pdf',
+          size_bytes: 128,
+          data_url: TINY_PDF_DATA_URL,
+        },
+      ],
+    });
+
+    fireEvent.click(screen.getByAltText('diag.png'));
+    expect(createObjectUrlMock).toHaveBeenCalledTimes(1);
+    expect(createObjectUrlMock).toHaveBeenCalledWith(expect.any(Blob));
+    expect(windowOpenSpy).toHaveBeenCalledWith('blob:http://localhost/mock-1', '_blank', 'noopener,noreferrer');
+    expect(windowOpenSpy).not.toHaveBeenCalledWith(expect.stringMatching(/^data:/), expect.anything(), expect.anything());
+
+    fireEvent.click(screen.getByText('runbook.pdf'));
+    expect(createObjectUrlMock).toHaveBeenCalledTimes(2);
+    expect(windowOpenSpy).toHaveBeenCalledWith('blob:http://localhost/mock-2', '_blank', 'noopener,noreferrer');
+
+    unmount();
+    expect(revokeObjectUrlMock).toHaveBeenCalledWith('blob:http://localhost/mock-1');
+    expect(revokeObjectUrlMock).toHaveBeenCalledWith('blob:http://localhost/mock-2');
+  });
+
+  it('T-6c: Given a text attachment containing ``` and <script>alert(1)</script>, When clicked, Then MarkdownViewer receives N+1 dynamically fenced content', () => {
+    const maliciousText = '```\n<script>alert(1)</script>\n```\n';
+    renderTurnBubble({
+      actor: 'user',
+      action: 'message',
+      thoughts: 'inspect log',
+      attachments: [
+        {
+          name: 'evil.log',
+          mime_type: 'text/plain',
+          kind: 'text',
+          size_bytes: maliciousText.length,
+          text_content: maliciousText,
+        },
+      ],
+    });
+
+    fireEvent.click(screen.getByText('evil.log'));
+
+    expect(screen.getByTestId('markdown-viewer')).toBeInTheDocument();
+    expect(screen.getByTestId('markdown-viewer-filename').textContent).toBe('evil.log');
+    const renderedContent = screen.getByTestId('markdown-viewer-content').textContent ?? '';
+
+    const match = renderedContent.match(/^(`{4,}|~{3,})[^\n]*\n([\s\S]*)\n\1\s*$/);
+    expect(match).not.toBeNull();
+    expect(match![2]).toContain('<script>alert(1)</script>');
+  });
+
+  it('T-6d: Given legacy turn.image without turn.attachments, When clicked, Then it opens via safe Blob URL (not data: URI) and revokes on unmount', () => {
+    const { unmount } = renderTurnBubble({
+      actor: 'user',
+      action: 'message',
+      thoughts: 'legacy screenshot',
+      image: TINY_PNG_DATA_URL,
+    });
+
+    const img = screen.getByAltText('User attachment');
+    fireEvent.click(img);
+
+    expect(createObjectUrlMock).toHaveBeenCalledTimes(1);
+    expect(createObjectUrlMock).toHaveBeenCalledWith(expect.any(Blob));
+    expect(windowOpenSpy).toHaveBeenCalledWith('blob:http://localhost/mock-1', '_blank', 'noopener,noreferrer');
+    expect(windowOpenSpy).not.toHaveBeenCalledWith(expect.stringMatching(/^data:/), expect.anything(), expect.anything());
+
+    unmount();
+    expect(revokeObjectUrlMock).toHaveBeenCalledWith('blob:http://localhost/mock-1');
+  });
+
+  it('LOW #12: Given untrusted data URLs in legacy image or attachments, When rendered, Then no malicious <img> tags are mounted', () => {
+    const { container } = renderTurnBubble({
+      actor: 'user',
+      action: 'message',
+      thoughts: 'malicious screenshot',
+      image: 'javascript:alert(1)',
+      attachments: [
+        {
+          name: 'safe.png',
+          mime_type: 'image/png',
+          kind: 'image',
+          size_bytes: 96,
+          data_url: TINY_PNG_DATA_URL,
+        },
+        {
+          name: 'malicious.html',
+          mime_type: 'text/html',
+          kind: 'image',
+          size_bytes: 20,
+          data_url: 'data:text/html;base64,PHNjcmlwdD4=',
+        },
+        {
+          name: 'malicious.svg',
+          mime_type: 'image/svg+xml',
+          kind: 'image',
+          size_bytes: 20,
+          data_url: 'javascript:alert(2)',
+        }
+      ],
+    });
+
+    const imgs = Array.from(container.querySelectorAll('img'));
+    
+    // The safe image should render
+    const safeImages = imgs.filter(img => img.src === TINY_PNG_DATA_URL);
+    expect(safeImages).toHaveLength(1);
+
+    // No javascript: or data:text/html: should be rendered
+    const maliciousImages = imgs.filter(img => 
+      img.src.startsWith('javascript:') || 
+      img.src.startsWith('data:text/html')
+    );
+    expect(maliciousImages).toHaveLength(0);
   });
 });

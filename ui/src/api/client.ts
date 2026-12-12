@@ -34,6 +34,7 @@ import type {
   ReportMeta,
   Service,
   TopologyResponse,
+  TurnAttachment,
   WorkspaceScope,
 } from './types';
 
@@ -280,9 +281,16 @@ export async function getEvents(
 export async function createChatEvent(
   message: string,
   service?: string,
-  eventId?: string
+  eventId?: string,
+  options?: { image?: string; attachments?: TurnAttachment[] }
 ): Promise<ChatEventResponse> {
-  const request: ChatEventRequest = { message, service, event_id: eventId };
+  const request: ChatEventRequest = {
+    message,
+    service,
+    event_id: eventId,
+    ...(options?.image ? { image: options.image } : {}),
+    ...(options?.attachments?.length ? { attachments: options.attachments } : {}),
+  };
   return fetchApi<ChatEventResponse>('/chat/', {
     method: 'POST',
     body: JSON.stringify(request),
