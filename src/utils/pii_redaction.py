@@ -31,8 +31,6 @@ Archivist Ranking API redaction is a separate restore (not wired on this branch)
 """
 from __future__ import annotations
 
-import base64
-import binascii
 import re
 
 # Quantifiers are BOUNDED (RFC 5321: local part <= 64, domain <= 255). Unbounded `+` made a long
@@ -110,16 +108,9 @@ def _redact_token_secrets(text: str) -> str:
     text = _SLACK_TOKEN_RE.sub("[redacted-slack-token]", text)
     text = _BEARER_TOKEN_RE.sub("Bearer [redacted-token]", text)
     def _basic_auth_repl(m):
-        raw = m.group(1)
-        padded = raw + "=" * ((-len(raw)) % 4) if len(raw) % 4 != 0 and "=" not in raw else raw
-        try:
-            decoded = base64.b64decode(padded, validate=True)
-            decoded_str = decoded.decode("utf-8")
-        except (binascii.Error, ValueError, UnicodeDecodeError):
+        if re.fullmatch(r"[A-Za-z][a-z]{7,}", m.group(1)):
             return m.group(0)
-        if ":" in decoded_str and all(ch.isprintable() for ch in decoded_str):
-            return "Basic [redacted-token]"
-        return m.group(0)
+        return "Basic [redacted-token]"
 
     text = _BASIC_AUTH_RE.sub(_basic_auth_repl, text)
 

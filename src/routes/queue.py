@@ -721,7 +721,6 @@ async def reject_event(
     # A rejection supersedes any prior approval stamp on this event -- otherwise
     # GET /{event_id}/approval keeps reporting approved=true with a stale approved_mr_sha
     # from an earlier (now-superseded) plan revision at the same commit SHA.
-    was_cleared = False
     if (
         event.approved_by
         or event.approved_mr_id
@@ -737,7 +736,6 @@ async def reject_event(
         )
         if inspect.isawaitable(clear_res):
             await clear_res
-        was_cleared = True
 
     turn = ConversationTurn(
         turn=len(event.conversation) + 1,
@@ -749,13 +747,10 @@ async def reject_event(
     try:
         await blackboard.append_turn(event_id, turn)
     except AttachmentValidationError as exc:
-        if was_cleared:
-            await _wake_brain_after_decision(event_id, "reject_event")
         raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
     except RuntimeError as exc:
-        logger.warning(f"reject_event append_turn failed on {event_id} (stamp cleared): {exc}")
-        await _wake_brain_after_decision(event_id, "reject_event")
-        raise HTTPException(status_code=503, detail="Rejection recorded, but turn log hit a concurrent update; processing resumed.") from exc
+        logger.warning("reject_event append_turn failed on %s: %s", event_id, exc)
+        raise HTTPException(status_code=503, detail="Rejection not recorded; please retry.") from exc
 
     await _wake_brain_after_decision(event_id, "reject_event")
 

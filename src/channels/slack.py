@@ -625,10 +625,7 @@ class SlackChannel:
             await self._blackboard.append_turn(event_id, turn)
         except RuntimeError as exc:
             logger.warning(f"Slack approve append_turn failed on {event_id}: {exc}")
-            try:
-                await client.chat_postEphemeral(channel=channel, user=user, text="Decision recorded, but appending turn failed due to concurrent update error.", timeout=_SLACK_API_TIMEOUT)
-            except Exception:
-                pass
+            await self._post_ephemeral_notice(client, channel=channel, user=user, text="Decision recorded, but appending turn failed due to concurrent update error.")
         self._brain.clear_waiting(event_id)
         await self._brain.resume_if_parked(event_id)
         self._brain.enqueue_for_processing(event_id)
@@ -856,12 +853,9 @@ class SlackChannel:
                 turn = ConversationTurn(turn=len(event_doc.conversation) + 1, actor="user", action="message", thoughts=text, source="slack", user_name=display_name)
                 try:
                     await self._blackboard.append_turn(existing_event_id, turn)
-                except RuntimeError as exc: # catches RuntimeError and AttachmentValidationError
+                except RuntimeError as exc:
                     logger.warning(f"Slack app_mention append_turn failed on {existing_event_id}: {exc}")
-                    try:
-                        await client.chat_postEphemeral(channel=channel, user=user_id, text="Failed to record message due to a concurrent update error; please retry.", timeout=_SLACK_API_TIMEOUT)
-                    except Exception:
-                        pass
+                    await self._post_ephemeral_notice(client, channel=channel, user=user_id, thread_ts=thread_ts, text="Failed to record message due to a concurrent update error; please retry.")
                     return
                 self._brain.clear_waiting(existing_event_id)
                 await self._brain.resume_if_parked(existing_event_id)
@@ -979,13 +973,13 @@ class SlackChannel:
             await self._blackboard.append_turn(event_id, turn)
         except RuntimeError as exc:
             logger.warning(f"Slack on_dm_message append_turn failed on {event_id}: {exc}")
-            try:
-                if is_channel_thread:
-                    await client.chat_postEphemeral(channel=channel, user=user, text="Failed to record message due to concurrent update error.", timeout=_SLACK_API_TIMEOUT)
-                else:
-                    await client.chat_postMessage(channel=channel, thread_ts=thread_ts, text="Failed to record message due to concurrent update error.")
-            except Exception:
-                pass
+            if is_channel_thread:
+                await self._post_ephemeral_notice(client, channel=channel, user=user, text="Failed to record message due to concurrent update error.")
+            else:
+                try:
+                    await asyncio.wait_for(client.chat_postMessage(channel=channel, thread_ts=thread_ts, text="Failed to record message due to concurrent update error."), timeout=_SLACK_API_TIMEOUT)
+                except Exception:
+                    pass
             return
         if is_channel_thread:
             await self._safe_react(client, channel, event_ts, "eyes")
@@ -1284,10 +1278,8 @@ class SlackChannel:
                 await self._blackboard.append_turn(event_id, turn)
             except RuntimeError as exc:
                 logger.warning(f"Slack reject append_turn failed on {event_id}: {exc}")
-                try:
-                    await client.chat_postEphemeral(channel=channel, user=user, text="Decision recorded, but appending turn failed due to concurrent update error.", timeout=_SLACK_API_TIMEOUT)
-                except Exception:
-                    pass
+                await self._post_ephemeral_notice(client, channel=channel, user=user, thread_ts=msg_ts, text="Rejection not recorded due to a concurrent update error; please retry.")
+                return
             self._brain.clear_waiting(event_id)
             await self._brain.resume_if_parked(event_id)
             self._brain.enqueue_for_processing(event_id)
@@ -2100,6 +2092,15 @@ class SlackChannel:
         if self._handler:
             await self._handler.close_async()
             logger.info("Slack Socket Mode disconnected")
+
+    async def _post_ephemeral_notice(self, client, *, channel: str, user: str, text: str, thread_ts: str | None = None) -> None:
+        try:
+            kwargs = {"channel": channel, "user": user, "text": text}
+            if thread_ts:
+                kwargs["thread_ts"] = thread_ts
+            await asyncio.wait_for(client.chat_postEphemeral(**kwargs), timeout=_SLACK_API_TIMEOUT)
+        except Exception:
+            pass
 
     @staticmethod
     async def _safe_react(client: Any, channel: str, ts: str, reaction: str) -> None:

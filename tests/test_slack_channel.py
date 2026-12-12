@@ -353,8 +353,11 @@ class TestAppMentionReplyEnqueues:
 
         client.reactions_add.assert_not_called()
         client.chat_postEphemeral.assert_called_once()
-        msg = client.chat_postEphemeral.call_args[1]["text"]
+        kwargs = client.chat_postEphemeral.call_args.kwargs or client.chat_postEphemeral.call_args[1]
+        msg = kwargs["text"]
         assert "unavailable" in msg.lower() or "retry" in msg.lower() or "error" in msg.lower()
+        assert "thread_ts" in kwargs
+        assert "timeout" not in kwargs
 
     @pytest.mark.asyncio
     async def test_reply_on_open_event_enqueues(self):
@@ -573,7 +576,7 @@ class TestApproveRejectActionsEnqueue:
         sc._brain.enqueue_for_processing.assert_called_once_with("evt-appr-err")
 
     @pytest.mark.asyncio
-    async def test_reject_enqueues_on_append_turn_runtime_error(self):
+    async def test_reject_aborts_without_waking_on_append_turn_runtime_error(self):
         sc, captured = _make_channel()
         handle_reject = captured["action:darwin_reject"]
         sc._blackboard.get_event.return_value = _mock_event_doc(event_id="evt-rej-err")
@@ -584,9 +587,13 @@ class TestApproveRejectActionsEnqueue:
         await handle_reject(ack, self._action_body(event_id="evt-rej-err"), client)
 
         ack.assert_awaited_once()
-        sc._brain.clear_waiting.assert_called_once_with("evt-rej-err")
-        sc._brain.resume_if_parked.assert_called_once_with("evt-rej-err")
-        sc._brain.enqueue_for_processing.assert_called_once_with("evt-rej-err")
+        sc._brain.clear_waiting.assert_not_called()
+        sc._brain.resume_if_parked.assert_not_called()
+        sc._brain.enqueue_for_processing.assert_not_called()
+        client.chat_postEphemeral.assert_called_once()
+        kwargs = client.chat_postEphemeral.call_args.kwargs or client.chat_postEphemeral.call_args[1]
+        assert "thread_ts" in kwargs
+        assert "timeout" not in kwargs
 
 
 # ---------------------------------------------------------------------------

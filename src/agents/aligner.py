@@ -701,7 +701,7 @@ class Aligner:
                 try:
                     await self.blackboard.append_turn(eid, turn)
                 except RuntimeError as exc:
-                    logger.warning("Aligner notify append_turn conflict for %s (will retry next cycle): %s", eid, exc)
+                    logger.warning("Aligner notify append_turn conflict for %s: %s", eid, exc)
                     continue
                 logger.info(f"Aligner notified active event {eid}: {message}")
 

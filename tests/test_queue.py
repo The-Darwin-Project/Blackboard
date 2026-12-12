@@ -327,9 +327,10 @@ async def test_reject_event_returns_503_on_append_turn_runtime_error():
     )
 
     assert resp.status_code == 503
-    mock_brain.clear_waiting.assert_called_once_with("evt-rej-err")
-    mock_brain.resume_if_parked.assert_awaited_once_with("evt-rej-err")
-    mock_brain.enqueue_for_processing.assert_called_once_with("evt-rej-err")
+    assert "retry" in resp.text.lower() or "not recorded" in resp.text.lower()
+    mock_brain.clear_waiting.assert_not_called()
+    mock_brain.resume_if_parked.assert_not_awaited()
+    mock_brain.enqueue_for_processing.assert_not_called()
 
 
 @pytest.mark.asyncio

@@ -379,8 +379,9 @@ def test_m5_bare_tokens_and_json_quoted():
 class TestRedactAdditionalSecretFormats:
     def test_basic_auth_preserves_english_prose_and_redacts_valid_creds(self):
         from src.utils.pii_redaction import redact_secrets_only, redact_pii
+        import base64
         
-        prose_list = ["Basic configuration", "Basic authentication", "Basic installation", "Basic documentation"]
+        prose_list = ["Basic configuration", "Basic authentication", "Basic Authentication", "Basic installation", "Basic documentation"]
         for p in prose_list:
             assert redact_secrets_only(p) == p
             assert redact_pii(p) == p
@@ -390,6 +391,24 @@ class TestRedactAdditionalSecretFormats:
         
         res2 = redact_secrets_only("Basic YWRtaW46c2VjcmV0")
         assert res2 == "Basic [redacted-token]"
+
+        # N1: Truncated basic creds (len % 4 == 1)
+        res_trunc = redact_secrets_only("Basic YWRtaW46c3VwZXJzZWNyZXRwYXNzd")
+        assert res_trunc == "Basic [redacted-token]"
+
+        # N1: Latin-1 base64 creds
+        b64_latin1 = base64.b64encode(b"user:\xe9").decode()
+        res_latin1 = redact_secrets_only(f"Basic {b64_latin1}")
+        assert res_latin1 == "Basic [redacted-token]"
+
+        # N1: Control/tab-containing base64 creds
+        b64_tab = base64.b64encode(b"user:\tpass").decode()
+        res_tab = redact_secrets_only(f"Basic {b64_tab}")
+        assert res_tab == "Basic [redacted-token]"
+
+        # N1: Colon-less opaque Basic token
+        res_opaque = redact_secrets_only("Basic YWJjZGVmZ2hpamtsbW5vcA==")
+        assert res_opaque == "Basic [redacted-token]"
 
     def test_redact_secrets_only_for_env_vars_and_keys(self):
         from src.utils.pii_redaction import redact_secrets_only
