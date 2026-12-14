@@ -360,6 +360,16 @@ class TestInteractiveEventAndRestartDurability:
         assert await redis.lrange(bb.EVENT_QUEUE, 0, -1) == ["evt-dup"]
 
     @pytest.mark.asyncio
+    async def test_t18_cleanup_jarvis_event_state_clears_poison_dicts_only(self):
+        brain = _make_brain_stub(AsyncMock())
+        brain._poison_recycle_count = {"evt-1": 1}
+        brain._poison_recycle_until = {"evt-1": 9999999999}
+        del brain.cleanup_jarvis_event_state
+        brain.cleanup_jarvis_event_state("evt-1")
+        assert "evt-1" not in brain._poison_recycle_count
+        assert "evt-1" not in brain._poison_recycle_until
+
+    @pytest.mark.asyncio
     async def test_t4d_loop2_per_event_exception_isolation_and_finally_requeue(self):
         bb, redis = _make_fakeredis_bb()
         old_ts = time.time() - 3600.0

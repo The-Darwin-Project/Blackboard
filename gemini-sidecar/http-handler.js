@@ -117,6 +117,12 @@ async function handleRequest(req, res) {
 
   // Health check endpoint
   if (url.pathname === '/health' && req.method === 'GET') {
+    const subreaper = process.env.DARWIN_SUBREAPER_STATUS || 'unknown';
+    if (state.isPoisoned()) {
+      res.writeHead(503, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ status: 'poisoned', reason: state.getPoisonReason(), subreaper }));
+      return;
+    }
     res.writeHead(200, { 'Content-Type': 'application/json' });
     res.end(JSON.stringify({
       status: 'healthy',
@@ -141,6 +147,7 @@ async function handleRequest(req, res) {
         ? fs.readdirSync('/secrets/remote-clusters').filter(d =>
             fs.statSync(`/secrets/remote-clusters/${d}`).isDirectory())
         : [],
+      subreaper,
     }));
     return;
   }

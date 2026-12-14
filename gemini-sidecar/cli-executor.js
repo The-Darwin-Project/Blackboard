@@ -6,7 +6,7 @@
 // 3. [Pattern]: No agent should ever run in plan mode in autonomous sidecars. All agents execute with --dangerously-skip-permissions (when autoApprove !== false).
 // 4. [Pattern]: AGENT_EFFORT_LEVEL -> --effort flag on Claude CLI and Antigravity CLI.
 // 5. [Pattern]: Claude --mcp-config resolved lazily (fs.existsSync at call time) so it picks up ~/.claude.json even when created after module load.
-// 6. [Gotcha]: requestFindings spawns a second CLI process -- keep timeout low (60s) and never reject.
+// 6. [Gotcha]: requestFindings spawns a second CLI process -- keep timeout low (90s) and never reject.
 // 7. [Gotcha]: fs.watch cachedFindings is captured by closure in spawn callbacks -- not in state.js.
 // 8. [Pattern]: is400SessionError detects Claude thinking-block corruption on --resume. executeCLIStreaming retries once without session (_retryWithoutSession flag prevents loops).
 // 9. [Pattern]: options.model/effort/role override env (AGENT_MODEL/AGENT_EFFORT_LEVEL/AGENT_ROLE) at the per-task level.
@@ -35,20 +35,18 @@
 //     A child that exits code 0 / no signal after the watchdog fired is a CLEAN exit and is never downgraded to a failure.
 //     The child 'error' handler must NOT clear the watchdog once it has fired (that would cancel the pending SIGKILL escalation).
 
-const cp = require('child_process');
-const spawn = (...args) => cp.spawn(...args);
-const fs = require('fs');
-const path = require('path');
-const os = require('os');
+const cp = require('child_process'); const crypto = require('crypto');
+const spawn = (...args) => cp.spawn(...args); const fs = require('fs'); const path = require('path'); const os = require('os');
 const { AGENT_CLI, AGY_CLI, AGENT_MODEL, AGENT_ROLE, AGENT_EFFORT_LEVEL, resolveTimeoutMs, MAX_TASK_WALL_MS, MAX_TIMER_MS, DEFAULT_WORK_DIR, FINDINGS_FRESHNESS_MS, STORAGE_PRETASK_TIMEOUT_MS, resolveStorageRoot } = require('./config');
 const state = require('./state');
+const processGroup = require('./process-group'); const trackedSpawn = (...a) => processGroup.trackedSpawn(...a); const signalChildTree = (...a) => processGroup.signalChildTree(...a); const hasValidPgid = (...a) => processGroup.hasValidPgid(...a);
 const { parseStreamLine } = require('./stream-parser');
 const { createTaskUsageAccumulator, inferProvider } = require('./usage-tracker');
 const { wsSend } = require('./ws-utils');
 const { READ_ONLY_ROLES, isReadOnlyRoleName, isMutatingRoleName } = require('./roles');
 const { setupGoogleAuthForAgy } = require('./credentials');
 const { checkAndRecycleStorage, pinTaskCwd, unpinTaskCwd } = require('./storage-recycler');
-
+const { buildFailedResult, isPoisonedProcessFailure, settlePoison } = require('./crash-diagnostics');
 const CLAUDE_JSON_PATH = path.join(os.homedir(), '.claude.json');
 function resolveEffectiveRole(role) {
     const raw = role || AGENT_ROLE || '';
@@ -93,9 +91,7 @@ function settingsFileForRole(role, workStyle) {
 
 // Per-spawn env: the hook scripts (agy path) read DARWIN_WORK_STYLE from the CLI's environment. Set it per child from the
 // task's own workStyle -- never from a process-global write -- so concurrent/rejected tasks cannot change a running task's lock.
-function spawnEnv(workStyle) {
-    return workStyle ? { ...process.env, DARWIN_WORK_STYLE: workStyle } : process.env;
-}
+function spawnEnv(workStyle) { return { ...process.env, ...(workStyle ? { DARWIN_WORK_STYLE: workStyle } : {}), DARWIN_RUN_TOKEN: crypto.randomUUID() }; }
 
 function createLineUsageEmitter(usageAcc, agentCli, model, ws, eventId) {
     if (!usageAcc) return () => {};
@@ -147,10 +143,7 @@ function splitModelEffortSuffix(model, effort) {
 
 function buildCLICommand(prompt, options = {}) {
     const agentCli = options.agentCli || AGENT_CLI;
-    if (agentCli !== 'claude' && agentCli !== 'agy') {
-        throw new Error(`Unsupported AGENT_CLI: ${agentCli}. Supported runtimes: 'claude', 'agy'`);
-    }
-
+    if (agentCli !== 'claude' && agentCli !== 'agy') { throw new Error(`Unsupported AGENT_CLI: ${agentCli}. Supported runtimes: 'claude', 'agy'`); }
     const effectiveRole = resolveEffectiveRole(options.role);
 
     if (agentCli === 'agy') {
@@ -273,7 +266,7 @@ function stdoutFallback(effectiveOutput) {
  * Priority: callback -> cachedFindings -> disk findings -> retry -> stdout tail.
  */
 async function resolveResult(opts) {
-    const { callbackResult, cachedFindings, findingsPath, workDir, autoApprove, effectiveOutput, usageAcc, agentCli, ws, eventId } = opts;
+    const { callbackResult, cachedFindings, findingsPath, workDir, autoApprove, effectiveOutput, usageAcc, agentCli, ws, eventId, sessionId } = opts;
 
     if (callbackResult && callbackResult.length > 0) {
         console.log(`[${new Date().toISOString()}] Using callback result (${callbackResult.length} chars)`);
@@ -294,18 +287,24 @@ async function resolveResult(opts) {
                 console.log(`[${new Date().toISOString()}] Read findings from disk (${content.length} chars)`);
                 return { output: content, source: 'findings' };
             }
-        } catch (err) {
-            console.log(`[${new Date().toISOString()}] Could not read findings file: ${err.message}`);
-        }
+        } catch (err) { console.log(`[${new Date().toISOString()}] Could not read findings file: ${err.message}`); }
+    }
+
+    const task = state.getCurrentTask();
+    const effectiveMode = opts.mode || task?.mode;
+    if (effectiveMode === 'message' || !sessionId) {
+        return { output: stdoutFallback(effectiveOutput), source: 'stdout' };
     }
 
     console.log(`[${new Date().toISOString()}] No findings, requesting report from agent`);
-    const task = state.getCurrentTask();
     const model = task?.model || '';
     const role = task?.role || '';
     const workStyle = task?.workStyle || '';
-    const retryFindings = await requestFindings(workDir, autoApprove, model, role, workStyle, { usageAcc, agentCli, ws, eventId });
+    const retryFindings = await requestFindings(workDir, autoApprove, model, role, workStyle, { usageAcc, agentCli, ws, eventId, sessionId });
     if (retryFindings) {
+        if (typeof retryFindings === 'object' && retryFindings.poisoned) {
+            return { output: stdoutFallback(effectiveOutput), source: 'stdout', poisoned: true };
+        }
         return { output: retryFindings, source: 'findings' };
     }
 
@@ -322,7 +321,11 @@ async function requestFindings(workDir, autoApprove, model, role, workStyle, usa
     // rejection through resolveResult's un-guarded `await requestFindings(...)` call.
     let binary, args;
     try {
-        ({ binary, args } = buildCLICommand(prompt, { autoApprove, model, role, workStyle }));
+        const rawSid = usageOpts.sessionId;
+        const sessionId = (typeof rawSid === 'string' && /^[A-Za-z0-9_-]{2,64}$/.test(rawSid)) ? rawSid : null;
+        if (!sessionId) return null;
+        ({ binary, args } = buildCLICommand(prompt, { autoApprove, sessionId, model, role, workStyle }));
+        if (sessionId && !args.includes('--resume') && !args.includes('--conversation')) args.push('--resume', sessionId);
     } catch (e) {
         console.log(`[${new Date().toISOString()}] Retry findings buildCLICommand failed: ${e.message}`);
         return null;
@@ -333,38 +336,59 @@ async function requestFindings(workDir, autoApprove, model, role, workStyle, usa
         let child = null;
         let lineBuffer = '';
         const timeout = setTimeout(() => {
-            if (child) try { child.kill('SIGKILL'); } catch (_) {}
+            if (child) signalChildTree(child, 'SIGKILL');
             resolve(null);
-        }, 60000);
+        }, 90000);
         if (timeout.unref) timeout.unref();
 
-        child = spawn(binary, args, { env: spawnEnv(workStyle), cwd: workDir, stdio: ['ignore', 'pipe', 'pipe'] });
-        if (child.stdout && usageAcc) {
+        usageOpts.ws?.onActivity?.();
+        let stderr = '';
+        try { child = trackedSpawn((...a) => cp.spawn(...a), binary, args, { env: spawnEnv(workStyle), cwd: workDir, stdio: ['ignore', 'pipe', 'pipe'] }); }
+        catch (err) { clearTimeout(timeout); if (isPoisonedProcessFailure({ errorCode: err.code, errorMessage: err.message })) { state.markPoisoned(err.message); return resolve({ poisoned: true, output: err.message }); } return resolve(null); }
+        if (child.stdout) {
             child.stdout.on('data', (data) => {
-                lineBuffer += data.toString();
-                const lines = lineBuffer.split('\n');
-                lineBuffer = lines.pop();
-                for (const line of lines) emitLineUsage(line);
+                usageOpts.ws?.onActivity?.();
+                if (usageAcc) {
+                    lineBuffer += data.toString();
+                    const lines = lineBuffer.split('\n');
+                    lineBuffer = lines.pop();
+                    for (const line of lines) emitLineUsage(line);
+                }
             });
         }
-        child.on('close', () => {
+        if (child.stderr) {
+            child.stderr.on('data', (data) => {
+                stderr += data.toString();
+            });
+        }
+        child.on('close', (code, signal) => {
             clearTimeout(timeout);
-            emitLineUsage(lineBuffer);
+            if (isPoisonedProcessFailure({ code, signal, stderr })) {
+                state.markPoisoned(stderr || signal || 'Sidecar poisoned');
+                resolve({ poisoned: true, output: stderr || signal || 'Sidecar poisoned' });
+                return;
+            }
+            if (usageAcc && lineBuffer.trim()) {
+                emitLineUsage(lineBuffer);
+            }
             const findingsPath = `${workDir}/results/findings.md`;
             try {
                 if (fs.existsSync(findingsPath)) {
                     const content = fs.readFileSync(findingsPath, 'utf8').trim();
                     fs.unlinkSync(findingsPath);
-                    if (content.length > 0) { resolve(content); return; }
+                    if (content.length > 0) return resolve(content);
                 }
-            } catch (e) {
-                console.log(`[${new Date().toISOString()}] Retry findings read failed: ${e.message}`);
-            }
+            } catch (e) { console.log(`[${new Date().toISOString()}] Retry findings read failed: ${e.message}`); }
             resolve(null);
         });
         child.on('error', (err) => {
             console.log(`[${new Date().toISOString()}] Retry spawn error: ${err.message}`);
             clearTimeout(timeout);
+            if (isPoisonedProcessFailure({ errorCode: err.code, errorMessage: err.message })) {
+                state.markPoisoned(err.message);
+                resolve({ poisoned: true, output: err.message });
+                return;
+            }
             resolve(null);
         });
     });
@@ -486,7 +510,7 @@ function createInactivityWatchdog(child, timeoutMs, onTimeout, maxWallMs = MAX_T
             try { onTimeout(child, reason); } catch (_) {}
         }
         try {
-            child.kill('SIGTERM');
+            if (hasValidPgid(child)) signalChildTree(child, 'SIGTERM'); else child.kill('SIGTERM');
         } catch (err) {
             console.error(`[watchdog] Failed to send SIGTERM to child: ${err.message}`);
         }
@@ -494,7 +518,7 @@ function createInactivityWatchdog(child, timeoutMs, onTimeout, maxWallMs = MAX_T
             killTimer = null;
             if (child.exitCode != null || child.signalCode != null) return;
             try {
-                child.kill('SIGKILL');
+                if (hasValidPgid(child)) signalChildTree(child, 'SIGKILL'); else child.kill('SIGKILL');
             } catch (_) {}
         }, WATCHDOG_KILL_GRACE_MS);
         if (killTimer.unref) killTimer.unref();
@@ -557,6 +581,7 @@ function buildTimeoutResult({ child, code, timeoutMs, stderr, effectiveOutput, w
 }
 
 async function executeCLI(prompt, options = {}) {
+    let localSessionId = options.sessionId || options.conversationId || null;
     const agentCli = options.agentCli || AGENT_CLI;
     if (agentCli === 'agy') {
         try {
@@ -591,18 +616,24 @@ async function executeCLI(prompt, options = {}) {
         const timeoutMs = resolveTimeoutMs(options.role || AGENT_ROLE);
         const usedModel = resolveModel(options, agentCli);
         const emitLineUsage = createLineUsageEmitter(usageAcc, agentCli, usedModel, null, '');
-        const child = spawn(binary, args, { env: spawnEnv(options.workStyle), cwd: workDir, stdio: ['ignore', 'pipe', 'pipe'] });
-        const watchdog = createInactivityWatchdog(child, timeoutMs);
+        let child, watchdog;
+        let settled = false;
+        try {
+            child = trackedSpawn((...a) => cp.spawn(...a), binary, args, { env: spawnEnv(options.workStyle), cwd: workDir, stdio: ['ignore', 'pipe', 'pipe'] });            watchdog = createInactivityWatchdog(child, timeoutMs);        } catch (spawnErr) {
+            settled = true;
+            watch.close();
+            if (child) try { signalChildTree(child, 'SIGKILL'); } catch (_) {}
+            if (settlePoison(spawnErr, null, null, null, null, usedModel, state, (r) => resolveWithUsage(resolve, usageAcc, r))) return;
+            reject(spawnErr);
+            return;
+        }
 
         let stdout = '';
         let stderr = '';
         let lineBuffer = '';
         let streamTextAccum = '';
 
-        child.stdout.on('data', (data) => {
-            watchdog.reset();
-            (options.ws?.onActivity || options.onActivity)?.();
-            const text = data.toString();
+        child.stdout.on('data', (data) => { watchdog.reset(); (options.ws?.onActivity || options.onActivity)?.();             const text = data.toString();
             stdout += text;
             lineBuffer += text;
 
@@ -614,26 +645,29 @@ async function executeCLI(prompt, options = {}) {
                 const parsed = parseStreamLine(line);
                 if (parsed?.text) streamTextAccum += parsed.text;
                 const task = state.getCurrentTask();
-                if (parsed?.sessionId && task) task.sessionId = parsed.sessionId;
+                const sid = parsed?.sessionId || (() => { try { const o = JSON.parse(line); return o.session_id || o.conversation_id; } catch(e){} })();
+                if (sid) { localSessionId = sid; if (task) task.sessionId = sid; }
             }
         });
 
-        child.stderr.on('data', (data) => {
-            watchdog.reset();
-            (options.ws?.onActivity || options.onActivity)?.();
-            stderr += data.toString();
+        child.stderr.on('data', (data) => { watchdog.reset(); (options.ws?.onActivity || options.onActivity)?.();             stderr += data.toString();
         });
 
         child.on('close', (code, signal) => {
-            watchdog.clear();
-            watch.close();
+            if (settled) return; settled = true; if (!child._timedOut) watchdog?.clear(); watch.close();
 
             if (lineBuffer.trim()) {
                 emitLineUsage(lineBuffer);
                 const parsed = parseStreamLine(lineBuffer);
                 if (parsed?.text) streamTextAccum += parsed.text;
                 const task = state.getCurrentTask();
-                if (parsed?.sessionId && task) task.sessionId = parsed.sessionId;
+                if (parsed?.sessionId) { localSessionId = parsed.sessionId; if (task) task.sessionId = parsed.sessionId; }
+                if (!parsed?.sessionId) {
+                    try {
+                        const obj = JSON.parse(lineBuffer);
+                        if (obj.session_id || obj.conversation_id) { localSessionId = obj.session_id || obj.conversation_id; if (task) task.sessionId = obj.session_id || obj.conversation_id; }
+                    } catch (e) {}
+                }
             }
 
             const effectiveOutput = streamTextAccum || stdout;
@@ -652,41 +686,29 @@ async function executeCLI(prompt, options = {}) {
             }
 
             if (code === 0) {
-                try {
-                    const result = JSON.parse(effectiveOutput);
-                    resolveWithUsage(resolve, usageAcc, { status: 'success', exitCode: code, output: result, source: 'stdout', usedModel });
-                    return;
-                } catch (e) {}
-
-                const capturedCallback = state.getCallbackResult();
-                state.resetCallbackResult();
-                resolveResult({
-                    callbackResult: capturedCallback, cachedFindings: watch.cachedFindings, findingsPath: watch.findingsPath,
-                    workDir, autoApprove: options.autoApprove !== false, effectiveOutput, usageAcc, agentCli,
-                }).then(({ output, source }) => {
-                    resolveWithUsage(resolve, usageAcc, { status: 'success', exitCode: code, output, source, usedModel });
-                }).catch((err) => {
-                    console.error(`[${new Date().toISOString()}] resolveResult error: ${err.message}`);
-                    resolveWithUsage(resolve, usageAcc, { status: 'success', exitCode: code, output: stdoutFallback(effectiveOutput), source: 'stdout', usedModel });
-                });
+                try { return resolveWithUsage(resolve, usageAcc, { status: 'success', exitCode: code, output: JSON.parse(effectiveOutput), source: 'stdout', usedModel }); } catch (e) {}
+                const callbackResult = state.getCallbackResult(); state.resetCallbackResult();
+                resolveResult({ callbackResult, cachedFindings: watch.cachedFindings, findingsPath: watch.findingsPath, workDir, autoApprove: options.autoApprove !== false, effectiveOutput, usageAcc, agentCli, sessionId: localSessionId, mode: options.mode, ws: options.ws || { onActivity: options.onActivity }, eventId: options.eventId })
+                    .then(res => resolveWithUsage(resolve, usageAcc, { status: 'success', exitCode: code, usedModel, ...res }))
+                    .catch(err => { console.error(`resolveResult error: ${err.message}`); resolveWithUsage(resolve, usageAcc, { status: 'success', exitCode: code, output: stdoutFallback(effectiveOutput), source: 'stdout', usedModel }); });
             } else {
                 if (code === null && signal) {
                     console.warn(`[${new Date().toISOString()}] CLI process exited via signal ${signal} (possible timeout or SIGKILL)`);
                 }
+                if (settlePoison(null, code, signal, stderr, effectiveOutput, usedModel, state, (r) => resolveWithUsage(resolve, usageAcc, r))) return;
                 const retry = getRetryOptions(options, code, stderr);
                 if (retry) {
                     console.log(`[${new Date().toISOString()}] ${retry.reason}`);
                     executeCLI(prompt, { ...retry.options, _usageAcc: usageAcc }).then(resolve).catch(reject);
                     return;
                 }
-                resolveWithUsage(resolve, usageAcc, { status: 'failed', exitCode: code, stderr, stdout: effectiveOutput, source: 'stdout', usedModel });
+                resolveWithUsage(resolve, usageAcc, buildFailedResult({ code, signal, stderr, stdout: effectiveOutput, usedModel }));
             }
         });
 
         child.on('error', (err) => {
-            // Once the watchdog has fired, keep it: clearing would cancel the pending SIGKILL escalation before 'close'.
-            if (!child._timedOut) watchdog.clear();
-            watch.close();
+            if (settled) return; settled = true; if (!child._timedOut) watchdog?.clear(); watch.close();
+            if (settlePoison(err, null, null, null, null, usedModel, state, (r) => resolveWithUsage(resolve, usageAcc, r))) return;
             console.error(`[${new Date().toISOString()}] Spawn error:`, err.message);
             reject(err);
         });
@@ -715,7 +737,7 @@ async function executeCLIStreaming(ws, eventId, prompt, options = {}) {
             model: options.model, effort: options.effort, role: options.role, workStyle: options.workStyle,
         });
 
-        console.log(`[${new Date().toISOString()}] Streaming exec: ${AGENT_CLI} (prompt: ${prompt.length} chars)`);
+        console.log(`[${new Date().toISOString()}] Streaming exec: ${AGENT_CLI} (prompt: ${prompt?.length || 0} chars)`);
 
         const workDir = options.cwd || DEFAULT_WORK_DIR;
         prepareResultsDir(workDir);
@@ -724,8 +746,17 @@ async function executeCLIStreaming(ws, eventId, prompt, options = {}) {
         const timeoutMs = resolveTimeoutMs(options.role || AGENT_ROLE);
         const usedModel = resolveModel(options, agentCli);
         const emitLineUsage = createLineUsageEmitter(usageAcc, agentCli, usedModel, ws, eventId);
-        const child = spawn(binary, args, { env: spawnEnv(options.workStyle), cwd: workDir, stdio: ['ignore', 'pipe', 'pipe'] });
-        const watchdog = createInactivityWatchdog(child, timeoutMs);
+        let child, watchdog;
+        let settled = false;
+        try {
+            child = trackedSpawn((...a) => cp.spawn(...a), binary, args, { env: spawnEnv(options.workStyle), cwd: workDir, stdio: ['ignore', 'pipe', 'pipe'] });            watchdog = createInactivityWatchdog(child, timeoutMs);        } catch (spawnErr) {
+            settled = true;
+            watch.close();
+            if (child) try { signalChildTree(child, 'SIGKILL'); } catch (_) {}
+            if (settlePoison(spawnErr, null, null, null, null, usedModel, state, (r) => resolveWithUsage(resolve, usageAcc, r))) return;
+            reject(spawnErr);
+            return;
+        }
 
         // Only mutate the existing task object in place when it's the SAME logical call
         // (e.g. the is400SessionError retry-without-session recursion below, which shares
@@ -766,15 +797,11 @@ async function executeCLIStreaming(ws, eventId, prompt, options = {}) {
                 if (!line.trim()) continue;
                 emitLineUsage(line);
                 const parsed = parseStreamLine(line);
-                if (!parsed) continue;
                 const task = state.getCurrentTask();
-                if (parsed.sessionId && task) {
-                    task.sessionId = parsed.sessionId;
-                    console.log(`[${new Date().toISOString()}] [${eventId}] Session: ${parsed.sessionId}`);
-                }
-                if (parsed.text) {
+                const sid = parsed?.sessionId || (() => { try { const o = JSON.parse(line); return o.session_id || o.conversation_id; } catch(e){} })();
+                if (sid && task) task.sessionId = sid;
+                if (parsed?.text) {
                     streamTextAccum += parsed.text;
-                    console.log(`[${new Date().toISOString()}] [${eventId}] >> ${parsed.text}`);
                     wsSend(ws, { type: 'progress', event_id: eventId, message: parsed.text });
                 }
             }
@@ -787,18 +814,27 @@ async function executeCLIStreaming(ws, eventId, prompt, options = {}) {
         });
 
         child.on('close', (code, signal) => {
-            watchdog.clear();
-            watch.close();
-            const capturedSessionId = state.getCurrentTask()?.sessionId || null;
+            if (settled) return; settled = true; if (!child._timedOut) watchdog?.clear(); watch.close();
 
             if (lineBuffer.trim()) {
                 emitLineUsage(lineBuffer);
                 const parsed = parseStreamLine(lineBuffer);
+                const task = state.getCurrentTask();
+                if (parsed?.sessionId && task) task.sessionId = parsed.sessionId;
+                if (!parsed?.sessionId) {
+                    try {
+                        const obj = JSON.parse(lineBuffer);
+                        if (obj.session_id || obj.conversation_id) {
+                            if (task) task.sessionId = obj.session_id || obj.conversation_id;
+                        }
+                    } catch (e) {}
+                }
                 if (parsed?.text) {
                     streamTextAccum += parsed.text;
                     wsSend(ws, { type: 'progress', event_id: eventId, message: parsed.text });
                 }
             }
+            const capturedSessionId = state.getCurrentTask()?.sessionId || options.sessionId || options.conversationId || null;
 
             const effectiveOutput = streamTextAccum || stdout;
 
@@ -821,27 +857,16 @@ async function executeCLIStreaming(ws, eventId, prompt, options = {}) {
             }
 
             if (code === 0) {
-                try {
-                    const result = JSON.parse(effectiveOutput);
-                    resolveWithUsage(resolve, usageAcc, { status: 'success', sessionId: capturedSessionId, output: result, source: 'stdout' });
-                    return;
-                } catch (e) {}
-
-                const capturedCallback = state.getCallbackResult();
-                state.resetCallbackResult();
-                resolveResult({
-                    callbackResult: capturedCallback, cachedFindings: watch.cachedFindings, findingsPath: watch.findingsPath,
-                    workDir, autoApprove: options.autoApprove !== false, effectiveOutput, usageAcc, agentCli, ws, eventId,
-                }).then(({ output, source }) => {
-                    resolveWithUsage(resolve, usageAcc, { status: 'success', sessionId: capturedSessionId, output, source });
-                }).catch((err) => {
-                    console.error(`[${new Date().toISOString()}] resolveResult error: ${err.message}`);
-                    resolveWithUsage(resolve, usageAcc, { status: 'success', sessionId: capturedSessionId, output: stdoutFallback(effectiveOutput), source: 'stdout' });
-                });
+                try { return resolveWithUsage(resolve, usageAcc, { status: 'success', sessionId: capturedSessionId, output: JSON.parse(effectiveOutput), source: 'stdout' }); } catch (e) {}
+                const callbackResult = state.getCallbackResult(); state.resetCallbackResult();
+                resolveResult({ callbackResult, cachedFindings: watch.cachedFindings, findingsPath: watch.findingsPath, workDir, autoApprove: options.autoApprove !== false, effectiveOutput, usageAcc, agentCli, ws, eventId, sessionId: capturedSessionId, mode: options.mode })
+                    .then(res => resolveWithUsage(resolve, usageAcc, { status: 'success', sessionId: capturedSessionId, ...res }))
+                    .catch(err => { console.error(`resolveResult error: ${err.message}`); resolveWithUsage(resolve, usageAcc, { status: 'success', sessionId: capturedSessionId, output: stdoutFallback(effectiveOutput), source: 'stdout' }); });
             } else {
                 if (code === null && signal) {
                     console.warn(`[${new Date().toISOString()}] [${eventId}] CLI process exited via signal ${signal} (possible timeout or SIGKILL)`);
                 }
+                if (settlePoison(null, code, signal, stderr, effectiveOutput, usedModel, state, (r) => resolveWithUsage(resolve, usageAcc, r))) return;
                 if (options.sessionId && !options._retryWithoutSession && is400SessionError(effectiveOutput, stderr)) {
                     console.log(`[${new Date().toISOString()}] [${eventId}] 400 session error detected, retrying without --resume`);
                     executeCLIStreaming(ws, eventId, prompt, {
@@ -855,14 +880,13 @@ async function executeCLIStreaming(ws, eventId, prompt, options = {}) {
                     executeCLIStreaming(ws, eventId, prompt, { ...retry.options, _usageAcc: usageAcc }).then(resolve).catch(reject);
                     return;
                 }
-                resolveWithUsage(resolve, usageAcc, { status: 'failed', sessionId: capturedSessionId, exitCode: code, stderr, stdout: effectiveOutput, source: 'stdout', usedModel });
+                resolveWithUsage(resolve, usageAcc, { sessionId: capturedSessionId, ...buildFailedResult({ code, signal, stderr, stdout: effectiveOutput, usedModel }) });
             }
         });
 
         child.on('error', (err) => {
-            // Once the watchdog has fired, keep it: clearing would cancel the pending SIGKILL escalation before 'close'.
-            if (!child._timedOut) watchdog.clear();
-            watch.close();
+            if (settled) return; settled = true; if (!child._timedOut) watchdog?.clear(); watch.close();
+            if (settlePoison(err, null, null, null, null, usedModel, state, (r) => resolveWithUsage(resolve, usageAcc, r))) return;
             console.error(`[${new Date().toISOString()}] Spawn error:`, err.message);
             reject(err);
         });

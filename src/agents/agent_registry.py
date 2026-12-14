@@ -16,6 +16,8 @@ from typing import Callable
 
 from fastapi import WebSocket
 
+from .pod_poison import MAX_TRACKED_EVENTS, MAX_KNOWN_EVENTS
+
 logger = logging.getLogger(__name__)
 
 
@@ -36,6 +38,8 @@ class AgentConnection:
     ephemeral: bool = False
     bound_event_id: str | None = None
     current_role: str | None = None
+    poisoned: bool = False
+    pod_name: str = ""
     provider: str = ""
 
 
@@ -47,9 +51,23 @@ class AgentRegistry:
         self._lock = asyncio.Lock()
         self._on_task_orphaned: Callable[[str], None] | None = None
         self._on_ephemeral_registered: Callable[[str], None] | None = None
+        self._poisoned_pods: dict[str, set[str]] = {}
+        self._known_pods: dict[str, set[str]] = {}
+        self._orphan_cb_accepts_retryable: bool = False
 
     def set_task_orphaned_callback(self, cb: Callable[[str], None]) -> None:
         self._on_task_orphaned = cb
+        import inspect
+        sig = inspect.signature(cb)
+        self._orphan_cb_accepts_retryable = "retryable" in sig.parameters or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+
+    def _notify_task_orphaned(self, task_id: str, retryable: bool = False) -> None:
+        if not self._on_task_orphaned:
+            return
+        if self._orphan_cb_accepts_retryable:
+            self._on_task_orphaned(task_id, retryable=retryable)
+        else:
+            self._on_task_orphaned(task_id)
 
     def set_ephemeral_registered_callback(self, cb: Callable[[str], None]) -> None:
         self._on_ephemeral_registered = cb
@@ -65,6 +83,7 @@ class AgentRegistry:
         ephemeral: bool = False,
         event_id: str | None = None,
         provider: str = "",
+        pod_name: str = "",
     ) -> None:
         async with self._lock:
             if not ephemeral:
@@ -97,8 +116,8 @@ class AgentRegistry:
 
             for aid in stale:
                 old = self._agents.pop(aid)
-                if old.current_task_id and self._on_task_orphaned:
-                    self._on_task_orphaned(old.current_task_id)
+                if old.current_task_id:
+                    self._notify_task_orphaned(old.current_task_id, retryable=old.poisoned)
                 try:
                     await old.ws.close()
                 except Exception:
@@ -116,11 +135,20 @@ class AgentRegistry:
                 ephemeral=ephemeral,
                 bound_event_id=event_id,
                 provider=provider,
+                pod_name=pod_name,
             )
             logger.info(
                 "Registered agent %s (role=%s, cli=%s, model=%s, provider=%s, ephemeral=%s, event=%s)",
                 agent_id, role, cli, model, provider, ephemeral, event_id,
             )
+
+            if ephemeral and event_id and pod_name:
+                s = self._known_pods.pop(event_id, set())
+                s.add(pod_name)
+                self._known_pods[event_id] = s
+                while len(self._known_pods) > MAX_KNOWN_EVENTS:
+                    self._known_pods.pop(next(iter(self._known_pods.keys())), None)
+
 
         if ephemeral and event_id and self._on_ephemeral_registered:
             try:
@@ -128,13 +156,13 @@ class AgentRegistry:
             except TypeError:
                 self._on_ephemeral_registered(event_id)
 
-    async def unregister(self, agent_id: str) -> None:
+    async def unregister(self, agent_id: str, *, retryable: bool = False) -> None:
         async with self._lock:
             conn = self._agents.pop(agent_id, None)
             if not conn:
                 return
-            if conn.current_task_id and self._on_task_orphaned:
-                self._on_task_orphaned(conn.current_task_id)
+            if conn.current_task_id:
+                self._notify_task_orphaned(conn.current_task_id, retryable=bool(retryable or conn.poisoned))
             if conn.ephemeral:
                 logger.info("Unregistered ephemeral agent %s (event=%s)", agent_id, conn.bound_event_id)
             else:
@@ -143,7 +171,7 @@ class AgentRegistry:
     async def get_available(self, role: str) -> AgentConnection | None:
         async with self._lock:
             for conn in self._agents.values():
-                if conn.role == role and not conn.busy:
+                if conn.role == role and not conn.busy and not self._is_conn_poisoned(conn):
                     logger.debug("Found idle agent %s for role=%s", conn.agent_id, role)
                     return conn
             logger.debug("No idle agent for role=%s", role)
@@ -153,19 +181,22 @@ class AgentRegistry:
         """Find any agent matching a role, regardless of busy state."""
         async with self._lock:
             for conn in self._agents.values():
-                if conn.role == role:
+                if conn.role == role and not self._is_conn_poisoned(conn):
                     return conn
             return None
 
-    async def get_by_id(self, agent_id: str) -> AgentConnection | None:
+    async def get_by_id(self, agent_id: str, include_poisoned: bool = False) -> AgentConnection | None:
         """Look up an agent by exact agent_id. For session affinity (follow-up rounds)."""
         async with self._lock:
-            return self._agents.get(agent_id)
+            conn = self._agents.get(agent_id)
+            if conn and not include_poisoned and self._is_conn_poisoned(conn):
+                return None
+            return conn
 
     async def get_by_event(self, event_id: str) -> AgentConnection | None:
         async with self._lock:
             for conn in self._agents.values():
-                if conn.current_event_id == event_id:
+                if conn.current_event_id == event_id and not self._is_conn_poisoned(conn):
                     return conn
             return None
 
@@ -179,7 +210,7 @@ class AgentRegistry:
         async with self._lock:
             shapeshifter = None
             for conn in self._agents.values():
-                if conn.ephemeral and conn.bound_event_id == event_id:
+                if conn.ephemeral and conn.bound_event_id == event_id and not self._is_conn_poisoned(conn):
                     if role is None:
                         return conn
                     if conn.role == role or conn.current_role == role:
@@ -193,7 +224,7 @@ class AgentRegistry:
         async with self._lock:
             return [
                 conn for conn in self._agents.values()
-                if conn.ephemeral and conn.bound_event_id == event_id
+                if conn.ephemeral and conn.bound_event_id == event_id and not self._is_conn_poisoned(conn)
             ]
 
     async def mark_busy(self, agent_id: str, event_id: str, task_id: str, role: str | None = None) -> None:
@@ -238,3 +269,43 @@ class AgentRegistry:
                 }
                 for c in self._agents.values()
             ]
+
+    def _is_conn_poisoned(self, conn: AgentConnection) -> bool:
+        return conn.poisoned or bool(conn.bound_event_id and conn.pod_name and conn.pod_name in self._poisoned_pods.get(conn.bound_event_id, ()))
+
+    async def get_all_by_event(self, event_id: str, *, include_poisoned: bool = False) -> list[AgentConnection]:
+        async with self._lock:
+            return [conn for conn in self._agents.values() if conn.bound_event_id == event_id and (include_poisoned or not self._is_conn_poisoned(conn))]
+
+    async def mark_agent_poisoned(self, agent_id: str) -> AgentConnection | None:
+        async with self._lock:
+            conn = self._agents.get(agent_id)
+            if not conn:
+                return None
+            conn.poisoned = True
+            if conn.bound_event_id and conn.pod_name:
+                if conn.bound_event_id not in self._poisoned_pods:
+                    while len(self._poisoned_pods) >= MAX_TRACKED_EVENTS:
+                        self._poisoned_pods.pop(next(iter(self._poisoned_pods.keys())), None)
+                self._poisoned_pods.setdefault(conn.bound_event_id, set()).add(conn.pod_name)
+                for sib in self._agents.values():
+                    if sib.bound_event_id == conn.bound_event_id and sib.pod_name == conn.pod_name:
+                        sib.poisoned = True
+            logger.warning("Marked agent %s (pod=%s, event=%s) poisoned", agent_id, conn.pod_name, conn.bound_event_id)
+            return conn
+
+    async def is_pod_poisoned(self, event_id: str, pod_name: str) -> bool:
+        async with self._lock:
+            return pod_name in self._poisoned_pods.get(event_id, set())
+
+    async def clear_poisoned_pods(self, event_id: str) -> None:
+        async with self._lock:
+            self._poisoned_pods.pop(event_id, None)
+
+    async def get_known_pods(self, event_id: str) -> set[str]:
+        async with self._lock:
+            return set(self._known_pods.get(event_id, set()))
+
+    async def clear_known_pods(self, event_id: str) -> None:
+        async with self._lock:
+            self._known_pods.pop(event_id, None)

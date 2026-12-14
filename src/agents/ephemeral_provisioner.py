@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import inspect
 import time
 from typing import TYPE_CHECKING, Protocol, runtime_checkable
 
@@ -101,6 +102,23 @@ class EphemeralProvisioner:
         self._squad_spawn_started: dict[str, float] = {}
         self._infra_failures: dict[str, int] = {}
         self._dispatch_metrics = DispatchMetrics()
+        self._retired_pods: dict[str, set[str]] = {}
+
+    def _retire_pod(self, event_id: str, pod_name: str) -> None:
+        if event_id not in self._retired_pods:
+            while len(self._retired_pods) >= 1024:
+                self._retired_pods.pop(next(iter(self._retired_pods.keys())), None)
+        self._retired_pods.setdefault(event_id, set()).add(pod_name)
+
+    async def clear_event_tracking(self, event_id: str) -> None:
+        self._retired_pods.pop(event_id, None)
+        if hasattr(self._registry, "clear_poisoned_pods"):
+            res = self._registry.clear_poisoned_pods(event_id)
+            if inspect.isawaitable(res): await res
+        if hasattr(self._registry, "clear_known_pods"):
+            res = self._registry.clear_known_pods(event_id)
+            if inspect.isawaitable(res): await res
+
 
     def record_dispatch_success(self, latency_sec: float) -> None:
         self._dispatch_metrics.total += 1
@@ -204,9 +222,24 @@ class EphemeralProvisioner:
                     "Cross-CLI mismatch for %s: existing=%s, requested=%s -- terminating for re-spawn",
                     event_id, existing.cli, cli,
                 )
-                await self.terminate_agent(event_id)
+                await self.terminate_agent(event_id, clear_tracking=False)
             else:
                 return existing
+
+        if hasattr(self._registry, "get_all_by_event"):
+            all_conns = await self._registry.get_all_by_event(event_id, include_poisoned=True)
+            for conn in all_conns:
+                if getattr(conn, "ephemeral", False) and getattr(conn, "poisoned", False):
+                    self._retire_pod(event_id, getattr(conn, "pod_name", ""))
+                    try:
+                        await conn.ws.send_json({"type": "terminate", "event_id": event_id})
+                    except Exception:
+                        pass
+                    try:
+                        await conn.ws.close()
+                    except Exception:
+                        pass
+                    await self._registry.unregister(conn.agent_id, retryable=True)
 
         failures = self._infra_failures.get(event_id, 0)
         if failures >= MAX_INFRA_FAILURES:
@@ -267,45 +300,74 @@ class EphemeralProvisioner:
                 for w in list(waiters):
                     w.set()
 
-    async def terminate_agent(self, event_id: str) -> None:
-        """Send terminate signal to ephemeral agent(s) on event close and cancel TaskRun.
-
-        Deregisters all connections from the registry synchronously (not just
-        on eventual WS disconnect) and triggers _cancel_taskrun as an authoritative
-        fallback to guarantee Tekton Pod cleanup even if a container dropped WS.
-        """
-        agents = await self._registry.get_ephemerals(event_id)
+    async def terminate_agent(self, event_id: str, *, for_recycle: bool = False, retryable_orphan: bool = False, clear_tracking: bool | None = None) -> bool:
+        """Send terminate signal to ephemeral agent(s) on event close and cancel TaskRun."""
+        if clear_tracking is None:
+            clear_tracking = not for_recycle
+        
+        all_conns = await self._registry.get_all_by_event(event_id, include_poisoned=True) if hasattr(self._registry, "get_all_by_event") else []
+        agents = [c for c in all_conns if getattr(c, "ephemeral", False)]
         if not agents:
-            single = await self._registry.get_ephemeral(event_id)
-            if single:
-                agents = [single]
+            agents = await self._registry.get_ephemerals(event_id)
+            if not agents:
+                single = await self._registry.get_ephemeral(event_id)
+                if single:
+                    agents = [single]
+        
+        known_raw = set()
+        if hasattr(self._registry, "get_known_pods"):
+            res = self._registry.get_known_pods(event_id)
+            if inspect.isawaitable(res):
+                res = await res
+            if isinstance(res, (set, list, tuple)):
+                known_raw = set(res)
 
+        for pod_name in known_raw:
+            self._retire_pod(event_id, pod_name)
+
+        sent_ok = []
         for agent in agents:
-            if agent and agent.ephemeral:
-                await self._registry.unregister(agent.agent_id)
+            if agent and getattr(agent, "ephemeral", False):
+                self._retire_pod(event_id, getattr(agent, "pod_name", ""))
+                try:
+                    retry = True if (retryable_orphan or getattr(agent, "poisoned", False)) else False
+                    if "retryable" in inspect.signature(self._registry.unregister).parameters:
+                        await self._registry.unregister(agent.agent_id, retryable=retry)
+                    else:
+                        await self._registry.unregister(agent.agent_id)
+                except Exception as exc:
+                    logger.warning("Failed to unregister ephemeral agent %s for %s: %s", getattr(agent, "agent_id", "unknown"), event_id, exc)
+                ok = False
                 try:
                     await agent.ws.send_json({"type": "terminate", "event_id": event_id})
-                    logger.info("Sent terminate to ephemeral agent %s for %s", agent.agent_id, event_id)
+                    logger.info("Sent terminate to ephemeral agent %s for %s", getattr(agent, "agent_id", "unknown"), event_id)
+                    ok = True
                 except Exception:
                     logger.debug("Failed to send terminate for %s (already disconnected?)", event_id)
+                sent_ok.append(ok)
                 try:
                     await agent.ws.close()
                 except Exception:
                     pass
 
-        # Only cancel when this event actually has (or is spawning) ephemeral pods;
-        # otherwise every event close would POST a no-op prune TaskRun.
-        had_spawn = bool(agents) or event_id in self._pending or event_id in self._squad_spawn_started
-        self._squad_spawn_started.pop(event_id, None)
-        if had_spawn:
+        ws_sent_all = bool(agents) and all(sent_ok)
+        was_squad_started = self._squad_spawn_started.pop(event_id, None) is not None
+        had_spawn = bool(agents) or bool(known_raw) or event_id in self._pending or was_squad_started
+        used_prune = False
+        if had_spawn and (not for_recycle or not ws_sent_all):
             try:
                 await self._cancel_taskrun(event_id)
+                used_prune = True
             except Exception as exc:
                 logger.warning("Cancel TaskRun fallback failed for %s: %s", event_id, exc)
 
         self._infra_failures.pop(event_id, None)
         if self._health_port:
             self._health_port.clear_event(event_id)
+        if clear_tracking:
+            await self.clear_event_tracking(event_id)
+        
+        return used_prune
 
     async def _trigger_taskrun(
         self, event_id: str, installation_id: str = "", model: str = "",
@@ -400,6 +462,8 @@ class EphemeralProvisioner:
                         event_id, result.status.value, result.reason, elapsed,
                     )
                     if result.status == SpawnStatus.FAILED:
+                        if result.pod_name and result.pod_name in self._retired_pods.get(event_id, ()):
+                            continue
                         raise SpawnFailed(
                             f"Pod terminal: {result.reason} ({result.pod_name})"
                         )
