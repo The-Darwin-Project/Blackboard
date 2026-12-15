@@ -28,6 +28,7 @@
 //    HTTP PreToolUse hook (payload `cwd` -> git lookups). `--verdict` CLI mode shares approvalVerdict with the
 //    agy shell hook. Dynamic words ($ { ` * ?) in the command/sub-command position, stdin-fed shells
 //    (`| bash`, heredocs, `bash -s`) and `-c "$(...)"` payloads are treated as merge-class (fail closed). `[`/`[[` excepted.
+//    Exception: `gh|glab api <endpoint>` — a READ (apiArgScan AND httpMethod agree) with a static argv shape is allowed even with `?query`/quoted `"$VAR"`; a runtime-shaped argv (SPLIT side channel: unquoted expansions, "$@"/"${A[@]}", dynamic flag names, expansion-leading positionals) always guards. `graphql` is never read-exempt (guarded if EXP-expanded query, `@file`, `--input`, or merge mutation). gh/glab enforce a top-level command allowlist (+ `extension exec` blocked); curl `-K`/`--config` and wget `-e`/`--execute`/`--config` are opaque.
 // 7. [Contract]: Tokenizer handles heredocs (<<, <<-, quoted/unquoted delimiters; unquoted bodies' $( ) are analyzed),
 //    # comments, $'..' ANSI-C (escapes decoded), $"..", quoted vs unquoted < > (only unquoted ones are redirections).
 //    git state is read via gitQuery(): ok=false (budget/spawn-cap/timeout/not-a-repo) is UNKNOWN and always guards;
@@ -40,6 +41,7 @@
 // 9. [Contract]: matchParen is heredoc-aware and returns n+1 for UNTERMINATED constructs; parseShell reports `unsafe`
 //    for any unterminated quote/$( )/backtick/$'..'/heredoc and analyzeString then guards (fail closed). Wrapper table
 //    WRAP covers sudo/doas/env(-S payloads)/xargs/parallel/ionice/taskset/chrt/flock/chroot/nsenter/unshare/watch/busybox;
+//    xargs/parallel set stdinArgs (gh/glab/http always guarded; git guarded unless XARGS_GIT_OK subcommand);
 //    su/script -c, `sudo -s 'cmd'` and `bash -s` are handled in analyzeTokens. `--readonly <role>` exposes ../roles.js.
 // 6. [Pattern]: MCP tools are classified by NAME TOKENS (camelCase + snake_case split), so `mergePullRequest`,
 //    `merge_pull_request` and `glab_mr_merge` all yield the verb `merge`; `merge_request` (the noun) does not.
@@ -332,8 +334,11 @@ function parseShell(str) {
   let cur = '';
   let has = false; // a token is in progress (so '' counts as a token)
   let curRedir = false;
+  let curSplit = false;
+  let braceDepth = 0;
+  let curExp = false;
   let redirTail = false; // previous char appended was an unquoted < or >
-  const pushTok = () => { if (has) { tokens.push(cur); flags.push(curRedir); } cur = ''; has = false; curRedir = false; };
+  const pushTok = () => { if (has) { tokens.push(cur); flags.push(curRedir); if (curSplit && SPLIT.cur) SPLIT.cur.add(cur); if (curExp && EXP.cur) EXP.cur.add(cur); } cur = ''; has = false; curRedir = false; curSplit = false; braceDepth = 0; curExp = false; };
   const pushCmd = () => { pushTok(); if (tokens.length) cmds.push({ t: tokens, f: flags }); tokens = []; flags = []; };
   const n = str.length;
   let i = 0;
@@ -392,21 +397,23 @@ function parseShell(str) {
       i++; has = true;
       while (i < n && str[i] !== '"') {
         if (str[i] === '\\' && i + 1 < n) { if (str[i + 1] === '\n') { i += 2; continue; } cur += str[i + 1]; i += 2; continue; }
+        if (str[i] === '$' && str[i + 1] === '@') curSplit = true;
+        if (str[i] === '$' && /[A-Za-z_{(@*#?!0-9-]/.test(str[i + 1] || '')) curExp = true;
         if (str[i] === '$' && str[i + 1] === '(') { i = grabParen(i + 2); cur += '$SUBST'; continue; }
-        if (str[i] === '$' && str[i + 1] === '{') { i = grabBrace(i + 2); continue; }
-        if (str[i] === '`') { i = grabTick(i + 1); cur += '$SUBST'; continue; }
+        if (str[i] === '$' && str[i + 1] === '{') { const b = cur.length; i = grabBrace(i + 2); const g = cur.slice(b); if (g.startsWith('${!') || g.includes('@')) curSplit = true; continue; }
+        if (str[i] === '`') { i = grabTick(i + 1); cur += '$SUBST'; curExp = true; continue; }
         cur += str[i]; i++;
       }
       if (i >= n) unsafe = true; // unterminated "..."
       i++; continue;
     }
-    if (c === '$' && str[i + 1] === '(') { i = grabParen(i + 2); cur += '$SUBST'; has = true; continue; }
-    if (c === '$' && str[i + 1] === '{') { i = grabBrace(i + 2); has = true; continue; }
-    if ((c === '<' || c === '>') && str[i + 1] === '(') { i = grabParen(i + 2); cur += '$SUBST'; has = true; continue; }
-    if (c === '`') { i = grabTick(i + 1); cur += '$SUBST'; has = true; continue; }
+    if (c === '$' && str[i + 1] === '(') { i = grabParen(i + 2); cur += '$SUBST'; has = true; curSplit = true; curExp = true; continue; }
+    if (c === '$' && str[i + 1] === '{') { i = grabBrace(i + 2); has = true; curSplit = true; curExp = true; continue; }
+    if ((c === '<' || c === '>') && str[i + 1] === '(') { i = grabParen(i + 2); cur += '$SUBST'; has = true; curSplit = true; curExp = true; continue; }
+    if (c === '`') { i = grabTick(i + 1); cur += '$SUBST'; has = true; curSplit = true; curExp = true; continue; }
     if (c === '#' && !has) { const e = str.indexOf('\n', i); i = e === -1 ? n : e; continue; } // comment to end of line
     if (c === '<' && str[i + 1] === '<' && str[i + 2] !== '<') { // heredoc: <<WORD / <<-WORD / <<'WORD'
-      if (/^\d+$/.test(cur)) { cur = ''; has = false; } // fd prefix (3<<EOF)
+      if (/^\d+$/.test(cur)) { cur = ''; has = false; curSplit = false; braceDepth = 0; curExp = false; } // fd prefix (3<<EOF)
       pushTok();
       const hd = readHeredocStart(str, i);
       pending.push(hd);
@@ -444,6 +451,12 @@ function parseShell(str) {
       curRedir = true;
       redirTail = true;
     }
+    // '{' is split-marked only if an unquoted ',' or '..' appears before the matching '}'.
+    if (c === '$') { curSplit = true; curExp = true; }
+    else if ('*?['.includes(c) && (cur === '' || cur[0] === '-')) curSplit = true;
+    else if (c === '{') braceDepth++;
+    else if (c === '}' && braceDepth > 0) braceDepth--;
+    else if (braceDepth > 0 && (c === ',' || (c === '.' && str[i + 1] === '.'))) curSplit = true;
     cur += c; has = true; i++;
   }
   if (pending.length) unsafe = true; // heredoc operator with no body at all
@@ -473,6 +486,13 @@ function parseShell(str) {
 const base = (p) => p.replace(/\/+$/, '').split('/').pop();
 // Word that is only known at runtime (variable, substitution, brace expansion, glob) -- cannot be proven safe.
 const DYN = /[$`{*?[]/;
+// Words whose runtime value can split into SEVERAL argv words (unquoted $X/$(..)/`..`/${..}/<(..), quoted "$@"/"${A[@]}"/
+// "${!P@}", brace/glob at word start or after a leading '-'). Filled by parseShell only while shellCategory runs; null
+// elsewhere => isSplittable falls back to DYN (fail closed). Keyed by token TEXT: a collision only ADDS guards.
+const SPLIT = { cur: null };
+const isSplittable = (t) => (SPLIT.cur ? SPLIT.cur.has(t) : DYN.test(t)) || /\$\{?@|\[@\]/.test(t);
+const EXP = { cur: null };
+const isExpanded = (t) => (EXP.cur ? EXP.cur.has(t) : /[$`]/.test(t));
 const isArrayAssignPrefix = (s) => /^[A-Za-z_][A-Za-z0-9_]*(\[[^\]]*\])?\+?=$/.test(s);
 const isAssign = (t) => /^[A-Za-z_][A-Za-z0-9_]*(\[[^\]]*\])?\+?=/.test(t);
 
@@ -492,9 +512,10 @@ const WRAP = {
   timeout: { valued: new Set(['-k', '-s', '--kill-after', '--signal']), pos: 1 },
   stdbuf: { valued: new Set(['-i', '-o', '-e']), pos: 0 },
   setsid: { valued: NOVAL, pos: 0 },
-  xargs: { valued: new Set(['-I', '-n', '-P', '-d', '-L', '-s', '-E', '-a', '-l', '--max-args', '--max-procs', '--delimiter', '--arg-file',
-    '--max-lines', '--max-chars', '--eof']), pos: 0 },
-  parallel: { valued: new Set(['-j', '--jobs', '-n', '--max-args', '-N', '-I', '-S', '--sshlogin', '-a', '--arg-file']), pos: 0 },
+  xargs: { valued: new Set(['-I', '-n', '-P', '-d', '-L', '-s', '-E', '-a', '--max-args', '--max-procs', '--delimiter', '--arg-file',
+    '--max-chars']), pos: 0 },
+  parallel: { valued: new Set(['-j', '--jobs', '-n', '--max-args', '-N', '-I', '-S', '--sshlogin', '-a', '--arg-file',
+    '--workdir', '--colsep', '--results', '--tagstring', '--env', '-C']), pos: 0 },
   ionice: { valued: new Set(['-c', '-n', '-p', '-P', '-u', '--class', '--classdata', '--pid', '--pgid', '--uid']), pos: 0 },
   taskset: { valued: NOVAL, pos: 1 }, // `taskset [-c] MASK cmd`
   chrt: { valued: NOVAL, pos: 1 }, // `chrt [opts] PRIORITY cmd`
@@ -518,11 +539,15 @@ function stripPrefix(tokens) {
   const extras = []; // `env -S 'cmd args'` split-string payloads: more command text to analyze
   t.assigns = assigns;
   t.extras = extras;
+  t.stdinArgs = false;
+  t.parallel = false;
   for (;;) {
     while (t.length && isAssign(t[0])) assigns.push(t.shift());
     if (!t.length) return t;
     const b = base(t[0]).toLowerCase();
     if (!Object.prototype.hasOwnProperty.call(WRAP, b)) return t;
+    if (b === 'xargs' || b === 'parallel') t.stdinArgs = true;
+    if (b === 'parallel') t.parallel = true;
     const spec = WRAP[b];
     t.shift();
     while (t.length) {
@@ -754,31 +779,36 @@ function positionals(args) {
   }
   return out;
 }
+// Top-level command allowlist for gh/glab (`co`/`copilot` and `duo` intentionally omitted: AI/deprecated subcommands capable of tool/shell/interactive mutation rather than bounded CLI ops).
+const GH_CMDS = new Set(['alias', 'api', 'agent-task', 'attestation', 'auth', 'browse', 'cache', 'codespace', 'cs', 'completion', 'config', 'extension', 'ext', 'extensions', 'gist', 'gpg-key', 'help', 'issue', 'label', 'licenses', 'org', 'pr', 'preview', 'project', 'release', 'repo', 'ruleset', 'rs', 'run', 'search', 'secret', 'ssh-key', 'status', 'variable', 'workflow', 'version', 'accessibility', 'actions', 'environment', 'exit-codes', 'formatting', 'mintty', 'reference']);
+const GLAB_CMDS = new Set(['alias', 'api', 'artifact-registry', 'attestation', 'auth', 'changelog', 'check-update', 'ci', 'pipe', 'pipeline', 'cluster', 'completion', 'config', 'container-registry', 'dependency-firewall', 'deploy-key', 'deploy-token', 'gpg-key', 'help', 'incident', 'issue', 'iteration', 'job', 'label', 'milestone', 'minder', 'mr', 'opentofu', 'orbit', 'packages', 'release', 'repo', 'project', 'runner', 'runner-controller', 'schedule', 'search', 'securefile', 'security', 'service-account', 'skills', 'snippet', 'ssh-key', 'stack', 'timelog', 'todo', 'token', 'user', 'variable', 'var', 'version', 'whatsnew', 'work-items']);
+const XARGS_GIT_OK = new Set(['add', 'rm', 'restore', 'ls-files', 'blame', 'status']);
 const hasSubseq = (arr, seq) => { let k = 0; for (const x of arr) { if (x.toLowerCase() === seq[k]) k++; if (k === seq.length) return true; } return false; };
 
 // Endpoints/mutations that merge or rewrite a branch regardless of which branch the body names.
 const MERGE_ENDPOINT_RE = new RegExp([
   '\\/merges?(?![A-Za-z0-9_-])', '\\/merge-upstream', 'merge_when_pipeline_succeeds', 'mergePullRequest',
   'enablePullRequestAutoMerge', 'mergeBranch', 'merge_pull_request', '\\/auto[-_]?merge', 'createCommitOnBranch', 'updateRef',
+  'mergeRequestAccept', 'mergeRequestSetAutoMerge', 'commitCreate', 'enqueuePullRequest',
 ].join('|'), 'i');
 // Direct writes to the default branch's ref / branch resource.
 const REFS_MAIN_RE = /refs\/heads\/(main|master)(?![\w.-])|\/git\/refs\/(heads\/)?(main|master)(?![\w.-])|\/branches\/(main|master)(?![\w.-])/i;
 // Contents/commit APIs write to the DEFAULT branch unless a non-default `branch` is given.
 const CONTENTS_RE = /\/contents\/|\/repository\/files\/|\/repository\/commits(?![\w-])/i;
-function branchValues(text) {
-  const out = [];
-  const re = /\bbranch(?:Name)?["']?\s*[:=]\s*["']?([^"'&\s,}]+)/gi;
-  let m;
-  while ((m = re.exec(text))) out.push(m[1]);
-  return out;
+function contentsBranchUnsafe(scan) {
+  if (scan.input) return true;
+  if (scan.fields.some((f) => f.key === null || DYN.test(f.key))) return true;
+  const branchFields = scan.fields.filter((f) => /^branch(_?name)?$/i.test(f.key));
+  if (!branchFields.length) return true;
+  if (branchFields.some((f) => !f.val || isProtected(f.val) || f.val.startsWith('@') || f.val.startsWith(':') || /[$`{}:\\%\s*?\[]/.test(f.val) || f.dyn)) return true;
+  const ep = scan.pos[1] || '';
+  if (ep.includes('?') || /:branch\b/i.test(ep)) return true;
+  return false;
 }
 // text = URL + body/fields of a NON-GET API call (shell curl/wget/gh api/glab api and the glab_api MCP tool).
-function apiWriteNeedsGuard(text) {
+function apiWriteNeedsGuard(text, scan = null) {
   if (MERGE_ENDPOINT_RE.test(text) || REFS_MAIN_RE.test(text)) return true;
-  if (CONTENTS_RE.test(text)) {
-    const b = branchValues(text);
-    return !(b.length && b.every((v) => !isProtected(v)));
-  }
+  if (CONTENTS_RE.test(text)) return scan ? contentsBranchUnsafe(scan) : true;
   return false;
 }
 
@@ -793,6 +823,55 @@ const HTTP_VALUED = new Set(['-H', '--header', '-d', '--data', '--data-raw', '--
   '--referer', '-b', '--cookie', '-c', '--cookie-jar', '-w', '--write-out', '-m', '--max-time', '--connect-timeout', '--json',
   '-O', '-U', '--post-data', '--post-file', '--body-data', '--body-file', '--password', '--proxy', '-x', ...API_VALUED]);
 
+const CURL_SHORT_VALUED = 'XdFTHoUuAebcDEwymxKCrtQ';
+const WGET_SHORT_VALUED = 'tOoPiBUTwQaDXIRAe';
+
+function hasHttpConfigFlag(bin, args) {
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i];
+    if (a === '--') break;
+    if (bin === 'curl') {
+      if (a === '-:' || a === '--next') return true;
+      if (a === '-K' || /^--config(=|$)/.test(a)) return true;
+      if (a.startsWith('--')) {
+        const eq = a.indexOf('=');
+        const name = eq < 0 ? a : a.slice(0, eq);
+        if (eq < 0 && HTTP_VALUED.has(name)) i++;
+        continue;
+      }
+      if (a.startsWith('-') && a.length > 1) {
+        for (let k = 1; k < a.length; k++) {
+          const ch = a[k];
+          if (ch === 'K' || ch === ':') return true;
+          if (CURL_SHORT_VALUED.includes(ch)) {
+            if (!a.slice(k + 1)) i++;
+            break;
+          }
+        }
+      }
+    } else if (bin === 'wget') {
+      if (a === '-e' || /^--(execute|config)(=|$)/.test(a)) return true;
+      if (a.startsWith('--')) {
+        const eq = a.indexOf('=');
+        const name = eq < 0 ? a : a.slice(0, eq);
+        if (eq < 0 && HTTP_VALUED.has(name)) i++;
+        continue;
+      }
+      if (a.startsWith('-') && a.length > 1) {
+        for (let k = 1; k < a.length; k++) {
+          const ch = a[k];
+          if (ch === 'e') return true;
+          if (WGET_SHORT_VALUED.includes(ch)) {
+            if (!a.slice(k + 1)) i++;
+            break;
+          }
+        }
+      }
+    }
+  }
+  return false;
+}
+
 // Request method of an http-client invocation: explicit flag (incl. attached -XPUT for curl, gh and glab) or implied by body flags.
 function httpMethod(bin, args) {
   let method = null;
@@ -801,12 +880,11 @@ function httpMethod(bin, args) {
   const kind = (bin === 'gh' || bin === 'glab') ? 'api' : (BODY_FLAG[bin] ? bin : null);
   for (let i = 0; i < args.length; i++) {
     const a = args[i];
-    if (bin === 'curl' && /^-[A-Za-z]{2,}/.test(a)) { // combined short flags: -sXPUT, -sX PUT, -sd '{}', -fsSLd
-      const SHORT_VALUED = 'XdFTHoUuAebcDEwymxKCrtQ';
+    if (bin === 'curl' && /^-[^-]./.test(a)) { // combined short flags: -sXPUT, -4XPUT, -sX PUT, -sd '{}', -fsSLd
       for (let k = 1; k < a.length; k++) {
         const ch = a[k];
         if (ch === 'G') getFlag = true;
-        if (!SHORT_VALUED.includes(ch)) continue;
+        if (!CURL_SHORT_VALUED.includes(ch)) continue;
         const val = a.slice(k + 1) || args[i + 1] || '';
         if (ch === 'X') method = val.toUpperCase();
         else if ('dFT'.includes(ch)) body = true;
@@ -837,9 +915,125 @@ function hasOpaqueTarget(args) {
   return false;
 }
 
+function httpArgvOpaque(bin, args) {
+  if (hasHttpConfigFlag(bin, args)) return true;
+  const shortValued = bin === 'curl' ? CURL_SHORT_VALUED : (bin === 'wget' ? WGET_SHORT_VALUED : '');
+  let dd = false;
+  let hasUrlFlag = false;
+  const pos = [];
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i];
+    if (isSplittable(a)) return true;
+    if (!dd && a === '--') { dd = true; continue; }
+    if (!dd && a !== '-' && a.startsWith('-')) {
+      if (a.startsWith('--')) {
+        const eq = a.indexOf('=');
+        const name = eq < 0 ? a : a.slice(0, eq);
+        if (DYN.test(name) || name === '--next') return true;
+        if (name === '--url') {
+          hasUrlFlag = true;
+          if (eq < 0) { const val = args[i + 1] ?? ''; if (isSplittable(val)) return true; i++; }
+        } else if (eq < 0 && HTTP_VALUED.has(name)) {
+          const val = args[i + 1] ?? '';
+          if (isSplittable(val)) return true;
+          i++;
+        }
+        continue;
+      }
+      for (let k = 1; k < a.length; k++) {
+        const ch = a[k];
+        if (DYN.test(ch)) return true;
+        if (shortValued && shortValued.includes(ch)) {
+          if (!a.slice(k + 1)) { const val = args[i + 1] ?? ''; if (isSplittable(val)) return true; i++; }
+          break;
+        }
+      }
+      continue;
+    }
+    pos.push(a);
+  }
+  return (pos.length >= 2 || hasUrlFlag) && pos.some((p) => /^[$`]/.test(p));
+}
+
 function httpGuard(bin, args) {
+  if (httpArgvOpaque(bin, args)) return true;
   if (isReadMethod(httpMethod(bin, args))) return false;
   return apiWriteNeedsGuard(args.join(' ')) || hasOpaqueTarget(args);
+}
+
+// gh/glab `api` argv walk, pflag semantics: last -X wins, a valued flag consumes the next word (even '-x'),
+// combined shorthand (-iXPUT, -iX PUT, -if k=v). opaque => argv SHAPE is runtime-determined: a splittable word,
+// a dynamic flag NAME ("-$M", "--$M", -?PUT), or a positional after `api` starting with an expansion ("$EP" may be -XPUT).
+const API_SCAN_VALUED = new Set([...API_VALUED, '--form', '--output', '--placeholder']); // api-only (glab 1.131)
+const API_SHORT_VALUED = 'RHXfFqtpb';
+const API_BODY_LONG = new Set(['--field', '--raw-field', '--input', '--form']);
+function apiArgScan(args) {
+  let method = null; let body = false; let opaque = false; let input = false; let placeholder = false; let dd = false;
+  const pos = []; const fields = [];
+  const pushField = (rawField, valTok) => {
+    const eqIdx = rawField.indexOf('=');
+    const key = eqIdx < 0 ? null : rawField.slice(0, eqIdx);
+    const val = eqIdx < 0 ? rawField : rawField.slice(eqIdx + 1);
+    fields.push({ key, val, dyn: isExpanded(valTok) || isSplittable(valTok) });
+  };
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i];
+    if (isSplittable(a)) opaque = true;
+    if (dd || a === '-' || !a.startsWith('-')) { pos.push(a); continue; }
+    if (a === '--') { dd = true; continue; }
+    if (a.startsWith('--')) {
+      const eq = a.indexOf('=');
+      const name = eq < 0 ? a : a.slice(0, eq);
+      if (DYN.test(name)) { opaque = true; continue; }
+      let val = eq < 0 ? null : a.slice(eq + 1);
+      let valTok = a;
+      if (val === null && API_SCAN_VALUED.has(name)) { val = args[i + 1] ?? ''; valTok = val; if (isSplittable(val)) opaque = true; i++; }
+      if (name === '--method') method = (val ?? '').toUpperCase();
+      else if (name === '--placeholder') placeholder = true;
+      else if (API_BODY_LONG.has(name)) {
+        body = true;
+        if (name === '--input') input = true;
+        else pushField(val ?? '', valTok);
+      }
+      continue;
+    }
+    for (let k = 1; k < a.length; k++) {
+      const ch = a[k];
+      if (DYN.test(ch)) { opaque = true; break; }
+      if (!API_SHORT_VALUED.includes(ch)) continue; // boolean shorthand (-i)
+      let val = a.slice(k + 1);
+      let valTok = a;
+      if (!val) { val = args[i + 1] ?? ''; valTok = val; if (isSplittable(val)) opaque = true; i++; }
+      if (ch === 'X') method = val.replace(/^=/, '').toUpperCase();
+      else if (ch === 'f' || ch === 'F') {
+        body = true;
+        pushField(val.replace(/^=/, ''), valTok);
+      }
+      break;
+    }
+  }
+  if (placeholder || pos.slice(1).some((p) => /^[$`{*?[]/.test(p))) opaque = true; // pos[0] is `api`
+  return { method: method || (body ? 'POST' : 'GET'), opaque, input, fields, pos };
+}
+function isGqlOpaque(scan, pos1, text, args) {
+  return scan.input
+    || scan.fields.some((f) => f.key === null || DYN.test(f.key))
+    || scan.fields.some((f) => /^query$/i.test(f.key || '') && (f.dyn || f.val.startsWith('@')))
+    || isExpanded(pos1)
+    || pos1.includes('?')
+    || apiWriteNeedsGuard(text, scan)
+    || hasOpaqueTarget(args);
+}
+// Shell gh/glab `api`: a READ (per apiArgScan AND httpMethod) with a static argv shape is allowed even with `?query` or
+// quoted "$VAR" endpoint segments; a runtime-shaped argv always guards; non-read keeps the pre-existing endpoint checks.
+function apiShellGuard(bin, rest, pos) {
+  const s = apiArgScan(rest);
+  if (s.opaque) return true;
+  const text = rest.join(' ');
+  const pos1 = s.pos[1] || '';
+  if (/(^|\/)graphql\/?([?#]|$)/i.test(pos1)) return isGqlOpaque(s, pos1, text, rest);
+  if (isReadMethod(s.method) && isReadMethod(httpMethod(bin, rest))) return false;
+  return DYN.test(pos[1] || '') || DYN.test(pos1) || apiWriteNeedsGuard(text, s) || hasOpaqueTarget(rest);
 }
 
 const OPERATIONAL_BINS = new Set(['kargo', 'oc', 'kubectl', 'helm', 'argocd', 'tkn']);
@@ -1033,6 +1227,12 @@ function extractShellWrapperPayload(bin, rest) {
 function analyzeTokens(tokens, depth, strict) {
   const redirs = tokens.redirs || [];
   const t = stripPrefix(tokens);
+  if (t.parallel) return 'git_merge';
+  const preBin = t.length ? base(t[0]).toLowerCase() : '';
+  const preRest = t.slice(1);
+  if (t.stdinArgs && ((t.extras && t.extras.length) || (t.length && (/\s/.test(t[0]) || extractShellWrapperPayload(preBin, preRest) || preBin === 'find' || preBin === 'eval' || preBin === 'source' || preBin === '.')))) {
+    return 'git_merge';
+  }
   const assigns = t.assigns || [];
   const src = SRC.cur;
   if (t.extras && t.extras.length) return analyzeString(`${t.extras.join(' ')} ${t.join(' ')}`, depth + 1, true); // env -S 'git merge x'
@@ -1078,14 +1278,21 @@ function analyzeTokens(tokens, depth, strict) {
     }
     return category;
   }
+  if (t.stdinArgs && (bin === 'gh' || bin === 'glab' || HTTP_CLIENTS.has(bin))) return 'git_merge';
+  if (t.stdinArgs && bin === 'git' && (!rest.length || rest[0].startsWith('-') || !XARGS_GIT_OK.has(rest[0].toLowerCase()))) return 'git_merge';
   if (bin === 'git') return gitGuard(rest, depth) ? 'git_merge' : null;
   if (bin === 'gh' || bin === 'glab') {
     const pos = positionals(rest);
-    // Only the command path (group/action) being dynamic is suspicious (`gh pr $ACT 5`); a dynamic ID/arg in a
-    // read-style call (`gh pr view "$PR"`, `glab mr list --label "$L"`) is not.
-    if (pos.slice(0, 2).some((x) => DYN.test(x))) return 'git_merge';
+    // A dynamic group word is always suspicious (`glab $ACTION`). For `api`, pos[1] is the ENDPOINT, judged by
+    // apiShellGuard (method + argv shape); for other groups a dynamic action is suspicious (`gh pr $ACT 5`) while a
+    // dynamic ID/arg in a read-style call (`gh pr view "$PR"`, `glab mr list --label "$L"`) is not.
+    if (DYN.test(pos[0] || '')) return 'git_merge';
+    const cmds = bin === 'gh' ? GH_CMDS : GLAB_CMDS;
+    if (pos[0] && !cmds.has(pos[0].toLowerCase())) return 'git_merge';
+    if (/^(extension|extensions|ext)$/i.test(pos[0] || '') && (pos[1] || '').toLowerCase() === 'exec') return 'git_merge';
     if (hasSubseq(pos, bin === 'gh' ? ['pr', 'merge'] : ['mr', 'merge'])) return 'git_merge';
-    if (pos[0] && pos[0].toLowerCase() === 'api') return httpGuard(bin, rest) ? 'git_merge' : null;
+    if (pos[0] && pos[0].toLowerCase() === 'api') return apiShellGuard(bin, rest, pos) ? 'git_merge' : null;
+    if (DYN.test(pos[1] || '')) return 'git_merge';
     return null;
   }
   if (HTTP_CLIENTS.has(bin)) return httpGuard(bin, rest) ? 'git_merge' : null;
@@ -1119,8 +1326,18 @@ function analyzeString(str, depth, strict) {
   }
 }
 
+function withShellMarks(fn) {
+  const prev = SPLIT.cur;
+  const prevExp = EXP.cur;
+  SPLIT.cur = new Set();
+  EXP.cur = new Set();
+  try { return fn(); } finally { SPLIT.cur = prev; EXP.cur = prevExp; }
+}
+
 function shellCategory(cmd) {
-  try { return analyzeString(cmd, 0); } catch { return 'git_merge'; }
+  return withShellMarks(() => {
+    try { return analyzeString(cmd, 0); } catch { return 'git_merge'; }
+  });
 }
 
 function shellNeedsGuard(cmd) {
@@ -1227,9 +1444,10 @@ function classifyTool(name, args) {
   let apiRead = false;
   if (isApi) {
     const toks = apiTokens(args);
+    const scan = apiArgScan(['api', ...toks]);
     const m = httpMethod('glab', toks);
     apiRead = isReadMethod(m);
-    if (!apiRead && (apiWriteNeedsGuard(toks.join(' ')) || hasOpaqueTarget(toks))) guard = true;
+    if (!apiRead && (scan.opaque || apiWriteNeedsGuard(toks.join(' '), scan) || hasOpaqueTarget(toks))) guard = true;
   }
 
   if (guard) guardCategory = 'git_merge'; // VCS merge / default-branch write / merge-endpoint API call
@@ -1278,19 +1496,21 @@ function classifyTool(name, args) {
 // category 'git_merge' (default; anything that is not exactly 'operational'): approval AND approved_mr_sha === local HEAD.
 // category 'operational': approval only (no commit to bind to); the ROLE gate (sysadmin) is enforced by the callers.
 // `approved` must be the boolean true: truthy non-booleans ("false", 1, {}) are rejected.
+const MERGE_HINT = ' Hint: if this was a read-only call, wrap shell variables in double quotes, start endpoints/URLs with literal text, and run gh/glab/git/curl directly (not via xargs, aliases or extensions).';
+
 function approvalVerdict(approval, localSha, category = 'git_merge') {
   if (category !== 'operational') category = 'git_merge';
   if (!approval || typeof approval !== 'object' || approval.approved !== true) {
     if (category === 'operational') {
       return { allow: false, reason: 'Operational mutation REFUSED: event not approved by authorized maintainer (bb_get_approval/proxy/approval reports approved=false or was unreachable).' };
     }
-    return { allow: false, reason: 'Merge REFUSED: event not approved by authorized maintainer (bb_get_approval/proxy/approval reports approved=false or was unreachable).' };
+    return { allow: false, reason: 'Merge REFUSED: event not approved by authorized maintainer (bb_get_approval/proxy/approval reports approved=false or was unreachable).' + MERGE_HINT };
   }
   if (category === 'operational') {
     return { allow: true, reason: '' };
   }
   if (!approval.approved_mr_sha || !localSha || approval.approved_mr_sha !== localSha) {
-    return { allow: false, reason: `Merge REFUSED: live HEAD (${localSha || ''}) differs from authenticated approval SHA (${approval.approved_mr_sha}).` };
+    return { allow: false, reason: `Merge REFUSED: live HEAD (${localSha || ''}) differs from authenticated approval SHA (${approval.approved_mr_sha}).` + MERGE_HINT };
   }
   return { allow: true, reason: '' };
 }
@@ -1406,7 +1626,7 @@ if (require.main === module) {
   }
 }
 
-module.exports = { shellNeedsGuard, classifyTool, classify, approvalVerdict, parseShell, nameTokens, SHELL_TOOLS, NATIVE_MUTATION, hasReadOnlyHttpMutation, hasConflictingEnvelopes, extractShellWrapperPayload };
+module.exports = { shellNeedsGuard, classifyTool, classify, approvalVerdict, parseShell, nameTokens, SHELL_TOOLS, NATIVE_MUTATION, hasReadOnlyHttpMutation, hasConflictingEnvelopes, extractShellWrapperPayload, withShellMarks };
 
 
 
@@ -1915,10 +2135,17 @@ function maskQuotes(str, depth = 0) {
 
 function hasReadOnlyHttpMutation(str, depth = 0) {
   if (depth > MAX_DEPTH) return true;
+  if (depth === 0 || SPLIT.cur === null) {
+    return withShellMarks(() => _hasReadOnlyHttpMutation(str, depth));
+  }
+  return _hasReadOnlyHttpMutation(str, depth);
+}
+
+function _hasReadOnlyHttpMutation(str, depth) {
   let parsed = parseShell(str);
   if (parsed.unsafe) return true;
-  for (let sub of parsed.nested) if (hasReadOnlyHttpMutation(sub, depth+1)) return true;
-  
+  for (let sub of parsed.nested) if (hasReadOnlyHttpMutation(sub, depth + 1)) return true;
+
   let hasHttpBin = false;
   for (let cmd of parsed.cmds) {
     let t = stripPrefix(cmd);
@@ -1926,7 +2153,7 @@ function hasReadOnlyHttpMutation(str, depth = 0) {
     let b = base(t[0]).toLowerCase();
     if (HTTP_CLIENTS.has(b)) hasHttpBin = true;
   }
-  
+
   for (let cmd of parsed.cmds) {
     if (httpMutationInTokens(cmd, hasHttpBin, depth)) return true;
   }
@@ -1936,6 +2163,10 @@ function hasReadOnlyHttpMutation(str, depth = 0) {
 function httpMutationInTokens(cmd, hasHttpBin, depth) {
   if (depth > MAX_DEPTH) return true;
   let t = stripPrefix(cmd);
+  if (t.parallel) return true;
+  const preBin = t.length ? base(t[0]).toLowerCase() : '';
+  const preRest = t.slice(1);
+  if (t.stdinArgs && (t.extras.length || (t.length && (/\s/.test(t[0]) || extractShellWrapperPayload(preBin, preRest) || preBin === 'find' || preBin === 'eval' || preBin === 'source' || preBin === '.' || preBin === 'gh' || preBin === 'glab' || HTTP_CLIENTS.has(preBin))))) return true;
   for (let sub of t.extras) if (hasReadOnlyHttpMutation(sub, depth+1)) return true;
   for (let a of t.assigns) {
      let n = a.split('=')[0].replace(/^\+/, '');
@@ -1981,13 +2212,30 @@ function httpMutationInTokens(cmd, hasHttpBin, depth) {
        }
      }
   }
+  if (bin === 'gh' || bin === 'glab') {
+     const pos = positionals(rest);
+     if (DYN.test(pos[0] || '')) return true;
+     const cmds = bin === 'gh' ? GH_CMDS : GLAB_CMDS;
+     if (pos[0] && !cmds.has(pos[0].toLowerCase())) return true;
+     if (/^(extension|extensions|ext)$/i.test(pos[0] || '') && (pos[1] || '').toLowerCase() === 'exec') return true;
+     if (hasSubseq(pos, bin === 'gh' ? ['pr', 'merge'] : ['mr', 'merge'])) return true;
+     if (pos[0] && pos[0].toLowerCase() === 'api') {
+       const s = apiArgScan(rest);
+       if (s.opaque) return true;
+       const text = rest.join(' ');
+       const pos1 = s.pos[1] || '';
+       if (/(^|\/)graphql\/?([?#]|$)/i.test(pos1)) return isGqlOpaque(s, pos1, text, rest) || /\bmutation\b/i.test(text);
+       return !(isReadMethod(s.method) && isReadMethod(httpMethod(bin, rest)));
+     }
+  }
   if (HTTP_CLIENTS.has(bin)) {
      let preDash = rest.includes('--') ? rest.slice(0, rest.indexOf('--')) : rest;
+     if (hasHttpConfigFlag(bin, preDash)) return true;
      if (!isReadMethod(httpMethod(bin, preDash))) return true;
      if (bin === 'curl') {
        for (let j = 0; j < preDash.length; j++) {
          let arg = preDash[j];
-         if (/^-[A-Za-z0-9]*[dFTK]/.test(arg)) return true;
+         if (/^-[A-Za-z0-9]*[dFT]/.test(arg)) return true;
          if (/^-X=/i.test(arg)) {
            if (!isReadMethod(arg.slice(3).toUpperCase())) return true;
          }
@@ -2000,11 +2248,6 @@ function httpMutationInTokens(cmd, hasHttpBin, depth) {
      } else if (bin === 'wget') {
        for (let j = 0; j < preDash.length; j++) {
          let arg = preDash[j];
-         if (arg === '-e' || arg === '--execute') return true;
-         if (/^-[A-Za-z0-9]+/.test(arg) && !arg.startsWith('--')) {
-           let strippedArg = arg.replace(/[tOoPiBUTwQaDXIRA][^\s]*/g, '');
-           if (strippedArg.includes('e')) return true;
-         }
          if (/^--(post-d|post-f|body-d|body-f|exe|conf)[a-z-]*(=|$)/i.test(arg)) return true;
          if (/^--meth[a-z-]*(=|$)/i.test(arg)) {
            let val = arg.includes('=') ? arg.split('=')[1] : preDash[j+1];
