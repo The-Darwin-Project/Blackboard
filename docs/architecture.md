@@ -96,15 +96,24 @@ In **reverse mode** (`AGENT_WS_MODE=reverse`), sidecars connect **to** the Brain
 
 | Direction | Type | Fields | When |
 | --- | --- | --- | --- |
-| Sidecar → Brain | `register` | agent_id, role, capabilities, cli, model | On connect |
+| Sidecar → Brain | `register` | agent_id, role, capabilities, cli, model, reg_nonce / reconnect_token | On connect |
+| Brain → Sidecar | `register_ack` | agent_id, reconnect_token | Registration accepted |
 | Sidecar → Brain | `progress` | task_id, event_id, message | During execution |
 | Sidecar → Brain | `result` | task_id, event_id, output, source, session_id | Task complete |
 | Sidecar → Brain | `error` | task_id, event_id, error, retryable | Task failed |
 | Sidecar → Brain | `huddle_message` | task_id, event_id, content | Agent-to-Manager communication |
 | Sidecar → Brain | `pong` | -- | Heartbeat response |
-| Brain → Sidecar | `task` | task_id, event_id, prompt, cwd, autoApprove, session_id | New task |
+| Brain → Sidecar | `task` | task_id, event_id, prompt, cwd, autoApprove, session_id, task_token | New task |
+| Brain → Sidecar | `wake_ack` | task_id, task_token | Wake validated |
+| Brain → Sidecar | `wake_rejected` | task_id, reason | Wake refused |
 | Brain → Sidecar | `cancel` | task_id | Cancel running task |
 | Brain → Sidecar | `ping` | -- | Heartbeat |
+
+### Eviction, Durable Sessions & Wake Validation
+
+- **Clean Eviction & Auth Rejection (`4001` / `4003`)**: Brain evicts stale duplicate connections with WS close `4001` (`evicted`) and rejects bad/missing/expired registration credentials with `4003` (`rejected`) before `registry.register` (while `unregister` checks WS identity so stale cleanup never drops a replacement peer). On `4001` or `4003`, `ws-client.js` cancels any pending reconnect timer, clears tokens, stops reconnecting, writes `/data/workspace/.idle-<role>` when `AGENT_ROLE` is non-empty (skipping sentinel creation when `AGENT_ROLE=""`), never writes `.terminate`, and exits `0`. Exponential backoff resets only on `register_ack` or first `task` frame (never on `'open'`), and `1006` network drops reconnect with `reconnect_token`.
+- **Durable Tenant-Bound Sessions**: `AgentSessionStore` (`src/agents/agent_session_store.py`) persists CLI session affinity in Redis (`darwin:agent_session:{event_id}:{agent}`, 24h TTL) bound to `(event_id, team_id, workspace_scope)`. Tenant mismatches return `None`; dispatch degrades cleanly to a fresh session on Redis outage while `wake_register` fails closed (`wake_rejected`).
+- **Wake & Sidecar HTTP Guard**: `wake_register` checks `event_id == conn.bound_event_id`, `role == conn.role`, non-closed event state, and `(team_id, workspace_scope)` match before sending `wake_ack`, and `ws-client.js` `tryWake` awaits `wake_ack` (5s timeout, aborting on `wake_rejected`/WS close). Sidecar HTTP endpoints (`http-handler.js`) enforce loopback (`127.0.0.1`, `::1`, `::ffff:127.0.0.1`) on all routes except `GET /health`, and `/callback` `teammate_forward` rejects `body.event_id !== EVENT_ID` with `403`.
 
 ## Slack Integration
 
@@ -192,6 +201,19 @@ The `FORBIDDEN_PATTERNS` in `security.py` provides a secondary safety net by blo
 - Agent concurrency locks prevent WebSocket `recv` conflicts
 - ArgoCD/Kargo passwords masked in logs
 - AI-generated content tagged in Dashboard (all messages) and Slack (actionable outputs only)
+
+### Execution-Plane Auth (`X-Darwin-Task-Token` & `DARWIN_TASK_TOKEN_MODE`)
+
+Ephemeral TaskRun pods are event-scoped (`roster="single"` or 4-role `roster="squad"`) and authenticate both `/agent/ws` registration and D8 Brain callbacks using Redis-opaque sha256-hashed credentials (`src/iam/ports_task_token.py`, `src/adapters/task_token_redis.py`, `src/iam/d8_task_token.py`):
+
+- **Bootstrap (`DARWIN_REG_NONCE` & `reconnect_token`)**: Tekton split `TriggerBinding`s (`ephemeral-agent`, `squad-agent`) inject single-use `reg_nonce` values (`darwin:task_reg_nonce:{sha256}`, TTL `600s`, consumed via `GETDEL`) bound to `(event_id, role)` (`""` for shapeshifter, per-role for squad). After registration succeeds, `register_ack` issues a multi-use `reconnect_token` (`darwin:ws_reconnect:{sha256}`, TTL `3015s`) for `1006` drops, revoked on `4001` eviction, event close, or `terminate_agent(clear_tracking=True)`.
+- **Task-Scoped D8 Header (`X-Darwin-Task-Token`)**: `dispatch_to_agent` and `wake_ack` mint opaque task tokens (`darwin:task_token:{sha256}`, TTL `3015s` = `DISPATCH_TIMEOUT_S` 3000 + 15s grace, renewed on valid D8 use after path `{event_id}` checks, revoked on result/cancel/close/force-close). Sidecar `proxyGet`/`proxyPost` (Brain-targeted only) and `event-transport.js` send `X-Darwin-Task-Token` (never `Authorization: Bearer`). `gemini-sidecar/spawn-env.js` strips `DARWIN_TASK_TOKEN`, `DARWIN_REG_NONCE`, and `DARWIN_RECONNECT_TOKEN` from child CLI subprocesses while preserving `DARWIN_RUN_TOKEN`.
+- **Principal Derivation & Edge Stripping**: `d8_task_token.py` derives `PrincipalContext` (`source="task_token"`, `is_platform_admin=False`) with `created_by_email` attached strictly for `workspace_scope == "private"` (otherwise synthetic `task-token+{role}@darwin.internal` so team/global pods cannot access creator `private` items and automated `created_by_email=None` events do not `401`). External requests carrying `X-Darwin-Task-Token` (`_is_external_d8_request`) are rejected in all active modes, and OpenShift Route / NGINX Ingress templates document edge header stripping.
+- **Rollout Runbook (`DARWIN_TASK_TOKEN_MODE`: `off` | `audit` | `enforce`)**:
+  1. **Audit (default `iam.taskTokenMode: audit`)**: Missing tokens log `[Audit]` and increment `darwin_task_token_missing_total` (exposed on `GET /api/iam/health`) while falling back to the legacy D8 path; **present-but-invalid, cross-event, or external-spoofed tokens are rejected (`401`/`404`, WS `4003`) in both `audit` and `enforce`**. Redis outages fall back in `audit` and return `503 service-unavailable` in `enforce`.
+  2. **Sidecar Rollout**: Deploy sidecars carrying `DARWIN_REG_NONCE` + `X-Darwin-Task-Token` + `spawn-env.js`.
+  3. **Observe**: Verify `GET /api/iam/health` shows `darwin_task_token_missing_total.total == 0` continuously for 24h.
+  4. **Enforce**: Flip `iam.taskTokenMode: enforce` in `openshift-gitops` so tokenless D8 callbacks fail `401` and missing nonces close `4003` (CGNAT `100.64.0.0/10` heuristic becomes log/defense-in-depth only).
 
 ## SDK and Models
 

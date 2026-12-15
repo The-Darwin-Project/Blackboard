@@ -7,6 +7,7 @@
 const fs = require('fs');
 const path = require('path');
 const { BRAIN_HTTP_URL, DEFAULT_WORK_DIR } = require('./config');
+const state = require('./state');
 
 async function stageEventDocument(eventId, content) {
   if (!eventId || !content) return;
@@ -23,8 +24,8 @@ async function stageEventDocument(eventId, content) {
   }
 }
 
-async function ensureEventDocument(workDir, eventId) {
-  if (!eventId || eventId === 'unknown') return;
+async function ensureEventDocument(workDir, eventId, taskToken = null, { signal, isAborted } = {}) {
+  if (!eventId || eventId === 'unknown' || signal?.aborted || isAborted?.()) return;
   const targetDir = path.join(workDir, 'events');
   const targetPath = path.join(targetDir, `event-${eventId}.md`);
 
@@ -33,6 +34,7 @@ async function ensureEventDocument(workDir, eventId) {
   const workspacePath = `/data/workspace/events/event-${eventId}.md`;
   if (fs.existsSync(workspacePath)) {
     try {
+      if (signal?.aborted || isAborted?.()) return;
       fs.mkdirSync(targetDir, { recursive: true });
       fs.copyFileSync(workspacePath, targetPath);
       console.log(`[event-transport] Staged event doc from workspace -> ${targetPath}`);
@@ -44,11 +46,20 @@ async function ensureEventDocument(workDir, eventId) {
 
   const brainUrl = process.env.BRAIN_HTTP_URL || BRAIN_HTTP_URL;
   if (brainUrl) {
+    if (signal?.aborted || isAborted?.()) return;
     const url = `${brainUrl}/events/${eventId}/document`;
     try {
-      const res = await fetch(url);
+      const activeTask = state.getCurrentTask();
+      const token = taskToken || (activeTask?.taskId ? state.getTaskToken(activeTask.taskId) : null);
+      const fetchOpts = {
+        ...(token ? { headers: { 'X-Darwin-Task-Token': token } } : {}),
+        ...(signal ? { signal } : {}),
+      };
+      const res = Object.keys(fetchOpts).length ? await fetch(url, fetchOpts) : await fetch(url);
+      if (signal?.aborted || isAborted?.()) return;
       if (res.ok) {
         const content = await res.text();
+        if (signal?.aborted || isAborted?.()) return;
         fs.mkdirSync(targetDir, { recursive: true });
         fs.writeFileSync(targetPath, content);
         await stageEventDocument(eventId, content);
@@ -57,6 +68,7 @@ async function ensureEventDocument(workDir, eventId) {
         console.warn(`[event-transport] Fetch failed (${res.status}) from ${url}`);
       }
     } catch (err) {
+      if (signal?.aborted || isAborted?.()) return;
       console.warn(`[event-transport] Fetch error from ${url}: ${err.message}`);
     }
   }

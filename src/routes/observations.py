@@ -16,7 +16,7 @@ from ..dependencies import get_blackboard
 from ..iam.authz_tenant_deps import require_tenant_read
 from ..iam.models import PrincipalContext
 from ..state.blackboard import BlackboardState
-from .tenant_http_helpers import _is_break_glass, assert_can_view_item_or_403, filter_items_for_request, is_tenant_iam_active
+from .tenant_http_helpers import _is_break_glass, assert_can_view_item_or_404, filter_items_for_request, is_tenant_iam_active
 
 logger = logging.getLogger(__name__)
 
@@ -50,5 +50,5 @@ async def get_event_observations(
 ):
     """Return all observation series for a specific event (drill-down)."""
     event = await blackboard.get_event(event_id)
-    assert_can_view_item_or_403(caller, event, not_found_detail=f"Event {event_id} not found")
+    assert_can_view_item_or_404(caller, event, not_found_detail=f"Event {event_id} not found")
     return await blackboard.list_observations(event_id=event_id)

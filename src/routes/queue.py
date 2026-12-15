@@ -58,6 +58,9 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 from redis.exceptions import RedisError, WatchError
 
+from ..agents.agent_session_store import AgentSessionStore
+from ..agents.archivist import resolve_lesson_source_team_id
+
 from ..utils.attachment_limits import enforce_event_attachment_budget, AttachmentValidationError
 from ..dependencies import get_archivist, get_blackboard, get_brain
 from ..auth import (
@@ -75,10 +78,11 @@ from ..iam.authz_onboarding import assert_onboarded, classify_onboarding, is_onb
 from ..iam.authz_privilege import require_platform_admin_if_enabled
 from ..iam.authz_tenancy import can_mutate_tenant_item, infer_tenant_stamp, is_private_casual_general
 from ..iam.authz_tenant_deps import require_tenant_read
+from ..iam.d8_task_token import task_token_allows_private_event
 from ..iam.models import PrincipalContext, normalize_email
-from ..iam.runtime import is_iam_enabled, is_tenancy_enforced
+from ..iam.runtime import get_task_token_port, is_iam_enabled, is_tenancy_enforced
 from .tenant_http_helpers import (
-    assert_can_mutate_item_or_403, assert_can_view_item_or_403, assert_d8_item_access,
+    assert_can_mutate_item_or_403, assert_can_view_item_or_404, assert_d8_item_access,
     check_bound_item_mutate_or_403, filter_bound_records_for_request, filter_items_for_request,
     is_tenant_iam_active, resolve_active_queue_caller, resolve_d8_caller,
 )
@@ -238,6 +242,9 @@ async def list_active_events_sidecar(request: Request, blackboard: BlackboardSta
     """D8 dual-mode active queue endpoint for internal sidecars (excludes private when headerless)."""
     caller, live_events = await resolve_d8_caller(request), await _fetch_live_active_events(blackboard)
     visible = ([e for e in live_events if not is_tenancy_enforced() or infer_tenant_stamp(e).workspace_scope != "private"] if caller is None else filter_items_for_request(request, caller, live_events))
+    claims = getattr(getattr(request, "state", None), "task_token_claims", None)
+    if caller is not None and (claims is not None or getattr(caller, "resolution", None) == "task_token"):
+        visible = [e for e in visible if infer_tenant_stamp(e).workspace_scope != "private" or task_token_allows_private_event(claims, caller, getattr(e, "id", None))]
     return [await _build_active_row(blackboard, ev) for ev in visible]
 
 
@@ -369,7 +376,7 @@ async def get_event_document(
 ):
     """Get full event document with conversation timeline."""
     event = await blackboard.get_event(event_id)
-    assert_can_view_item_or_403(caller, event, not_found_detail=f"Event {event_id} not found")
+    assert_can_view_item_or_404(caller, event, not_found_detail=f"Event {event_id} not found")
     if not event.token_usage:
         try:
             from src.agents.llm import get_token_meter
@@ -393,28 +400,30 @@ async def update_event_title(
 
     Permitted for event creator or approver/admin on chat/slack events.
     """
-    event = await blackboard.get_event(event_id)
-    if not event:
-        raise HTTPException(status_code=404, detail="Event not found")
-
-    if event.status in (EventStatus.CLOSED, EventStatus.RESOLVED):
-        raise HTTPException(status_code=409, detail="Cannot rename closed event")
-
-    user = get_user_from_request(request)
     from .. import auth
+    user = get_user_from_request(request)
     auth_enabled = auth.is_auth_enabled()
     if auth_enabled and not user.email:
         raise HTTPException(status_code=401, detail="Authentication required")
 
+    event = await blackboard.get_event(event_id)
+    if not event:
+        raise HTTPException(status_code=404, detail="Event not found")
+
     if is_iam_enabled() and auth_enabled:
         principal = await resolve_principal_from_user(user)
+        assert_can_view_item_or_404(principal, event, not_found_detail="Event not found", allow_stateless_approver=True)
+        if event.status in (EventStatus.CLOSED, EventStatus.RESOLVED):
+            raise HTTPException(status_code=409, detail="Cannot rename closed event")
         if is_onboarding_enforced(): assert_onboarded(principal, stateless_break_glass=has_stateless_approver(user))
         if event.source not in ("chat", "slack"): logger.warning("[Audit] Denied title rename: user=%s event=%s source=%s", user.email, event_id, event.source); raise HTTPException(status_code=403, detail="Forbidden")
-        try: assert_can_mutate_item_or_403(principal, event, min_team_role="member", allow_stateless_approver=True, not_found_detail="Event not found")
+        try: assert_can_mutate_item_or_403(principal, event, min_team_role="member", allow_stateless_approver=True, not_found_detail="Event not found", view_404=True)
         except HTTPException as exc:
             if exc.status_code == 403: logger.warning("[Audit] Denied title rename: user=%s event=%s source=%s", user.email, event_id, event.source)
             raise
     else:
+        if event.status in (EventStatus.CLOSED, EventStatus.RESOLVED):
+            raise HTTPException(status_code=409, detail="Cannot rename closed event")
         allowed = event.source in ("chat", "slack") and (getattr(user, "is_platform_admin", False) is True or can_rename_event(event.created_by_email, user.email, event.source, user.roles, auth_enabled=auth_enabled))
         if not allowed: logger.warning("[Audit] Denied title rename: user=%s event=%s source=%s", user.email, event_id, event.source); raise HTTPException(status_code=403, detail="Forbidden")
 
@@ -514,22 +523,22 @@ async def approve_event(
     {"email": "...", "roles": [...]} and self-assign identity/roles, bypassing auth and
     the RBAC gate below entirely. Identity is always resolved server-side from the request.
     """
-    event = await blackboard.get_event(event_id)
-    if not event:
-        raise HTTPException(status_code=404, detail=f"Event {event_id} not found")
-
     from .. import auth  # module reference (not the stale module-level DEX_ENABLED/
     # TRUSTED_PROXY_ENABLED import above) so tests monkeypatching src.auth.DEX_ENABLED
     # are observed -- `from ..auth import DEX_ENABLED` at module load time freezes the
     # value at import time and would never see a later monkeypatch.
     user = get_user_from_request(request)
-
     auth_enabled = auth.is_auth_enabled()
     if auth_enabled and not user.email:
         raise HTTPException(status_code=401, detail="Authentication required")
 
+    event = await blackboard.get_event(event_id)
+    if not event:
+        raise HTTPException(status_code=404, detail=f"Event {event_id} not found")
+
     if auth_enabled and is_iam_enabled():
         user = await resolve_principal_from_user(user)
+        assert_can_view_item_or_404(user, event, not_found_detail=f"Event {event_id} not found", allow_stateless_approver=True)
         if is_onboarding_enforced():
             assert_onboarded(user, stateless_break_glass=has_stateless_approver(user))
 
@@ -663,10 +672,6 @@ async def reject_event(
     requires authorization for, so an unauthenticated/unauthorized caller must not be able
     to reject another user's pending plan either.
     """
-    event = await blackboard.get_event(event_id)
-    if not event:
-        raise HTTPException(status_code=404, detail=f"Event {event_id} not found")
-
     from .. import auth  # see approve_event -- module reference so monkeypatched
     # src.auth.DEX_ENABLED/TRUSTED_PROXY_ENABLED are observed, not the frozen import above.
     user = get_user_from_request(request)
@@ -674,8 +679,13 @@ async def reject_event(
     if auth_enabled and not user.email:
         raise HTTPException(status_code=401, detail="Authentication required")
 
+    event = await blackboard.get_event(event_id)
+    if not event:
+        raise HTTPException(status_code=404, detail=f"Event {event_id} not found")
+
     if auth_enabled and is_iam_enabled():
         user = await resolve_principal_from_user(user)
+        assert_can_view_item_or_404(user, event, not_found_detail=f"Event {event_id} not found", allow_stateless_approver=True)
         if is_onboarding_enforced():
             assert_onboarded(user, stateless_break_glass=has_stateless_approver(user))
 
@@ -788,8 +798,7 @@ async def close_event_by_user(
         raise HTTPException(status_code=401, detail="Authentication required")
 
     event = await blackboard.get_event(event_id)
-    if not event:
-        raise HTTPException(status_code=404, detail=f"Event {event_id} not found")
+    assert_can_view_item_or_404(principal, event, not_found_detail=f"Event {event_id} not found", allow_stateless_approver=True)
     if is_onboarding_enforced():
         assert_onboarded(principal, stateless_break_glass=has_stateless_approver(principal))
     if auth_enabled:
@@ -798,7 +807,7 @@ async def close_event_by_user(
         is_owner = norm_owner is not None and norm_owner == norm_caller
         if is_tenancy_enforced():
             min_role = "member" if (infer_tenant_stamp(event).workspace_scope == "team" and is_owner) else "maintainer"
-            assert_can_mutate_item_or_403(principal, event, min_team_role=min_role, allow_stateless_approver=True, not_found_detail=f"Event {event_id} not found")
+            assert_can_mutate_item_or_403(principal, event, min_team_role=min_role, allow_stateless_approver=True, not_found_detail=f"Event {event_id} not found", view_404=True)
         else:
             is_admin = getattr(principal, "is_platform_admin", False) is True or has_stateless_approver(principal)
             if not is_owner and not is_admin:
@@ -810,15 +819,26 @@ async def close_event_by_user(
 
     close_summary = f"User force-closed: {body.reason}"
     # Cancel any running agent task before closing (prevents orphaned CLI processes)
+    cancelled = False
     try:
         brain = await get_brain()
-        await brain.cancel_active_task(event_id, f"User force-close: {body.reason}")
+        cancelled = await brain.cancel_active_task(event_id, f"User force-close: {body.reason}")
         brain.cancel_subscription(event_id)
         brain.clear_cycle_id(event_id)
         brain.clear_waiting(event_id)
         brain.cleanup_jarvis_event_state(event_id)
     except RuntimeError:
         pass  # Brain not initialized
+    if not cancelled:
+        try:
+            await AgentSessionStore(getattr(blackboard, "redis", None)).clear_event(event_id)
+        except RedisError as exc:
+            logger.warning("Failed to clear durable agent sessions on force-close for %s (%s)", event_id, type(exc).__name__)
+    if (tok_port := get_task_token_port()) is not None:
+        try:
+            await tok_port.revoke_event(event_id)
+        except Exception as exc:
+            logger.warning("Failed to revoke event tokens on force-close for %s (%s)", event_id, type(exc).__name__)
     token_usage = None
     try:
         from src.agents.llm import get_token_meter
@@ -868,7 +888,7 @@ async def enforce_casual_domain(
     event_id: str,
     body: EnforceCasualRequest = EnforceCasualRequest(),
     blackboard: BlackboardState = Depends(get_blackboard),
-    user: UserContext = Depends(require_auth),
+    user: PrincipalContext | UserContext = Depends(require_auth),
 ):
     """Force event domain to casual from the UI (human override).
 
@@ -877,6 +897,7 @@ async def enforce_casual_domain(
     event = await blackboard.get_event(event_id)
     if not event:
         raise HTTPException(status_code=404, detail=f"Event {event_id} not found")
+    assert_can_view_item_or_404(user, event, not_found_detail=f"Event {event_id} not found")
     if event.status == EventStatus.CLOSED:
         raise HTTPException(status_code=409, detail="Cannot modify a closed event")
     # Ownership check (codereview finding: auth-rbac) -- require_auth only proves the
@@ -916,7 +937,7 @@ async def get_event_report(
 ):
     """Get full event report as Markdown with service metadata and architecture."""
     event = await blackboard.get_event(event_id)
-    assert_can_view_item_or_403(caller, event, not_found_detail="Event not found")
+    assert_can_view_item_or_404(caller, event, not_found_detail="Event not found")
 
     service_meta = await blackboard.get_service(event.service)
 
@@ -1075,7 +1096,7 @@ async def get_memory(event_id: str, _user=Depends(require_authenticated_if_enabl
     if _needs_memory_tenant_filter(_user):
         target = await _resolve_memory_target(result.get("payload") or {}, event_id, [])
         if target is None: raise HTTPException(403, "Forbidden")
-        assert_can_view_item_or_403(_user, target, not_found_detail=f"Memory not found for {event_id}")
+        assert_can_view_item_or_404(_user, target, not_found_detail=f"Memory not found for {event_id}")
     return result
 
 
@@ -1142,12 +1163,17 @@ async def get_lesson(lesson_id: str, _user=Depends(require_authenticated_if_enab
 
 
 @router.post("/admin/lessons")
-async def create_lesson(req: LessonRequest, _user=Depends(require_platform_admin_if_enabled)):
+async def create_lesson(
+    req: LessonRequest,
+    blackboard: BlackboardState = Depends(get_blackboard),
+    _user=Depends(require_platform_admin_if_enabled),
+):
     """Store a new lesson learned."""
     try:
         archivist = await get_archivist()
     except RuntimeError:
         raise HTTPException(503, "Archivist not available")
+    source_team_id = await resolve_lesson_source_team_id(blackboard, req.event_references)
     lesson_id = await archivist.store_lesson(
         title=req.title,
         pattern=req.pattern,
@@ -1155,6 +1181,7 @@ async def create_lesson(req: LessonRequest, _user=Depends(require_platform_admin
         keywords=req.keywords,
         event_references=req.event_references,
         channel=req.channel,
+        source_team_id=source_team_id,
     )
     if not lesson_id:
         raise HTTPException(503, "Failed to store lesson")
@@ -1297,7 +1324,7 @@ class LessonApplyRequest(BaseModel):
 async def extract_lessons(
     req: LessonExtractionRequest,
     blackboard: BlackboardState = Depends(get_blackboard),
-    _user=Depends(require_platform_admin_if_enabled),
+    principal: PrincipalContext = Depends(require_platform_admin_if_enabled),
 ):
     """Extract structured lessons + corrections from a raw document using Claude.
 
@@ -1313,8 +1340,8 @@ async def extract_lessons(
         from ..utils.event_markdown import event_to_markdown
         for eid in req.event_ids[:10]:
             event = await blackboard.get_event(eid)
-            if event:
-                event_reports[eid] = event_to_markdown(event)
+            assert_can_view_item_or_404(principal, event, not_found_detail=f"Event {eid} not found")
+            event_reports[eid] = event_to_markdown(event)
 
     result = await archivist.extract_lessons(
         document=req.document,
@@ -1327,7 +1354,11 @@ async def extract_lessons(
 
 
 @router.post("/admin/lessons/apply")
-async def apply_lessons(req: LessonApplyRequest, _user=Depends(require_platform_admin_if_enabled)):
+async def apply_lessons(
+    req: LessonApplyRequest,
+    blackboard: BlackboardState = Depends(get_blackboard),
+    _user=Depends(require_platform_admin_if_enabled),
+):
     """Store confirmed lessons and apply confirmed corrections in one call."""
     try:
         archivist = await get_archivist()
@@ -1336,8 +1367,12 @@ async def apply_lessons(req: LessonApplyRequest, _user=Depends(require_platform_
 
     stored_lessons = 0
     applied_corrections = 0
+    event_cache: dict[str, Any] = {}
 
     for lesson in req.lessons:
+        source_team_id = await resolve_lesson_source_team_id(
+            blackboard, lesson.event_references, event_cache=event_cache,
+        )
         lid = await archivist.store_lesson(
             title=lesson.title,
             pattern=lesson.pattern,
@@ -1345,6 +1380,7 @@ async def apply_lessons(req: LessonApplyRequest, _user=Depends(require_platform_
             keywords=lesson.keywords,
             event_references=lesson.event_references,
             channel=lesson.channel,
+            source_team_id=source_team_id,
         )
         if lid:
             stored_lessons += 1
@@ -2223,21 +2259,28 @@ async def post_approval_decision(
     user = auth.get_user_from_request(request)
     auth_enabled = auth.is_auth_enabled()
     if auth_enabled and not user.email:
-        raise HTTPException(status_code=401, detail="Authentication required")
+        return JSONResponse(status_code=401, content={"code": "unauthenticated", "detail": "Authentication required"})
 
-    if is_onboarding_enforced():
-        if not await blackboard.get_event(event_id):
+    event = await blackboard.get_event(event_id)
+    if not event:
+        return JSONResponse(status_code=404, content={"code": "not_found", "detail": f"Event {event_id} not found"})
+
+    if auth_enabled and is_iam_enabled():
+        user = await resolve_principal_from_user(user)
+        try:
+            assert_can_view_item_or_404(user, event, not_found_detail=f"Event {event_id} not found", allow_stateless_approver=True)
+        except HTTPException as exc:
+            if exc.status_code == 503:
+                return JSONResponse(status_code=503, content={"code": "iam_unavailable", "detail": "iam_unavailable"})
             return JSONResponse(status_code=404, content={"code": "not_found", "detail": f"Event {event_id} not found"})
-        user = await resolve_principal_from_user(user)
-        ob = classify_onboarding(user, stateless_break_glass=has_stateless_approver(user))
-        if ob == "unauthenticated":
-            raise HTTPException(status_code=401, detail="Authentication required")
-        if ob == "iam_unavailable":
-            return JSONResponse(status_code=503, content={"code": "iam_unavailable", "detail": "iam_unavailable"})
-        if ob == "onboarding_required":
-            return JSONResponse(status_code=403, content={"code": "onboarding_required", "detail": "onboarding_required"})
-    elif auth_enabled and is_iam_enabled():
-        user = await resolve_principal_from_user(user)
+        if is_onboarding_enforced():
+            ob = classify_onboarding(user, stateless_break_glass=has_stateless_approver(user))
+            if ob == "unauthenticated":
+                return JSONResponse(status_code=401, content={"code": "unauthenticated", "detail": "Authentication required"})
+            if ob == "iam_unavailable":
+                return JSONResponse(status_code=503, content={"code": "iam_unavailable", "detail": "iam_unavailable"})
+            if ob == "onboarding_required":
+                return JSONResponse(status_code=403, content={"code": "onboarding_required", "detail": "onboarding_required"})
 
     outcome = await execute_approval_decision(
         blackboard=blackboard,

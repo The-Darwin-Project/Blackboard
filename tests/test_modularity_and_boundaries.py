@@ -127,6 +127,13 @@ LINE_BUDGET_FILES = [
     "gemini-sidecar/process-group.js",
     "gemini-sidecar/crash-diagnostics.js",
     "src/agents/pod_poison.py",
+    "src/agents/agent_session_store.py",
+    # VMER-2507
+    "src/iam/ports_task_token.py",
+    "src/adapters/task_token_reconnect.py",
+    "src/adapters/task_token_redis.py",
+    "src/iam/d8_task_token.py",
+    "gemini-sidecar/spawn-env.js",
 ]
 
 
@@ -176,9 +183,9 @@ class TestModularityAndHeaders:
             f"{rel_path} missing relative path header comment"
         )
 
-    def test_line_budget_registry_has_106_unique_entries(self):
-        assert len(LINE_BUDGET_FILES) == 106
-        assert len(set(LINE_BUDGET_FILES)) == 106
+    def test_line_budget_registry_has_112_unique_entries(self):
+        assert len(LINE_BUDGET_FILES) == 112
+        assert len(set(LINE_BUDGET_FILES)) == 112
 
     def test_pod_poison_has_no_agents_or_relative_imports(self):
         py_file = REPO_ROOT / "src" / "agents" / "pod_poison.py"
@@ -248,6 +255,8 @@ class TestHexagonalBoundaries:
             "src/iam/onboarding.py",
             "src/iam/request_decisions.py",
             "src/iam/authz_tenancy.py",
+            "src/iam/ports_task_token.py",
+            "src/iam/d8_task_token.py",
         )
         for rel in pure_modules:
             py_file = REPO_ROOT / rel

@@ -310,7 +310,7 @@ class TestT4LegacyUnstampedRecordInference:
             with _override_app(drv):
                 async with drv.client() as client:
                     h_a, h_b, h_pa = _jwt_headers(monkeypatch, "alpha-member@example.com"), _jwt_headers(monkeypatch, "beta-member@example.com"), _jwt_headers(monkeypatch, "pa@example.com")
-                    for eid, hdr, code in (("evt-leg-team", h_a, 200), ("evt-leg-team", h_b, 403), ("evt-leg-priv", h_a, 200), ("evt-leg-priv", h_b, 403), ("evt-leg-unowned", h_a, 403), ("evt-leg-unowned", h_pa, 200), ("evt-leg-auto", h_b, 200)):
+                    for eid, hdr, code in (("evt-leg-team", h_a, 200), ("evt-leg-team", h_b, 404), ("evt-leg-priv", h_a, 200), ("evt-leg-priv", h_b, 404), ("evt-leg-unowned", h_a, 404), ("evt-leg-unowned", h_pa, 200), ("evt-leg-auto", h_b, 200)):
                         assert (await client.get(f"/queue/{eid}", headers=hdr)).status_code == code
 
 class TestT5UnenforcedOnboardingStillEnforcesTenancy:
@@ -327,4 +327,4 @@ class TestT5UnenforcedOnboardingStillEnforcesTenancy:
                     assert (await client.get(f"/queue/{ev_id}", headers=h_view)).status_code == 200
                     assert (await client.patch(f"/queue/{ev_id}/title", headers=h_view, json={"title": "No"})).status_code == 403
                     assert (await client.patch(f"/queue/{ev_id}/title", headers=h_mem, json={"title": "Yes"})).status_code == 200
-                    assert (await client.get(f"/queue/{ev_id}", headers=h_beta)).status_code == 403
+                    assert (await client.get(f"/queue/{ev_id}", headers=h_beta)).status_code == 404

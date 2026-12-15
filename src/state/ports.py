@@ -17,7 +17,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Protocol, runtime_checkable
 
 if TYPE_CHECKING:
-    from typing import List, Optional
+    from typing import Callable, List, Optional
 
     from ..models import (
         ApprovalCommitResult,
@@ -288,7 +288,8 @@ class EscalationRepository(Protocol):
 
     async def list_reports(
         self, limit: int = 50, offset: int = 0, service: Optional[str] = None,
-    ) -> list[dict]: ...
+        cursor: Optional[str] = None, *, predicate: Optional[Callable[[dict], bool]] = None,
+    ) -> dict: ...
 
     async def search_reports(
         self,
@@ -302,6 +303,7 @@ class EscalationRepository(Protocol):
         domain: Optional[str] = None,
         severity: Optional[str] = None,
         q: Optional[str] = None,
+        predicate: Optional[Callable[[dict], bool]] = None,
     ) -> dict: ...
 
     async def get_report(self, event_id: str) -> Optional[dict]: ...

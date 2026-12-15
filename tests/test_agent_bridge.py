@@ -254,16 +254,20 @@ def test_busy_message_routes_through_real_ws_handler_to_retryable_sentinel(clien
                 "cli": "gemini",
                 "model": "test",
             })
-            msg = ws.receive_json()
-            if msg.get("type") == "task":
-                # Real wire format emitted by the fixed gemini-sidecar/ws-client.js
-                # busy-guard: type 'busy' (not 'error'), carrying task_id via sendMsg().
-                ws.send_json({
-                    "type": "busy",
-                    "task_id": msg["task_id"],
-                    "event_id": msg["event_id"],
-                    "message": "Agent busy, task rejected.",
-                })
+            while True:
+                msg = ws.receive_json()
+                if msg.get("type") == "register_ack":
+                    continue
+                if msg.get("type") == "task":
+                    # Real wire format emitted by the fixed gemini-sidecar/ws-client.js
+                    # busy-guard: type 'busy' (not 'error'), carrying task_id via sendMsg().
+                    ws.send_json({
+                        "type": "busy",
+                        "task_id": msg["task_id"],
+                        "event_id": msg["event_id"],
+                        "message": "Agent busy, task rejected.",
+                    })
+                break
 
     t = threading.Thread(target=ws_thread)
     t.start()

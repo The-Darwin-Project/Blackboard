@@ -16,7 +16,11 @@ alwaysApply: false
 * **Orchestration**: Tekton TaskRun via EventListener webhook. Brain's `EphemeralProvisioner` fires HTTP POST with `event_id` (and `roster="squad"` for user-facing events).
 * **ServiceAccount**: Ephemeral TaskRuns use the dedicated unprivileged `<release>-agent` ServiceAccount with read-only RBAC (not the Brain's privileged SA).
 * **Secret Scoping**: In squad TaskRuns, secrets and environment variables are strictly scoped by role: ArgoCD and Kargo credentials mount only in `sysadmin`; Jenkins credentials mount only in `sysadmin` and `developer`.
-* **Pod Lifecycle & Termination**: Single on-call agents exit and write `.terminate` on idle timeout. Squad sidecars write `.idle-<role>` on idle; `squad-keeper` exits when all 4 roles are idle or when Brain sends explicit `type: "terminate"` on event completion. TaskRuns have a hard timeout fallback.
+* **Pod Lifecycle & Termination**: Single on-call agents exit and write `.terminate` on normal idle timeout. Squad sidecars write `.idle-<role>` on idle; `squad-keeper` exits when all 4 roles are idle or when Brain sends explicit `type: "terminate"` on event completion. TaskRuns have a hard timeout fallback.
+* **Eviction & Auth-Reject Clean Exit (`4001` / `4003`)**:
+  * Brain evicts stale duplicate peers with WS close `4001` (`evicted`) and rejects bad/missing/expired registration credentials with `4003` (`rejected`) **before** `registry.register` (preserving `1008` on malformed registration payloads). `unregister(agent_id, ws=...)` verifies WS object identity so stale cleanup never drops a replacement connection.
+  * On close `4001` or `4003`, `ws-client.js` cancels `reconnectTimer`, clears `reconnectToken` and `taskTokens`, stops reconnecting, calls `signalIdleExit({ isEviction: true })` (writing `/data/workspace/.idle-<role>` when `AGENT_ROLE` is non-empty, or skipping sentinel creation when `AGENT_ROLE=""`), and exits `0` — `.terminate` is **NEVER** written on eviction/rejection.
+  * Exponential reconnect backoff resets only on `register_ack` or first `task` frame (never on `'open'`). Network drops (`1006`) reconnect using `reconnect_token` from `register_ack`.
 
 ## Queue Discipline
 
@@ -35,16 +39,24 @@ alwaysApply: false
 * Single container can switch roles mid-event (developer -> sysadmin). `--resume` preserved.
 * Unified code path: `const role = msg.role || AGENT_ROLE` works for both local and ephemeral.
 
-## WS Protocol
+## WS Protocol & Execution-Plane Auth
 
-* Registration: `{ type: "register", role: "", event_id: "evt-xxx", ephemeral: true, ... }`
-* Task dispatch: `{ type: "task", role: "developer", prompt: "...", ... }` -- `role` field required for ephemeral.
+* Registration: `{ type: "register", role: "", event_id: "evt-xxx", ephemeral: true, reg_nonce | reconnect_token, ... }`
+  * `EphemeralProvisioner` mints single-use nonces (`darwin:task_reg_nonce:{sha256}`, TTL `600s`, consumed atomically via `GETDEL`): one `reg_nonce` bound to `(event_id, "")` for `roster="single"`, or 4 per-role nonces (`reg_nonce_architect`, `reg_nonce_developer`, `reg_nonce_sysadmin`, `reg_nonce_qe`) via split Tekton `TriggerBinding`s (`ephemeral-agent`, `squad-agent`, `ephemeral-prune`).
+  * Brain replies `{ type: "register_ack", agent_id, reconnect_token? }` (`darwin:ws_reconnect:{sha256}`, multi-use within `3015s` TTL for `1006` reconnects; revoked on `4001`, event close, or `terminate_agent(clear_tracking=True)`).
+* Task dispatch: `{ type: "task", role: "developer", prompt: "...", task_token?: "...", ... }` -- `role` required for ephemeral; `task_token` is Redis-opaque (`darwin:task_token:{sha256}`, TTL `3015s`, renewed on valid use, revoked on result/cancel/close).
+* Proactive wake: Sidecar `tryWake` awaits `{ type: "wake_ack", task_id, task_token? }` (5s timeout) and aborts without CLI spawn on `{ type: "wake_rejected", task_id, reason }` or WS close. Brain `wake_register` checks `event_id == conn.bound_event_id`, `role == conn.role`, non-closed event existence, and fail-closed `AgentSessionStore` `(team_id, workspace_scope)` tenant match BEFORE sending `wake_ack`.
+* Egress & Child Env Isolation: `http-handler.js` (`proxyGet`/`proxyPost`, strictly Brain-targeted) and `event-transport.js` attach `X-Darwin-Task-Token` (never `Authorization: Bearer`). `spawn-env.js` (`stripTaskTokens`) strips `DARWIN_TASK_TOKEN`, `DARWIN_REG_NONCE`, and `DARWIN_RECONNECT_TOKEN` from child CLI env while preserving `DARWIN_RUN_TOKEN`.
+* Sidecar Loopback Guard: `http-handler.js` rejects non-loopback peers on all routes except `GET /health`; `/callback` `teammate_forward` validates `body.event_id === EVENT_ID` (HTTP 403 on mismatch).
+* Durable Sessions: `AgentSessionStore` (`src/agents/agent_session_store.py`) persists session affinity in Redis (`darwin:agent_session:{event_id}:{agent}`, 24h TTL) bound to `(event_id, team_id, workspace_scope)`. Dispatch fails open to a fresh session on Redis error; `wake_register` fails closed (`wake_rejected`).
 * Termination: `{ type: "terminate", event_id: "evt-xxx" }` -- Brain sends on event close.
 
 ## Key Files
 
-* `src/agents/ephemeral_provisioner.py` -- Provisioning via Tekton webhook
-* `src/agents/agent_registry.py` -- `get_ephemeral(event_id)`, ephemeral metadata
-* `helm/templates/tekton-eventlistener.yaml` -- TriggerTemplate, EventListener
-* `gemini-sidecar/ws-client.js` -- Dynamic role handling in `handleTask`
+* `src/agents/ephemeral_provisioner.py` -- Provisioning via Tekton webhook + `reg_nonce` minting
+* `src/agents/agent_registry.py` -- `get_ephemeral(event_id)`, WS-identity-safe `unregister`, `4001` eviction
+* `src/agents/agent_session_store.py` -- Durable tenant-bound Redis session affinity store
+* `helm/templates/tekton-eventlistener.yaml` -- Split `TriggerBinding`s + `TriggerTemplate`s
+* `gemini-sidecar/ws-client.js` -- Dynamic role handling, `register_ack`/`wake_ack` gating, `4001`/`4003` clean exit
+* `gemini-sidecar/spawn-env.js` -- `stripTaskTokens` child CLI env sanitizer
 * `gemini-sidecar/cli-setup.js` -- `swapActiveRules(role)`, `filterSkillsByRole(role)`, `safeRename`

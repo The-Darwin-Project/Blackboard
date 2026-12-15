@@ -3,11 +3,13 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   ApiError,
   approveEvent,
+  getReports,
   headhunterItemAction,
   setOnUnauthorized,
   setTokenGetter,
   submitApprovalDecision,
 } from './client';
+import type { ReportMeta, ReportSearchResponse } from './types';
 
 describe('api/client fetchApi & approveEvent / submitApprovalDecision (H9, T-18)', () => {
   afterEach(() => {
@@ -270,5 +272,70 @@ describe('api/client headhunterItemAction (C1-1, C2-T1)', () => {
       is_issue: true,
     });
     expect(sentBody).not.toHaveProperty('project_path');
+  });
+});
+
+describe('api/client getReports (M-12)', () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it('unwraps {items, next_cursor, has_more} envelope and returns ReportMeta[]', async () => {
+    const items: ReportMeta[] = [
+      {
+        event_id: 'evt-rep-1',
+        service: 'darwin-store',
+        source: 'aligner',
+        domain: 'complicated',
+        severity: 'warning',
+        turns: 4,
+        reason: 'OOMKilled',
+        closed_at: '2026-12-14T12:00:00Z',
+        indexed_at: 1765713600,
+      },
+    ];
+    const envelope: ReportSearchResponse = {
+      items,
+      next_cursor: '1765713600:evt-rep-1',
+      has_more: true,
+    };
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(
+      new Response(JSON.stringify(envelope), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      }),
+    );
+
+    const result = await getReports(25, 10, 'darwin-store');
+
+    expect(fetchSpy).toHaveBeenCalledWith(
+      '/reports/list?limit=25&offset=10&service=darwin-store',
+      expect.objectContaining({
+        headers: expect.objectContaining({ 'Content-Type': 'application/json' }),
+      }),
+    );
+    expect(result).toEqual(items);
+  });
+
+  it('uses default limit/offset and omits service when omitted', async () => {
+    const envelope: ReportSearchResponse = {
+      items: [],
+      next_cursor: null,
+      has_more: false,
+    };
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(
+      new Response(JSON.stringify(envelope), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      }),
+    );
+
+    const result = await getReports();
+
+    expect(fetchSpy).toHaveBeenCalledWith(
+      '/reports/list?limit=50&offset=0',
+      expect.anything(),
+    );
+    expect(result).toEqual([]);
   });
 });

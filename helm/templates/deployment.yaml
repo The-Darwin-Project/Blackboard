@@ -223,6 +223,12 @@ spec:
               value: {{ .Values.iam.enabled | default false | quote }}
             - name: IAM_ENFORCE_ONBOARDING
               value: {{ .Values.iam.enforceOnboarding | default false | quote }}
+            {{- $ttMode := (((.Values.iam | default dict).taskTokenMode | default "audit") | toString | trim | lower) }}
+            {{- if not (has $ttMode (list "off" "audit" "enforce")) }}
+            {{- fail (printf "iam.taskTokenMode must be one of off, audit, enforce (got %q)" $ttMode) }}
+            {{- end }}
+            - name: DARWIN_TASK_TOKEN_MODE
+              value: {{ $ttMode | quote }}
             - name: IAM_OCP_GROUP_SYNC_ENABLED
               value: {{ (.Values.iam.ocpGroupSync | default dict).enabled | default false | quote }}
             - name: IAM_BOOTSTRAP_TEAMS

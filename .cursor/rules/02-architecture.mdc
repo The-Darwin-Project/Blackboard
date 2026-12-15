@@ -10,7 +10,7 @@ alwaysApply: true
 * **Rule:** Agents NEVER communicate directly.
 * **Implementation:** Agents communicate via shared event documents in Redis. The Conversation Queue (`darwin:queue`, `darwin:event:{id}`) replaces the old per-agent task queues.
 * **Rule:** Agents **NEVER** communicate directly with each other.
-* **Storage:** State is held exclusively in Redis (shared event documents at `darwin:event:{id}` and conversation queue `darwin:queue`). Brain processes do not retain in-memory state across restarts.
+* **Storage:** State is held exclusively in Redis (shared event documents at `darwin:event:{id}` and conversation queue `darwin:queue`). Brain processes do not retain in-memory state across restarts; agent CLI session affinity is stored durably in Redis via `AgentSessionStore` (`darwin:agent_session:{event_id}:{agent}`, 24h TTL) bound to `(event_id, team_id, workspace_scope)`.
 * **Turns:** Conversation is an append-only log of turns in the event document.
 
 ## 2. Separation of Concerns (The "Air Gap")
@@ -79,5 +79,10 @@ alwaysApply: true
 * **Local plane**: 4 sidecars in the Brain pod. Handle user/aligner events. Always available.
 * **Ephemeral plane**: Tekton TaskRun agents. Handle headhunter + trigger-source events. Per-event lifecycle. Capacity controlled by global WIP cap (`MAX_ACTIVE_EVENTS`).
 * **Queue discipline**: Ephemeral events NEVER spill to local plane. They stay NEW until global cap allows admission. Chat/slack/jarvis bypass the cap.
-* **Local Plane:** Persistent sidecars handling user-facing and aligner events.
-* **Ephemeral Plane:** Tekton TaskRun pods handling Headhunter and automated triggers, governed by global WIP cap (`MAX_ACTIVE_EVENTS`). Ephemeral events never spill to local plane.
+* **Local Plane:** Persistent sidecars (legacy/dev; Brain deployment renders no sidecar containers in production).
+* **Ephemeral Plane:** Event-scoped Tekton TaskRun pods (`roster="single"` or 4-role `roster="squad"`) handling Headhunter, automated triggers, and interactive squads, governed by global WIP cap (`MAX_ACTIVE_EVENTS`). Ephemeral events never spill to local plane.
+* **Execution-Plane Isolation (`VMER-2507`):**
+  * **Auth & Bootstrap:** Single-use `DARWIN_REG_NONCE` (`GETDEL` 600s) authenticates `/agent/ws` registration; `register_ack` issues multi-use `reconnect_token` (`3015s`) for `1006` drops; `dispatch_to_agent` and `wake_ack` mint Redis-opaque `X-Darwin-Task-Token` credentials (`3015s` TTL, revoked on result/cancel/close). Sidecar `spawn-env.js` strips `DARWIN_TASK_TOKEN`/`DARWIN_REG_NONCE`/`DARWIN_RECONNECT_TOKEN` from child CLI env (preserving `DARWIN_RUN_TOKEN`).
+  * **Rollout Mode (`DARWIN_TASK_TOKEN_MODE`):** `off | audit | enforce` (Helm default `audit`). Missing tokens pass + increment `darwin_task_token_missing_total` (`GET /api/iam/health`) in `audit`; present-but-invalid, cross-event, and external-spoofed tokens are rejected in both `audit` and `enforce`. Flip `enforce` in `openshift-gitops` after missing counter stays `0` for 24h.
+  * **Wake & Listener Guard:** `wake_register` validates `(event_id, role, team_id, workspace_scope)` fail-closed before `wake_ack`; sidecar HTTP listener is loopback-only except `GET /health`.
+  * **Eviction (`4001` / `4003`):** Sidecar cancels reconnect, writes `/data/workspace/.idle-<role>` when `AGENT_ROLE` is non-empty (skips sentinel when `AGENT_ROLE=""`), never writes `.terminate`, and exits `0`.

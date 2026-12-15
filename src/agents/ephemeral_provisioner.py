@@ -18,10 +18,14 @@ import time
 from typing import TYPE_CHECKING, Protocol, runtime_checkable
 
 import httpx
+from redis.exceptions import RedisError
 
+from ..iam.ports_task_token import TaskTokenPort
+from ..iam.runtime import get_task_token_mode, get_task_token_port
 from src.observers.k8s_constants import SpawnStatus, SpawnPollResult
 
 if TYPE_CHECKING:
+    from ..adapters.k8s_nonce_secret import RegNonceSecretPort
     from .agent_registry import AgentConnection, AgentRegistry
 
 
@@ -41,6 +45,7 @@ logger = logging.getLogger(__name__)
 INFRA_SENTINEL = "__EPHEMERAL_INFRA_FAIL__"
 
 MAX_INFRA_FAILURES = 2
+SQUAD_ROLES = ("architect", "developer", "sysadmin", "qe")
 
 
 from dataclasses import dataclass, replace as _dc_replace
@@ -87,6 +92,8 @@ class EphemeralProvisioner:
         deadline_sec: float = 300,
         poll_interval_sec: float = 10,
         stall_timeout_sec: float = 60,
+        token_port: TaskTokenPort | None = None,
+        nonce_secret_port: RegNonceSecretPort | None = None,
     ) -> None:
         self._registry = registry
         self._url = event_listener_url
@@ -94,6 +101,8 @@ class EphemeralProvisioner:
         self._deadline_sec = deadline_sec
         self._poll_interval_sec = poll_interval_sec
         self._stall_timeout_sec = stall_timeout_sec
+        self._token_port = token_port
+        self._nonce_secret_port = nonce_secret_port
         self._pending: dict[str, asyncio.Event] = {}
         self._pending_registrations: dict[tuple[str, str | None], list[asyncio.Event]] = {}
         # event_id -> monotonic time of the last darwin-squad-agent spawn POST. One squad
@@ -110,8 +119,16 @@ class EphemeralProvisioner:
                 self._retired_pods.pop(next(iter(self._retired_pods.keys())), None)
         self._retired_pods.setdefault(event_id, set()).add(pod_name)
 
+    def _get_token_port(self) -> TaskTokenPort | None:
+        return self._token_port if self._token_port is not None else get_task_token_port()
+
     async def clear_event_tracking(self, event_id: str) -> None:
         self._retired_pods.pop(event_id, None)
+        if (token_port := self._get_token_port()) is not None:
+            try:
+                await token_port.revoke_event(event_id)
+            except Exception as exc:
+                logger.warning("Failed to revoke event tokens for %s (%s)", event_id, type(exc).__name__)
         if hasattr(self._registry, "clear_poisoned_pods"):
             res = self._registry.clear_poisoned_pods(event_id)
             if inspect.isawaitable(res): await res
@@ -231,6 +248,14 @@ class EphemeralProvisioner:
             for conn in all_conns:
                 if getattr(conn, "ephemeral", False) and getattr(conn, "poisoned", False):
                     self._retire_pod(event_id, getattr(conn, "pod_name", ""))
+                    if (token_port := self._get_token_port()) is not None:
+                        try:
+                            await token_port.revoke_reconnect(conn.agent_id, event_id)
+                        except Exception as exc:
+                            logger.warning(
+                                "Failed to revoke reconnect for poisoned %s (%s)",
+                                getattr(conn, "agent_id", "unknown"), type(exc).__name__,
+                            )
                     try:
                         await conn.ws.send_json({"type": "terminate", "event_id": event_id})
                     except Exception:
@@ -259,7 +284,7 @@ class EphemeralProvisioner:
             )
             self._infra_failures.pop(event_id, None)
             return agent
-        except (httpx.HTTPError, asyncio.TimeoutError, SpawnFailed) as exc:
+        except (httpx.HTTPError, asyncio.TimeoutError, SpawnFailed, RedisError) as exc:
             logger.warning(
                 "Ephemeral dispatch failed for %s (%d/%d): %s. Cleaning up and retrying.",
                 event_id, failures + 1, MAX_INFRA_FAILURES, exc or "handshake timeout",
@@ -268,6 +293,7 @@ class EphemeralProvisioner:
             await self._cancel_taskrun(event_id)
             if self._health_port:
                 self._health_port.clear_event(event_id)
+            await self._delete_event_nonce_secrets(event_id)
             await asyncio.sleep(5)
 
             try:
@@ -281,7 +307,7 @@ class EphemeralProvisioner:
                 self._infra_failures.pop(event_id, None)
                 logger.info("Ephemeral retry succeeded for %s after cleanup", event_id)
                 return agent
-            except (httpx.HTTPError, asyncio.TimeoutError, SpawnFailed) as retry_exc:
+            except (httpx.HTTPError, asyncio.TimeoutError, SpawnFailed, RedisError) as retry_exc:
                 self._infra_failures[event_id] = failures + 1
                 logger.warning(
                     "Ephemeral retry also failed for %s (%d/%d): %s.",
@@ -291,6 +317,7 @@ class EphemeralProvisioner:
                 await self._cancel_taskrun(event_id)
                 if self._health_port:
                     self._health_port.clear_event(event_id)
+                await self._delete_event_nonce_secrets(event_id)
                 return INFRA_SENTINEL
 
     def on_ephemeral_registered(self, event_id: str, role: str | None = None) -> None:
@@ -329,6 +356,11 @@ class EphemeralProvisioner:
         for agent in agents:
             if agent and getattr(agent, "ephemeral", False):
                 self._retire_pod(event_id, getattr(agent, "pod_name", ""))
+                if (token_port := self._get_token_port()) is not None:
+                    try:
+                        await token_port.revoke_reconnect(agent.agent_id, event_id)
+                    except Exception as exc:
+                        logger.warning("Failed to revoke reconnect for %s (%s)", getattr(agent, "agent_id", "unknown"), type(exc).__name__)
                 try:
                     retry = True if (retryable_orphan or getattr(agent, "poisoned", False)) else False
                     if "retryable" in inspect.signature(self._registry.unregister).parameters:
@@ -364,6 +396,7 @@ class EphemeralProvisioner:
         self._infra_failures.pop(event_id, None)
         if self._health_port:
             self._health_port.clear_event(event_id)
+        await self._delete_event_nonce_secrets(event_id)
         if clear_tracking:
             await self.clear_event_tracking(event_id)
         
@@ -374,7 +407,10 @@ class EphemeralProvisioner:
         cli: str = "", roster: str = "", role: str = "",
     ) -> None:
         payload = {
-            "event_id": event_id, "action": "spawn", "installation_id": installation_id,
+            "event_id": event_id,
+            "action": "spawn",
+            "installation_id": installation_id,
+            "nonce_secret_name": "darwin-reg-nonce-none",
         }
         if model:
             payload["model"] = model
@@ -384,10 +420,47 @@ class EphemeralProvisioner:
             payload["roster"] = roster
         if role:
             payload["role"] = role
-        async with httpx.AsyncClient(timeout=10) as client:
-            resp = await client.post(self._url, json=payload)
-            resp.raise_for_status()
-            logger.info("Triggered TaskRun for %s (roster=%s, status=%d)", event_id, roster or "single", resp.status_code)
+        created_secret: str | None = None
+        if (token_port := self._get_token_port()) is not None:
+            if self._nonce_secret_port is None:
+                if get_task_token_mode() == "enforce":
+                    raise RuntimeError(f"nonce_secret_port is required in enforce mode for {event_id}")
+                logger.warning("nonce_secret_port is not configured for %s; spawning without reg_nonce secret", event_id)
+            else:
+                try:
+                    nonces: dict[str, str] = {}
+                    if roster == "squad":
+                        for sq_role in SQUAD_ROLES:
+                            nonces[f"reg_nonce_{sq_role}"] = await token_port.mint_reg_nonce(event_id, sq_role)
+                    else:
+                        nonces["reg_nonce"] = await token_port.mint_reg_nonce(event_id, "")
+                    created_secret = await self._nonce_secret_port.create_nonce_secret(event_id, nonces)
+                    payload["nonce_secret_name"] = created_secret
+                except Exception as exc:
+                    if get_task_token_mode() == "enforce":
+                        raise
+                    logger.warning("Failed to mint/store reg_nonce secret for %s (%s)", event_id, type(exc).__name__)
+                    payload["nonce_secret_name"] = "darwin-reg-nonce-none"
+        try:
+            async with httpx.AsyncClient(timeout=10) as client:
+                resp = await client.post(self._url, json=payload)
+                resp.raise_for_status()
+                logger.info("Triggered TaskRun for %s (roster=%s, status=%d)", event_id, roster or "single", resp.status_code)
+        except Exception:
+            if created_secret and self._nonce_secret_port is not None:
+                try:
+                    await self._nonce_secret_port.delete_nonce_secret(created_secret)
+                except Exception as del_exc:
+                    logger.warning("Failed to clean up nonce secret %s (%s)", created_secret, type(del_exc).__name__)
+            raise
+
+    async def _delete_event_nonce_secrets(self, event_id: str) -> None:
+        if self._nonce_secret_port is None:
+            return
+        try:
+            await self._nonce_secret_port.delete_event_secrets(event_id)
+        except Exception as exc:
+            logger.warning("Failed to delete nonce secrets for %s (%s)", event_id, type(exc).__name__)
 
     async def _cancel_taskrun(self, event_id: str) -> None:
         """Trigger prune TaskRun to delete stuck TaskRuns for this event."""

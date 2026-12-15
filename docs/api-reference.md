@@ -206,11 +206,13 @@ Persisted event reports with 90-day TTL. The Reports UI is a React SPA served at
 
 ```text
 GET  /reports/list                    # All persisted report metadata (paginated)
-     ?limit=50&offset=0
+     ?limit=50&offset=0               # offset is ignored when cursor is provided
+     ?cursor={score}:{event_id}       # Keyset pagination cursor (400 if malformed)
      ?service=darwin-store
+     -> {"items": [...], "next_cursor": "{score}:{event_id}|null", "has_more": bool}
 
 GET  /reports/search                  # Compound cursor pagination with facet filters
-     ?cursor={score}:{event_id}       # Keyset pagination cursor
+     ?cursor={score}:{event_id}       # Keyset pagination cursor (400 if malformed)
      ?limit=50
      ?start_time=1714000000           # Unix epoch (ZSET indexed_at)
      ?end_time=1714100000
@@ -219,6 +221,7 @@ GET  /reports/search                  # Compound cursor pagination with facet fi
      ?domain=complicated
      ?severity=warning
      ?q=OOMKilled                     # Substring search on event_id, service, reason
+     -> {"items": [...], "next_cursor": "{score}:{event_id}|null", "has_more": bool}
 
 GET  /reports/{event_id}              # Full markdown report content
 ```

@@ -1484,7 +1484,7 @@ describe('ws-client: idle timer suppression, backstop grace, task binding', () =
             try {
                 mod.resetIdleTimer(); // as on WS 'open'
                 const ws = fakeWs();
-                const done = mod.handleTask(ws, task());
+                const done = mod.handleTask(ws, task({ event_id: 'evt-idle' }));
                 await until(() => h.calls === 1, 'executeCLIStreaming call');
 
                 t.mock.timers.tick(1000 * 20); // 20 idle windows while the task is active
@@ -2244,6 +2244,117 @@ describe('T-15: cli-executor sync ENOMEM and pre-retry poison short-circuit', ()
         } finally {
             if (state.resetForTests) state.resetForTests();
             restore();
+        }
+    });
+});
+
+describe('Round 13 R12-H1: executeCLIStreaming pre-spawn abort during withTaskStorage', () => {
+    it('R12-H1: executeCLIStreaming aborted during withTaskStorage wakes immediately, does NOT call prepareResultsDir or spawn, and does NOT overwrite state.getCurrentTask()', async (t) => {
+        const srId = require.resolve('../storage-recycler.js');
+        const savedSrCache = require.cache[srId];
+        const realSr = require(srId);
+        const credId = require.resolve('../credentials.js');
+        const savedCredCache = require.cache[credId];
+        const realCred = require(credId);
+
+        let releaseStorage;
+        let storageEntered = false;
+        const storageGate = new Promise((resolve) => { releaseStorage = resolve; });
+        require.cache[srId] = {
+            id: srId,
+            filename: srId,
+            loaded: true,
+            exports: {
+                ...realSr,
+                checkAndRecycleStorage: async () => {
+                    storageEntered = true;
+                    return storageGate;
+                },
+            },
+            children: [],
+            paths: [],
+        };
+        require.cache[credId] = {
+            id: credId,
+            filename: credId,
+            loaded: true,
+            exports: {
+                ...realCred,
+                setupGoogleAuthForAgy: async () => false,
+            },
+            children: [],
+            paths: [],
+        };
+
+        const { mod, restore } = freshExecutor({
+            AGENT_CLI: 'agy',
+            STORAGE_PRETASK_TIMEOUT_MS: '5000',
+            GOOGLE_APPLICATION_CREDENTIALS: '',
+        });
+        const state = require('../state.js');
+        const workDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cli-exec-r12h1-'));
+        const resultsDir = path.join(workDir, 'results');
+        const markerFile = path.join(resultsDir, 't2-active.txt');
+        fs.mkdirSync(resultsDir, { recursive: true });
+        fs.writeFileSync(markerFile, 'keep-me');
+
+        let spawnCalls = 0;
+        t.mock.method(cp, 'spawn', () => {
+            spawnCalls++;
+            const child = new EventEmitter();
+            child.stdout = new EventEmitter();
+            child.stderr = new EventEmitter();
+            setTimeout(() => child.emit('close', 0, null), 5);
+            return child;
+        });
+
+        try {
+            const ac = new AbortController();
+            let aborted = false;
+            const execPromise = mod.executeCLIStreaming(null, 'evt-1', 'prompt-1', {
+                cwd: workDir,
+                role: 'developer',
+                signal: ac.signal,
+                isAborted: () => aborted || ac.signal.aborted,
+            });
+
+            // Wait a tick for executeCLIStreaming to enter withTaskStorage -> checkAndRecycleStorage
+            await new Promise((r) => setImmediate(r));
+            await new Promise((r) => setImmediate(r));
+            assert.equal(storageEntered, true, 'must enter withTaskStorage before aborting');
+
+            // Simulate T2 becoming current after T1's slot was released, then T1 aborts
+            state.setCurrentTask({ taskId: 'T2', eventId: 'evt-2', ws: null, child: null });
+            aborted = true;
+            ac.abort();
+
+            // Must wake/settle promptly WITHOUT waiting for storageGate (5000ms)
+            const outcome = await Promise.race([
+                execPromise.then((res) => ({ settled: true, res })),
+                new Promise((r) => setTimeout(() => r({ settled: false }), 50)),
+            ]);
+            assert.equal(outcome.settled, true, 'R12-H1: aborted executeCLIStreaming must wake immediately during withTaskStorage without waiting 5000ms');
+            const res = await execPromise;
+            assert.equal(res?.status, 'failed');
+            assert.equal(res?.cancelled, true);
+
+            // Even after storageGate eventually resolves, T1 must NEVER unlink results/, spawn child, or overwrite T2
+            releaseStorage();
+            await new Promise((r) => setImmediate(r));
+            await new Promise((r) => setImmediate(r));
+
+            assert.equal(spawnCalls, 0, 'R12-H1: aborted executeCLIStreaming must NOT spawn child');
+            assert.equal(fs.existsSync(markerFile), true, 'R12-H1: aborted executeCLIStreaming must NOT call prepareResultsDir / unlink T2 results');
+            assert.equal(state.getCurrentTask()?.taskId, 'T2', 'R12-H1: aborted executeCLIStreaming must NOT overwrite T2 currentTask');
+        } finally {
+            releaseStorage();
+            if (state.resetForTests) state.resetForTests();
+            if (savedSrCache) require.cache[srId] = savedSrCache;
+            else delete require.cache[srId];
+            if (savedCredCache) require.cache[credId] = savedCredCache;
+            else delete require.cache[credId];
+            restore();
+            fs.rmSync(workDir, { recursive: true, force: true });
         }
     });
 });

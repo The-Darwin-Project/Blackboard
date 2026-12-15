@@ -122,7 +122,7 @@ def _build_seeded_mocks(owner_email: str = "member@example.com"):
         ("get_waiting_approval", []), ("get_waiting_approval_events", ["evt-global", "evt-owned"]), ("get_closed_events", []), ("get_all_closed_event_ids", []),
         ("get_recently_closed_event_ids", []), ("get_recent_journal_entries", []), ("get_journal", []), ("get_schedule", None),
         ("get_service", None), ("get_active_events_with_status", {}), ("generate_mermaid", "graph TD"),
-        ("list_reports", []), ("search_reports", {"reports": [], "next_cursor": None, "has_more": False}), ("get_report", None),
+        ("list_reports", {"items": [], "next_cursor": None, "has_more": False}), ("search_reports", {"reports": [], "next_cursor": None, "has_more": False}), ("get_report", None),
         ("get_events_in_range", []), ("get_events_for_service", []), ("get_shadow_event_ids", []), ("get_shadow_interventions", []),
         ("get_handoff_reports", []), ("get_proposals", []), ("get_flow_metrics", {"queue_depth": 0, "active_events": 0}),
         ("get_latest_flow_snapshot", None), ("get_flow_history", []), ("get_headhunter_snapshot", []), ("get_notes", []),
@@ -394,12 +394,13 @@ class TestT9RouteInventoryAndEnforcementPerimeter:
                 monkeypatch.setenv("IAM_ENFORCE_ONBOARDING", "true")
                 assert (await client.patch("/queue/evt-owned/title", json={"title": "Anon"})).status_code == 401
                 hdr_other = _jwt_auth(monkeypatch, "other@example.com", roles=[], name="Other")
-                assert (await client.patch("/queue/evt-closed/title", headers=hdr_other, json={"title": "Closed"})).status_code == 409
+                assert (await client.patch("/queue/evt-closed/title", headers=hdr_other, json={"title": "Closed"})).status_code == 404
                 pool.is_healthy = False
                 r_503 = await client.patch("/queue/evt-owned/title", headers=hdr_other, json={"title": "Outage"})
                 assert r_503.status_code == 503 and r_503.json()["detail"] == "iam_unavailable"
                 pool.is_healthy = True
                 hdr_pa = _jwt_auth(monkeypatch, "pa@example.com", roles=[], name="PA")
+                assert (await client.patch("/queue/evt-closed/title", headers=hdr_pa, json={"title": "Closed"})).status_code == 409
                 for enf in ("false", "true"):
                     monkeypatch.setenv("IAM_ENFORCE_ONBOARDING", enf)
                     r_ok = await client.patch("/queue/evt-owned/title", headers=hdr_pa, json={"title": f"PA-{enf}"})

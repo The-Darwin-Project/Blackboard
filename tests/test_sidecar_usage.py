@@ -146,17 +146,23 @@ class TestSidecarUsageIngestionT16:
 
         driver = SidecarWsDriver()
         ws = AsyncMock()
-        ws.receive_json = AsyncMock(
-            side_effect=[
-                {
+        step = 0
+
+        async def _recv():
+            nonlocal step
+            step += 1
+            if step == 1:
+                return {
                     "type": "register",
                     "agent_id": "dev-pod-1",
                     "role": "developer",
                     "cli": "claude",
                     "model": "claude-sonnet-5",
                     "provider": "vertex_claude",
-                },
-                {
+                }
+            if step == 2:
+                await driver.registry.mark_busy("dev-pod-1", "evt-ws-1", "t-ws-1", role="developer")
+                return {
                     "type": "token_usage",
                     "task_id": "t-ws-1",
                     "event_id": "evt-ws-1",
@@ -164,10 +170,10 @@ class TestSidecarUsageIngestionT16:
                     "provider": "vertex_claude",
                     "model": "claude-sonnet-5",
                     "usage": {"input_tokens": 100, "output_tokens": 20, "total_tokens": 120},
-                },
-                WebSocketDisconnect(),
-            ]
-        )
+                }
+            raise WebSocketDisconnect()
+
+        ws.receive_json = AsyncMock(side_effect=_recv)
         q = driver.bridge.create_queue("t-ws-1")
         # Spy during active connection before disconnect unregisters
         seen_providers: list[str] = []
@@ -582,15 +588,15 @@ class TestSidecarUsageIngestionT16:
         )
 
         seen_providers: list[str] = []
-        orig_mark_busy = driver.registry.mark_busy
+        orig_mark_busy_if_idle = driver.registry.mark_busy_if_idle
 
-        async def _spy_mark_busy(aid, eid, tid, role=""):
+        async def _spy_mark_busy_if_idle(aid, eid, tid, role="", ws=None):
             conn = driver.registry._agents.get(aid)
             if conn is not None:
                 seen_providers.append(conn.provider)
-            return await orig_mark_busy(aid, eid, tid, role=role)
+            return await orig_mark_busy_if_idle(aid, eid, tid, role=role, ws=ws)
 
-        with patch.object(driver.registry, "mark_busy", side_effect=_spy_mark_busy):
+        with patch.object(driver.registry, "mark_busy_if_idle", side_effect=_spy_mark_busy_if_idle):
             await agent_websocket_handler(ws, driver.registry, driver.bridge, on_wake=_on_wake)
 
         await asyncio.sleep(0)

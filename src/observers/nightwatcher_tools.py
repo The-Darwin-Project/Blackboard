@@ -433,6 +433,7 @@ async def _handle_dispatch_investigation(args: dict, ctx: NightwatcherContext) -
             ctx.registry, ctx.bridge, "sysadmin", sweep_event_id,
             task_prompt, agent_id=agent.agent_id, mode="investigate",
             on_progress=on_progress, effort=effort,
+            workspace_scope="global", team_id=None, created_by_email=None,
         )
     except Exception as e:
         result_text = f"Investigation dispatch failed: {e}"

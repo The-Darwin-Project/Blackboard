@@ -4,6 +4,7 @@
 # 2. [Gotcha]: WebSocket endpoints /ws and /agent/ws need proxy-read-timeout >= 3600s. Default annotations set this for NGINX.
 # 3. [Pattern]: Mirrors standard helm-chart Ingress template. Labels must match deployment.yaml.
 # 4. [Constraint]: service.port is shared with route.yaml and service.yaml -- single source of truth in values.yaml.
+# 5. [Security]: NGINX Ingress should strip external X-Darwin-Task-Token headers (e.g., nginx.ingress.kubernetes.io/configuration-snippet: proxy_set_header X-Darwin-Task-Token "";); Brain also rejects external X-Darwin-Task-Token as defense-in-depth.
 {{- if .Values.ingress.enabled }}
 apiVersion: networking.k8s.io/v1
 kind: Ingress
