@@ -689,9 +689,9 @@ function apiTokens(args) {
   if (typeof a.flags === 'string') toks.push(...asTokens(a.flags));
   else if (a.flags && typeof a.flags === 'object') {
     const f = a.flags;
-    if (f.method) toks.push('--method', String(f.method));
-    for (const k of ['field', 'raw_field', 'form', 'input']) {
-      if (f[k] !== undefined && f[k] !== false) toks.push('--field', ...[].concat(f[k]).map(String));
+    if (f.method) for (const m of [].concat(f.method)) toks.push('--method', String(m));
+    for (const [k, flag] of [['field', '--field'], ['raw_field', '--raw-field'], ['form', '--field'], ['input', '--input']]) {
+      if (f[k] !== undefined && f[k] !== false) for (const v of [].concat(f[k])) toks.push(flag, String(v));
     }
   }
   if (Array.isArray(a.args)) toks.push(...a.args.map(String));
