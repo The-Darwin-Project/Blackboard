@@ -3,9 +3,11 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   ApiError,
   approveEvent,
+  createChatEvent,
   getReports,
   headhunterItemAction,
   setOnUnauthorized,
+  setScopeHeaderGetter,
   setTokenGetter,
   submitApprovalDecision,
 } from './client';
@@ -14,6 +16,7 @@ import type { ReportMeta, ReportSearchResponse } from './types';
 describe('api/client fetchApi & approveEvent / submitApprovalDecision (H9, T-18)', () => {
   afterEach(() => {
     setTokenGetter(() => null);
+    setScopeHeaderGetter(null);
     setOnUnauthorized(null);
     vi.restoreAllMocks();
   });
@@ -337,5 +340,64 @@ describe('api/client getReports (M-12)', () => {
       expect.anything(),
     );
     expect(result).toEqual([]);
+  });
+});
+
+describe('api/client createChatEvent scope header override', () => {
+  afterEach(() => {
+    setTokenGetter(() => null);
+    setScopeHeaderGetter(null);
+    vi.restoreAllMocks();
+  });
+
+  it('overrides X-Darwin-Scope from global to private while preserving Authorization when creating a chat event', async () => {
+    setTokenGetter(() => 'secret-jwt');
+    setScopeHeaderGetter(() => ({ 'X-Darwin-Scope': 'global', 'X-Darwin-Team': 'stale-team' }));
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(
+      new Response(JSON.stringify({ event_id: 'evt-chat-1', status: 'created' }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      }),
+    );
+
+    await createChatEvent('Hello from global view', 'general');
+
+    expect(fetchSpy).toHaveBeenCalledWith(
+      '/chat/',
+      expect.objectContaining({
+        method: 'POST',
+        headers: expect.objectContaining({
+          'Content-Type': 'application/json',
+          Authorization: 'Bearer secret-jwt',
+          'X-Darwin-Scope': 'private',
+        }),
+      }),
+    );
+  });
+
+  it('preserves Authorization, X-Darwin-Scope=team, and X-Darwin-Team when creating a chat event in team scope', async () => {
+    setTokenGetter(() => 'secret-jwt');
+    setScopeHeaderGetter(() => ({ 'X-Darwin-Scope': 'team', 'X-Darwin-Team': 'alpha' }));
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(
+      new Response(JSON.stringify({ event_id: 'evt-chat-2', status: 'created' }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      }),
+    );
+
+    await createChatEvent('Hello from team view', 'general');
+
+    expect(fetchSpy).toHaveBeenCalledWith(
+      '/chat/',
+      expect.objectContaining({
+        method: 'POST',
+        headers: expect.objectContaining({
+          'Content-Type': 'application/json',
+          Authorization: 'Bearer secret-jwt',
+          'X-Darwin-Scope': 'team',
+          'X-Darwin-Team': 'alpha',
+        }),
+      }),
+    );
   });
 });

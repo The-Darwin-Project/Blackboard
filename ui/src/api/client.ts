@@ -292,8 +292,10 @@ export async function createChatEvent(
     ...(options?.image ? { image: options.image } : {}),
     ...(options?.attachments?.length ? { attachments: options.attachments } : {}),
   };
+  const curScope = _getScopeHeaders?.() ?? {};
   return fetchApi<ChatEventResponse>('/chat/', {
     method: 'POST',
+    ...(curScope['X-Darwin-Scope'] === 'global' ? { headers: { 'X-Darwin-Scope': 'private' } } : {}),
     body: JSON.stringify(request),
   });
 }

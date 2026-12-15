@@ -172,6 +172,74 @@ describe('AdminPage 5-tab console and IdP >=member guard (T-16)', () => {
     expect(maintainerOption.disabled).toBe(false);
     expect(teamAdminOption.disabled).toBe(false);
   });
+
+  it('enables Remove/viewer for orphaned source=idp rows when team.idp_groups is empty and invalidates members on Edit Groups save', async () => {
+    let membersCalls = 0;
+    const fetchMock = vi.fn(async (url: string, opts?: RequestInit) => {
+      if (url.startsWith('/api/iam/teams/ci-release/members') && (!opts?.method || opts.method === 'GET')) {
+        membersCalls += 1;
+        return jsonResp([
+          { team_slug: 'ci-release', user_email: 'idp@redhat.com', role: 'member', source: 'idp' },
+        ]);
+      }
+      if (url.startsWith('/api/iam/teams/ci-release/members/') && opts?.method === 'DELETE') {
+        return jsonResp({});
+      }
+      if (url === '/api/iam/teams/ci-release' && opts?.method === 'PATCH') {
+        return jsonResp({ slug: 'ci-release', name: 'CI Release', description: '', idp_groups: [] });
+      }
+      if (url.startsWith('/api/iam/users')) return jsonResp([]);
+      if (url.startsWith('/api/iam/teams')) return jsonResp([]);
+      return jsonResp({});
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const { default: AdminTeamMembersPanel } = await import('../components/admin/AdminTeamMembersPanel');
+    const qcWrapper = makeQcWrapper();
+    const { rerender } = render(
+      createElement(AdminTeamMembersPanel, {
+        team: { slug: 'ci-release', name: 'CI Release', description: '', idp_groups: ['ci-group'] },
+        isPlatformAdmin: true,
+      }),
+      { wrapper: qcWrapper },
+    );
+
+    await waitFor(() => expect(screen.getByText(/idp@redhat\.com/i)).toBeTruthy());
+    expect((screen.getByRole('button', { name: /Remove/i }) as HTMLButtonElement).disabled).toBe(true);
+    expect((screen.getByRole('option', { name: /viewer/i }) as HTMLOptionElement).disabled).toBe(true);
+
+    const callsBeforeSave = membersCalls;
+    fireEvent.click(screen.getByRole('button', { name: /Edit Groups/i }));
+    const input = screen.getByDisplayValue('ci-group');
+    fireEvent.change(input, { target: { value: '' } });
+    fireEvent.click(screen.getByRole('button', { name: /Save/i }));
+
+    await waitFor(() => {
+      expect(fetchMock).toHaveBeenCalledWith(
+        '/api/iam/teams/ci-release',
+        expect.objectContaining({ method: 'PATCH', body: JSON.stringify({ idp_groups: [] }) }),
+      );
+      expect(membersCalls).toBeGreaterThan(callsBeforeSave);
+    });
+
+    rerender(
+      createElement(AdminTeamMembersPanel, {
+        team: { slug: 'ci-release', name: 'CI Release', description: '', idp_groups: [] },
+        isPlatformAdmin: true,
+      }),
+    );
+
+    const removeBtn = screen.getByRole('button', { name: /Remove/i }) as HTMLButtonElement;
+    expect(removeBtn.disabled).toBe(false);
+    expect((screen.getByRole('option', { name: /viewer/i }) as HTMLOptionElement).disabled).toBe(false);
+    fireEvent.click(removeBtn);
+    await waitFor(() => {
+      expect(fetchMock).toHaveBeenCalledWith(
+        '/api/iam/teams/ci-release/members/idp%40redhat.com',
+        expect.objectContaining({ method: 'DELETE' }),
+      );
+    });
+  });
 });
 
 describe('Header /admin visibility, ActivityPanel break-glass STOP & OpsStateContext alert (T-16b)', () => {
@@ -217,6 +285,52 @@ describe('Header /admin visibility, ActivityPanel break-glass STOP & OpsStateCon
     expect(screen.queryByRole('button', { name: /Admin/i })).toBeNull();
     const inboxCalls = fetchMock.mock.calls.filter(([u]) => String(u).includes('/api/iam/inbox/count'));
     expect(inboxCalls.length).toBe(0);
+  });
+
+  it('renders Header nav with min-w-0 flex-1 and Agent Workspace / Profile / Admin controls with whitespace-nowrap', async () => {
+    vi.stubGlobal('fetch', vi.fn(async (url: string) => {
+      if (url.startsWith('/api/iam/me')) {
+        return jsonResp({
+          email: 'admin@redhat.com',
+          iam_enabled: true,
+          resolution: 'l1',
+          iam_degraded: false,
+          break_glass_eligible: false,
+          is_platform_admin: true,
+          enforce_onboarding: false,
+          team_memberships: [],
+          managed_team_slugs: [],
+        });
+      }
+      if (url.startsWith('/api/iam/inbox/count')) return jsonResp({ count: 2 });
+      return jsonResp({});
+    }));
+
+    const { default: Header } = await import('../components/Header');
+    const { container } = render(
+      createElement(Header, {
+        tabs: [{ id: '/', label: 'Streams' }, { id: '/topology', label: 'Topology' }],
+        activeTab: '/',
+        onSelectTab: vi.fn(),
+      }),
+      { wrapper: makeQcWrapper() },
+    );
+
+    await waitFor(() => {
+      expect(screen.getByRole('link', { name: /Admin/i })).toBeTruthy();
+    });
+
+    const nav = container.querySelector('nav');
+    expect(nav).not.toBeNull();
+    expect(nav!.classList.contains('min-w-0')).toBe(true);
+    expect(nav!.classList.contains('flex-1')).toBe(true);
+
+    const workspaceBtn = screen.getByRole('button', { name: /Agent Workspace/i });
+    const profileBtn = screen.getByRole('button', { name: /Profile/i });
+    const adminLink = screen.getByRole('link', { name: /Admin/i });
+    expect(workspaceBtn.classList.contains('whitespace-nowrap')).toBe(true);
+    expect(profileBtn.classList.contains('whitespace-nowrap')).toBe(true);
+    expect(adminLink.classList.contains('whitespace-nowrap')).toBe(true);
   });
 
   it('renders OpsStateContext <div role="alert"> on auth_rejected, iam_unavailable, and darwin:opsError', async () => {

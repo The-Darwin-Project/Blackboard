@@ -13,8 +13,18 @@ export const TEAM_ROLES: readonly TeamRole[] = ['viewer', 'member', 'maintainer'
 export const RESOURCE_TYPES: readonly ResourceType[] = [
   'service', 'gitlab_repo', 'github_repo', 'kargo_project', 'argocd_app', 'ci_job', 'jira_project',
 ];
+const formatValidation = (d: unknown): string | null => {
+  if (!Array.isArray(d)) return null;
+  const msgs = d.map(item => {
+    if (!item || typeof item !== 'object') return '';
+    const { loc, msg } = item as { loc?: unknown; msg?: unknown };
+    const f = Array.isArray(loc) && loc.length ? String(loc[loc.length - 1]) : '';
+    return typeof msg === 'string' ? (f ? `${f}: ${msg}` : msg) : '';
+  }).filter(Boolean);
+  return msgs.length ? msgs.join('; ') : null;
+};
 export const extractIamError = (err: unknown): string =>
-  err instanceof ApiError ? (err.detail || err.message) : (err instanceof Error ? err.message : String(err || 'Request failed'));
+  err instanceof ApiError ? (err.detail || formatValidation(err.body?.detail) || err.message) : (err instanceof Error ? err.message : String(err || 'Request failed'));
 
 const enc = encodeURIComponent;
 const mut = <T>(path: string, method: string, body?: unknown): Promise<T> =>
