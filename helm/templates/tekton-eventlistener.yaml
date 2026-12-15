@@ -29,6 +29,9 @@ spec:
     - name: cli
       description: Per-role CLI binary override (claude or agy)
       default: {{ .Values.ephemeralAgents.cli | quote }}
+    - name: reg_nonce
+      description: Single-use registration nonce for agent WS handshake
+      default: ""
   resourcetemplates:
     - apiVersion: tekton.dev/v1
       kind: TaskRun
@@ -81,6 +84,8 @@ spec:
                   value: $(tt.params.event_id)
                 - name: GITHUB_INSTALLATION_ID
                   value: $(tt.params.installation_id)
+                - name: DARWIN_REG_NONCE
+                  value: $(tt.params.reg_nonce)
                 - name: BRAIN_WS_URL
                   value: "ws://{{ .Release.Name }}-brain:8000{{ .Values.app.agentWsPath }}"
                 - name: BRAIN_HTTP_URL
@@ -287,6 +292,18 @@ spec:
     - name: cli
       description: Per-role CLI binary override (claude or agy)
       default: {{ .Values.ephemeralAgents.cli | quote }}
+    - name: reg_nonce_architect
+      description: Single-use registration nonce for architect sidecar WS handshake
+      default: ""
+    - name: reg_nonce_developer
+      description: Single-use registration nonce for developer sidecar WS handshake
+      default: ""
+    - name: reg_nonce_sysadmin
+      description: Single-use registration nonce for sysadmin sidecar WS handshake
+      default: ""
+    - name: reg_nonce_qe
+      description: Single-use registration nonce for qe sidecar WS handshake
+      default: ""
   resourcetemplates:
     - apiVersion: tekton.dev/v1
       kind: TaskRun
@@ -348,6 +365,8 @@ spec:
                   value: $(tt.params.event_id)
                 - name: GITHUB_INSTALLATION_ID
                   value: $(tt.params.installation_id)
+                - name: DARWIN_REG_NONCE
+                  value: $(tt.params.reg_nonce_{{ $role }})
                 - name: BRAIN_WS_URL
                   value: "ws://{{ $.Release.Name }}-brain:8000{{ $.Values.app.agentWsPath }}"
                 - name: BRAIN_HTTP_URL
@@ -636,6 +655,46 @@ spec:
       value: $(body.model)
     - name: cli
       value: $(body.cli)
+    - name: reg_nonce
+      value: $(body.reg_nonce)
+---
+apiVersion: triggers.tekton.dev/v1beta1
+kind: TriggerBinding
+metadata:
+  name: {{ .Release.Name }}-squad-agent
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "darwin.ephemeralLabels" . | nindent 4 }}
+spec:
+  params:
+    - name: event_id
+      value: $(body.event_id)
+    - name: installation_id
+      value: $(body.installation_id)
+    - name: model
+      value: $(body.model)
+    - name: cli
+      value: $(body.cli)
+    - name: reg_nonce_architect
+      value: $(body.reg_nonce_architect)
+    - name: reg_nonce_developer
+      value: $(body.reg_nonce_developer)
+    - name: reg_nonce_sysadmin
+      value: $(body.reg_nonce_sysadmin)
+    - name: reg_nonce_qe
+      value: $(body.reg_nonce_qe)
+---
+apiVersion: triggers.tekton.dev/v1beta1
+kind: TriggerBinding
+metadata:
+  name: {{ .Release.Name }}-ephemeral-prune
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "darwin.ephemeralLabels" . | nindent 4 }}
+spec:
+  params:
+    - name: event_id
+      value: $(body.event_id)
 ---
 apiVersion: triggers.tekton.dev/v1beta1
 kind: EventListener
@@ -668,7 +727,7 @@ spec:
             - name: "filter"
               value: "has(body.event_id) && body.event_id.matches('^[a-z]+-[a-f0-9]{8,}$') && (!has(body.action) || body.action == 'spawn') && has(body.roster) && body.roster == 'squad' && (!has(body.installation_id) || body.installation_id == '' || body.installation_id.matches('^[0-9]+$'))"
       bindings:
-        - ref: {{ .Release.Name }}-ephemeral-agent
+        - ref: {{ .Release.Name }}-squad-agent
       template:
         ref: {{ .Release.Name }}-squad-agent
     - name: spawn-ephemeral-agent
@@ -690,7 +749,7 @@ spec:
             - name: "filter"
               value: "has(body.event_id) && body.event_id.matches('^[a-z]+-[a-f0-9]{8,}$') && has(body.action) && body.action == 'cancel'"
       bindings:
-        - ref: {{ .Release.Name }}-ephemeral-agent
+        - ref: {{ .Release.Name }}-ephemeral-prune
       template:
         ref: {{ .Release.Name }}-ephemeral-prune
 {{- end }}

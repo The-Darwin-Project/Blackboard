@@ -63,7 +63,10 @@ from .iam.authz_onboarding import is_onboarding_enforced
 from .iam.authz_tenant_deps import require_tenant_read
 from .iam.lifespan import init_iam_lifespan, shutdown_iam_lifespan
 from .iam.models import PrincipalContext
-from .iam.runtime import get_iam_notifier, is_iam_enabled, set_iam_notifier
+from .iam.runtime import (
+    get_iam_notifier, get_task_token_port, is_iam_enabled, set_iam_notifier, set_task_token_port,
+)
+from .adapters.task_token_redis import TaskTokenRedisAdapter
 from .oidc_prewarm import OIDCKeyPrewarmMiddleware
 from .state.blackboard import BlackboardState
 from .state.redis_client import RedisClient, close_redis
@@ -219,6 +222,9 @@ async def lifespan(app: FastAPI):
         app.state.agent_registry = agent_registry
         app.state.task_bridge = task_bridge
         set_registry_and_bridge(agent_registry, task_bridge)
+        task_token_port = TaskTokenRedisAdapter(redis)
+        set_task_token_port(task_token_port)
+        app.state.task_token_port = task_token_port
         logger.info("AgentRegistry + TaskBridge initialized")
 
         el_url = os.getenv("TEKTON_EVENTLISTENER_URL", "")
@@ -241,6 +247,7 @@ async def lifespan(app: FastAPI):
                 deadline_sec=float(os.getenv("EPHEMERAL_SPAWN_DEADLINE_SEC", "300")),
                 poll_interval_sec=float(os.getenv("EPHEMERAL_POLL_INTERVAL_SEC", "10")),
                 stall_timeout_sec=float(os.getenv("EPHEMERAL_STALL_TIMEOUT_SEC", "60")),
+                token_port=task_token_port,
             )
             agent_registry.set_ephemeral_registered_callback(provisioner.on_ephemeral_registered)
             brain.set_ephemeral_provisioner(provisioner)
@@ -552,6 +559,8 @@ async def lifespan(app: FastAPI):
     if (notifier := get_iam_notifier()) is not None and hasattr(notifier, "close"):
         await notifier.close()
     set_iam_notifier(None)
+    set_task_token_port(None)
+    app.state.task_token_port = None
 
     # Stop Slack channel
     if hasattr(app.state, "slack"):
@@ -720,9 +729,16 @@ async def agent_ws_endpoint(websocket: WebSocket):
         await websocket.close(code=1013, reason="Registry not initialized")
         return
     from .dependencies import _blackboard
+    from .agents.agent_session_store import AgentSessionStore
     brain = getattr(app.state, 'brain', None)
     on_wake = brain.handle_wake_task if brain else None
-    await agent_websocket_handler(websocket, registry, bridge, blackboard=_blackboard, on_wake=on_wake)
+    session_store = AgentSessionStore(_blackboard.redis) if _blackboard else None
+    token_port = get_task_token_port() or getattr(app.state, "task_token_port", None)
+    await agent_websocket_handler(
+        websocket, registry, bridge,
+        blackboard=_blackboard, on_wake=on_wake, session_store=session_store,
+        token_port=token_port,
+    )
 
 
 # =============================================================================

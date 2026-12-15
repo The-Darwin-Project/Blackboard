@@ -9,8 +9,8 @@
 #    partial_result is possible since nothing ran. NEVER return a plain "Error: ..." string for a
 #    transient busy/retryable condition -- brain.py treats any "Error:"-prefixed result as terminal
 #    and permanently closes the event after MAX_AGENT_ERROR_STREAK consecutive occurrences.
-# 5. [Constraint]: finally block: mark_idle only if sidecar accepted the task (accepted flag).
-#    If rejected, restore previous agent state. delete_queue always runs.
+# 5. [Constraint]: finally block: mark_idle(agent_id, task_id=task_id) whenever claimed_busy is True;
+#    registry restores any prior owned task atomically. delete_queue always runs.
 # 6. [Pattern]: consume_wake_task shares _consume_queue's asyncio.wait_for ceiling (_dispatch_timeout_s())
 #    and busy/RETRYABLE_SENTINEL handling, but skips queue creation + task send -- queue pre-created by WS handler.
 # 7. [Pattern]: `mode` is forwarded on the task WS JSON for sidecar MCP/stop-hook (e.g. message vs implement).
@@ -28,13 +28,19 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
 import logging
 import os
 import re
+import time
 import uuid
 from typing import Any, Callable
 
+from fastapi import WebSocketDisconnect
+
+from ..iam.ports_task_token import TaskTokenClaims, TaskTokenPort
+from ..iam.runtime import get_task_token_mode, get_task_token_port
 from .agent_registry import AgentRegistry
 from .llm.quota_registry import parse_tpm_limit
 from .llm.types import TokenUsage
@@ -65,7 +71,12 @@ def _dispatch_timeout_s() -> int:
     file's timeouts grow. Read on every call (not module-cached) so ops can override via env
     without a process restart, and so dispatch_to_agent and consume_wake_task always agree.
     """
-    return int(os.environ.get("DISPATCH_TIMEOUT_S", "3000"))
+    raw = os.environ.get("DISPATCH_TIMEOUT_S", "3000")
+    try:
+        return max(1, int(raw))
+    except (TypeError, ValueError):
+        logger.warning("Invalid DISPATCH_TIMEOUT_S=%r; using default 3000s", raw)
+        return 3000
 
 
 def _commit_with_task_cap(
@@ -200,9 +211,10 @@ def _sanitize_stdout(raw: str) -> str:
     When an agent exits without calling team_send_results, the raw stdout
     contains interleaved [tool] markers that confuse the Brain's LLM.
     """
+    had_tool_markers = bool(_TOOL_MARKER_RE.search(raw))
     cleaned = _TOOL_MARKER_RE.sub('', raw)
     cleaned = re.sub(r'\n{3,}', '\n\n', cleaned).strip()
-    if not cleaned or len(cleaned) < 20:
+    if not cleaned or (had_tool_markers and len(cleaned) < 20):
         return "(Agent completed but did not send a structured report. Raw output was tool execution logs.)"
     return cleaned
 
@@ -265,6 +277,9 @@ async def dispatch_to_agent(
     work_style: str = "autonomous",
     team_id: str | None = None,
     *, meta_out: DispatchMeta | None = None,
+    workspace_scope: str = "global",
+    created_by_email: str | None = None,
+    task_token_port: TaskTokenPort | None = None,
 ) -> tuple[str, str | None]:
     """Send task to an available agent via persistent WS, return (result, session_id)."""
     if mode and mode not in KNOWN_AGENT_MODES:
@@ -288,6 +303,7 @@ async def dispatch_to_agent(
     _check_security(prompt)
 
     # --- Resolve agent (session affinity or role-based) ---
+    busy_eph = False
     if agent_id:
         agent_conn = await registry.get_by_id(agent_id)
         if agent_conn and agent_conn.busy:
@@ -296,43 +312,101 @@ async def dispatch_to_agent(
                 agent_id, agent_conn.current_task_id,
             )
     else:
-        agent_conn = await registry.get_available(role)
+        agent_conn = None
+        if inspect.iscoroutinefunction(getattr(registry, "get_ephemeral", None)):
+            eph = await registry.get_ephemeral(event_id, role)
+            if eph is not None and getattr(eph, "bound_event_id", None) == event_id:
+                if getattr(eph, "busy", False) is True:
+                    busy_eph = True
+                    logger.warning(
+                        "dispatch_to_agent: ephemeral agent %s is busy for role=%s event=%s; skipping local fallback",
+                        getattr(eph, "agent_id", ""), role, event_id,
+                    )
+                elif getattr(eph, "ws", None) is not None:
+                    agent_conn = eph
+        if not agent_conn and not busy_eph:
+            agent_conn = await registry.get_available(role)
 
     if not agent_conn:
-        if meta_out is not None:
-            if agent_id:
+        if busy_eph:
+            return RETRYABLE_SENTINEL, None
+        if agent_id:
+            try:
+                cand = await registry.get_by_id(agent_id, include_poisoned=True, include_pending=True)
+            except TypeError:
                 cand = await registry.get_by_id(agent_id, include_poisoned=True)
-                if cand and getattr(cand, "poisoned", False):
-                    meta_out.poisoned = True
-                    meta_out.agent_id = cand.agent_id
-                    meta_out.pod_name = getattr(cand, "pod_name", "") or ""
-                    return RETRYABLE_SENTINEL, None
-            elif hasattr(registry, "get_all_by_event"):
-                cands = await registry.get_all_by_event(event_id, include_poisoned=True)
-                for cand in cands:
-                    if getattr(cand, "poisoned", False) and (cand.role == role or role in getattr(cand, "capabilities", ())):
+            if cand is not None:
+                if getattr(cand, "poisoned", False):
+                    if meta_out is not None:
                         meta_out.poisoned = True
                         meta_out.agent_id = cand.agent_id
                         meta_out.pod_name = getattr(cand, "pod_name", "") or ""
                         return RETRYABLE_SENTINEL, None
+                elif not getattr(cand, "ready", True):
+                    logger.warning(
+                        "dispatch_to_agent: agent %s is pending (not ready) for role=%s event=%s",
+                        agent_id, role, event_id,
+                    )
+                    return RETRYABLE_SENTINEL, None
+        elif meta_out is not None and hasattr(registry, "get_all_by_event"):
+            cands = await registry.get_all_by_event(event_id, include_poisoned=True)
+            for cand in cands:
+                if getattr(cand, "poisoned", False) and (cand.role == role or role in getattr(cand, "capabilities", ())):
+                    meta_out.poisoned = True
+                    meta_out.agent_id = cand.agent_id
+                    meta_out.pod_name = getattr(cand, "pod_name", "") or ""
+                    return RETRYABLE_SENTINEL, None
         return f"Error: No available agent for role {role}", None
     else:
+        if not getattr(agent_conn, "ready", True):
+            logger.warning(
+                "dispatch_to_agent: agent %s is pending (not ready) for role=%s event=%s",
+                getattr(agent_conn, "agent_id", ""), role, event_id,
+            )
+            return RETRYABLE_SENTINEL, None
+        bound_eid = getattr(agent_conn, "bound_event_id", None)
+        if isinstance(bound_eid, str) and bound_eid and bound_eid != event_id:
+            logger.warning(
+                "dispatch_to_agent: refused cross-event dispatch to %s (bound=%s, requested=%s)",
+                getattr(agent_conn, "agent_id", ""), bound_eid, event_id,
+            )
+            return RETRYABLE_SENTINEL, None
         if meta_out is not None:
             meta_out.agent_id = getattr(agent_conn, "agent_id", "")
             meta_out.pod_name = getattr(agent_conn, "pod_name", "") or ""
 
     task_id = str(uuid.uuid4())
     queue = bridge.create_queue(task_id)
+    token_port = task_token_port if task_token_port is not None else get_task_token_port()
+    task_token: str | None = None
 
     prev_busy = agent_conn.busy
-    prev_event_id = agent_conn.current_event_id
-    prev_task_id = agent_conn.current_task_id
-    prev_role = agent_conn.current_role
-    accepted = False
+    claimed_busy = False
 
     try:
+        if token_port is not None:
+            timeout_s_mint = _dispatch_timeout_s()
+            claims = TaskTokenClaims(
+                task_id=task_id,
+                event_id=event_id,
+                role=role,
+                workspace_scope=workspace_scope or "global",
+                team_id=team_id,
+                created_by_email=created_by_email,
+                expires_at=time.time() + timeout_s_mint + 15,
+            )
+            try:
+                task_token = await token_port.mint(claims)
+            except Exception as exc:
+                if get_task_token_mode() == "enforce":
+                    raise
+                logger.warning(
+                    "dispatch_to_agent: failed to mint task_token for task=%s event=%s (%s)",
+                    task_id, event_id, type(exc).__name__,
+                )
+
         default_cwd = "/data/workspace" if getattr(agent_conn, "ephemeral", False) else AGENT_VOLUME_PATHS.get(role, "/data/workspace")
-        await agent_conn.ws.send_json({
+        task_frame: dict[str, Any] = {
             "type": "task",
             "task_id": task_id,
             "event_id": event_id,
@@ -345,8 +419,51 @@ async def dispatch_to_agent(
             "model": model,
             "effort": effort,
             "work_style": work_style,
-        })
-        await registry.mark_busy(agent_conn.agent_id, event_id, task_id, role=role)
+        }
+        if task_token is not None:
+            task_frame["task_token"] = task_token
+        claim_fn = getattr(registry, "claim_busy", None)
+        if inspect.iscoroutinefunction(claim_fn):
+            claimed = await claim_fn(
+                agent_conn.agent_id,
+                event_id,
+                task_id,
+                role=role,
+                ws=agent_conn.ws,
+                allow_busy=prev_busy,
+                expected_event_id=event_id,
+            )
+            if not claimed:
+                logger.warning(
+                    "dispatch_to_agent: agent %s claim refused before dispatch (role=%s event=%s)",
+                    agent_conn.agent_id, role, event_id,
+                )
+                return RETRYABLE_SENTINEL, None
+            claimed_busy = True
+        elif not prev_busy and inspect.iscoroutinefunction(getattr(registry, "mark_busy_if_idle", None)):
+            claimed = await registry.mark_busy_if_idle(
+                agent_conn.agent_id, event_id, task_id, role=role, ws=agent_conn.ws,
+            )
+            if not claimed:
+                logger.warning(
+                    "dispatch_to_agent: agent %s claimed concurrently before dispatch (role=%s event=%s)",
+                    agent_conn.agent_id, role, event_id,
+                )
+                return RETRYABLE_SENTINEL, None
+            claimed_busy = True
+        else:
+            await registry.mark_busy(agent_conn.agent_id, event_id, task_id, role=role)
+            claimed_busy = True
+        try:
+            await agent_conn.ws.send_json(task_frame)
+        except asyncio.CancelledError:
+            raise
+        except (WebSocketDisconnect, RuntimeError, OSError, TimeoutError) as exc:
+            logger.warning(
+                "dispatch_to_agent: ws.send_json failed for agent=%s task=%s (%s)",
+                agent_conn.agent_id, task_id, type(exc).__name__,
+            )
+            return RETRYABLE_SENTINEL, None
 
         latest_callback_result: str | None = None
         returned_session_id = session_id
@@ -359,20 +476,18 @@ async def dispatch_to_agent(
         timeout_s = _dispatch_timeout_s()
 
         async def _consume_queue():
-            nonlocal latest_callback_result, returned_session_id, accepted
+            nonlocal latest_callback_result, returned_session_id
             while True:
                 msg = await queue.get()
                 msg_type = msg.get("type", "")
 
                 if msg_type == "token_usage":
-                    accepted = True
                     _record_live_token_usage(
                         msg, streamed_by_provider, event_id,
                         default_cli=conn_cli, default_provider=conn_prov, team_id=team_id,
                     )
 
                 elif msg_type == "progress":
-                    accepted = True
                     if on_progress:
                         await on_progress({
                             "actor": role,
@@ -382,7 +497,6 @@ async def dispatch_to_agent(
                         })
 
                 elif msg_type == "partial_result":
-                    accepted = True
                     latest_callback_result = msg.get("content", "")
                     if on_progress:
                         await on_progress({
@@ -393,7 +507,6 @@ async def dispatch_to_agent(
                         })
 
                 elif msg_type == "huddle_message":
-                    accepted = True
                     if on_huddle:
                         await on_huddle({
                             "agent_id": agent_conn.agent_id,
@@ -403,7 +516,6 @@ async def dispatch_to_agent(
                         })
 
                 elif msg_type == "result":
-                    accepted = True
                     _reconcile_terminal_token_usage(
                         msg, streamed_by_provider, event_id,
                         default_cli=conn_cli, default_provider=conn_prov, team_id=team_id,
@@ -476,23 +588,21 @@ async def dispatch_to_agent(
                 "dispatch_to_agent TIMEOUT after %ds for role=%s event=%s task=%s -- sidecar never responded",
                 timeout_s, role, event_id, task_id,
             )
-            await send_cancel(registry, bridge, event_id)
+            await send_cancel(registry, bridge, event_id, role=role, task_id=task_id)
             return f"Error: Agent dispatch timed out after {timeout_s}s (sidecar unresponsive)", returned_session_id
 
     finally:
-        if accepted:
-            await registry.mark_idle(agent_conn.agent_id)
-        elif prev_busy:
-            await registry.mark_busy(
-                agent_conn.agent_id, prev_event_id, prev_task_id, role=prev_role
-            )
-            logger.debug(
-                "Dispatch rejected, restored previous state for %s (task=%s)",
-                agent_conn.agent_id, prev_task_id,
-            )
-        else:
-            await registry.mark_idle(agent_conn.agent_id)
+        if claimed_busy:
+            await registry.mark_idle(agent_conn.agent_id, task_id=task_id)
         bridge.delete_queue(task_id)
+        if token_port is not None and task_token is not None:
+            try:
+                await token_port.revoke(task_id)
+            except Exception as exc:
+                logger.warning(
+                    "dispatch_to_agent: failed to revoke task_token for task=%s (%s)",
+                    task_id, type(exc).__name__,
+                )
 
 
 async def consume_wake_task(
@@ -506,14 +616,26 @@ async def consume_wake_task(
     on_huddle: Callable | None = None,
     team_id: str | None = None,
     *, meta_out: DispatchMeta | None = None,
+    task_token_port: TaskTokenPort | None = None,
 ) -> tuple[str, str | None]:
     """Consume a self-initiated wake task's messages from a pre-created TaskBridge queue.
 
     Unlike dispatch_to_agent, this does NOT create the queue (WS handler did it
     synchronously) and does NOT send a task message (sidecar already started).
     """
+    token_port = task_token_port if task_token_port is not None else get_task_token_port()
     queue = bridge.get_queue(task_id)
     if not queue:
+        if registry is not None:
+            try:
+                await registry.mark_idle(agent_id, task_id=task_id)
+            except Exception as exc:
+                logger.warning("consume_wake_task: failed to mark_idle for agent=%s task=%s (%s)", agent_id, task_id, type(exc).__name__)
+        if token_port is not None:
+            try:
+                await token_port.revoke(task_id)
+            except Exception as exc:
+                logger.warning("consume_wake_task: failed to revoke task_token for task=%s (%s)", task_id, type(exc).__name__)
         return "Error: Wake task queue not found", None
 
     latest_callback_result: str | None = None
@@ -641,27 +763,66 @@ async def consume_wake_task(
             "consume_wake_task TIMEOUT after %ds for role=%s event=%s task=%s -- sidecar never responded",
             timeout_s, role, event_id, task_id,
         )
-        await send_cancel(registry, bridge, event_id)
+        await send_cancel(registry, bridge, event_id, role=role, task_id=task_id)
         return f"Error: Wake task timed out after {timeout_s}s (sidecar unresponsive)", returned_session_id
     finally:
-        await registry.mark_idle(agent_id)
+        await registry.mark_idle(agent_id, task_id=task_id)
         bridge.delete_queue(task_id)
+        if token_port is not None:
+            try:
+                await token_port.revoke(task_id)
+            except Exception as exc:
+                logger.warning(
+                    "consume_wake_task: failed to revoke task_token for task=%s (%s)",
+                    task_id, type(exc).__name__,
+                )
 
 
-async def send_cancel(registry: AgentRegistry, bridge: TaskBridge, event_id: str) -> None:
-    """Send cancel to the agent working on *event_id*. Fallback: inject error sentinel."""
-    agent = await registry.get_by_event(event_id)
-    if not agent or not agent.current_task_id:
+async def send_cancel(
+    registry: AgentRegistry,
+    bridge: TaskBridge,
+    event_id: str,
+    role: str | None = None,
+    task_id: str | None = None,
+) -> None:
+    """Send cancel to the agent working on *event_id* (optionally scoped by *role*/*task_id*). Fallback: inject error sentinel."""
+    agent = None
+    if role:
+        if inspect.iscoroutinefunction(getattr(registry, "get_ephemeral", None)):
+            eph = await registry.get_ephemeral(event_id, role)
+            if (
+                eph is not None
+                and getattr(eph, "bound_event_id", None) == event_id
+                and getattr(eph, "ws", None) is not None
+                and (getattr(eph, "busy", False) or getattr(eph, "current_task_id", None))
+            ):
+                agent = eph
+        if not agent:
+            try:
+                cand = await registry.get_by_event(event_id, role=role)
+            except TypeError:
+                cand = await registry.get_by_event(event_id)
+            if cand is not None:
+                conn_role = getattr(cand, "role", None)
+                conn_cur_role = getattr(cand, "current_role", None)
+                has_role = (isinstance(conn_role, str) and bool(conn_role)) or (
+                    isinstance(conn_cur_role, str) and bool(conn_cur_role)
+                )
+                if not has_role or conn_role == role or conn_cur_role == role:
+                    agent = cand
+    else:
+        agent = await registry.get_by_event(event_id)
+    target_task_id = task_id or (agent.current_task_id if agent else None)
+    if not agent or not target_task_id:
         return
-    task_id = agent.current_task_id
     try:
-        await agent.ws.send_json({"type": "cancel", "task_id": task_id})
+        await agent.ws.send_json({"type": "cancel", "task_id": target_task_id})
         # Wait up to 5s for sidecar to respond (queue deleted = dispatch unblocked)
         for _ in range(50):
-            if not bridge.get_queue(task_id):
+            if not bridge.get_queue(target_task_id):
                 return  # sidecar responded, queue already consumed
             await asyncio.sleep(0.1)
         # Sidecar didn't respond in 5s -- force unblock
-        bridge.put_error(task_id, "Cancel timeout -- forced")
+        bridge.put_error(target_task_id, "Cancel timeout -- forced")
     except Exception:
-        bridge.put_error(task_id, "Cancel send failed")
+        bridge.put_error(target_task_id, "Cancel send failed")

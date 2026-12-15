@@ -1,8 +1,8 @@
 # BlackBoard/tests/test_tenant_rest_ws_slack_isolation.py
 # @ai-rules:
-# 1. [Purpose]: 4-layer ATDD specs for PR 3 REST RBAC/pagination/D7/CR-06/CR-08, BFF /queue/active, D8 /queue/active/sidecar/journal, WS O(1) filter + F-1, Slack G-1/G-4/Home/RBAC, Brain tenant_tail/journal, & team telemetry/flow (T-6..T-14).
+# 1. [Purpose]: 4-layer ATDD specs for PR 3 REST RBAC/pagination/D7/CR-06/CR-08, BFF /queue/active, D8 /queue/active/sidecar/journal, WS O(1) filter + F-1, Slack G-1/G-4/Home/RBAC, Brain tenant_tail/journal, team telemetry/flow (T-6..T-14), & VMER-2507 s03 uniform 404 oracle + CGNAT T39 (T05..T07, T39).
 # 2. [Pattern]: Layer 3 drivers wrap fakeredis BlackboardState, FastAPI AsyncClient, Starlette WS TestClient, Slack Bolt mocks, and Brain/Archivist harnesses; imports PR 3 modules lazily inside tests.
-# 3. [Constraint]: <= 450L; pytestmark enforces zero RuntimeWarnings; never touch production files.
+# 3. [Constraint]: <= 550L; pytestmark enforces zero RuntimeWarnings; never touch production files.
 """ATDD specs for PR 3 REST, BFF, D8, WS, Slack, Brain & Telemetry Isolation (T-6..T-14)."""
 from __future__ import annotations
 import asyncio, copy, json, logging, time
@@ -15,11 +15,11 @@ from fastapi import FastAPI, WebSocketDisconnect
 from httpx import ASGITransport, AsyncClient
 from slack_sdk.errors import SlackApiError
 from src import auth
-from src.models import ConversationTurn, EventDocument, EventEvidence, EventInput, FlowMetricsResponse, FlowSnapshot, TicketNode
+from src.models import ConversationTurn, EventDocument, EventEvidence, EventInput, EventStatus, FlowMetricsResponse, FlowSnapshot, TicketNode
 
 pytestmark = pytest.mark.filterwarnings("error::RuntimeWarning")
 _ev = lambda st, dom, sev, txt: EventEvidence(display_text=txt, source_type=st, domain=dom, severity=sev)
-_mock_brain = lambda: MagicMock(agents={}, clear_waiting=MagicMock(), resume_if_parked=AsyncMock(), cancel_active_task=AsyncMock(), complete_approval_resume=AsyncMock(), enqueue_for_processing=MagicMock(), append_and_broadcast=AsyncMock(), broadcast=AsyncMock(), emergency_stop=AsyncMock(return_value=0), list_connected_agents=AsyncMock(return_value=[]))
+_mock_brain = lambda: MagicMock(agents={}, clear_waiting=MagicMock(), resume_if_parked=AsyncMock(), cancel_active_task=AsyncMock(), complete_approval_resume=AsyncMock(), enqueue_for_processing=MagicMock(), append_and_broadcast=AsyncMock(), broadcast=AsyncMock(), emergency_stop=AsyncMock(return_value=0), list_connected_agents=AsyncMock(return_value=[]), next_turn_number=AsyncMock(return_value=2), enforce_domain_override=AsyncMock(return_value=True))
 
 def _jwt_headers(monkeypatch, email: str, *, name: str = "User", groups: list[str] | None = None, exp_offset: float = 3600) -> dict[str, str]:
     claims = {"sub": email, "email": email, "name": name, "preferred_username": name.lower(), "groups": groups or [], "exp": time.time() + exp_offset}
@@ -63,17 +63,17 @@ class _SurfaceDriver:
 def _mount_app(drv: _SurfaceDriver, *, brain: Any = None, with_redis: bool = False, pulse_tracker: Any = None, archivist: Any = None):
     from src import dependencies as deps
     from src.main import app
-    orig_bb, orig_pt, orig_ar = deps._blackboard, deps._pulse_tracker, deps._archivist
+    orig_bb, orig_br, orig_pt, orig_ar = deps._blackboard, deps._brain, deps._pulse_tracker, deps._archivist
     orig_o, orig_to = dict(app.dependency_overrides), dict(drv.test_app.dependency_overrides)
     deps.set_blackboard(drv.bb)
     app.dependency_overrides[deps.get_blackboard] = drv.test_app.dependency_overrides[deps.get_blackboard] = lambda: drv.bb
-    if brain is not None: app.dependency_overrides[deps.get_brain] = drv.test_app.dependency_overrides[deps.get_brain] = lambda: brain
+    if brain is not None: deps.set_brain(brain); app.dependency_overrides[deps.get_brain] = drv.test_app.dependency_overrides[deps.get_brain] = lambda: brain
     if with_redis: app.dependency_overrides[deps.get_redis] = drv.test_app.dependency_overrides[deps.get_redis] = lambda: drv.redis
     if pulse_tracker is not None: deps._pulse_tracker = pulse_tracker
     if archivist is not None: deps.set_archivist(archivist); app.dependency_overrides[deps.get_archivist] = drv.test_app.dependency_overrides[deps.get_archivist] = lambda: archivist
     try: yield
     finally:
-        deps._blackboard, deps._pulse_tracker, deps._archivist = orig_bb, orig_pt, orig_ar
+        deps._blackboard, deps._brain, deps._pulse_tracker, deps._archivist = orig_bb, orig_br, orig_pt, orig_ar
         app.dependency_overrides.clear(); app.dependency_overrides.update(orig_o); drv.test_app.dependency_overrides.clear(); drv.test_app.dependency_overrides.update(orig_to)
 
 async def _seed_multi_tenant_world(drv: _SurfaceDriver) -> dict[str, str]:
@@ -144,8 +144,8 @@ class TestT6T7RestRoleMatrixPaginationAndD7:
                         h_beta, h_pa = _jwt_headers(monkeypatch, "b-mem@example.com", name="Beta"), _jwt_headers(monkeypatch, "pa@example.com", name="PA")
                         for path in ("/queue/evt-missing", "/reports/evt-missing", "/api/timekeeper/sched-missing", "/api/queue/evt-missing/observations"): assert (await client.get(path, headers=h_mem)).status_code == 404
                         assert (await client.patch("/queue/evt-missing/title", headers=h_mem, json={"title": "x"})).status_code == 404
-                        assert (await client.get(f"/queue/{ids['priv']}", headers=h_mem)).status_code == 200 and (await client.get(f"/queue/{ids['priv']}", headers=h_view)).status_code == 403
-                        assert (await client.get(f"/queue/{ids['alpha']}", headers=h_beta)).status_code == 403 and (await client.get(f"/api/queue/{ids['alpha']}/observations", headers=h_beta)).status_code == 403
+                        assert (await client.get(f"/queue/{ids['priv']}", headers=h_mem)).status_code == 200 and (await client.get(f"/queue/{ids['priv']}", headers=h_view)).status_code == 404
+                        assert (await client.get(f"/queue/{ids['alpha']}", headers=h_beta)).status_code == 404 and (await client.get(f"/api/queue/{ids['alpha']}/observations", headers=h_beta)).status_code == 404
                         assert (await client.get(f"/queue/{ids['alpha']}", headers=h_view)).status_code == 200 and (await client.patch(f"/queue/{ids['alpha_chat']}/title", headers=h_view, json={"title": "No"})).status_code == 403
                         assert (await client.patch(f"/queue/{ids['alpha_chat']}/title", headers=h_mem, json={"title": "Yes"})).status_code == 200
                         assert (await client.post(f"/queue/{ids['alpha']}/approve", headers=h_mem, json={})).status_code == 403 and (await client.post(f"/queue/{ids['alpha']}/approve", headers=h_maint, json={})).status_code == 200
@@ -154,7 +154,7 @@ class TestT6T7RestRoleMatrixPaginationAndD7:
                         r_pa_all = await client.get("/queue/active", headers={**h_pa, "X-Darwin-Scope": "global"})
                         assert {ids["priv"], ids["alpha"], ids["beta"], ids["global"]}.issubset({row["id"] for row in r_pa_all.json()}) and (await client.post(f"/queue/{ids['global']}/close", headers=h_pa, json={"reason": "PA OK"})).status_code == 200
                         assert len((await client.get("/queue/closed/list?limit=3", headers={**h_mem, "X-Darwin-Scope": "team", "X-Darwin-Team": "alpha"})).json()) == 3
-                        assert len((await client.get("/reports/list?limit=3", headers={**h_mem, "X-Darwin-Scope": "team", "X-Darwin-Team": "alpha"})).json()) == 3
+                        r_rep = (await client.get("/reports/list?limit=3", headers={**h_mem, "X-Darwin-Scope": "team", "X-Darwin-Team": "alpha"})).json(); assert len(r_rep["items"]) == 3 and "has_more" in r_rep and "next_cursor" in r_rep
                         assert (await client.get("/api/notebook", headers=h_mem)).status_code == 200 and (await client.patch("/api/notebook/note-1", headers=h_mem, json={"content": "x"})).status_code == 403
                         assert not any(n.get("content") == "Shared operational convention" for n in (await client.get("/api/notebook", headers=h_beta)).json()["notes"])  # M4
                         r_obs = await client.get("/api/observations", headers=h_mem); await handle_list_observations(obs_ctx, ids["alpha"], {}, None)  # H4
@@ -204,10 +204,10 @@ class TestT8T9BffAndD8SidecarCallbacks:
                         resps = [await client.get(f"/events/{ids['alpha']}/document"), await client.get(f"/queue/{ids['alpha']}/turns"), await client.get(f"/queue/{ids['alpha']}/approval"), await client.post(f"/queue/{ids['alpha']}/plan-step", json={"step_id": "s1", "status": "in_progress"}), await client.post(f"/events/{ids['alpha']}/tamper"), await client.get("/api/journal/alpha-svc"), await client.get("/topology/mermaid"), await client.get("/topology/service/alpha-svc")]
                     assert all(r.status_code in (200, 404) for r in resps) and resps[6].status_code == 200
                     assert "PRIVATE_SECRET_NODE" not in resps[6].text and ids["priv"] not in resps[6].text and "[Audit]" in caplog.text
-                    assert (await client.get(f"/queue/{ids['priv']}/turns")).status_code == 403  # H3 D8 private block
-                    drv.test_app.state.agent_registry = SimpleNamespace(_agents={"a1": SimpleNamespace(bound_event_id=ids["priv"], ws=SimpleNamespace(client=None))})  # HIGH-2 empty ws.client 403 vs bound 127.0.0.1 200
+                    assert (await client.get(f"/queue/{ids['priv']}/turns")).status_code == 404  # H3 D8 private block
+                    drv.test_app.state.agent_registry = SimpleNamespace(_agents={"a1": SimpleNamespace(bound_event_id=ids["priv"], ws=SimpleNamespace(client=None))})  # HIGH-2 empty ws.client 404 vs bound 127.0.0.1 200
                     try:
-                        assert (await client.get(f"/queue/{ids['priv']}/turns")).status_code == 403
+                        assert (await client.get(f"/queue/{ids['priv']}/turns")).status_code == 404
                         drv.test_app.state.agent_registry._agents["a1"].ws.client = SimpleNamespace(host="127.0.0.1"); assert (await client.get(f"/queue/{ids['priv']}/turns")).status_code == 200
                     finally: drv.test_app.state.agent_registry = None
                     assert _is_external_d8_request(SimpleNamespace(headers={}, client=None)) and _is_external_d8_request(SimpleNamespace(headers={}, client=SimpleNamespace(host="bad-host")))
@@ -222,7 +222,7 @@ class TestT8T9BffAndD8SidecarCallbacks:
                     with pytest.raises(HTTPException) as exc_d8: await resolve_d8_optional_caller(SimpleNamespace(headers={}, client=None, method="GET", url=SimpleNamespace(path="/api/journal/general")))
                     assert exc_d8.value.status_code == 401
                     assert (await client.post(f"/queue/{ids['priv']}/close", headers=h_mem, json={"reason": "SECRET_FORCE_CLOSE_REASON"})).status_code == 200
-                    assert (await client.get("/api/journal/alpha-svc", headers=h_beta)).status_code == 403
+                    assert (await client.get("/api/journal/alpha-svc", headers=h_beta)).status_code == 404
                     r_jg, r_jg_d8 = await client.get("/api/journal/general", headers=h_mem), await client.get("/api/journal/general")  # H2
                     assert "SECRET_PRIVATE_JOURNAL" not in r_jg.text and "SECRET_FORCE_CLOSE_REASON" not in r_jg.text and "TEAM_B_GENERAL_SECRET" not in r_jg.text and "evt-gone" not in r_jg.text and "TEAM_A_GENERAL_OK" in r_jg.text
                     assert "TEAM_A_GENERAL_OK" not in r_jg_d8.text and "TEAM_B_GENERAL_SECRET" not in r_jg_d8.text and "evt-gone" not in r_jg_d8.text
@@ -231,7 +231,10 @@ class TestT8T9BffAndD8SidecarCallbacks:
                     assert r_rep.status_code == 200 and "SECRET_PRIV_ALPHA_JOURNAL" not in r_rep.text and "TEAM_B_SVC_SECRET" not in r_rep.text and "evt-gone" not in r_rep.text and "Alpha deployment journal" in r_rep.text
                     assert r_pers.status_code == 200 and "TEAM_B_SVC_SECRET" not in r_pers.text and "evt-gone" not in r_pers.text
                     assert (await client.get(f"/events/{ids['alpha']}/document", headers={"Authorization": "Bearer bad-tok"})).status_code == 401
-                    assert (await client.get(f"/events/{ids['alpha']}/document", headers=h_beta)).status_code == 403 and (await client.get(f"/queue/{ids['alpha']}/turns", headers=h_beta)).status_code == 403
+                    r_dm, r_df = await client.get("/events/evt-missing/document", headers=h_beta), await client.get(f"/events/{ids['alpha']}/document", headers=h_beta)
+                    assert r_dm.status_code == 404 and r_df.status_code == 404 and r_df.json()["detail"].replace(ids["alpha"], "evt-missing") == r_dm.json()["detail"]
+                    r_tm, r_tf = await client.get("/queue/evt-missing/turns", headers=h_beta), await client.get(f"/queue/{ids['alpha']}/turns", headers=h_beta)
+                    assert r_tm.status_code == 404 and r_tf.status_code == 404 and r_tf.json()["detail"].replace(ids["alpha"], "evt-missing") == r_tm.json()["detail"]
                     fwd = {"X-Forwarded-For": "203.0.113.10", "X-Forwarded-Proto": "https"}
                     assert (await client.get("/queue/active/sidecar", headers=fwd)).status_code == 401 and (await client.post(f"/queue/{ids['alpha']}/plan-step", headers=fwd, json={"step_id": "s1", "status": "in_progress"})).status_code == 401
                     assert (await client.get("/queue/active/sidecar")).status_code == 200
@@ -445,3 +448,98 @@ class TestT14TelemetryAndFlowTeamScoping:
                     r_flow_hist, r_flow = await client.get("/flow/history", headers=h_a), await client.get("/flow", headers=h_a)
                     assert r_flow_hist.status_code == 200 and "beta" not in r_flow_hist.json()[-1].get("wip_by_team", {})
                     assert r_flow.status_code == 200 and "alpha" in r_flow.json().get("wip_by_team", {}) and "beta" not in r_flow.json().get("wip_by_team", {})
+
+def _norm_404(body: dict[str, Any], foreign_id: str, missing_id: str) -> dict[str, Any]:
+    return {k: (v.replace(foreign_id, missing_id) if isinstance(v, str) else v) for k, v in body.items()}
+
+def _assert_same_404(r_miss, r_foreign, missing_id: str, foreign_id: str) -> None:
+    assert r_miss.status_code == 404 and r_foreign.status_code == 404
+    assert _norm_404(r_foreign.json(), foreign_id, missing_id) == r_miss.json()
+
+class TestS03Uniform404OracleAndCgnat:
+    """Layer 1: VMER-2507 s03 — T05/T06/T07 uniform 404 oracle on item routes + mutations + memories, degraded 503 precedence, & T39 CGNAT."""
+
+    @pytest.mark.asyncio
+    async def test_s03_t05_t06_t07_uniform_404_oracle_reads_mutations_and_memories(self, monkeypatch):
+        monkeypatch.setenv("IAM_ENABLED", "true"); monkeypatch.setenv("IAM_ENFORCE_ONBOARDING", "true"); monkeypatch.setattr(auth, "DEX_ENABLED", True)
+        async with _SurfaceDriver() as drv:
+            ids = await _seed_multi_tenant_world(drv)
+            await drv.repo.upsert_jit_user(email="b-unonb@example.com", display_name="BUnonb", full_name="BUnonb")
+            await drv.repo.upsert_membership(team_slug="beta", user_email="b-unonb@example.com", role="member", source="manual", actor_email="pa@example.com")
+            ev_closed = await drv.bb.create_event(source="chat", service="alpha-svc", reason="Closed alpha chat", evidence=_ev("chat", "casual", "info", "Closed"), created_by_email="a-mem@example.com", workspace_scope="team", team_id="alpha", workspace_id="team:alpha")
+            await drv.bb.close_event(ev_closed, "closed", close_reason="done")
+            ev_rej = await drv.bb.create_event(source="headhunter", service="alpha-svc", reason="Reject test", evidence=_ev("headhunter", "disorder", "warning", "Reject"), workspace_scope="team", team_id="alpha", workspace_id="team:alpha", initial_turns=[ConversationTurn(turn=1, actor="brain", action="request_approval", thoughts="Approve?", pendingApproval=True, approval_id="ap-rej")])
+            ev_dec = await drv.bb.create_event(source="headhunter", service="alpha-svc", reason="Decision test", evidence=_ev("headhunter", "disorder", "warning", "Decision"), workspace_scope="team", team_id="alpha", workspace_id="team:alpha", initial_turns=[ConversationTurn(turn=1, actor="brain", action="request_approval", thoughts="Pick", pendingApproval=True, approval_id="ap-dec")])
+            await drv.bb.stamp_event(ev_dec, status=EventStatus.WAITING_APPROVAL)
+            await drv.bb.persist_report(ids["alpha"])
+            mock_brain = _mock_brain(); mock_brain.next_turn_number = AsyncMock(return_value=2); mock_brain.enforce_domain_override = AsyncMock(return_value=True)
+            mem_map = {ids["alpha"]: {"id": ids["alpha"], "payload": {"service": "alpha-svc", "workspace_scope": "team", "team_id": "alpha", "workspace_id": "team:alpha"}}, "evt-unresolved": {"id": "evt-unresolved", "payload": {"service": "unknown-svc"}}}
+            mock_arch = SimpleNamespace(get_memory=AsyncMock(side_effect=lambda eid: mem_map.get(eid)))
+            with _mount_app(drv, brain=mock_brain, with_redis=True, archivist=mock_arch):
+                async with drv.client() as client:
+                    h_view, h_mem, h_maint = _jwt_headers(monkeypatch, "a-view@example.com", name="Viewer"), _jwt_headers(monkeypatch, "a-mem@example.com", name="Member"), _jwt_headers(monkeypatch, "a-maint@example.com", name="Maintainer")
+                    h_beta, h_beta_unonb = _jwt_headers(monkeypatch, "b-mem@example.com", name="Beta"), _jwt_headers(monkeypatch, "b-unonb@example.com", name="BUnonb")
+                    for method, path_tpl, extra in (
+                        ("GET", "/events/{id}/document", {}), ("POST", "/events/{id}/tamper", {}), ("GET", "/queue/{id}", {}), ("GET", "/queue/{id}/turns", {}), ("GET", "/queue/{id}/approval", {}),
+                        ("POST", "/queue/{id}/plan-step", {"json": {"step_id": "s1", "status": "in_progress"}}), ("GET", "/queue/{id}/report", {}), ("GET", "/reports/{id}", {}), ("GET", "/api/queue/{id}/observations", {}),
+                    ):
+                        _assert_same_404(await client.request(method, path_tpl.format(id="evt-missing"), headers=h_beta, **extra), await client.request(method, path_tpl.format(id=ids["alpha"]), headers=h_beta, **extra), "evt-missing", ids["alpha"])
+                        assert (await client.request(method, path_tpl.format(id=ids["alpha"]), headers=h_mem, **extra)).status_code == 200
+                    _assert_same_404(await client.get("/api/journal/missing-svc", headers=h_beta), await client.get("/api/journal/alpha-svc", headers=h_beta), "missing-svc", "alpha-svc")
+                    assert (await client.get("/api/journal/alpha-svc", headers=h_mem)).status_code == 200
+                    for method, path_tpl, extra in (("GET", "/events/{id}/document", {}), ("POST", "/events/{id}/tamper", {}), ("GET", "/queue/{id}/turns", {}), ("GET", "/queue/{id}/approval", {}), ("POST", "/queue/{id}/plan-step", {"json": {"step_id": "s1", "status": "in_progress"}})):
+                        _assert_same_404(await client.request(method, path_tpl.format(id="evt-missing"), **extra), await client.request(method, path_tpl.format(id=ids["priv"]), **extra), "evt-missing", ids["priv"])
+                    # Mutations: foreign 404 before CLOSED 409 / source 403 / can_approve 403 / classify_onboarding 403
+                    r_t_miss = await client.patch("/queue/evt-missing/title", headers=h_beta, json={"title": "x"})
+                    for target_id in (ids["alpha_chat"], ids["alpha"], ev_closed):
+                        _assert_same_404(r_t_miss, await client.patch(f"/queue/{target_id}/title", headers=h_beta, json={"title": "x"}), "evt-missing", target_id)
+                    assert (await client.patch(f"/queue/{ev_closed}/title", headers=h_mem, json={"title": "x"})).status_code == 409
+                    assert (await client.patch(f"/queue/{ids['alpha']}/title", headers=h_mem, json={"title": "x"})).status_code == 403
+                    assert (await client.patch(f"/queue/{ids['alpha_chat']}/title", headers=h_view, json={"title": "x"})).status_code == 403
+                    assert (await client.patch(f"/queue/{ids['alpha_chat']}/title", headers=h_mem, json={"title": "Renamed"})).status_code == 200
+                    r_ec_miss = await client.post("/queue/evt-missing/enforce-casual", headers=h_beta, json={"reason": "x"})
+                    for target_id in (ids["alpha_chat"], ids["alpha"], ev_closed):
+                        _assert_same_404(r_ec_miss, await client.post(f"/queue/{target_id}/enforce-casual", headers=h_beta, json={"reason": "x"}), "evt-missing", target_id)
+                    assert (await client.post(f"/queue/{ev_closed}/enforce-casual", headers=h_mem, json={"reason": "x"})).status_code == 409
+                    assert (await client.post(f"/queue/{ids['alpha_chat']}/enforce-casual", headers=h_view, json={"reason": "x"})).status_code == 403
+                    assert (await client.post(f"/queue/{ids['alpha_chat']}/enforce-casual", headers=h_mem, json={"reason": "x"})).status_code == 200
+                    _assert_same_404(await client.post("/queue/evt-missing/approve", headers=h_beta, json={}), await client.post(f"/queue/{ids['alpha']}/approve", headers=h_beta, json={}), "evt-missing", ids["alpha"])
+                    assert (await client.post(f"/queue/{ids['alpha']}/approve", headers=h_mem, json={})).status_code == 403 and (await client.post(f"/queue/{ids['alpha']}/approve", headers=h_maint, json={})).status_code == 200
+                    _assert_same_404(await client.post("/queue/evt-missing/reject", headers=h_beta, json={"reason": "no"}), await client.post(f"/queue/{ev_rej}/reject", headers=h_beta, json={"reason": "no"}), "evt-missing", ev_rej)
+                    assert (await client.post(f"/queue/{ev_rej}/reject", headers=h_mem, json={"reason": "no"})).status_code == 403 and (await client.post(f"/queue/{ev_rej}/reject", headers=h_maint, json={"reason": "no"})).status_code == 200
+                    r_dec_miss = await client.post("/queue/evt-missing/decision", headers=h_beta, json={"option_id": "approve"})
+                    assert r_dec_miss.json() == {"code": "not_found", "detail": "Event evt-missing not found"}
+                    _assert_same_404(r_dec_miss, await client.post(f"/queue/{ev_dec}/decision", headers=h_beta, json={"option_id": "approve"}), "evt-missing", ev_dec)
+                    _assert_same_404(r_dec_miss, await client.post(f"/queue/{ev_dec}/decision", headers=h_beta_unonb, json={"option_id": "approve"}), "evt-missing", ev_dec)
+                    assert (await client.post(f"/queue/{ids['beta']}/decision", headers=h_beta_unonb, json={"option_id": "approve"})).status_code == 403
+                    assert (await client.post(f"/queue/{ev_dec}/decision", headers=h_mem, json={"option_id": "approve"})).status_code == 403
+                    assert (await client.post(f"/queue/{ev_dec}/decision", headers=h_maint, json={"option_id": "approve"})).status_code == 200
+                    _assert_same_404(await client.post("/queue/evt-missing/close", headers=h_beta, json={"reason": "no"}), await client.post(f"/queue/{ids['alpha']}/close", headers=h_beta, json={"reason": "no"}), "evt-missing", ids["alpha"])
+                    assert (await client.post(f"/queue/{ids['alpha']}/close", headers=h_view, json={"reason": "no"})).status_code == 403
+                    # /queue/admin/memories/{event_id}: target is None keeps 403; resolved foreign target returns 404
+                    assert (await client.get("/queue/admin/memories/evt-unresolved", headers=h_beta)).status_code == 403
+                    _assert_same_404(await client.get("/queue/admin/memories/evt-missing", headers=h_beta), await client.get(f"/queue/admin/memories/{ids['alpha']}", headers=h_beta), "evt-missing", ids["alpha"])
+                    assert (await client.get(f"/queue/admin/memories/{ids['alpha']}", headers=h_mem)).status_code == 200
+
+    @pytest.mark.asyncio
+    async def test_s03_iam_degraded_503_precedes_404_and_t39_cgnat_internal(self, monkeypatch):
+        from src.iam.authz_tenant_deps import _is_external_d8_request
+        monkeypatch.setenv("IAM_ENABLED", "true"); monkeypatch.setenv("IAM_ENFORCE_ONBOARDING", "true"); monkeypatch.setattr(auth, "DEX_ENABLED", True)
+        for host in ("100.64.0.1", "100.64.1.5", "100.88.2.10", "100.127.255.254", "127.0.0.1", "10.0.0.5", "testclient"):
+            assert _is_external_d8_request(SimpleNamespace(headers={}, client=SimpleNamespace(host=host))) is False
+        for host in ("100.63.255.254", "100.128.0.1", "8.8.8.8"):
+            assert _is_external_d8_request(SimpleNamespace(headers={}, client=SimpleNamespace(host=host))) is True
+        assert _is_external_d8_request(SimpleNamespace(headers={"x-forwarded-for": "8.8.8.8"}, client=SimpleNamespace(host="100.64.1.5"))) is True
+        async with _SurfaceDriver() as drv:
+            ids = await _seed_multi_tenant_world(drv)
+            drv.pool.is_healthy = False; await drv.cache.invalidate_user("b-mem@example.com")
+            with _mount_app(drv, brain=_mock_brain(), with_redis=True):
+                async with drv.client() as client:
+                    h_beta = _jwt_headers(monkeypatch, "b-mem@example.com", name="Beta")
+                    assert (await client.get("/api/journal/alpha-svc", headers=h_beta)).status_code == 503
+                    for method, path, extra in (
+                        ("PATCH", f"/queue/{ids['alpha_chat']}/title", {"json": {"title": "x"}}), ("POST", f"/queue/{ids['alpha_chat']}/enforce-casual", {"json": {"reason": "x"}}),
+                        ("POST", f"/queue/{ids['alpha']}/approve", {"json": {}}), ("POST", f"/queue/{ids['alpha']}/reject", {"json": {"reason": "x"}}),
+                        ("POST", f"/queue/{ids['alpha']}/decision", {"json": {"option_id": "approve"}}), ("POST", f"/queue/{ids['alpha']}/close", {"json": {"reason": "x"}}),
+                    ):
+                        assert (await client.request(method, path, headers=h_beta, **extra)).status_code == 503

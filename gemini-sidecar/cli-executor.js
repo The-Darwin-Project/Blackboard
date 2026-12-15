@@ -47,6 +47,7 @@ const { READ_ONLY_ROLES, isReadOnlyRoleName, isMutatingRoleName } = require('./r
 const { setupGoogleAuthForAgy } = require('./credentials');
 const { checkAndRecycleStorage, pinTaskCwd, unpinTaskCwd } = require('./storage-recycler');
 const { buildFailedResult, isPoisonedProcessFailure, settlePoison } = require('./crash-diagnostics');
+const { stripTaskTokens } = require('./spawn-env');
 const CLAUDE_JSON_PATH = path.join(os.homedir(), '.claude.json');
 function resolveEffectiveRole(role) {
     const raw = role || AGENT_ROLE || '';
@@ -91,7 +92,7 @@ function settingsFileForRole(role, workStyle) {
 
 // Per-spawn env: the hook scripts (agy path) read DARWIN_WORK_STYLE from the CLI's environment. Set it per child from the
 // task's own workStyle -- never from a process-global write -- so concurrent/rejected tasks cannot change a running task's lock.
-function spawnEnv(workStyle) { return { ...process.env, ...(workStyle ? { DARWIN_WORK_STYLE: workStyle } : {}), DARWIN_RUN_TOKEN: crypto.randomUUID() }; }
+function spawnEnv(workStyle) { return { ...stripTaskTokens(process.env), ...(workStyle ? { DARWIN_WORK_STYLE: workStyle } : {}), DARWIN_RUN_TOKEN: crypto.randomUUID() }; }
 
 function createLineUsageEmitter(usageAcc, agentCli, model, ws, eventId) {
     if (!usageAcc) return () => {};
@@ -442,23 +443,33 @@ function watchResultsDir(workDir) {
 
 // Pre-task storage hook shared by executeCLI and executeCLIStreaming (see ai-rule 13).
 // Pins cwd for the task lifetime, runs a time-bounded recycle check, runs fn, always unpins.
-async function withTaskStorage(cwd, label, fn) {
+async function withTaskStorage(cwd, label, fn, opts = {}) {
     pinTaskCwd(cwd);
     try {
-        let timer;
-        const timeout = new Promise((resolve) => {
-            timer = setTimeout(() => {
-                console.warn(`[${new Date().toISOString()}] Storage check exceeded ${STORAGE_PRETASK_TIMEOUT_MS}ms before ${label}; continuing without waiting`);
-                resolve();
-            }, STORAGE_PRETASK_TIMEOUT_MS);
-        });
+        let timer, onAbort;
+        const racers = [
+            checkAndRecycleStorage(resolveStorageRoot(cwd), cwd),
+            new Promise((resolve) => {
+                timer = setTimeout(() => {
+                    console.warn(`[${new Date().toISOString()}] Storage check exceeded ${STORAGE_PRETASK_TIMEOUT_MS}ms before ${label}; continuing without waiting`);
+                    resolve();
+                }, STORAGE_PRETASK_TIMEOUT_MS);
+            }),
+        ];
+        if (opts.signal) racers.push(new Promise((r) => {
+            if (opts.signal.aborted) return r();
+            onAbort = () => r();
+            opts.signal.addEventListener('abort', onAbort, { once: true });
+        }));
         try {
-            await Promise.race([checkAndRecycleStorage(resolveStorageRoot(cwd), cwd), timeout]);
+            await Promise.race(racers);
         } catch (err) {
             console.warn(`[${new Date().toISOString()}] Storage check failed before ${label}: ${err.message}`);
         } finally {
             clearTimeout(timer);
+            if (onAbort && opts.signal) opts.signal.removeEventListener('abort', onAbort);
         }
+        if (opts.signal?.aborted || opts.isAborted?.()) return { status: 'failed', cancelled: true, output: 'Cancelled', stderr: '' };
         return await fn();
     } finally {
         unpinTaskCwd(cwd);
@@ -712,17 +723,19 @@ async function executeCLI(prompt, options = {}) {
             console.error(`[${new Date().toISOString()}] Spawn error:`, err.message);
             reject(err);
         });
-    }));
+    }), options);
 }
 
 async function executeCLIStreaming(ws, eventId, prompt, options = {}) {
     const agentCli = options.agentCli || AGENT_CLI;
+    const isCancelled = () => Boolean(options.signal?.aborted || options.isAborted?.());
     if (agentCli === 'agy') {
         try {
-            await setupGoogleAuthForAgy();
+            await setupGoogleAuthForAgy(options);
         } catch (err) {
             console.error(`[${new Date().toISOString()}] setupGoogleAuthForAgy failed before executeCLIStreaming: ${err.message}`);
         }
+        if (isCancelled()) return { status: 'failed', cancelled: true, output: 'Cancelled', stderr: '' };
     }
 
     // Same guarantee as executeCLI above: a buildCLICommand throw auto-rejects this
@@ -732,6 +745,7 @@ async function executeCLIStreaming(ws, eventId, prompt, options = {}) {
     // message -- never an unhandled rejection.
     const usageAcc = options._usageAcc || createTaskUsageAccumulator();
     return withTaskStorage(options.cwd, 'executeCLIStreaming', () => new Promise((resolve, reject) => {
+        if (isCancelled()) return resolve({ status: 'failed', cancelled: true, output: 'Cancelled', stderr: '' });
         const { binary, args } = buildCLICommand(prompt, {
             autoApprove: options.autoApprove, sessionId: options.sessionId, conversationId: options.conversationId,
             model: options.model, effort: options.effort, role: options.role, workStyle: options.workStyle,
@@ -867,14 +881,14 @@ async function executeCLIStreaming(ws, eventId, prompt, options = {}) {
                     console.warn(`[${new Date().toISOString()}] [${eventId}] CLI process exited via signal ${signal} (possible timeout or SIGKILL)`);
                 }
                 if (settlePoison(null, code, signal, stderr, effectiveOutput, usedModel, state, (r) => resolveWithUsage(resolve, usageAcc, r))) return;
-                if (options.sessionId && !options._retryWithoutSession && is400SessionError(effectiveOutput, stderr)) {
+                if (!isCancelled() && options.sessionId && !options._retryWithoutSession && is400SessionError(effectiveOutput, stderr)) {
                     console.log(`[${new Date().toISOString()}] [${eventId}] 400 session error detected, retrying without --resume`);
                     executeCLIStreaming(ws, eventId, prompt, {
                         ...options, sessionId: null, conversationId: null, _retryWithoutSession: true, _usageAcc: usageAcc,
                     }).then(resolve).catch(reject);
                     return;
                 }
-                const retry = getRetryOptions(options, code, stderr);
+                const retry = !isCancelled() ? getRetryOptions(options, code, stderr) : null;
                 if (retry) {
                     console.log(`[${new Date().toISOString()}] [${eventId}] ${retry.reason}`);
                     executeCLIStreaming(ws, eventId, prompt, { ...retry.options, _usageAcc: usageAcc }).then(resolve).catch(reject);
@@ -890,7 +904,7 @@ async function executeCLIStreaming(ws, eventId, prompt, options = {}) {
             console.error(`[${new Date().toISOString()}] Spawn error:`, err.message);
             reject(err);
         });
-    }));
+    }), options);
 }
 
 function is429Error(stderr) {

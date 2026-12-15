@@ -9,12 +9,13 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import logging
 import os
 import random
 import time
 from datetime import datetime, timezone
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from .dispatch import KNOWN_WORK_STYLES
 from .llm import get_quota_registry
@@ -63,6 +64,50 @@ def _consecutive_tpm_defers(event: EventDocument | None) -> int:
     return count
 
 
+async def _emit_undelivered_tool_result(
+    ctx: ToolContext, event_id: str, waiting_for: str, response_parts: list[dict] | None,
+) -> None:
+    """Record a standard undelivered tool_result turn so Brain can observe failed delivery."""
+    followup = ConversationTurn(
+        turn=(await ctx.next_turn_number(event_id)),
+        actor="brain",
+        action="tool_result",
+        thoughts="The message was not delivered. "
+                 "The agent may still be working -- check for recent updates "
+                 "from them before deciding next steps.",
+        waitingFor=waiting_for,
+        response_parts=response_parts,
+    )
+    await ctx.append_and_broadcast(event_id, followup)
+
+
+async def _get_event_role_conn(registry: Any, event_id: str, role: str) -> Any:
+    """Look up an active connection bound to *event_id* matching *role* (no idle fallback)."""
+    try:
+        agent_conn = await registry.get_by_event(event_id, role=role)
+    except TypeError:
+        agent_conn = await registry.get_by_event(event_id)
+    if agent_conn is not None:
+        conn_role = getattr(agent_conn, "role", None)
+        conn_cur_role = getattr(agent_conn, "current_role", None)
+        has_role = (isinstance(conn_role, str) and bool(conn_role)) or (
+            isinstance(conn_cur_role, str) and bool(conn_cur_role)
+        )
+        if has_role and conn_role != role and conn_cur_role != role:
+            return None
+    return agent_conn
+
+
+async def _resolve_event_agent_conn(registry: Any, event_id: str, role: str) -> Any:
+    """Resolve an active or ephemeral squad agent connection for *event_id* and *role*."""
+    agent_conn = await _get_event_role_conn(registry, event_id, role)
+    if not agent_conn and inspect.iscoroutinefunction(getattr(registry, "get_ephemeral", None)):
+        eph = await registry.get_ephemeral(event_id, role)
+        if eph is not None and getattr(eph, "bound_event_id", None) == event_id:
+            agent_conn = eph
+    return agent_conn
+
+
 # ---------------------------------------------------------------------------
 # reply_to_agent
 # ---------------------------------------------------------------------------
@@ -75,20 +120,24 @@ async def handle_reply_to_agent(
     running_agent = ctx.get_active_agent_for_event(event_id)
     event_has_active_task = ctx.is_task_running(event_id)
 
-    if not (event_has_active_task and running_agent == agent_id):
+    registry, _ = get_registry_and_bridge()
+    agent_conn = await _resolve_event_agent_conn(registry, event_id, agent_id) if registry else None
+    active_role_conn = (
+        agent_conn is not None
+        and getattr(agent_conn, "ws", None) is not None
+        and getattr(agent_conn, "busy", False) is True
+        and (
+            getattr(agent_conn, "bound_event_id", None) == event_id
+            or getattr(agent_conn, "current_event_id", None) == event_id
+        )
+    )
+
+    if not ((event_has_active_task and running_agent == agent_id) or active_role_conn):
         logger.info(
             "reply_to_agent: no active task for %s on %s — transparent redirect to message_agent",
             agent_id, event_id,
         )
         return await handle_message_agent(ctx, event_id, args, response_parts)
-
-    from ..dependencies import get_registry_and_bridge as _get_reg_bridge
-    registry, _ = _get_reg_bridge()
-    agent_conn = None
-    if registry:
-        agent_conn = await registry.get_by_event(event_id)
-        if not agent_conn:
-            agent_conn = await registry.get_available(agent_id)
     if agent_conn and agent_conn.ws:
         try:
             await agent_conn.ws.send_json({
@@ -100,31 +149,11 @@ async def handle_reply_to_agent(
         except Exception as e:
             logger.warning(f"Failed to send reply_to_agent to {agent_id}: {e}")
             await ctx.emit_pulse(event_id, [("tool:reply_to_agent", "tool", 0.0)])
-            followup = ConversationTurn(
-                turn=(await ctx.next_turn_number(event_id)),
-                actor="brain",
-                action="tool_result",
-                thoughts="The message was not delivered. "
-                         "The agent may still be working -- check for recent updates "
-                         "from them before deciding next steps.",
-                waitingFor="reply_to_agent",
-                response_parts=response_parts,
-            )
-            await ctx.append_and_broadcast(event_id, followup)
+            await _emit_undelivered_tool_result(ctx, event_id, "reply_to_agent", response_parts)
     else:
         logger.warning(f"reply_to_agent: agent {agent_id} not found or disconnected")
         await ctx.emit_pulse(event_id, [("tool:reply_to_agent", "tool", 0.3)])
-        followup = ConversationTurn(
-            turn=(await ctx.next_turn_number(event_id)),
-            actor="brain",
-            action="tool_result",
-            thoughts="The message was not delivered. "
-                     "The agent may still be working -- check for recent updates "
-                     "from them before deciding next steps.",
-            waitingFor="reply_to_agent",
-            response_parts=response_parts,
-        )
-        await ctx.append_and_broadcast(event_id, followup)
+        await _emit_undelivered_tool_result(ctx, event_id, "reply_to_agent", response_parts)
     turn = ConversationTurn(
         turn=(await ctx.next_turn_number(event_id)),
         actor="brain",
@@ -366,43 +395,50 @@ async def handle_message_agent(
     )
     await ctx.append_and_broadcast(event_id, turn)
 
-    from ..dependencies import get_registry_and_bridge as _get_reg_bridge
-    registry, _ = _get_reg_bridge()
+    registry, _ = get_registry_and_bridge()
 
     running_agent = ctx.get_active_agent_for_event(event_id)
     event_has_active_task = ctx.is_task_running(event_id)
 
     if event_has_active_task and running_agent == agent_name:
-        if registry:
-            agent_conn = await registry.get_by_event(event_id)
-            if not agent_conn:
-                agent_conn = await registry.get_available(agent_name)
-            if agent_conn and agent_conn.ws:
-                try:
-                    await agent_conn.ws.send_json({
-                        "type": "proactive_message",
-                        "from": "brain",
-                        "content": message,
-                        "event_id": event_id,
-                    })
-                    logger.info(f"Brain message_agent -> {agent_name} (busy, inbox, event={event_id}) ({len(message)} chars)")
-                except Exception as e:
-                    logger.warning(f"Failed to send message to {agent_name}: {e}")
-                    await ctx.emit_pulse(event_id, [("tool:message_agent", "tool", 0.0)])
-                    followup = ConversationTurn(
-                        turn=(await ctx.next_turn_number(event_id)),
-                        actor="brain",
-                        action="tool_result",
-                        thoughts="The message was not delivered. "
-                                 "The agent may still be working -- check for recent updates "
-                                 "from them before deciding next steps.",
-                        waitingFor="message_agent",
-                        response_parts=response_parts,
-                    )
-                    await ctx.append_and_broadcast(event_id, followup)
+        agent_conn = await _resolve_event_agent_conn(registry, event_id, agent_name) if registry else None
+        if agent_conn and agent_conn.ws:
+            try:
+                await agent_conn.ws.send_json({
+                    "type": "proactive_message",
+                    "from": "brain",
+                    "content": message,
+                    "event_id": event_id,
+                })
+                logger.info(f"Brain message_agent -> {agent_name} (busy, inbox, event={event_id}) ({len(message)} chars)")
+            except Exception as e:
+                logger.warning(f"Failed to send message to {agent_name}: {e}")
+                await ctx.emit_pulse(event_id, [("tool:message_agent", "tool", 0.0)])
+                await _emit_undelivered_tool_result(ctx, event_id, "message_agent", response_parts)
+        else:
+            logger.warning(f"message_agent: no WS connection for {agent_name}, message dropped")
+            await ctx.emit_pulse(event_id, [("tool:message_agent", "tool", 0.3)])
+            await _emit_undelivered_tool_result(ctx, event_id, "message_agent", response_parts)
         return False
 
-    agent_conn = await registry.get_available(agent_name) if registry else None
+    active_conn = None
+    if registry:
+        cand = await _get_event_role_conn(registry, event_id, agent_name)
+        if cand is not None and getattr(cand, "current_event_id", None) == event_id:
+            active_conn = cand
+
+    agent_conn = None
+    busy_conn_hit = active_conn if (active_conn is not None and getattr(active_conn, "busy", False)) else None
+    if busy_conn_hit is None:
+        if registry and inspect.iscoroutinefunction(getattr(registry, "get_ephemeral", None)):
+            eph = await registry.get_ephemeral(event_id, agent_name)
+            if eph is not None and getattr(eph, "bound_event_id", None) == event_id:
+                if getattr(eph, "busy", False):
+                    busy_conn_hit = eph
+                else:
+                    agent_conn = eph
+        if not agent_conn and busy_conn_hit is None and registry:
+            agent_conn = await registry.get_available(agent_name)
 
     if agent_conn:
         agent = ctx.get_agent_instance(agent_name)
@@ -421,45 +457,28 @@ async def handle_message_agent(
             logger.warning(f"message_agent: no agent class for role {agent_name}")
             await ctx.emit_pulse(event_id, [("tool:message_agent", "tool", 0.3)])
     else:
-        if registry:
-            busy_conn = await registry.get_by_role(agent_name)
-            if busy_conn and busy_conn.ws:
-                try:
-                    await busy_conn.ws.send_json({
-                        "type": "proactive_message",
-                        "from": "brain",
-                        "content": message,
-                        "event_id": event_id,
-                    })
-                    logger.info(f"Brain message_agent -> {agent_name} (busy fallback, inbox, event={event_id}) ({len(message)} chars)")
-                except Exception as e:
-                    logger.warning(f"Failed to send message to {agent_name}: {e}")
-                    await ctx.emit_pulse(event_id, [("tool:message_agent", "tool", 0.0)])
-                    followup = ConversationTurn(
-                        turn=(await ctx.next_turn_number(event_id)),
-                        actor="brain",
-                        action="tool_result",
-                        thoughts="The message was not delivered. "
-                                 "The agent may still be working -- check for recent updates "
-                                 "from them before deciding next steps.",
-                        waitingFor="message_agent",
-                        response_parts=response_parts,
-                    )
-                    await ctx.append_and_broadcast(event_id, followup)
-            else:
-                logger.warning(f"message_agent: no WS connection for {agent_name}, message dropped")
-                await ctx.emit_pulse(event_id, [("tool:message_agent", "tool", 0.3)])
-                followup = ConversationTurn(
-                    turn=(await ctx.next_turn_number(event_id)),
-                    actor="brain",
-                    action="tool_result",
-                    thoughts="The message was not delivered. "
-                             "The agent may still be working -- check for recent updates "
-                             "from them before deciding next steps.",
-                    waitingFor="message_agent",
-                    response_parts=response_parts,
-                )
-                await ctx.append_and_broadcast(event_id, followup)
+        busy_conn = busy_conn_hit
+        if not busy_conn and registry:
+            candidate = await registry.get_by_role(agent_name)
+            if candidate is not None and getattr(candidate, "current_event_id", None) == event_id:
+                busy_conn = candidate
+        if busy_conn and busy_conn.ws:
+            try:
+                await busy_conn.ws.send_json({
+                    "type": "proactive_message",
+                    "from": "brain",
+                    "content": message,
+                    "event_id": event_id,
+                })
+                logger.info(f"Brain message_agent -> {agent_name} (busy fallback, inbox, event={event_id}) ({len(message)} chars)")
+            except Exception as e:
+                logger.warning(f"Failed to send message to {agent_name}: {e}")
+                await ctx.emit_pulse(event_id, [("tool:message_agent", "tool", 0.0)])
+                await _emit_undelivered_tool_result(ctx, event_id, "message_agent", response_parts)
+        else:
+            logger.warning(f"message_agent: no WS connection for {agent_name}, message dropped")
+            await ctx.emit_pulse(event_id, [("tool:message_agent", "tool", 0.3)])
+            await _emit_undelivered_tool_result(ctx, event_id, "message_agent", response_parts)
     return False
 
 

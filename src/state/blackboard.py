@@ -3514,6 +3514,20 @@ return 1
         except Exception as e:
             logger.warning(f"persist_report failed for {event_id} (non-fatal): {e}")
 
+    @staticmethod
+    def _parse_report_cursor(cursor: Optional[str]) -> tuple[Optional[float], Optional[str]]:
+        if cursor is None:
+            return None, None
+        if ":" not in cursor:
+            raise ValueError(f"Invalid report cursor format: {cursor!r}")
+        score_str, event_id = cursor.split(":", 1)
+        if not event_id:
+            raise ValueError(f"Invalid report cursor (empty event_id): {cursor!r}")
+        score = float(score_str)
+        if not math.isfinite(score):
+            raise ValueError(f"Invalid report cursor (non-finite score): {cursor!r}")
+        return score, event_id
+
     async def _scan_report_index(
         self, *, limit_needed: int, max_score: Any = "+inf", min_score: Any = "-inf",
         cursor_score: Optional[float] = None, cursor_event_id: Optional[str] = None,
@@ -3523,6 +3537,7 @@ return 1
         expired_ids: list[str] = []
         past_cursor, scanned, zset_exhausted = cursor_score is None, 0, False
         last_scanned: Optional[tuple[str, float]] = None
+        last_seen: Optional[tuple[str, float]] = None
         while scanned < 2500 and len(results) < limit_needed:
             batch_num = min(250, 2500 - scanned)
             batch = await self.redis.zrevrangebyscore(
@@ -3534,29 +3549,51 @@ return 1
             raw_values = await self.redis.mget([f"{self.REPORT_PREFIX}{eid}" for eid in eids])
             for item, raw in zip(batch, raw_values):
                 eid, score = item if withscores else (item, None)
+                if score is not None: last_seen = (eid, score)
                 if not past_cursor:
                     if score == cursor_score and eid == cursor_event_id: past_cursor = True; continue
-                    elif score < cursor_score: past_cursor = True  # type: ignore[operator]
+                    elif score < cursor_score or (score == cursor_score and eid <= (cursor_event_id or "")): past_cursor = True  # type: ignore[operator]
                     else: continue
-                if withscores: last_scanned = (eid, score)  # type: ignore[assignment]
+                if score is not None: last_scanned = (eid, score)
                 if not raw: expired_ids.append(eid); continue
                 meta = {k: v for k, v in json.loads(raw).items() if k != "markdown"}
-                if withscores: meta.setdefault("indexed_at", score)
+                if score is not None: meta.setdefault("indexed_at", score)
+                elif meta.get("indexed_at") is not None: last_scanned = (eid, float(meta["indexed_at"]))
                 if match_fn is None or match_fn(meta):
                     results.append(meta)
                     if len(results) >= limit_needed: break
             if len(batch) < batch_num: zset_exhausted = True; break
+        if not zset_exhausted and last_scanned is None and last_seen is not None: last_scanned = last_seen
         if expired_ids: await self.redis.zrem(self.REPORT_INDEX, *expired_ids)
         return results, zset_exhausted, last_scanned
 
     async def list_reports(
-        self, limit: int = 50, offset: int = 0, service: Optional[str] = None, *, predicate: Optional[Callable[[dict], bool]] = None,
-    ) -> list[dict]:
-        """List persisted report metadata, sorted newest first."""
+        self, limit: int = 50, offset: int = 0, service: Optional[str] = None,
+        cursor: Optional[str] = None, *, predicate: Optional[Callable[[dict], bool]] = None,
+    ) -> dict:
+        """List persisted report metadata, sorted newest first with cursor pagination."""
+        cursor_score, cursor_event_id = self._parse_report_cursor(cursor)
+        effective_offset = 0 if cursor is not None else offset
+        max_score: Any = cursor_score if cursor_score is not None else "+inf"
         def _match(m: dict) -> bool:
             return (not service or m.get("service") == service) and (predicate is None or predicate(m))
-        results, _, _ = await self._scan_report_index(limit_needed=offset + limit, match_fn=_match)
-        return results[offset : offset + limit]
+        results, zset_exhausted, last_scanned = await self._scan_report_index(
+            limit_needed=effective_offset + limit + 1,
+            max_score=max_score,
+            cursor_score=cursor_score,
+            cursor_event_id=cursor_event_id,
+            withscores=True,
+            match_fn=_match,
+        )
+        if len(results) > effective_offset + limit and limit > 0:
+            page = results[effective_offset : effective_offset + limit]
+            last = page[-1]
+            return {"items": page, "next_cursor": f"{last['indexed_at']}:{last['event_id']}", "has_more": True}
+        page = results[effective_offset:]
+        if not zset_exhausted and last_scanned is not None:
+            l_eid, l_score = last_scanned
+            return {"items": page, "next_cursor": f"{l_score}:{l_eid}", "has_more": True}
+        return {"items": page, "next_cursor": None, "has_more": False}
 
     async def search_reports(
         self, *, limit: int = 50, cursor: Optional[str] = None, start_time: Optional[float] = None,
@@ -3569,10 +3606,10 @@ return 1
         Returns {items: list[dict], next_cursor: str|None, has_more: bool}.
         Cursor format: '{score}:{event_id}' for stable keyset pagination.
         """
-        cursor_score: Optional[float] = None
-        cursor_event_id: Optional[str] = None
-        if cursor and len(parts := cursor.split(":", 1)) == 2:
-            cursor_score, cursor_event_id = float(parts[0]), parts[1]
+        for bound_name, bound_val in (("start_time", start_time), ("end_time", end_time)):
+            if bound_val is not None and not math.isfinite(bound_val):
+                raise ValueError(f"Invalid {bound_name} (must be finite): {bound_val!r}")
+        cursor_score, cursor_event_id = self._parse_report_cursor(cursor)
         max_score: Any = end_time if end_time is not None else "+inf"
         if cursor_score is not None:
             max_score = min(cursor_score, end_time) if end_time is not None else cursor_score

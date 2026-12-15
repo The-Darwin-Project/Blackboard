@@ -67,7 +67,7 @@
 #     (level-triggered delivered + edge-triggered sent) retained for concurrent wake_register
 #     interleaving. Handler post-yield re-check (handlers_state.py) is the deterministic fix.
 #     Also cleared in _release_task_state + _close_and_broadcast.
-# 16. [Pattern]: _agent_sessions + _agent_session_modes: session resume is mode-aware. Same mode = resume (e.g., investigate->investigate). Cross-mode (investigate->execute) = fresh session to avoid Claude thinking-block corruption.
+# 16. [Pattern]: Durable session store (self._session_store, AgentSessionStore): session resume is mode-aware and tenant-bound. Same mode = resume (e.g., investigate->investigate). Cross-mode (investigate->execute) = fresh session to avoid Claude thinking-block corruption.
 # 17. [Pattern]: _broadcast() fans out to _broadcast_targets list. register_channel() adds targets (e.g., Slack).
 # 27. [Pattern]: event_status_changed broadcast fires after successful status transitions (new->active, active->deferred, deferred->active). Broadcasts at call sites, NOT inside transition_event_status() (Hexagonal boundary). Defer path is defense-in-depth (turn broadcast already fires via _append_and_broadcast).
 # 30. [Gotcha]: consult_deep_memory cached guard uses string matching ("No historical patterns", "No results") coupled to Archivist response text. If Archivist wording changes, the guard silently breaks.
@@ -304,6 +304,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, NamedTuple, Optional, TypedDict
 
 import httpx
+from redis.exceptions import RedisError
 
 from src.agents.context_parts import (
     _TAIL_BUDGET,
@@ -339,7 +340,7 @@ from ..models import (
     _resolve_phase,
 )
 from ..iam.authz_tenancy import infer_tenant_stamp
-from ..iam.runtime import is_tenancy_enforced
+from ..iam.runtime import get_task_token_port, is_tenancy_enforced
 from ..ports import BroadcastPort, JarvisPeerPort
 from ..utils.attachments import strip_binary_turn_payloads
 from ..utils.event_markdown import event_to_markdown
@@ -357,10 +358,11 @@ from ..utils.prompt_sanitize import (
 from ..utils.turn_decay import DEFAULT_TURN_DECAY_DISTANCE, decay_cutoff_index
 from ..utils.vcs_approval import is_stale_verification_gitlab_mirror
 from . import llm as _llm_pkg
+from .agent_session_store import AgentSessionStore
 from .dispatch import dispatch_to_agent, send_cancel, RETRYABLE_SENTINEL
 from .pod_poison import DispatchMeta, MAX_POISON_RECYCLES, POISON_RECYCLE_DELAY_S, POISON_PRUNE_FALLBACK_DELAY_S, MAX_TRACKED_EVENTS
 from .event_state_tail import format_event_state_tail
-from .tenant_tail import format_tenant_overlay, is_cross_event_visible, is_private_casual_general
+from .tenant_tail import event_session_tenant_kwargs, format_tenant_overlay, is_cross_event_visible, is_private_casual_general
 from .prefix_builder import (
     GLOBAL_CORE_EXTRA_PATHS,
     build_global_core_si,
@@ -379,6 +381,16 @@ from .llm import (
     sanitize_call_syntax,
 )
 from .llm import get_default_role_cli_map
+
+
+def _event_token_tenant(evt: Any) -> tuple[str, str | None, str | None]:
+    if evt is None:
+        return "global", None, None
+    raw_scope = evt.get("workspace_scope") if isinstance(evt, dict) else getattr(evt, "workspace_scope", None)
+    if raw_scope is not None and not isinstance(raw_scope, str):
+        return "global", None, None
+    stamp = infer_tenant_stamp(evt)
+    return stamp.workspace_scope, stamp.team_id, stamp.created_by_email
 
 
 def _contents_have_pruned_or_decayed(contents: list[dict]) -> bool:
@@ -1862,7 +1874,7 @@ class _BrainToolContext:
     async def run_agent_task(self, event_id, agent_name, agent, task, event_md_path, routing_turn_num, mode="", parallel=False, effort="", work_style="autonomous") -> None:
         task_coro = self._b._run_agent_task(
             event_id, agent_name, agent, task, event_md_path,
-            routing_turn_num=routing_turn_num, mode=mode, effort=effort,
+            routing_turn_num=routing_turn_num, mode=mode, parallel=parallel, effort=effort,
             work_style=work_style,
         )
         t = asyncio.create_task(task_coro)
@@ -2006,8 +2018,7 @@ class Brain:
         self._enriched_turns: set[tuple[str, int]] = set()  # (event_id, turn_idx) -- pruned on event close
         self._active_agent_for_event: dict[str, str] = {}  # event_id -> agent_name
         self._routing_turn_for_event: dict[str, int] = {}  # event_id -> turn number when agent was dispatched
-        self._agent_sessions: dict[str, dict[str, str]] = {}  # event_id -> {agent_name -> session_id}
-        self._agent_session_modes: dict[str, dict[str, str]] = {}  # event_id -> {agent_name -> mode}
+        self._session_store = AgentSessionStore(getattr(blackboard, "redis", None))
         self._routing_depth: dict[str, int] = {}  # event_id -> recursion counter
         # Per-agent locks -- prevents concurrent dispatch to the same agent
         from collections import defaultdict
@@ -5755,145 +5766,167 @@ class Brain:
             logger.warning("handle_wake_task: registry/bridge unavailable")
             return
 
-        evt = await self.blackboard.get_event(event_id)
-        if not evt or evt.status.value == "closed":
-            logger.info("handle_wake_task: event %s is %s, skipping", event_id, evt.status.value if evt else "missing")
-            bridge.delete_queue(task_id)
-            await registry.mark_idle(agent_id)
-            return
-
-        event_source = evt.source if evt else ""
-        subject_type = getattr(evt, "subject_type", "service") if evt else "service"
-
-        async def on_progress(progress_data: dict) -> None:
-            await self._broadcast({
-                "type": "progress",
-                "event_id": event_id,
-                "actor": progress_data.get("actor", role),
-                "message": progress_data.get("message", ""),
-                "event_source": event_source,
-                "subject_type": subject_type,
-            })
-            if progress_data.get("source") == "agent_message":
-                turn = ConversationTurn(
-                    turn=(await self._next_turn_number(event_id)),
-                    actor=progress_data.get("actor", role),
-                    action="message",
-                    thoughts=progress_data.get("message", ""),
-                )
-                await self._append_and_broadcast(event_id, turn)
-            elif progress_data.get("source") == "teammate":
-                turn = ConversationTurn(
-                    turn=(await self._next_turn_number(event_id)),
-                    actor=progress_data.get("actor", role),
-                    action="teammate",
-                    thoughts=progress_data.get("message", ""),
-                )
-                await self._append_and_broadcast(event_id, turn)
-
-        async def on_huddle(huddle_data: dict) -> None:
-            r = huddle_data.get("agent_id", agent_id).split("-")[0]
-            turn = ConversationTurn(
-                turn=(await self._next_turn_number(event_id)),
-                actor=r,
-                action="huddle",
-                thoughts=huddle_data.get("content", ""),
-            )
-            await self._append_and_broadcast(event_id, turn)
-
-        current_task = asyncio.current_task()
-        meta = DispatchMeta()
-        self._active_tasks[event_id] = current_task
-        if hasattr(self, "_active_event_sources") and self._active_tasks.get(event_id) is current_task:
-            self._active_event_sources[event_id] = event_source
-        self._active_agent_for_event[event_id] = role
-
+        consumed = False
         try:
-            await self._broadcast({
-                "type": "progress",
-                "event_id": event_id,
-                "actor": role,
-                "message": f"{role} waking (teammate message)...",
-                "event_source": event_source,
-                "subject_type": subject_type,
-            })
-
-            result, session_id = await consume_wake_task(
-                bridge=bridge, registry=registry,
-                agent_id=agent_id, task_id=task_id,
-                event_id=event_id, role=role,
-                on_progress=on_progress, on_huddle=on_huddle,
-                team_id=getattr(evt, "team_id", None),
-                meta_out=meta,
-            )
-
-            if getattr(meta, "poisoned", False):
-                await self._handle_poisoned_result(event_id, role, result, meta, parallel=False)
+            evt = await self.blackboard.get_event(event_id)
+            if not evt or evt.status.value == "closed":
+                logger.info("handle_wake_task: event %s is %s, skipping", event_id, evt.status.value if evt else "missing")
                 return
 
-            if result == RETRYABLE_SENTINEL:
-                logger.info("Wake task retryable error for %s, skipping re-entry", event_id)
-                self._release_task_state(event_id)
-                return
+            event_source = evt.source if evt else ""
+            subject_type = getattr(evt, "subject_type", "service") if evt else "service"
 
-            if session_id:
-                self._agent_sessions.setdefault(event_id, {})[role] = session_id
-                self._agent_session_modes.setdefault(event_id, {})[role] = wake_mode
+            async def on_progress(progress_data: dict) -> None:
+                await self._broadcast({
+                    "type": "progress",
+                    "event_id": event_id,
+                    "actor": progress_data.get("actor", role),
+                    "message": progress_data.get("message", ""),
+                    "event_source": event_source,
+                    "subject_type": subject_type,
+                })
+                if progress_data.get("source") == "agent_message":
+                    turn = ConversationTurn(
+                        turn=(await self._next_turn_number(event_id)),
+                        actor=progress_data.get("actor", role),
+                        action="message",
+                        thoughts=progress_data.get("message", ""),
+                    )
+                    await self._append_and_broadcast(event_id, turn)
+                elif progress_data.get("source") == "teammate":
+                    turn = ConversationTurn(
+                        turn=(await self._next_turn_number(event_id)),
+                        actor=progress_data.get("actor", role),
+                        action="teammate",
+                        thoughts=progress_data.get("message", ""),
+                    )
+                    await self._append_and_broadcast(event_id, turn)
 
-            result_str = str(result).strip() if result else ""
+            async def on_huddle(huddle_data: dict) -> None:
+                r = huddle_data.get("agent_id", agent_id).split("-")[0]
+                turn = ConversationTurn(
+                    turn=(await self._next_turn_number(event_id)),
+                    actor=r,
+                    action="huddle",
+                    thoughts=huddle_data.get("content", ""),
+                )
+                await self._append_and_broadcast(event_id, turn)
+
+            current_task = asyncio.current_task()
+            meta = DispatchMeta()
+            self._active_tasks[event_id] = current_task
+            if hasattr(self, "_active_event_sources") and self._active_tasks.get(event_id) is current_task:
+                self._active_event_sources[event_id] = event_source
+            self._active_agent_for_event[event_id] = role
 
             try:
-                result_data = json.loads(result)
-                if isinstance(result_data, dict) and result_data.get("type") == "agent_busy":
-                    logger.warning("Wake task: agent %s busy for %s", role, event_id)
+                await self._broadcast({
+                    "type": "progress",
+                    "event_id": event_id,
+                    "actor": role,
+                    "message": f"{role} waking (teammate message)...",
+                    "event_source": event_source,
+                    "subject_type": subject_type,
+                })
+
+                consumed = True
+                result, session_id = await consume_wake_task(
+                    bridge=bridge, registry=registry,
+                    agent_id=agent_id, task_id=task_id,
+                    event_id=event_id, role=role,
+                    on_progress=on_progress, on_huddle=on_huddle,
+                    team_id=getattr(evt, "team_id", None),
+                    meta_out=meta,
+                )
+
+                if getattr(meta, "poisoned", False):
+                    await self._handle_poisoned_result(event_id, role, result, meta, parallel=False)
+                    return
+
+                if result == RETRYABLE_SENTINEL:
+                    logger.info("Wake task retryable error for %s, skipping re-entry", event_id)
                     self._release_task_state(event_id)
                     return
-            except (json.JSONDecodeError, TypeError):
-                pass
 
-            if not result_str:
+                if session_id:
+                    session_kw = event_session_tenant_kwargs(evt)
+                    try:
+                        await self._get_session_store().put(
+                            event_id,
+                            role,
+                            session_id,
+                            mode=wake_mode,
+                            **session_kw,
+                        )
+                    except RedisError as exc:
+                        logger.warning(
+                            "Failed to persist wake session for %s/%s (%s)",
+                            event_id, role, type(exc).__name__,
+                        )
+
+                result_str = str(result).strip() if result else ""
+
+                try:
+                    result_data = json.loads(result)
+                    if isinstance(result_data, dict) and result_data.get("type") == "agent_busy":
+                        logger.warning("Wake task: agent %s busy for %s", role, event_id)
+                        self._release_task_state(event_id)
+                        return
+                except (json.JSONDecodeError, TypeError):
+                    pass
+
+                if not result_str:
+                    turn = ConversationTurn(
+                        turn=(await self._next_turn_number(event_id)),
+                        actor=role, action="error",
+                        thoughts="Wake task returned empty response.",
+                    )
+                    await self._append_and_broadcast(event_id, turn)
+                    self._release_task_state(event_id)
+                    return
+
+                # WARNING: If WAKE_REGISTER_MODES ever includes "message", this needs
+                # the same mode-aware skip as _run_agent_task (message-mode agents
+                # deliver content via progress turns, not via result turn).
+                turn = ConversationTurn(
+                    turn=(await self._next_turn_number(event_id)),
+                    actor=role, action="execute",
+                    result=result_str[:self._agent_result_max],
+                )
+                await self._append_and_broadcast(event_id, turn)
+                self._release_task_state(event_id)
+                logger.info("Wake task completed: %s for %s", role, event_id)
+
+                await self.blackboard.stamp_event(event_id, last_completed_at=time.time())
+                self._last_processed[event_id] = time.time()
+
+                if not await self._is_event_closed(event_id) and event_id not in self._waiting_for_user:
+                    if self._scheduler:
+                        self._scheduler.enqueue(event_id)
+
+            except Exception as e:
+                logger.error("Wake task failed: %s for %s: %s", role, event_id, e, exc_info=True)
                 turn = ConversationTurn(
                     turn=(await self._next_turn_number(event_id)),
                     actor=role, action="error",
-                    thoughts="Wake task returned empty response.",
+                    thoughts=f"Wake task failed: {_sanitize_error_text(e)}",
                 )
                 await self._append_and_broadcast(event_id, turn)
                 self._release_task_state(event_id)
-                return
-
-            # WARNING: If WAKE_REGISTER_MODES ever includes "message", this needs
-            # the same mode-aware skip as _run_agent_task (message-mode agents
-            # deliver content via progress turns, not via result turn).
-            turn = ConversationTurn(
-                turn=(await self._next_turn_number(event_id)),
-                actor=role, action="execute",
-                result=result_str[:self._agent_result_max],
-            )
-            await self._append_and_broadcast(event_id, turn)
-            self._release_task_state(event_id)
-            logger.info("Wake task completed: %s for %s", role, event_id)
-
-            await self.blackboard.stamp_event(event_id, last_completed_at=time.time())
-            self._last_processed[event_id] = time.time()
-
-            if not await self._is_event_closed(event_id) and event_id not in self._waiting_for_user:
-                if self._scheduler:
-                    self._scheduler.enqueue(event_id)
-
-        except Exception as e:
-            logger.error("Wake task failed: %s for %s: %s", role, event_id, e, exc_info=True)
-            turn = ConversationTurn(
-                turn=(await self._next_turn_number(event_id)),
-                actor=role, action="error",
-                thoughts=f"Wake task failed: {_sanitize_error_text(e)}",
-            )
-            await self._append_and_broadcast(event_id, turn)
-            self._release_task_state(event_id)
+            finally:
+                # Safety net — same pattern as _run_agent_task finally.
+                # Catches CancelledError (BaseException, not caught by except Exception).
+                if self._active_tasks.get(event_id) is current_task:
+                    self._release_task_state(event_id)
         finally:
-            # Safety net — same pattern as _run_agent_task finally.
-            # Catches CancelledError (BaseException, not caught by except Exception).
-            if self._active_tasks.get(event_id) is current_task:
-                self._release_task_state(event_id)
+            if not consumed:
+                bridge.delete_queue(task_id)
+                await registry.mark_idle(agent_id, task_id=task_id)
+                if (tok_port := get_task_token_port()) is not None:
+                    try:
+                        await tok_port.revoke(task_id)
+                    except Exception as exc:
+                        logger.warning("handle_wake_task: failed to revoke token for %s (%s)", task_id, type(exc).__name__)
 
     async def _defer_event_safely(self, event_id: str, delay_seconds: int, reason: str) -> bool:
         """Guard a circuit-breaker defer_event call against its own failure (C4-F5).
@@ -5942,6 +5975,7 @@ class Brain:
         thoughts: str,
         *,
         requesting_agent: Optional[str] = None,
+        parallel: bool = False,
     ) -> None:
         """Write a terminal conversation turn for an agent task and release task state.
 
@@ -5961,7 +5995,8 @@ class Brain:
             requestingAgent=requesting_agent,
         )
         await self._append_and_broadcast(event_id, turn)
-        self._release_task_state(event_id)
+        if not parallel:
+            self._release_task_state(event_id)
 
     async def _reenqueue_if_open(self, event_id: str) -> None:
         """Re-enqueue an event for the next Brain decision, unless it closed meanwhile."""
@@ -6028,9 +6063,21 @@ class Brain:
         )
 
 
-    def _clear_agent_session(self, event_id: str, agent_name: str) -> None:
-        self._agent_sessions.get(event_id, {}).pop(agent_name, None)
-        self._agent_session_modes.get(event_id, {}).pop(agent_name, None)
+    def _get_session_store(self) -> AgentSessionStore:
+        store = getattr(self, "_session_store", None)
+        if store is None:
+            store = AgentSessionStore(getattr(getattr(self, "blackboard", None), "redis", None))
+            self._session_store = store
+        return store
+
+    async def _clear_agent_session(self, event_id: str, agent_name: str) -> None:
+        try:
+            await self._get_session_store().clear(event_id, agent_name)
+        except RedisError as exc:
+            logger.warning(
+                "Failed to clear session for %s/%s (%s)",
+                event_id, agent_name, type(exc).__name__,
+            )
 
     async def _handle_poisoned_result(self, event_id: str, agent_name: str, result: Any, meta: DispatchMeta, *, parallel: bool = False) -> None:
         if not hasattr(self, "_poison_recycle_count"):
@@ -6047,8 +6094,16 @@ class Brain:
         cand = (meta.salvaged_callback or "").strip() or (str(result).strip() if result else "")
         is_valid_deliverable = bool(cand and cand != RETRYABLE_SENTINEL and not cand.startswith("Error:") and cand != "Cancelled by Brain")
         
-        if not is_valid_deliverable and event_id in getattr(self, "_agent_sessions", {}):
-            self._clear_agent_session(event_id, agent_name)
+        if not is_valid_deliverable:
+            await self._clear_agent_session(event_id, agent_name)
+
+        if parallel:
+            try:
+                if is_valid_deliverable:
+                    await self._append_agent_deliverable_turn(event_id, agent_name, cand, is_cancel=False)
+            except Exception as e:
+                logger.error(f"[{event_id}] Failed parallel deliverable processing: {e}", exc_info=True)
+            return
             
         pod_key = meta.pod_name or f"agent:{meta.agent_id or agent_name}"
         if event_id not in self._poisoned_pods_seen:
@@ -6113,6 +6168,7 @@ class Brain:
         thoughts: str,
         *,
         requesting_agent: Optional[str] = None,
+        parallel: bool = False,
     ) -> None:
         """Write a terminal turn and immediately re-enqueue the event.
 
@@ -6122,7 +6178,8 @@ class Brain:
         below has its own backoff/circuit-breaker instead of using this helper).
         """
         await self._write_terminal_turn(
-            event_id, agent_name, action, thoughts, requesting_agent=requesting_agent,
+            event_id, agent_name, action, thoughts,
+            requesting_agent=requesting_agent, parallel=parallel,
         )
         await self._reenqueue_if_open(event_id)
 
@@ -6258,13 +6315,23 @@ class Brain:
                 self._active_agent_for_event[event_id] = agent_name
                 self._routing_turn_for_event[event_id] = routing_turn_num or 0
 
-            prior_mode = self._agent_session_modes.get(event_id, {}).get(agent_name, "")
+            session_kw = event_session_tenant_kwargs(evt)
+            try:
+                prior_session = await self._get_session_store().get(
+                    event_id, agent_name, **session_kw,
+                )
+            except RedisError as exc:
+                logger.warning(
+                    "Session store lookup failed for %s/%s (%s); degrading to fresh session",
+                    event_id, agent_name, type(exc).__name__,
+                )
+                prior_session = None
+            prior_mode = prior_session.mode if prior_session else ""
             reuse_session = (prior_mode == mode) if mode and prior_mode else bool(prior_mode)
-            resume_session_id = self._agent_sessions.get(event_id, {}).get(agent_name) if reuse_session else None
+            resume_session_id = prior_session.session_id if (prior_session and reuse_session) else None
             if not reuse_session and prior_mode and prior_mode != mode:
                 logger.info(f"Skipping session resume for {agent_name} on {event_id}: mode changed {prior_mode}->{mode}")
-                self._clear_agent_session(event_id, agent_name)
-                self._agent_session_modes.get(event_id, {}).pop(agent_name, None)
+                await self._clear_agent_session(event_id, agent_name)
             # Determine ephemeral dispatch early so all progress broadcasts include the flag.
             # This lets the UI route immediately without waiting for registry polling.
             is_ephemeral_dispatch = False
@@ -6314,9 +6381,11 @@ class Brain:
                         if time.monotonic() < self._poison_recycle_until[event_id]:
                             if not parallel:
                                 self._release_task_state(event_id)
-                            await self._defer_event_safely(event_id, 30, "Poisoned pod backoff active")
+                                await self._defer_event_safely(event_id, 30, "Poisoned pod backoff active")
+                            else:
+                                logger.warning("Poisoned pod backoff active for %s; skipping parallel %s", event_id, agent_name)
                             return
-                        else:
+                        elif not parallel:
                             self._poison_recycle_until.pop(event_id, None)
 
                     # Tier 0: Ephemeral-only roles (no local sidecar exists)
@@ -6334,6 +6403,25 @@ class Brain:
                                 or getattr(event_doc, "subject_type", "service") == "kargo_stage"
                             )
                         )
+
+                    existing_eph = None
+                    if (self._ephemeral_provisioner
+                            and event_doc and registry
+                            and inspect.iscoroutinefunction(getattr(registry, "get_ephemeral", None))):
+                        cand_eph = await registry.get_ephemeral(event_id, agent_name)
+                        if (
+                            cand_eph is not None
+                            and getattr(cand_eph, "bound_event_id", None) == event_id
+                            and not getattr(cand_eph, "poisoned", False)
+                            and not getattr(cand_eph, "stale", False)
+                        ):
+                            existing_eph = cand_eph
+                            if not use_ephemeral:
+                                logger.info(
+                                    "Reusing existing ephemeral pod %s for %s on %s",
+                                    getattr(existing_eph, "agent_id", ""), agent_name, event_id,
+                                )
+                                use_ephemeral = True
 
                     # Tier 2: MMC overflow -- scale C when local sidecars are full
                     # Local sidecars are role-locked (1 per role = MM1). Ephemeral agents
@@ -6358,144 +6446,149 @@ class Brain:
                             "Ephemeral-only role %s selected but provisioner unavailable for %s -- deferring",
                             agent_name, event_id,
                         )
-                        await self._defer_event_safely(
-                            event_id, 60, f"Role {agent_name} requires ephemeral provisioner (disabled)",
-                        )
+                        if not parallel:
+                            await self._defer_event_safely(
+                                event_id, 60, f"Role {agent_name} requires ephemeral provisioner (disabled)",
+                            )
                         return
 
                     if use_ephemeral:
-                        try:
-                            ack_turn = ConversationTurn(
-                                turn=0,
-                                actor="dispatcher",
-                                action="acknowledge",
-                                thoughts=f"Spawning ephemeral agent for {agent_name}. Estimated ready in ~30s.",
-                            )
-                            await self._append_and_broadcast(event_id, ack_turn)
-                            await self._emit_executive_pulse(event_id, [("dispatcher:acknowledge", "system")])
-                        except Exception:
-                            logger.debug("Dispatcher turn write failed for %s, continuing", event_id)
-                        _spawn_start = time.time()
-                        evidence = event_doc.event.evidence if event_doc.event else None
-                        _ctx = (getattr(evidence, "github_context", None)
-                                or getattr(evidence, "github_issue_context", None) or {})
-                        _install_id = _ctx.get("installation_id", "") if isinstance(_ctx, dict) else ""
-                        _source = (getattr(event_doc, "source", "") or "") if event_doc else ""
-                        _roster = _select_dispatch_tier(_source, agent_name)
-                        try:
-                            provision_result = await self._ephemeral_provisioner.ensure_agent(
-                                event_id, _install_id,
-                                model=_ROLE_MODEL_MAP.get(agent_name, "claude-sonnet-5-5"),
-                                cli=_ROLE_CLI_MAP.get(agent_name, "claude"),
-                                role=agent_name,
-                                roster=_roster,
-                            )
-                        except Exception as e:
-                            logger.exception("ensure_agent raised exception for %s: %s", event_id, e)
-                            provision_result = None
-                        if provision_result is None:
-                            if agent_name in self.EPHEMERAL_ONLY_ROLES:
-                                self._ephemeral_provisioner.record_dispatch_circuit_break()
-                                logger.warning(
-                                    "Ephemeral-only role %s circuit breaker for %s -- deferring (no sidecar fallback)",
-                                    agent_name, event_id,
+                        if parallel:
+                            if existing_eph is not None:
+                                agent_id_override = getattr(existing_eph, "agent_id", None)
+                        else:
+                            try:
+                                ack_turn = ConversationTurn(
+                                    turn=0,
+                                    actor="dispatcher",
+                                    action="acknowledge",
+                                    thoughts=f"Spawning ephemeral agent for {agent_name}. Estimated ready in ~30s.",
                                 )
-                                cb_turn = ConversationTurn(
+                                await self._append_and_broadcast(event_id, ack_turn)
+                                await self._emit_executive_pulse(event_id, [("dispatcher:acknowledge", "system")])
+                            except Exception:
+                                logger.debug("Dispatcher turn write failed for %s, continuing", event_id)
+                            _spawn_start = time.time()
+                            evidence = event_doc.event.evidence if event_doc.event else None
+                            _ctx = (getattr(evidence, "github_context", None)
+                                    or getattr(evidence, "github_issue_context", None) or {})
+                            _install_id = _ctx.get("installation_id", "") if isinstance(_ctx, dict) else ""
+                            _source = (getattr(event_doc, "source", "") or "") if event_doc else ""
+                            _roster = _select_dispatch_tier(_source, agent_name)
+                            try:
+                                provision_result = await self._ephemeral_provisioner.ensure_agent(
+                                    event_id, _install_id,
+                                    model=_ROLE_MODEL_MAP.get(agent_name, "claude-sonnet-5-5"),
+                                    cli=_ROLE_CLI_MAP.get(agent_name, "claude"),
+                                    role=agent_name,
+                                    roster=_roster,
+                                )
+                            except Exception as e:
+                                logger.exception("ensure_agent raised exception for %s: %s", event_id, e)
+                                provision_result = None
+                            if provision_result is None:
+                                if agent_name in self.EPHEMERAL_ONLY_ROLES:
+                                    self._ephemeral_provisioner.record_dispatch_circuit_break()
+                                    logger.warning(
+                                        "Ephemeral-only role %s circuit breaker for %s -- deferring (no sidecar fallback)",
+                                        agent_name, event_id,
+                                    )
+                                    cb_turn = ConversationTurn(
+                                        turn=0,
+                                        actor="dispatcher",
+                                        action="paused",
+                                        thoughts=f"Dispatch circuit open after repeated failures. Deferred 60s — no local fallback available.",
+                                    )
+                                    try:
+                                        await self._append_and_broadcast(event_id, cb_turn)
+                                        await self._emit_executive_pulse(event_id, [("dispatcher:paused", "system")])
+                                    except Exception:
+                                        logger.debug("Dispatcher turn write failed for %s, continuing", event_id)
+                                    await self._defer_event_safely(
+                                        event_id, 60, "Ephemeral circuit breaker, no fallback",
+                                    )
+                                    return
+                                elif ephemeral_is_overflow:
+                                    self._ephemeral_provisioner.record_dispatch_circuit_break()
+                                    logger.info(
+                                        "Ephemeral circuit breaker + local full for %s -- deferring",
+                                        event_id,
+                                    )
+                                    cb_turn = ConversationTurn(
+                                        turn=0,
+                                        actor="dispatcher",
+                                        action="paused",
+                                        thoughts="All agents busy (local full + ephemeral circuit breaker). Deferred 30s.",
+                                    )
+                                    try:
+                                        await self._append_and_broadcast(event_id, cb_turn)
+                                        await self._emit_executive_pulse(event_id, [("dispatcher:paused", "system")])
+                                    except Exception:
+                                        logger.debug("Dispatcher turn write failed for %s, continuing", event_id)
+                                    await self._defer_event_safely(
+                                        event_id, 30, "All agents busy (local full + ephemeral circuit breaker)",
+                                    )
+                                    return
+                                elif await registry.get_available(agent_name) is None:
+                                    # Tier 1 (user-facing/sensor) circuit break with no local
+                                    # sidecar for this role: squad sidecars were removed from the
+                                    # Brain pod, so falling through would dispatch to nothing.
+                                    self._ephemeral_provisioner.record_dispatch_circuit_break()
+                                    logger.warning(
+                                        "Ephemeral circuit breaker for %s and no local sidecar for %s -- deferring",
+                                        event_id, agent_name,
+                                    )
+                                    cb_turn = ConversationTurn(
+                                        turn=0,
+                                        actor="dispatcher",
+                                        action="paused",
+                                        thoughts="Dispatch circuit open after repeated failures and no local sidecar available. Deferred 30s.",
+                                    )
+                                    try:
+                                        await self._append_and_broadcast(event_id, cb_turn)
+                                        await self._emit_executive_pulse(event_id, [("dispatcher:paused", "system")])
+                                    except Exception:
+                                        logger.debug("Dispatcher turn write failed for %s, continuing", event_id)
+                                    await self._defer_event_safely(
+                                        event_id, 30, "Ephemeral circuit breaker, no local sidecar",
+                                    )
+                                    return
+                                else:
+                                    self._ephemeral_provisioner.record_dispatch_sidecar_fallback()
+                                    logger.info("Ephemeral circuit breaker tripped for %s -- falling back to sidecar", event_id)
+                            elif provision_result == INFRA_SENTINEL:
+                                self._ephemeral_provisioner.record_dispatch_infra_fail()
+                                infra_wait = int(os.getenv("EPHEMERAL_INFRA_DEFER_SEC", "120"))
+                                logger.info("Deferring %s for %ds: Tekton infrastructure unavailable", event_id, infra_wait)
+                                paused_turn = ConversationTurn(
                                     turn=0,
                                     actor="dispatcher",
                                     action="paused",
-                                    thoughts=f"Dispatch circuit open after repeated failures. Deferred 60s — no local fallback available.",
+                                    thoughts=f"Infrastructure temporarily unavailable. Event deferred {infra_wait}s based on recovery baseline. This is not related to your event's work.",
                                 )
                                 try:
-                                    await self._append_and_broadcast(event_id, cb_turn)
+                                    await self._append_and_broadcast(event_id, paused_turn)
                                     await self._emit_executive_pulse(event_id, [("dispatcher:paused", "system")])
                                 except Exception:
                                     logger.debug("Dispatcher turn write failed for %s, continuing", event_id)
                                 await self._defer_event_safely(
-                                    event_id, 60, "Ephemeral circuit breaker, no fallback",
-                                )
-                                return
-                            elif ephemeral_is_overflow:
-                                self._ephemeral_provisioner.record_dispatch_circuit_break()
-                                logger.info(
-                                    "Ephemeral circuit breaker + local full for %s -- deferring",
-                                    event_id,
-                                )
-                                cb_turn = ConversationTurn(
-                                    turn=0,
-                                    actor="dispatcher",
-                                    action="paused",
-                                    thoughts="All agents busy (local full + ephemeral circuit breaker). Deferred 30s.",
-                                )
-                                try:
-                                    await self._append_and_broadcast(event_id, cb_turn)
-                                    await self._emit_executive_pulse(event_id, [("dispatcher:paused", "system")])
-                                except Exception:
-                                    logger.debug("Dispatcher turn write failed for %s, continuing", event_id)
-                                await self._defer_event_safely(
-                                    event_id, 30, "All agents busy (local full + ephemeral circuit breaker)",
-                                )
-                                return
-                            elif await registry.get_available(agent_name) is None:
-                                # Tier 1 (user-facing/sensor) circuit break with no local
-                                # sidecar for this role: squad sidecars were removed from the
-                                # Brain pod, so falling through would dispatch to nothing.
-                                self._ephemeral_provisioner.record_dispatch_circuit_break()
-                                logger.warning(
-                                    "Ephemeral circuit breaker for %s and no local sidecar for %s -- deferring",
-                                    event_id, agent_name,
-                                )
-                                cb_turn = ConversationTurn(
-                                    turn=0,
-                                    actor="dispatcher",
-                                    action="paused",
-                                    thoughts="Dispatch circuit open after repeated failures and no local sidecar available. Deferred 30s.",
-                                )
-                                try:
-                                    await self._append_and_broadcast(event_id, cb_turn)
-                                    await self._emit_executive_pulse(event_id, [("dispatcher:paused", "system")])
-                                except Exception:
-                                    logger.debug("Dispatcher turn write failed for %s, continuing", event_id)
-                                await self._defer_event_safely(
-                                    event_id, 30, "Ephemeral circuit breaker, no local sidecar",
+                                    event_id, infra_wait, "Tekton infrastructure unavailable",
                                 )
                                 return
                             else:
-                                self._ephemeral_provisioner.record_dispatch_sidecar_fallback()
-                                logger.info("Ephemeral circuit breaker tripped for %s -- falling back to sidecar", event_id)
-                        elif provision_result == INFRA_SENTINEL:
-                            self._ephemeral_provisioner.record_dispatch_infra_fail()
-                            infra_wait = int(os.getenv("EPHEMERAL_INFRA_DEFER_SEC", "120"))
-                            logger.info("Deferring %s for %ds: Tekton infrastructure unavailable", event_id, infra_wait)
-                            paused_turn = ConversationTurn(
-                                turn=0,
-                                actor="dispatcher",
-                                action="paused",
-                                thoughts=f"Infrastructure temporarily unavailable. Event deferred {infra_wait}s based on recovery baseline. This is not related to your event's work.",
-                            )
-                            try:
-                                await self._append_and_broadcast(event_id, paused_turn)
-                                await self._emit_executive_pulse(event_id, [("dispatcher:paused", "system")])
-                            except Exception:
-                                logger.debug("Dispatcher turn write failed for %s, continuing", event_id)
-                            await self._defer_event_safely(
-                                event_id, infra_wait, "Tekton infrastructure unavailable",
-                            )
-                            return
-                        else:
-                            agent_id_override = provision_result.agent_id
-                            self._ephemeral_provisioner.record_dispatch_success(time.time() - _spawn_start)
-                            try:
-                                conn_turn = ConversationTurn(
-                                    turn=0,
-                                    actor="dispatcher",
-                                    action="connected",
-                                    thoughts=f"Agent {agent_name} registered. Executing your task.",
-                                )
-                                await self._append_and_broadcast(event_id, conn_turn)
-                                await self._emit_executive_pulse(event_id, [("dispatcher:connected", "system")])
-                            except Exception:
-                                logger.debug("Dispatcher turn write failed for %s, continuing", event_id)
+                                agent_id_override = provision_result.agent_id
+                                self._ephemeral_provisioner.record_dispatch_success(time.time() - _spawn_start)
+                                try:
+                                    conn_turn = ConversationTurn(
+                                        turn=0,
+                                        actor="dispatcher",
+                                        action="connected",
+                                        thoughts=f"Agent {agent_name} registered. Executing your task.",
+                                    )
+                                    await self._append_and_broadcast(event_id, conn_turn)
+                                    await self._emit_executive_pulse(event_id, [("dispatcher:connected", "system")])
+                                except Exception:
+                                    logger.debug("Dispatcher turn write failed for %s, continuing", event_id)
 
                     if agent_id_override is None:
                         await self.write_event_to_volume(event_id, agent_name)
@@ -6514,24 +6607,47 @@ class Brain:
                         dispatch_effort = effort
 
                     meta = DispatchMeta()
-                    result, session_id = await dispatch_to_agent(
-                        registry=registry,
-                        bridge=bridge,
-                        role=agent_name,
-                        event_id=event_id,
-                        task=task,
-                        on_progress=on_progress,
-                        on_huddle=on_huddle,
-                        agent_id=agent_id_override,
-                        session_id=resume_session_id,
-                        event_md_path=event_md_path,
-                        mode=mode,
-                        model=dispatch_model,
-                        effort=dispatch_effort,
-                        work_style=work_style,
-                        team_id=getattr(evt, "team_id", None),
-                        meta_out=meta,
-                    )
+                    tok_scope, tok_team, tok_email = _event_token_tenant(evt)
+                    try:
+                        result, session_id = await dispatch_to_agent(
+                            registry=registry,
+                            bridge=bridge,
+                            role=agent_name,
+                            event_id=event_id,
+                            task=task,
+                            on_progress=on_progress,
+                            on_huddle=on_huddle,
+                            agent_id=agent_id_override,
+                            session_id=resume_session_id,
+                            event_md_path=event_md_path,
+                            mode=mode,
+                            model=dispatch_model,
+                            effort=dispatch_effort,
+                            work_style=work_style,
+                            team_id=tok_team,
+                            meta_out=meta,
+                            workspace_scope=tok_scope,
+                            created_by_email=tok_email,
+                        )
+                    except (RedisError, TimeoutError, OSError) as exc:
+                        if parallel:
+                            logger.warning(
+                                "Parallel dispatch_to_agent token store error for %s/%s (%s) -- skipping defer",
+                                event_id, agent_name, type(exc).__name__,
+                            )
+                            return
+                        logger.warning(
+                            "dispatch_to_agent token store error for %s (%s) -- deferring with backoff",
+                            event_id, type(exc).__name__,
+                        )
+                        self._release_task_state(event_id)
+                        streak = self._agent_error_streak.get(event_id, 0) + 1
+                        self._agent_error_streak[event_id] = streak
+                        backoff = min(300, AGENT_ERROR_BACKOFF_SECONDS * streak)
+                        await self._defer_event_safely(
+                            event_id, backoff, f"Task token store unavailable ({type(exc).__name__})",
+                        )
+                        return
                     if getattr(meta, "poisoned", False):
                         await self._handle_poisoned_result(event_id, agent_name, result, meta, parallel=parallel)
                         return
@@ -6567,6 +6683,9 @@ class Brain:
                     if not parallel:
                         self._release_task_state(event_id)
                     return
+                if parallel:
+                    logger.warning(f"Parallel agent {agent_name} returned retryable error for {event_id}; skipping defer_event")
+                    return
                 logger.info(f"Retryable error for {event_id}, deferring event")
                 try:
                     retry_turn = ConversationTurn(
@@ -6588,17 +6707,35 @@ class Brain:
             # Track session + mode for follow-ups -- clear on failure to prevent corrupted resume loops
             result_str_check = str(result).strip() if result else ""
             is_error_result = result_str_check.startswith("Error:") or not result_str_check
-            if not is_error_result:
+            if not is_error_result and not parallel:
                 self._agent_error_streak.pop(event_id, None)
             if session_id and not is_error_result:
-                self._agent_sessions.setdefault(event_id, {})[agent_name] = session_id
-                self._agent_session_modes.setdefault(event_id, {})[agent_name] = mode or ""
-            elif is_error_result and event_id in self._agent_sessions:
-                self._clear_agent_session(event_id, agent_name)
+                session_kw = event_session_tenant_kwargs(evt)
+                try:
+                    await self._get_session_store().put(
+                        event_id,
+                        agent_name,
+                        session_id,
+                        mode=mode or "",
+                        **session_kw,
+                    )
+                except RedisError as exc:
+                    logger.warning(
+                        "Failed to persist session for %s/%s (%s)",
+                        event_id, agent_name, type(exc).__name__,
+                    )
+            elif is_error_result:
+                await self._clear_agent_session(event_id, agent_name)
                 logger.info(f"Cleared corrupted session for {agent_name} on {event_id}")
             # Lock released -- Brain continues freely
 
             if is_error_result and result_str_check:
+                if parallel:
+                    await self._write_terminal_turn(
+                        event_id, agent_name, "error", _sanitize_error_text(result_str_check),
+                        parallel=True,
+                    )
+                    return
                 # Circuit breaker (codereview PR #192 HIGH finding): an unconditional
                 # immediate re-enqueue here loops forever against a deterministically
                 # failing agent (error -> enqueue -> dispatch -> error). Give one
@@ -6608,6 +6745,7 @@ class Brain:
                 self._agent_error_streak[event_id] = streak
                 await self._write_terminal_turn(
                     event_id, agent_name, "error", _sanitize_error_text(result_str_check),
+                    parallel=False,
                 )
                 if streak >= MAX_AGENT_ERROR_STREAK:
                     self._agent_error_streak.pop(event_id, None)
@@ -6642,6 +6780,7 @@ class Brain:
                             event_id, agent_name, "question",
                             result_data.get("message", ""),
                             requesting_agent=result_data.get("requestingAgent", ""),
+                            parallel=parallel,
                         )
                         return
 
@@ -6650,6 +6789,7 @@ class Brain:
                         await self._finalize_agent_turn(
                             event_id, agent_name, "busy",
                             result_data.get("message", f"{agent_name} is busy after retries"),
+                            parallel=parallel,
                         )
                         return
             except (json.JSONDecodeError, TypeError):
@@ -6661,6 +6801,7 @@ class Brain:
                 await self._finalize_agent_turn(
                     event_id, agent_name, "error",
                     "Agent returned empty response (Gemini CLI produced no output). May need retry.",
+                    parallel=parallel,
                 )
                 return
 
@@ -6726,7 +6867,8 @@ class Brain:
                 thoughts=f"Agent execution failed: {_sanitize_error_text(e)}",
             )
             await self._append_and_broadcast(event_id, turn)
-            self._release_task_state(event_id)
+            if not parallel:
+                self._release_task_state(event_id)
             if routing_turn_num:
                 await self.blackboard.mark_turn_status(
                     event_id, routing_turn_num, MessageStatus.EVALUATED
@@ -6745,7 +6887,7 @@ class Brain:
             # Parallel message tasks never own event state -- skip unconditionally.
             if not parallel and self._active_tasks.get(event_id) is current_task:
                 self._release_task_state(event_id)
-            # Note: _agent_sessions is NOT cleaned here -- sessions persist across
+            # Note: durable agent sessions are NOT cleaned here -- sessions persist across
             # task invocations for Phase 2 follow-ups. Cleaned in cancel/close paths.
 
     # =========================================================================
@@ -7449,6 +7591,11 @@ class Brain:
             t.turn for t in source_event.conversation if getattr(t, "pendingApproval", False)
         } if source_event else set()
         await self.blackboard.close_event(event_id, summary, close_reason=close_reason, token_usage=token_usage)
+        if (tok_port := get_task_token_port()) is not None:
+            try:
+                await tok_port.revoke_event(event_id)
+            except Exception as exc:
+                logger.warning("Failed to revoke event tokens on close for %s (%s)", event_id, type(exc).__name__)
         if getattr(self, "_ephemeral_provisioner", None):
             await self._ephemeral_provisioner.clear_event_tracking(event_id)
         if pending_turn_nums:
@@ -7511,8 +7658,13 @@ class Brain:
         self._response_emitted_for.discard(event_id)
         self._event_locks.pop(event_id, None)
         self._active_agent_for_event.pop(event_id, None)
-        self._agent_sessions.pop(event_id, None)
-        self._agent_session_modes.pop(event_id, None)
+        try:
+            await self._get_session_store().clear_event(event_id)
+        except RedisError as exc:
+            logger.warning(
+                "Failed to clear durable sessions on close for %s (%s)",
+                event_id, type(exc).__name__,
+            )
         self._agent_error_streak.pop(event_id, None)
         self._defer_wake_events.discard(event_id)
         self._incident_created.discard(event_id)
@@ -7559,7 +7711,10 @@ class Brain:
             from ..dependencies import get_registry_and_bridge
             registry, bridge = get_registry_and_bridge()
             if registry and bridge:
-                await send_cancel(registry, bridge, event_id)
+                await send_cancel(
+                    registry, bridge, event_id,
+                    role=self._active_agent_for_event.get(event_id),
+                )
 
         task.cancel()
         try:
@@ -7567,8 +7722,18 @@ class Brain:
         except (asyncio.CancelledError, asyncio.TimeoutError):
             pass
         self._release_task_state(event_id)
-        self._agent_sessions.pop(event_id, None)
-        self._agent_session_modes.pop(event_id, None)
+        try:
+            await self._get_session_store().clear_event(event_id)
+        except RedisError as exc:
+            logger.warning(
+                "Failed to clear durable sessions on cancel for %s (%s)",
+                event_id, type(exc).__name__,
+            )
+        if (tok_port := get_task_token_port()) is not None:
+            try:
+                await tok_port.revoke_event(event_id)
+            except Exception as exc:
+                logger.warning("Failed to revoke event tokens on cancel for %s (%s)", event_id, type(exc).__name__)
         for agent in self.agents.values():
             if hasattr(agent, 'cleanup_event'):
                 agent.cleanup_event(event_id)
@@ -7753,7 +7918,19 @@ class Brain:
         Reverse mode: dispatches via registry with session affinity (agent_id + session_id).
         Legacy mode: uses agent.followup() directly.
         """
-        session_id = self._agent_sessions.get(event_id, {}).get(agent_name)
+        evt = await self.blackboard.get_event(event_id)
+        session_kw = event_session_tenant_kwargs(evt)
+        try:
+            stored = await self._get_session_store().get(
+                event_id, agent_name, **session_kw,
+            )
+        except RedisError as exc:
+            logger.warning(
+                "send_to_agent session lookup failed for %s/%s (%s)",
+                event_id, agent_name, type(exc).__name__,
+            )
+            stored = None
+        session_id = stored.session_id if stored else None
         if not session_id:
             return "No active session"
 
@@ -7762,15 +7939,41 @@ class Brain:
             registry, bridge = get_registry_and_bridge()
             if registry and bridge:
                 # Find the agent_id that handled this event (session affinity)
-                agent_conn = await registry.get_by_event(event_id)
+                try:
+                    agent_conn = await registry.get_by_event(event_id, role=agent_name)
+                except TypeError:
+                    agent_conn = await registry.get_by_event(event_id)
+                if agent_conn is not None:
+                    conn_role = getattr(agent_conn, "role", None)
+                    conn_cur_role = getattr(agent_conn, "current_role", None)
+                    has_role = (isinstance(conn_role, str) and bool(conn_role)) or (
+                        isinstance(conn_cur_role, str) and bool(conn_cur_role)
+                    )
+                    if has_role and conn_role != agent_name and conn_cur_role != agent_name:
+                        agent_conn = None
+                if not agent_conn and inspect.iscoroutinefunction(getattr(registry, "get_ephemeral", None)):
+                    eph = await registry.get_ephemeral(event_id, agent_name)
+                    if eph is not None and getattr(eph, "bound_event_id", None) == event_id:
+                        agent_conn = eph
                 agent_id = agent_conn.agent_id if agent_conn else None
-                result, _ = await dispatch_to_agent(
-                    registry=registry, bridge=bridge, role=agent_name,
-                    event_id=event_id, task=message,
-                    agent_id=agent_id, session_id=session_id,
-                    mode="message",
-                )
-                return result
+                tok_scope, tok_team, tok_email = _event_token_tenant(evt)
+                try:
+                    result, _ = await dispatch_to_agent(
+                        registry=registry, bridge=bridge, role=agent_name,
+                        event_id=event_id, task=message,
+                        agent_id=agent_id, session_id=session_id,
+                        mode="message",
+                        team_id=tok_team,
+                        workspace_scope=tok_scope,
+                        created_by_email=tok_email,
+                    )
+                    return result
+                except (RedisError, TimeoutError, OSError) as exc:
+                    logger.warning(
+                        "send_to_agent dispatch failed for %s/%s (%s)",
+                        event_id, agent_name, type(exc).__name__,
+                    )
+                    return f"Error: Task token store unavailable ({type(exc).__name__})"
 
         agent = self.agents.get(agent_name)
         if not agent:
@@ -8028,6 +8231,15 @@ class Brain:
                         except Exception as exc:
                             logger.warning("Stale close_event failed for %s: %s", eid, exc)
                             continue
+                        try:
+                            await self._get_session_store().clear_event(eid)
+                        except RedisError as exc:
+                            logger.warning("Stale cleanup session clear failed for %s (%s)", eid, type(exc).__name__)
+                        if (tok_port := get_task_token_port()) is not None:
+                            try:
+                                await tok_port.revoke_event(eid)
+                            except Exception as exc:
+                                logger.warning("Stale cleanup token revoke failed for %s (%s)", eid, type(exc).__name__)
                         if getattr(self, "_ephemeral_provisioner", None):
                             await self._ephemeral_provisioner.clear_event_tracking(eid)
                         # Persist report snapshot (non-fatal)
@@ -8338,6 +8550,7 @@ class Brain:
                                             "type": "proactive_message",
                                             "from": "brain",
                                             "content": "Brain received your huddle and is evaluating. Stand by.",
+                                            "event_id": eid,
                                         })
                                     except Exception:
                                         pass

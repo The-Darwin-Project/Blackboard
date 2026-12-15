@@ -32,6 +32,7 @@ import type {
   ObservationsResponse,
   ReportFull,
   ReportMeta,
+  ReportSearchResponse,
   Service,
   TopologyResponse,
   TurnAttachment,
@@ -310,7 +311,8 @@ export async function getReports(
   params.append('limit', limit.toString());
   params.append('offset', offset.toString());
   if (service) params.append('service', service);
-  return fetchApi<ReportMeta[]>(`/reports/list?${params.toString()}`);
+  const res = await fetchApi<ReportSearchResponse>(`/reports/list?${params.toString()}`);
+  return res.items;
 }
 
 export async function getReport(eventId: string): Promise<ReportFull> {

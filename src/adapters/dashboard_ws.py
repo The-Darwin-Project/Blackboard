@@ -949,7 +949,7 @@ class DashboardWSAdapter:
             if getattr(live_user, "iam_degraded", False) is True: await self._ws_err(ws, "iam_unavailable", "", "IAM service temporarily unavailable"); return
             if raw_scope == "team":
                 is_pa = getattr(live_user, "is_platform_admin", False) is True
-                if not (raw_team and TEAM_SLUG_RE.match(raw_team) and (is_pa or (hasattr(live_user, "has_team_role") and live_user.has_team_role(raw_team, "viewer")))):
+                if not (raw_team and TEAM_SLUG_RE.fullmatch(raw_team) and (is_pa or (hasattr(live_user, "has_team_role") and live_user.has_team_role(raw_team, "viewer")))):
                     await self._ws_err(ws, "auth_rejected", "", f"Not authorized for team: {raw_team}"); return
         if (session := self._sessions.get(ws)) is not None:
             session.principal, session.active_scope, session.active_team = live_user, raw_scope, (raw_team if raw_scope == "team" else None)

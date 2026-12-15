@@ -1,4 +1,7 @@
 # BlackBoard/helm/templates/route.yaml
+# Security note: Edge ingress / OpenShift HAProxy Router (haproxy.router.openshift.io) should strip inbound
+# X-Darwin-Task-Token headers from external clients (e.g., spec.httpHeaders.actions.request Delete X-Darwin-Task-Token).
+# Brain also enforces defense-in-depth in authz_tenant_deps._is_external_d8_request by rejecting any external request carrying X-Darwin-Task-Token.
 {{- if .Values.route.enabled }}
 {{- if and .Values.route.tls.enabled (eq .Values.route.tls.termination "passthrough") (or ((.Values.iam | default dict).enabled | default false) ((.Values.dex | default dict).enabled | default false) (ne (((.Values.trustedProxy | default dict).existingSecret) | default "") "")) }}
 {{- fail "route.tls.termination=passthrough is not permitted when IAM, Dex, or TrustedProxy auth is enabled" -}}

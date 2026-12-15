@@ -482,8 +482,10 @@ class TestDispatchSemaphoreBypassAndFix:
         brain._routing_depth = {}
         brain._active_agent_for_event = {}
         brain._routing_turn_for_event = {}
-        brain._agent_sessions = {}
-        brain._agent_session_modes = {}
+        from src.agents.agent_session_store import AgentSessionStore
+
+        bb.redis = fakeredis.aioredis.FakeRedis(decode_responses=True)
+        brain._session_store = AgentSessionStore(bb.redis)
         brain._agent_locks = {k: asyncio.Lock() for k in ("developer", "architect")}
         brain._scheduler = None
         brain._is_event_closed = AsyncMock(return_value=False)

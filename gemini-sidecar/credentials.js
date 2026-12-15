@@ -543,7 +543,8 @@ function buildArgoCDMcpConfig({ baseUrl, sessionJwt, role, insecure }) {
   };
 }
 
-async function setupArgoCDMCP(role = process.env.AGENT_ROLE || '') {
+async function setupArgoCDMCP(role = process.env.AGENT_ROLE || '', { signal, isAborted } = {}) {
+  if (signal?.aborted || isAborted?.()) return;
   const server = process.env.ARGOCD_SERVER;
   if (!server) return;
 
@@ -563,12 +564,16 @@ async function setupArgoCDMCP(role = process.env.AGENT_ROLE || '') {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ username, password }),
+      ...(signal ? { signal } : {}),
     });
+    if (signal?.aborted || isAborted?.()) return;
     if (!response.ok) throw new Error(`ArgoCD session API returned ${response.status}`);
     const data = await response.json();
+    if (signal?.aborted || isAborted?.()) return;
     sessionJwt = data.token;
     if (!sessionJwt) throw new Error('ArgoCD session API returned no token');
   } catch (err) {
+    if (signal?.aborted || isAborted?.()) return;
     console.log(`[${new Date().toISOString()}] ArgoCD MCP: session API failed (${err.message}), agents use argocd CLI fallback`);
     return;
   }
@@ -579,6 +584,7 @@ async function setupArgoCDMCP(role = process.env.AGENT_ROLE || '') {
   const mcpConfig = buildArgoCDMcpConfig({ baseUrl, sessionJwt, role, insecure });
 
   // Configure ArgoCD MCP for Claude Code (writes to ~/.claude.json)
+  if (signal?.aborted || isAborted?.()) return;
   try {
     writeClaudeMcpServer('ArgoCD', mcpConfig);
     console.log(`[${new Date().toISOString()}] ArgoCD MCP configured for Claude Code${readOnly ? ' (read-only)' : ''}`);
@@ -587,6 +593,7 @@ async function setupArgoCDMCP(role = process.env.AGENT_ROLE || '') {
   }
 
   // Configure ArgoCD MCP for Antigravity (agy) (writes to ~/.gemini/config/mcp_config.json)
+  if (signal?.aborted || isAborted?.()) return;
   try {
     writeAgyMcpServer('ArgoCD', mcpConfig);
     console.log(`[${new Date().toISOString()}] ArgoCD MCP configured for agy${readOnly ? ' (read-only)' : ''}`);
@@ -600,11 +607,39 @@ async function setupArgoCDMCP(role = process.env.AGENT_ROLE || '') {
  * Returns a Promise that resolves when both logins complete (or timeout after 10s).
  * Skips login if already logged in within the last 30 minutes.
  */
-async function setupCLILogins() {
+async function setupCLILogins(options = {}) {
+  const { signal, isAborted } = options;
+  if (signal?.aborted || isAborted?.()) return;
   const now = Date.now();
   if (now - _lastCLILoginTime < CLI_LOGIN_INTERVAL_MS) {
     return; // Already logged in recently
   }
+
+  const runLogin = (bin, args, name, target) => new Promise((resolve) => {
+    if (signal?.aborted || isAborted?.()) { resolve(); return; }
+    let settled = false;
+    const child = spawn(bin, args, { stdio: 'pipe', timeout: 10000 });
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      if (signal) signal.removeEventListener('abort', onAbort);
+      resolve();
+    };
+    const onAbort = () => {
+      try { child.kill('SIGTERM'); } catch {}
+      finish();
+    };
+    if (signal) signal.addEventListener('abort', onAbort, { once: true });
+    child.on('close', (code) => {
+      if (code === 0) console.log(`[${new Date().toISOString()}] ${name} login successful (${target})`);
+      else console.log(`[${new Date().toISOString()}] ${name} login failed (exit ${code}), agents use kubectl/oc fallback`);
+      finish();
+    });
+    child.on('error', (err) => {
+      console.log(`[${new Date().toISOString()}] ${name} login error: ${err.message}`);
+      finish();
+    });
+  });
 
   const promises = [];
 
@@ -614,19 +649,7 @@ async function setupCLILogins() {
   if (argoServer && fs.existsSync(argoSecretPath)) {
     const password = fs.readFileSync(argoSecretPath, 'utf8').trim();
     const insecure = process.env.ARGOCD_INSECURE === 'true' ? '--insecure' : '';
-    promises.push(new Promise((resolve) => {
-      const child = spawn('argocd', ['login', argoServer, '--username', 'admin', '--password', password, insecure, '--grpc-web'].filter(Boolean),
-        { stdio: 'pipe', timeout: 10000 });
-      child.on('close', (code) => {
-        if (code === 0) console.log(`[${new Date().toISOString()}] ArgoCD login successful (${argoServer})`);
-        else console.log(`[${new Date().toISOString()}] ArgoCD login failed (exit ${code}), agents use kubectl/oc fallback`);
-        resolve();
-      });
-      child.on('error', (err) => {
-        console.log(`[${new Date().toISOString()}] ArgoCD login error: ${err.message}`);
-        resolve();
-      });
-    }));
+    promises.push(runLogin('argocd', ['login', argoServer, '--username', 'admin', '--password', password, insecure, '--grpc-web'].filter(Boolean), 'ArgoCD', argoServer));
   }
 
   // Kargo login
@@ -635,23 +658,12 @@ async function setupCLILogins() {
   if (kargoServer && fs.existsSync(kargoSecretPath)) {
     const password = fs.readFileSync(kargoSecretPath, 'utf8').trim();
     const insecure = process.env.KARGO_INSECURE === 'true' ? '--insecure-skip-tls-verify' : '';
-    promises.push(new Promise((resolve) => {
-      const child = spawn('kargo', ['login', `https://${kargoServer}`, '--admin', '--password', password, insecure].filter(Boolean),
-        { stdio: 'pipe', timeout: 10000 });
-      child.on('close', (code) => {
-        if (code === 0) console.log(`[${new Date().toISOString()}] Kargo login successful (${kargoServer})`);
-        else console.log(`[${new Date().toISOString()}] Kargo login failed (exit ${code}), agents use kubectl/oc fallback`);
-        resolve();
-      });
-      child.on('error', (err) => {
-        console.log(`[${new Date().toISOString()}] Kargo login error: ${err.message}`);
-        resolve();
-      });
-    }));
+    promises.push(runLogin('kargo', ['login', `https://${kargoServer}`, '--admin', '--password', password, insecure].filter(Boolean), 'Kargo', kargoServer));
   }
 
   if (promises.length > 0) {
     await Promise.all(promises);
+    if (signal?.aborted || isAborted?.()) return;
     _lastCLILoginTime = Date.now();
   }
 }
@@ -997,6 +1009,8 @@ function hasGoogleServiceAccount() {
  * @returns {Promise<boolean>} True if credentials were written, false if skipped/failed
  */
 async function setupGoogleAuthForAgy(options = {}) {
+  const { signal, isAborted } = options;
+  if (signal?.aborted || isAborted?.()) return false;
   const saPath = options.saPath || findGoogleServiceAccountPath();
   if (!saPath) {
     return false;
@@ -1049,7 +1063,9 @@ async function setupGoogleAuthForAgy(options = {}) {
         'Content-Type': 'application/x-www-form-urlencoded',
       },
       body: postBody,
+      ...(signal ? { signal } : {}),
     });
+    if (signal?.aborted || isAborted?.()) return false;
 
     if (!response.ok) {
       const errBody = await response.text();
@@ -1057,6 +1073,7 @@ async function setupGoogleAuthForAgy(options = {}) {
     }
 
     const tokenData = await response.json();
+    if (signal?.aborted || isAborted?.()) return false;
     const expiresIn = Number(tokenData.expires_in) || 3600;
     const expiryIso = new Date(now + expiresIn * 1000).toISOString();
     const projectId = sa.project_id || process.env.GOOGLE_CLOUD_PROJECT || 'cnv-ai-insights';

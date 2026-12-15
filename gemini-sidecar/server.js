@@ -4,7 +4,7 @@
 // 2. [Pattern]: Mode selection via BRAIN_WS_URL env. If set: ws-client (reverse). If not: ws-server (legacy).
 // 3. [Constraint]: HTTP server always runs (K8s health probes need /health regardless of WS mode).
 // 4. [Pattern]: CLI settings init runs once at module load. Periodic CLI login refresh via setInterval.
-// 5. [Pattern]: Ephemeral agents fetch event document from Brain HTTP API before WS connect.
+// 5. [Pattern]: Event context arrives with the task frame (ensureEventDocument in ws-client.js) -- no pre-register boot fetch.
 // 6. [Pattern]: Storage recycler root comes ONLY from config.resolveStorageRoot() (no inline DEFAULT_WORK_DIR fallback chain).
 //    The periodic sweep starts after listen; SIGTERM stops the timer, then drains any in-flight sweep (bounded by
 //    SHUTDOWN_DRAIN_MS) via stopStorageRecycler() BEFORE server.close/exit so an fs.rm is never cut off mid-directory.
@@ -13,12 +13,11 @@ const http = require('http');
 const fs = require('fs');
 const WebSocket = require('ws');
 
-const { PORT, AGENT_CLI, EVENT_ID, EPHEMERAL, BRAIN_HTTP_URL, resolveStorageRoot } = require('./config');
+const { PORT, AGENT_CLI, resolveStorageRoot } = require('./config');
 const { initializeCLISettings } = require('./cli-setup');
 const { handleRequest } = require('./http-handler');
 const { setupWSServer } = require('./ws-server');
 const { startWSClient } = require('./ws-client');
-const { stageEventDocument } = require('./event-transport');
 const { startPeriodicRecycler, stopPeriodicRecycler, stopStorageRecycler } = require('./storage-recycler');
 const {
   hasGitHubCredentials, hasGitLabCredentials, hasRegistryCredentials, setupArgoCDMCP,
@@ -28,38 +27,17 @@ const {
 
 initializeCLISettings();
 
-async function fetchEventDocument() {
-  if (!EPHEMERAL || !EVENT_ID || !BRAIN_HTTP_URL) return;
-  const url = `${BRAIN_HTTP_URL}/events/${EVENT_ID}/document`;
-  try {
-    const res = await fetch(url);
-    if (!res.ok) {
-      console.log(`[${new Date().toISOString()}] Event doc fetch failed: ${res.status} from ${url}`);
-      return;
-    }
-    const content = await res.text();
-    await stageEventDocument(EVENT_ID, content);
-    console.log(`[${new Date().toISOString()}] Event doc fetched: ${content.length} chars -> staged event-${EVENT_ID}.md`);
-  } catch (err) {
-    console.log(`[${new Date().toISOString()}] Event doc fetch error: ${err.message}`);
-  }
-}
-
 const server = http.createServer(handleRequest);
 const BRAIN_WS_URL = process.env.BRAIN_WS_URL || '';
 let storageRecyclerTimer = null;
 
-(async () => {
-  await fetchEventDocument();
-
-  if (BRAIN_WS_URL) {
-    startWSClient(BRAIN_WS_URL);
-  } else {
-    const wss = new WebSocket.Server({ server, path: '/ws' });
-    setupWSServer(wss);
-    console.log(`[${new Date().toISOString()}] WS server mode: listening on /ws`);
-  }
-})();
+if (BRAIN_WS_URL) {
+  startWSClient(BRAIN_WS_URL);
+} else {
+  const wss = new WebSocket.Server({ server, path: '/ws' });
+  setupWSServer(wss);
+  console.log(`[${new Date().toISOString()}] WS server mode: listening on /ws`);
+}
 
 server.listen(PORT, '0.0.0.0', () => {
   console.log(`[${new Date().toISOString()}] Agent sidecar (${AGENT_CLI}) listening on port ${PORT}`);

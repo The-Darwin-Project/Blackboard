@@ -52,12 +52,14 @@ as fallback for event summary, and gemini-embedding-2 for vectors (truncated to 
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
 import logging
 import os
 import re
 import time
 import uuid
+from collections.abc import Sequence
 from datetime import datetime
 from typing import TYPE_CHECKING, Any
 
@@ -150,6 +152,42 @@ def _sanitize_lesson_text(text: str) -> str:
     for name, behavior in _TOOL_TO_BEHAVIOR.items():
         text = re.sub(rf"\b{re.escape(name)}\b", behavior, text)
     return text
+
+
+async def resolve_lesson_source_team_id(
+    blackboard: Any,
+    event_references: Sequence[str] | None,
+    *,
+    event_cache: dict[str, Any] | None = None,
+) -> str | None:
+    """Return team_id when all event_references resolve to a single team, else None."""
+    if not blackboard or not event_references:
+        return None
+    refs = list(dict.fromkeys(str(eid).strip() for eid in event_references if eid and str(eid).strip()))
+    if not refs:
+        return None
+    teams: set[str] = set()
+    for eid in refs:
+        if event_cache is not None and eid in event_cache:
+            event = event_cache[eid]
+        else:
+            try:
+                res = blackboard.get_event(eid)
+                event = await res if inspect.isawaitable(res) else res
+            except Exception as exc:
+                logger.debug("resolve_lesson_source_team_id lookup failed for %s: %s", eid, exc)
+                return None
+            if event_cache is not None:
+                event_cache[eid] = event
+        if event is None:
+            return None
+        stamp = infer_tenant_stamp(event)
+        if stamp.workspace_scope != "team" or not stamp.team_id:
+            return None
+        teams.add(stamp.team_id)
+        if len(teams) > 1:
+            return None
+    return next(iter(teams)) if len(teams) == 1 else None
 
 
 SUMMARIZE_PROMPT = """Summarize this operational event conversation into a structured JSON object for similarity search.
@@ -841,6 +879,7 @@ class Archivist:
         channel: str = "external",
         verification_count: int = 0,
         related_lesson_ids: list[str] | None = None,
+        source_team_id: str | None = None,
     ) -> str | None:
         """Store a lesson in darwin_lessons with similarity-merge gate.
 
@@ -892,6 +931,7 @@ class Archivist:
                     new_count = existing.get("verification_count", 0) + 1
 
                     merged_kw = [_sanitize_lesson_text(k) for k in merged_kw]
+                    existing_team_id = existing.get("source_team_id") or None
                     merged_payload = {
                         **existing,
                         "title": _sanitize_lesson_text(existing.get("title", "")),
@@ -901,6 +941,7 @@ class Archivist:
                         "keywords": merged_kw,
                         "event_references": merged_refs,
                         "verification_count": new_count,
+                        "source_team_id": existing_team_id or source_team_id or None,
                         "updated_at": time.time(),
                     }
 
@@ -934,6 +975,7 @@ class Archivist:
                 "channel": channel,
                 "verification_count": verification_count,
                 "related_lesson_ids": related_lesson_ids or [],
+                "source_team_id": source_team_id,
                 "created_at": time.time(),
             }
             await self._vector_store.upsert(

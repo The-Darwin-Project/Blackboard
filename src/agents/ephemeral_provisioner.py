@@ -18,7 +18,10 @@ import time
 from typing import TYPE_CHECKING, Protocol, runtime_checkable
 
 import httpx
+from redis.exceptions import RedisError
 
+from ..iam.ports_task_token import TaskTokenPort
+from ..iam.runtime import get_task_token_mode, get_task_token_port
 from src.observers.k8s_constants import SpawnStatus, SpawnPollResult
 
 if TYPE_CHECKING:
@@ -41,6 +44,7 @@ logger = logging.getLogger(__name__)
 INFRA_SENTINEL = "__EPHEMERAL_INFRA_FAIL__"
 
 MAX_INFRA_FAILURES = 2
+SQUAD_ROLES = ("architect", "developer", "sysadmin", "qe")
 
 
 from dataclasses import dataclass, replace as _dc_replace
@@ -87,6 +91,7 @@ class EphemeralProvisioner:
         deadline_sec: float = 300,
         poll_interval_sec: float = 10,
         stall_timeout_sec: float = 60,
+        token_port: TaskTokenPort | None = None,
     ) -> None:
         self._registry = registry
         self._url = event_listener_url
@@ -94,6 +99,7 @@ class EphemeralProvisioner:
         self._deadline_sec = deadline_sec
         self._poll_interval_sec = poll_interval_sec
         self._stall_timeout_sec = stall_timeout_sec
+        self._token_port = token_port
         self._pending: dict[str, asyncio.Event] = {}
         self._pending_registrations: dict[tuple[str, str | None], list[asyncio.Event]] = {}
         # event_id -> monotonic time of the last darwin-squad-agent spawn POST. One squad
@@ -110,8 +116,16 @@ class EphemeralProvisioner:
                 self._retired_pods.pop(next(iter(self._retired_pods.keys())), None)
         self._retired_pods.setdefault(event_id, set()).add(pod_name)
 
+    def _get_token_port(self) -> TaskTokenPort | None:
+        return self._token_port if self._token_port is not None else get_task_token_port()
+
     async def clear_event_tracking(self, event_id: str) -> None:
         self._retired_pods.pop(event_id, None)
+        if (token_port := self._get_token_port()) is not None:
+            try:
+                await token_port.revoke_event(event_id)
+            except Exception as exc:
+                logger.warning("Failed to revoke event tokens for %s (%s)", event_id, type(exc).__name__)
         if hasattr(self._registry, "clear_poisoned_pods"):
             res = self._registry.clear_poisoned_pods(event_id)
             if inspect.isawaitable(res): await res
@@ -231,6 +245,14 @@ class EphemeralProvisioner:
             for conn in all_conns:
                 if getattr(conn, "ephemeral", False) and getattr(conn, "poisoned", False):
                     self._retire_pod(event_id, getattr(conn, "pod_name", ""))
+                    if (token_port := self._get_token_port()) is not None:
+                        try:
+                            await token_port.revoke_reconnect(conn.agent_id, event_id)
+                        except Exception as exc:
+                            logger.warning(
+                                "Failed to revoke reconnect for poisoned %s (%s)",
+                                getattr(conn, "agent_id", "unknown"), type(exc).__name__,
+                            )
                     try:
                         await conn.ws.send_json({"type": "terminate", "event_id": event_id})
                     except Exception:
@@ -259,7 +281,7 @@ class EphemeralProvisioner:
             )
             self._infra_failures.pop(event_id, None)
             return agent
-        except (httpx.HTTPError, asyncio.TimeoutError, SpawnFailed) as exc:
+        except (httpx.HTTPError, asyncio.TimeoutError, SpawnFailed, RedisError) as exc:
             logger.warning(
                 "Ephemeral dispatch failed for %s (%d/%d): %s. Cleaning up and retrying.",
                 event_id, failures + 1, MAX_INFRA_FAILURES, exc or "handshake timeout",
@@ -281,7 +303,7 @@ class EphemeralProvisioner:
                 self._infra_failures.pop(event_id, None)
                 logger.info("Ephemeral retry succeeded for %s after cleanup", event_id)
                 return agent
-            except (httpx.HTTPError, asyncio.TimeoutError, SpawnFailed) as retry_exc:
+            except (httpx.HTTPError, asyncio.TimeoutError, SpawnFailed, RedisError) as retry_exc:
                 self._infra_failures[event_id] = failures + 1
                 logger.warning(
                     "Ephemeral retry also failed for %s (%d/%d): %s.",
@@ -329,6 +351,11 @@ class EphemeralProvisioner:
         for agent in agents:
             if agent and getattr(agent, "ephemeral", False):
                 self._retire_pod(event_id, getattr(agent, "pod_name", ""))
+                if (token_port := self._get_token_port()) is not None:
+                    try:
+                        await token_port.revoke_reconnect(agent.agent_id, event_id)
+                    except Exception as exc:
+                        logger.warning("Failed to revoke reconnect for %s (%s)", getattr(agent, "agent_id", "unknown"), type(exc).__name__)
                 try:
                     retry = True if (retryable_orphan or getattr(agent, "poisoned", False)) else False
                     if "retryable" in inspect.signature(self._registry.unregister).parameters:
@@ -384,6 +411,17 @@ class EphemeralProvisioner:
             payload["roster"] = roster
         if role:
             payload["role"] = role
+        if (token_port := self._get_token_port()) is not None:
+            try:
+                if roster == "squad":
+                    for sq_role in SQUAD_ROLES:
+                        payload[f"reg_nonce_{sq_role}"] = await token_port.mint_reg_nonce(event_id, sq_role)
+                else:
+                    payload["reg_nonce"] = await token_port.mint_reg_nonce(event_id, "")
+            except Exception as exc:
+                if get_task_token_mode() == "enforce":
+                    raise
+                logger.warning("Failed to mint reg_nonce for %s (%s)", event_id, type(exc).__name__)
         async with httpx.AsyncClient(timeout=10) as client:
             resp = await client.post(self._url, json=payload)
             resp.raise_for_status()

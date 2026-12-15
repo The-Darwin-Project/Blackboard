@@ -96,4 +96,62 @@ describe('event-transport: ensureEventDocument and stageEventDocument', () => {
       global.fetch = originalFetch;
     }
   });
+
+  it('R11-M3: ensureEventDocument aborted during/after fetch does NOT write event doc or call stageEventDocument', async () => {
+    const eventId = 'test-abort-r11-m3';
+    const originalFetch = global.fetch;
+    const ac = new AbortController();
+    let aborted = false;
+    try {
+      global.fetch = async (_url, opts) => {
+        assert.equal(opts?.signal, ac.signal, 'R12-L1: ensureEventDocument must forward AbortSignal into fetch');
+        // Simulate abort landing right as fetch resolves (before disk write / staging)
+        ac.abort();
+        aborted = true;
+        return {
+          ok: true,
+          status: 200,
+          text: async () => `# Should not write ${eventId}`,
+        };
+      };
+
+      await ensureEventDocument(customWorkDir, eventId, 'tok-r11-m3', {
+        signal: ac.signal,
+        isAborted: () => aborted,
+      });
+
+      const targetPath = path.join(customWorkDir, 'events', `event-${eventId}.md`);
+      const stagedPath = path.join(defaultWorkDir, 'events', `event-${eventId}.md`);
+      assert.equal(fs.existsSync(targetPath), false, 'R11-M3: aborted ensureEventDocument must NOT write target event file');
+      assert.equal(fs.existsSync(stagedPath), false, 'R11-M3: aborted ensureEventDocument must NOT stage event file');
+    } finally {
+      global.fetch = originalFetch;
+    }
+  });
+
+  it('R11-M3 (positive control): ensureEventDocument with non-aborted { signal, isAborted } writes and stages event doc normally', async () => {
+    const eventId = 'test-noabort-r11-m3';
+    const originalFetch = global.fetch;
+    const ac = new AbortController();
+    try {
+      global.fetch = async () => ({
+        ok: true,
+        status: 200,
+        text: async () => `# Valid doc ${eventId}`,
+      });
+
+      await ensureEventDocument(customWorkDir, eventId, 'tok-r11-m3-ok', {
+        signal: ac.signal,
+        isAborted: () => false,
+      });
+
+      const targetPath = path.join(customWorkDir, 'events', `event-${eventId}.md`);
+      const stagedPath = path.join(defaultWorkDir, 'events', `event-${eventId}.md`);
+      assert.equal(fs.existsSync(targetPath), true);
+      assert.equal(fs.readFileSync(targetPath, 'utf8'), `# Valid doc ${eventId}`);
+      assert.equal(fs.existsSync(stagedPath), true);
+    } finally {
+      global.fetch = originalFetch;
+    }
+  });
 });

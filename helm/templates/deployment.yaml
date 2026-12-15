@@ -223,6 +223,8 @@ spec:
               value: {{ .Values.iam.enabled | default false | quote }}
             - name: IAM_ENFORCE_ONBOARDING
               value: {{ .Values.iam.enforceOnboarding | default false | quote }}
+            - name: DARWIN_TASK_TOKEN_MODE
+              value: {{ (.Values.iam | default dict).taskTokenMode | default "audit" | quote }}
             - name: IAM_OCP_GROUP_SYNC_ENABLED
               value: {{ (.Values.iam.ocpGroupSync | default dict).enabled | default false | quote }}
             - name: IAM_BOOTSTRAP_TEAMS

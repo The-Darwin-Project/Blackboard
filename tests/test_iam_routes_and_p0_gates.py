@@ -656,10 +656,18 @@ class TestP0SecurityGatesAndBffParity:
             async with IamHttpDriver() as drv:
                 await _seed_admin_and_member(drv.repo)
                 async with drv.client() as client:
-                    # 1. team_admin (non-platform-admin) denied on unowned team_id=None approve & 3/3 Headhunter
+                    # 1. team_admin (non-platform-admin) gets uniform 404 on unowned team_id=None approve (s03-uniform-404-oracle) & 403 on 3/3 Headhunter
                     hdr_ta = _jwt_auth(monkeypatch, "teamadmin@redhat.com", groups=[])
                     r_app_ta = await client.post("/queue/evt-unowned/approve", json={}, headers=hdr_ta)
-                    assert r_app_ta.status_code == 403
+                    assert r_app_ta.status_code == 404
+
+                    # Same-team non-approver still receives 403 from can_approve_event after passing 404 visibility
+                    ev_team = _make_event("evt-team-ci", created_by_email="owner@redhat.com", team_id="ci-release", status=EventStatus.WAITING_APPROVAL)
+                    mock_bb.get_event = AsyncMock(return_value=ev_team)
+                    hdr_member = _jwt_auth(monkeypatch, "member@redhat.com", groups=[])
+                    r_app_member = await client.post("/queue/evt-team-ci/approve", json={}, headers=hdr_member)
+                    assert r_app_member.status_code == 403
+                    mock_bb.get_event = AsyncMock(return_value=ev_unowned)
 
                     for hh_path, hh_body in (
                         ("/queue/headhunter/poll", None),
@@ -771,4 +779,121 @@ class TestP0SecurityGatesAndBffParity:
                     )
                     assert r_close_503.status_code == 503
         finally:
+            app.dependency_overrides.clear()
+
+    @pytest.mark.asyncio
+    async def test_h2_unauthenticated_title_approve_reject_return_uniform_401(self, monkeypatch):
+        """H-2: Unauthenticated caller on PATCH /title, POST /approve, POST /reject gets 401 identically on existing and missing events."""
+        from src.dependencies import get_blackboard, get_brain
+        from src.main import app
+
+        ev_existing = _make_event("evt-exists", created_by_email="member@redhat.com", team_id="ci-release", status=EventStatus.WAITING_APPROVAL)
+        mock_bb = AsyncMock()
+        mock_bb.get_event = AsyncMock(side_effect=lambda eid: ev_existing if eid == "evt-exists" else None)
+
+        monkeypatch.setenv("IAM_ENABLED", "true")
+        monkeypatch.setattr(auth, "DEX_ENABLED", True)
+        monkeypatch.setattr(auth, "TRUSTED_PROXY_ENABLED", False)
+
+        app.dependency_overrides[get_blackboard] = lambda: mock_bb
+        app.dependency_overrides[get_brain] = lambda: MagicMock()
+        try:
+            async with IamHttpDriver() as drv:
+                await _seed_admin_and_member(drv.repo)
+                async with drv.client() as client:
+                    for method, path_tpl, body in (
+                        ("PATCH", "/queue/{eid}/title", {"title": "Renamed"}),
+                        ("POST", "/queue/{eid}/approve", {}),
+                        ("POST", "/queue/{eid}/reject", {"reason": "no"}),
+                    ):
+                        r_exist = await client.request(method, path_tpl.format(eid="evt-exists"), json=body)
+                        r_miss = await client.request(method, path_tpl.format(eid="evt-missing"), json=body)
+                        assert r_exist.status_code == 401, f"{method} existing expected 401, got {r_exist.status_code}"
+                        assert r_miss.status_code == 401, f"{method} missing expected 401 (no 401-vs-404 oracle), got {r_miss.status_code}"
+                        assert r_exist.json() == r_miss.json()
+        finally:
+            app.dependency_overrides.clear()
+
+    @pytest.mark.asyncio
+    async def test_m3_unonboarded_close_foreign_team_returns_uniform_404(self, monkeypatch):
+        """M-3: Un-onboarded caller on POST /queue/{id}/close targeting foreign team gets 404 identically to missing event."""
+        from src.dependencies import get_blackboard, get_brain
+        from src.main import app
+
+        ev_foreign = _make_event("evt-ci-rel", created_by_email="member@redhat.com", team_id="ci-release", status=EventStatus.ACTIVE)
+        ev_foreign = ev_foreign.model_copy(update={"workspace_scope": "team", "workspace_id": "team:ci-release"})
+        ev_own = _make_event("evt-cnv-qe", created_by_email="unonb@redhat.com", team_id="cnv-qe", status=EventStatus.ACTIVE)
+        ev_own = ev_own.model_copy(update={"workspace_scope": "team", "workspace_id": "team:cnv-qe"})
+        events = {ev_foreign.id: ev_foreign, ev_own.id: ev_own}
+
+        mock_bb = AsyncMock()
+        mock_bb.get_event = AsyncMock(side_effect=lambda eid: events.get(eid))
+
+        monkeypatch.setenv("IAM_ENABLED", "true")
+        monkeypatch.setenv("IAM_ENFORCE_ONBOARDING", "true")
+        monkeypatch.setattr(auth, "DEX_ENABLED", True)
+        monkeypatch.setattr(auth, "TRUSTED_PROXY_ENABLED", False)
+
+        app.dependency_overrides[get_blackboard] = lambda: mock_bb
+        app.dependency_overrides[get_brain] = lambda: MagicMock()
+        try:
+            async with IamHttpDriver() as drv:
+                await _seed_admin_and_member(drv.repo)
+                await drv.repo.upsert_jit_user(email="unonb@redhat.com", display_name="Unonb", full_name="Unonb")
+                await drv.repo.upsert_membership(team_slug="cnv-qe", user_email="unonb@redhat.com", role="member", source="manual", actor_email="admin@redhat.com")
+
+                async with drv.client() as client:
+                    hdr_unonb = _jwt_auth(monkeypatch, "unonb@redhat.com", groups=[])
+                    r_miss = await client.post("/queue/evt-missing/close", json={"reason": "no"}, headers=hdr_unonb)
+                    r_foreign = await client.post(f"/queue/{ev_foreign.id}/close", json={"reason": "no"}, headers=hdr_unonb)
+                    assert r_miss.status_code == 404
+                    assert r_foreign.status_code == 404, f"Expected 404 on foreign event for un-onboarded caller, got {r_foreign.status_code}: {r_foreign.text}"
+                    assert r_foreign.json()["detail"].replace(ev_foreign.id, "evt-missing") == r_miss.json()["detail"]
+
+                    # Same-team event still fails with 403 onboarding_required
+                    r_own = await client.post(f"/queue/{ev_own.id}/close", json={"reason": "no"}, headers=hdr_unonb)
+                    assert r_own.status_code == 403
+                    assert r_own.json()["detail"] == "onboarding_required"
+        finally:
+            app.dependency_overrides.clear()
+
+    @pytest.mark.asyncio
+    async def test_m8_team_creator_enforce_casual_with_principal_context_succeeds(self, monkeypatch):
+        """M-8: Team creator of team-scoped chat/slack event calling POST /queue/{id}/enforce-casual resolves PrincipalContext team_memberships and returns 200."""
+        from src import dependencies as deps
+        from src.dependencies import get_blackboard
+        from src.iam.onboarding_models import OnboardingInput
+        from src.main import app
+
+        ev_chat = _make_event("evt-team-chat", created_by_email="member@redhat.com", team_id="ci-release", status=EventStatus.ACTIVE)
+        ev_chat = ev_chat.model_copy(update={"source": "chat", "workspace_scope": "team", "workspace_id": "team:ci-release"})
+        ev_slack = _make_event("evt-team-slack", created_by_email="member@redhat.com", team_id="ci-release", status=EventStatus.ACTIVE)
+        ev_slack = ev_slack.model_copy(update={"source": "slack", "workspace_scope": "team", "workspace_id": "team:ci-release"})
+        events = {ev_chat.id: ev_chat, ev_slack.id: ev_slack}
+
+        mock_bb = AsyncMock()
+        mock_bb.get_event = AsyncMock(side_effect=lambda eid: events.get(eid))
+        mock_brain = MagicMock()
+        mock_brain.enforce_domain_override = AsyncMock(return_value=True)
+
+        monkeypatch.setenv("IAM_ENABLED", "true")
+        monkeypatch.setenv("IAM_ENFORCE_ONBOARDING", "true")
+        monkeypatch.setattr(auth, "DEX_ENABLED", True)
+        monkeypatch.setattr(auth, "TRUSTED_PROXY_ENABLED", False)
+
+        orig_brain = deps._brain
+        deps.set_brain(mock_brain)
+        app.dependency_overrides[get_blackboard] = lambda: mock_bb
+        try:
+            async with IamHttpDriver() as drv:
+                await _seed_admin_and_member(drv.repo)
+                await drv.repo.complete_onboarding(email="member@redhat.com", data=OnboardingInput(display_name="Member", ai_governance_ack=True))
+                async with drv.client() as client:
+                    hdr_member = _jwt_auth(monkeypatch, "member@redhat.com", groups=[])
+                    for eid in (ev_chat.id, ev_slack.id):
+                        resp = await client.post(f"/queue/{eid}/enforce-casual", json={"reason": "casual override"}, headers=hdr_member)
+                        assert resp.status_code == 200, f"Expected 200 for team creator on {eid}, got {resp.status_code}: {resp.text}"
+                        assert resp.json() == {"status": "enforced", "event_id": eid, "domain": "casual"}
+        finally:
+            deps._brain = orig_brain
             app.dependency_overrides.clear()

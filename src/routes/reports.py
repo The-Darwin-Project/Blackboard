@@ -18,6 +18,7 @@ Provides endpoints for the Report Viewer UI to:
 from __future__ import annotations
 
 import logging
+import math
 from pathlib import Path
 from typing import Optional
 
@@ -28,7 +29,7 @@ from ..dependencies import get_blackboard
 from ..iam.authz_tenant_deps import require_tenant_read
 from ..iam.models import PrincipalContext
 from ..state.blackboard import BlackboardState
-from .tenant_http_helpers import assert_can_view_item_or_403, filter_items_for_request, is_tenant_iam_active
+from .tenant_http_helpers import assert_can_view_item_or_404, filter_items_for_request, is_tenant_iam_active
 
 logger = logging.getLogger(__name__)
 
@@ -77,11 +78,18 @@ def _report_predicate(request: Request, caller: PrincipalContext):
 async def list_reports(
     request: Request, limit: int = Query(50, ge=1, le=200), offset: int = Query(0, ge=0),
     service: Optional[str] = Query(None, description="Filter by service name"),
+    cursor: Optional[str] = Query(None, description="Compound cursor: {score}:{event_id}"),
     blackboard: BlackboardState = Depends(get_blackboard), caller: PrincipalContext = Depends(require_tenant_read),
 ):
     """Get all persisted report metadata, sorted newest first."""
     pred = _report_predicate(request, caller)
-    return await blackboard.list_reports(limit=limit, offset=offset, service=service, **({"predicate": pred} if pred is not None else {}))
+    try:
+        return await blackboard.list_reports(
+            limit=limit, offset=offset, service=service, cursor=cursor,
+            **({"predicate": pred} if pred is not None else {}),
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
 @router.get("/search")
@@ -94,13 +102,19 @@ async def search_reports(
     blackboard: BlackboardState = Depends(get_blackboard), caller: PrincipalContext = Depends(require_tenant_read),
 ):
     """Search reports with compound cursor pagination and facet filters."""
+    for bound_name, bound_val in (("start_time", start_time), ("end_time", end_time)):
+        if bound_val is not None and not math.isfinite(bound_val):
+            raise HTTPException(status_code=400, detail=f"Invalid {bound_name} (must be finite)")
     pred = _report_predicate(request, caller)
     kwargs = dict(limit=limit, cursor=cursor, start_time=start_time, end_time=end_time, service=service, source=source, domain=domain, severity=severity, q=q)
     if pred is not None: kwargs["predicate"] = pred
-    return await blackboard.search_reports(**kwargs)
+    try:
+        return await blackboard.search_reports(**kwargs)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
 @router.get("/{event_id}")
 async def get_report(event_id: str, blackboard: BlackboardState = Depends(get_blackboard), caller: PrincipalContext = Depends(require_tenant_read)):
     """Get a persisted report by event ID (full markdown content)."""
-    return assert_can_view_item_or_403(caller, await blackboard.get_report(event_id), not_found_detail=f"Report for {event_id} not found or expired")
+    return assert_can_view_item_or_404(caller, await blackboard.get_report(event_id), not_found_detail=f"Report for {event_id} not found or expired")

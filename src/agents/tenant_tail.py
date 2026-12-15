@@ -11,7 +11,7 @@ from typing import Any
 from ..iam.authz_tenancy import LEGACY_UNOWNED_OWNER, LEGACY_UNOWNED_WORKSPACE_ID, TEAM_SLUG_RE, TenantStamp, infer_tenant_stamp, is_private_casual_general
 from ..iam.runtime import is_tenancy_enforced
 from ..utils.prompt_sanitize import sanitize_untrusted_line
-__all__ = ["can_cross_event_mutate", "format_tenant_overlay", "is_cross_event_visible", "is_private_casual_general"]
+__all__ = ["can_cross_event_mutate", "event_session_tenant_kwargs", "format_tenant_overlay", "is_cross_event_visible", "is_private_casual_general"]
 _VALID_SCOPES = frozenset({"private", "team", "global"})
 _WS_ID_RE = re.compile(r"^(?:global|team:[a-z0-9][a-z0-9_-]{0,62}|private:[A-Za-z0-9_.+@:-]{1,120})$")
 
@@ -22,7 +22,7 @@ def _clean_part(raw: str | None, fallback: str) -> str:
 def format_tenant_overlay(workspace_scope: str | None = None, team_id: str | None = None, workspace_id: str | None = None, created_by_email: str | None = None) -> str:
     """Validate and sanitize tenant ownership fields into one single-line <event_state> overlay."""
     scope = workspace_scope if workspace_scope in _VALID_SCOPES else "global"
-    team = team_id if (isinstance(team_id, str) and TEAM_SLUG_RE.match(team_id)) else "none"
+    team = team_id if (isinstance(team_id, str) and TEAM_SLUG_RE.fullmatch(team_id)) else "none"
     if scope == "team" and team == "none": scope = "global"
     if isinstance(workspace_id, str) and _WS_ID_RE.match(workspace_id): ws = workspace_id
     elif scope == "team" and team != "none": ws = f"team:{team}"
@@ -50,3 +50,18 @@ def is_cross_event_visible(caller_event: Any, target_event: Any, *, iam_enabled:
 def can_cross_event_mutate(caller_event: Any, target_event: Any, *, iam_enabled: bool | None = None) -> bool:
     """Return True if caller_event may mutate target_event (e.g., sticky notes)."""
     return _check_cross_event(caller_event, target_event, iam_enabled=iam_enabled, allow_global_read=False)
+
+
+def event_session_tenant_kwargs(event: Any) -> dict[str, Any]:
+    """Build tenant keyword arguments for AgentSessionStore lookups/writes from an event."""
+    if event is None:
+        return {"team_id": None, "workspace_scope": "global"}
+    raw_scope = event.get("workspace_scope") if isinstance(event, dict) else getattr(event, "workspace_scope", None)
+    if raw_scope is not None and not isinstance(raw_scope, str):
+        return {"team_id": None, "workspace_scope": "global"}
+    stamp = infer_tenant_stamp(event)
+    kw: dict[str, Any] = {"team_id": stamp.team_id, "workspace_scope": stamp.workspace_scope}
+    if stamp.workspace_scope == "private":
+        kw["workspace_id"] = stamp.workspace_id
+        kw["created_by_email"] = stamp.created_by_email
+    return kw

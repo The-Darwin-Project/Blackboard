@@ -5,6 +5,7 @@
 """IAM identity (/me), inbox badge count, diagnostics (/health), and audit log routes."""
 from __future__ import annotations
 import os
+import time
 from typing import Any
 from fastapi import APIRouter, Depends, HTTPException, Query
 from src.iam.authz_identity import resolve_principal
@@ -15,6 +16,7 @@ from src.iam.runtime import get_iam_pool, get_ocp_group_gate
 from src.routes.iam_schemas import active_repo_or_503, raise_iam_http, serialize_record
 auth_me_router = APIRouter(tags=["iam"])
 me_router = APIRouter(prefix="/api/iam", tags=["iam"])
+_START_MONOTONIC = time.monotonic()
 def _me_payload(p: PrincipalContext) -> dict[str, Any]:
     eff_scope = "private" if (p.default_scope == "global" and p.is_platform_admin is not True) else p.default_scope
     return {
@@ -51,14 +53,24 @@ async def get_inbox_count(principal: PrincipalContext = Depends(require_any_admi
 @me_router.get("/health")
 async def get_iam_health(principal: PrincipalContext = Depends(require_any_admin)) -> dict[str, Any]:
     """Return PG pool, L1 cache, and OCP group sync diagnostics (survives PG outage)."""
-    from src.iam.runtime import get_iam_cache
+    from src.iam.d8_task_token import get_task_token_missing_counts
+    from src.iam.runtime import get_iam_cache, get_task_token_port
     pool, gate, cache = get_iam_pool(), get_ocp_group_gate(), get_iam_cache()
     redis_ok = await cache.ping() if cache is not None else False
     pool_snap = pool.health_snapshot() if pool is not None else {"healthy": False, "connected": False}
+    missing = get_task_token_missing_counts()
+    if (tp := get_task_token_port()) is not None and callable(getattr(tp, "get_missing_token_counts", None)):
+        try:
+            for k, v in (await tp.get_missing_token_counts() or {}).items():
+                missing[str(k)] = max(missing.get(str(k), 0), int(v))
+        except Exception:
+            pass
     return {
         "healthy": bool(pool_snap.get("healthy")) and redis_ok and not principal.iam_degraded,
         "iam_enabled": is_effective_iam_active(), "degraded": principal.iam_degraded,
+        "uptime_seconds": round(time.monotonic() - _START_MONOTONIC, 1),
         "pool": pool_snap, "redis": {"healthy": redis_ok},
+        "darwin_task_token_missing_total": {"total": sum(missing.values()), **missing},
         "ocp_group_sync": {
             "healthy": getattr(gate, "is_healthy", False) if gate is not None else False,
             "fetched_groups": sorted(getattr(gate, "fetched_groups", ())) if (gate is not None and principal.is_platform_admin is True) else [],

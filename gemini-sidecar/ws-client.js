@@ -11,7 +11,7 @@
 //    Also includes model/effort/role (per-task overrides) -- read from the WS task msg, default '' / AGENT_ROLE.
 // 6. [Pattern]: proactive_message from Brain -> pushInboundMessage. Messages during WS disconnect are lost.
 // 7. [Pattern]: 429 retry loop wraps executeCLIStreaming. Conditions: failed + is429Error + no callback result. resetTimer before/after backoff wait.
-// 8. [Pattern]: _activeWs tracks live WS connection. tryWake() resumes idle agents on teammate messages via handleTask(_activeWs, ...). Wake tasks behave like Brain-dispatched tasks (huddle, results, progress all work). wake_register WS includes same `mode` as synthetic task (Brain handle_wake_task / WAKE_REGISTER_MODES).
+// 8. [Pattern]: _activeWs tracks live WS connection. tryWake() validates event_id against EVENT_ID and lastTaskContext, sends wake_register (unique wake-<ts>-<uuid8> task_id, same mode as synthetic task), awaits waitForWakeAck(ws, taskId) (5s timeout fails closed when reconnect_token/DARWIN_REG_NONCE is set, else timeout_compat; settled by wake_ack/wake_rejected/WS teardown), stores ack.taskToken, checks preemption before handleTask(ws, syntheticMsg), and cleans up token/idle timer in finally.
 // 9. [Pattern]: Mode-based skill filtering: restoreAllSkills() (defensive) + filterSkillsByMode(mode) before CLI spawn; restoreAllSkills() in finally block.
 // 10. [Pattern]: Role-gated pre-warm: security_analyst downloads vuln DBs (trivy, grype) before CLI spawn. MUST use async exec (not execSync). Non-blocking on failure.
 // 11. [Gotcha]: Pong handler MUST fire before `await handleTask` -- ws library delivers messages sequentially. If pong is after the await, it's gated behind handleTask completion (pre-warm ~77s), causing Brain heartbeat timeout disconnect.
@@ -20,6 +20,7 @@
 //    in finally (ref-counted via _activeTasks); the timer callback also refuses to exit while a task is active. Never process.exit from it mid-task.
 
 const WebSocket = require('ws');
+const crypto = require('crypto');
 const os = require('os');
 const fs = require('fs');
 const { executeCLIStreaming, prepareResultsDir, is429Error } = require('./cli-executor');
@@ -44,14 +45,57 @@ const { hasValidPgid, signalChildTree } = require('./process-group');
 
 const { startCatalogSync } = require('./catalog-skills');
 const { isPoisonedProcessFailure } = require('./crash-diagnostics');
+const { stripTaskTokens } = require('./spawn-env');
 
 const BACKOFF_MIN = 1000;
 const BACKOFF_MAX = 30000;
+const WAKE_ACK_TIMEOUT_MS = 5000;
 let _activeWs = null;
 let _isWaking = false;
+let _pendingWake = null; // { taskId, ws, resolve, timer }
 let _catalogSynced = false;
 let _idleTimer = null;
 let _activeTasks = 0; // handleTask invocations in flight (covers setup before state.currentTask is set)
+let _startingTask = null; // { taskId, eventId, ws, aborted, releaseSlot } during pre-CLI async setup before state.setCurrentTask
+
+function settlePendingWake(taskId, allowed, reason = '', taskToken = null) {
+  if (!_pendingWake) return false;
+  if (taskId && _pendingWake.taskId !== taskId) return false;
+  const pending = _pendingWake;
+  _pendingWake = null;
+  if (pending.timer) clearTimeout(pending.timer);
+  pending.resolve({ allowed, reason, taskToken });
+  return true;
+}
+
+function abortPendingWake(reason = 'ws_closed', ws = null) {
+  if (!_pendingWake) return;
+  if (ws && _pendingWake.ws !== ws) return;
+  settlePendingWake(null, false, reason);
+}
+
+function waitForWakeAck(ws, taskId) {
+  return new Promise((resolve) => {
+    if (!ws || ws.readyState !== WebSocket.OPEN) {
+      resolve({ allowed: false, reason: 'ws_not_open' });
+      return;
+    }
+    const timer = setTimeout(() => {
+      if (!_pendingWake || _pendingWake.taskId !== taskId) return;
+      _pendingWake = null;
+      const isModernBrain = Boolean(state.getReconnectToken()) || Boolean(process.env.DARWIN_REG_NONCE);
+      if (isModernBrain) {
+        console.warn(`[${new Date().toISOString()}] Wake ack timeout (${WAKE_ACK_TIMEOUT_MS}ms) for ${taskId} -- failing closed (modern Brain)`);
+        resolve({ allowed: false, reason: 'wake_ack_timeout' });
+        return;
+      }
+      console.warn(`[${new Date().toISOString()}] Wake ack timeout (${WAKE_ACK_TIMEOUT_MS}ms) for ${taskId} -- proceeding (old-Brain compat)`);
+      resolve({ allowed: true, reason: 'timeout_compat' });
+    }, WAKE_ACK_TIMEOUT_MS);
+    if (timer.unref) timer.unref();
+    _pendingWake = { taskId, ws, resolve, timer };
+  });
+}
 
 // Outer backstop grace: must exceed cli-executor's watchdog SIGTERM->SIGKILL escalation (10s) so the watchdog's
 // result.timedOut path always resolves first and this timer only fires if the executor itself is wedged.
@@ -119,7 +163,8 @@ function sendMsg(ws, taskId, data) {
 // idle); `.terminate` (event closed) tears the whole pod down. Single-agent pods
 // (AGENT_ROLE="") ARE the step, so exiting is enough and the marker is harmless.
 const SENTINEL_DIR = '/data/workspace';
-function signalIdleExit() {
+function signalIdleExit({ isEviction = false } = {}) {
+  if (isEviction && !AGENT_ROLE) return;
   const name = AGENT_ROLE ? `.idle-${AGENT_ROLE}` : '.terminate';
   try { fs.writeFileSync(`${SENTINEL_DIR}/${name}`, ''); } catch {}
 }
@@ -128,26 +173,55 @@ function buildRegisterPayload(agentId = null) {
   const id = agentId || (EPHEMERAL
     ? (AGENT_ROLE ? `${AGENT_ROLE}-${os.hostname()}` : `oncall-${os.hostname()}`)
     : `${AGENT_ROLE}-${os.hostname()}`);
-  return {
+  const reconnectToken = state.getReconnectToken();
+  const regNonce = !reconnectToken ? (process.env.DARWIN_REG_NONCE || '') : '';
+  const payload = {
     type: 'register', agent_id: id, role: AGENT_ROLE,
     event_id: EVENT_ID || null, ephemeral: EPHEMERAL,
     capabilities: [], cli: AGENT_CLI, model: AGENT_MODEL,
     provider: inferProvider(AGENT_CLI, process.env),
     pod_name: os.hostname(), poisoned: state.isPoisoned(),
   };
+  if (reconnectToken) payload.reconnect_token = reconnectToken;
+  else if (regNonce) payload.reg_nonce = regNonce;
+  return payload;
 }
 
 async function handleServerMessage(ws, msg, cleanupActiveTask = null) {
   // Pong must fire immediately -- never gated behind awaited handlers
   if (msg.type === 'ping') { wsSend(ws, { type: 'pong' }); return; }
+  if (msg.type === 'register_ack') {
+    if (msg.reconnect_token) state.setReconnectToken(msg.reconnect_token);
+    console.log(`[${new Date().toISOString()}] Registered with Brain (${msg.agent_id || 'unknown'})`);
+    return;
+  }
   if (msg.type === 'task') await handleTask(ws, msg); // handleTask pauses/re-arms the idle timer itself
   else if (msg.type === 'cancel') handleCancel(msg);
   else if (msg.type === 'terminate') {
     console.log(`[${new Date().toISOString()}] Terminate received for ${msg.event_id || 'unknown'}`);
+    abortPendingWake('terminated', ws);
     if (cleanupActiveTask) cleanupActiveTask();
     try { fs.writeFileSync('/data/workspace/.terminate', ''); } catch {}
     if (_activeWs) try { _activeWs.close(); } catch {}
     process.exit(0);
+  }
+  else if (msg.type === 'wake_ack') {
+    if (msg.task_id) {
+      const settled = settlePendingWake(msg.task_id, true, 'wake_ack', msg.task_token || null);
+      if (settled && msg.task_token) {
+        state.setTaskToken(msg.task_id, msg.task_token);
+      } else if (!settled && state.getCurrentTask()?.taskId !== msg.task_id && _startingTask?.taskId !== msg.task_id) {
+        sendMsg(ws, msg.task_id, {
+          type: 'busy',
+          event_id: msg.event_id || EVENT_ID || '',
+          message: 'Wake ack arrived after timeout',
+        });
+      }
+    }
+  }
+  else if (msg.type === 'wake_rejected') {
+    console.warn(`[${new Date().toISOString()}] Wake rejected for ${msg.task_id || 'unknown'}: ${msg.reason || 'unknown'}`);
+    if (msg.task_id) settlePendingWake(msg.task_id, false, msg.reason || 'wake_rejected');
   }
   else if (msg.type === 'huddle_reply') {
     // Brain replied to a HuddleSendMessage -- resolve the held HTTP response
@@ -163,13 +237,22 @@ async function handleServerMessage(ws, msg, cleanupActiveTask = null) {
     state.pushBlackboardTurn(msg.turn, msg.event_status, msg.total_turns);
     console.log(`[${new Date().toISOString()}] Blackboard update: turn ${msg.turn?.turn || '?'} (${msg.turn?.actor || '?'}.${msg.turn?.action || '?'}), total=${msg.total_turns || '?'}`);
   } else if (msg.type === 'proactive_message') {
+    const boundEnvEventId = process.env.EVENT_ID || EVENT_ID;
+    const activeEventId = boundEnvEventId || state.getCurrentTask()?.eventId || _startingTask?.eventId || '';
+    if (activeEventId && msg.event_id && msg.event_id !== activeEventId) {
+      console.warn(`[${new Date().toISOString()}] Ignoring proactive_message for mismatched event ${msg.event_id || 'none'} (bound=${activeEventId})`);
+      return;
+    }
+    const stampedEventId = msg.event_id || activeEventId || state.getLastTaskContext()?.eventId || '';
     state.pushInboundMessage({
       from: msg.from || 'FRIDAY',
       content: msg.content || '',
-      event_id: msg.event_id || '',
+      event_id: stampedEventId,
     });
-    console.log(`[${new Date().toISOString()}] Proactive message received (${(msg.content || '').length} chars, event=${msg.event_id || 'current'})`);
-    tryWake(msg.from || 'FRIDAY', msg.content || '');
+    console.log(`[${new Date().toISOString()}] Proactive message received (${(msg.content || '').length} chars, event=${stampedEventId || 'current'})`);
+    tryWake(msg.from || 'FRIDAY', msg.content || '', msg.event_id || '').catch((err) => {
+      console.error(`[${new Date().toISOString()}] Wake failed:`, err?.message || err);
+    });
   }
 }
 
@@ -179,17 +262,15 @@ function startWSClient(brainUrl) {
     : `${AGENT_ROLE}-${os.hostname()}`;
   let backoff = BACKOFF_MIN;
   let reconnectTimer = null;
+  let currentSocket = null;
 
   function connect() {
     const ws = new WebSocket(brainUrl);
+    currentSocket = ws;
 
     ws.on('open', () => {
       _activeWs = ws;
       console.log(`[${new Date().toISOString()}] Connected to Brain: ${brainUrl}`);
-      if (backoff > BACKOFF_MIN) {
-        console.warn(`[${new Date().toISOString()}] WS reconnected -- inbound messages during disconnect were lost`);
-      }
-      backoff = BACKOFF_MIN;
       wsSend(ws, buildRegisterPayload(agentId));
       if (!_catalogSynced) {
         _catalogSynced = true;
@@ -201,20 +282,49 @@ function startWSClient(brainUrl) {
     ws.on('message', async (raw) => {
       let msg;
       try { msg = JSON.parse(raw.toString()); } catch (e) { return; }
-      await handleServerMessage(ws, msg, cleanupActiveTask);
+      if (msg.type === 'register_ack' || msg.type === 'task') {
+        if (backoff > BACKOFF_MIN) {
+          console.warn(`[${new Date().toISOString()}] WS reconnected -- inbound messages during disconnect were lost`);
+        }
+        backoff = BACKOFF_MIN;
+      }
+      try {
+        await handleServerMessage(ws, msg, cleanupActiveTask);
+      } catch (err) {
+        console.error(`[${new Date().toISOString()}] Unhandled WS message error (${msg?.type || 'unknown'}):`, err?.message || err);
+      }
     });
 
-    ws.on('close', () => {
+    ws.on('close', (code) => {
+      const isCurrent = _activeWs === ws || (currentSocket === ws && _activeWs === null);
+      console.log(`[${new Date().toISOString()}] Disconnected from Brain (code=${code}${isCurrent ? '' : ', stale'})`);
+      abortPendingWake(`ws_closed_${code}`, ws);
+      if (!isCurrent) return;
       _activeWs = null;
-      console.log(`[${new Date().toISOString()}] Disconnected from Brain`);
-      cleanupActiveTask();
+      cleanupActiveTask(ws);
+      if (code === 4001 || code === 4003) {
+        state.clearReconnectToken();
+        state.clearAllTaskTokens();
+        if (reconnectTimer) {
+          clearTimeout(reconnectTimer);
+          reconnectTimer = null;
+        }
+        clearIdleTimer();
+        console.log(`[${new Date().toISOString()}] Closed with ${code} -- exiting cleanly without reconnect`);
+        signalIdleExit({ isEviction: true });
+        process.exit(0);
+        return;
+      }
       scheduleReconnect();
     });
 
     ws.on('error', (err) => {
+      const isCurrent = _activeWs === ws || (currentSocket === ws && _activeWs === null);
+      console.error(`[${new Date().toISOString()}] WS error${isCurrent ? '' : ' (stale)'}: ${err.message}`);
+      abortPendingWake('ws_error', ws);
+      if (!isCurrent) return;
       _activeWs = null;
-      console.error(`[${new Date().toISOString()}] WS error: ${err.message}`);
-      cleanupActiveTask();
+      cleanupActiveTask(ws);
       scheduleReconnect();
     });
   }
@@ -229,16 +339,40 @@ function startWSClient(brainUrl) {
     }, backoff);
   }
 
-  function cleanupActiveTask() {
+  function cleanupActiveTask(closedWs = null) {
     const task = state.getCurrentTask();
-    if (!task) return;
-    console.log(`[${new Date().toISOString()}] Killing orphan for ${task.eventId} (disconnect)`);
-    if (task.timer) clearTimeout(task.timer);
-    if (task.child) killChild(task.child);
-    state.clearCurrentTask();
+    if (task && (!closedWs || task.ws === closedWs)) {
+      console.log(`[${new Date().toISOString()}] Killing orphan for ${task.eventId} (disconnect)`);
+      if (task.timer) clearTimeout(task.timer);
+      if (task.child) {
+        task.abort?.();
+        killChild(task.child);
+      } else {
+        task.abort?.();
+        task.releaseSlot?.();
+      }
+      if (task.taskId) state.clearTaskToken(task.taskId);
+      state.clearCurrentTask();
+    }
+    if (_startingTask && (!closedWs || _startingTask.ws === closedWs)) {
+      const starting = _startingTask;
+      _startingTask = null;
+      starting.aborted = true;
+      starting.abortController?.abort();
+      console.log(`[${new Date().toISOString()}] Aborting pre-CLI setup for ${starting.eventId || 'unknown'} (disconnect)`);
+      if (starting.taskId) state.clearTaskToken(starting.taskId);
+      starting.releaseSlot();
+    }
   }
 
   connect();
+}
+
+function pruneInboundMessages(targetEventId) {
+  const kept = state.drainInboundMessages().filter(
+    (entry) => Boolean(entry.event_id) && entry.event_id === targetEventId
+  );
+  for (const entry of kept) state.pushInboundMessage(entry);
 }
 
 // Pauses the ephemeral idle-exit timer for the whole handling window (setup + CLI run) and re-arms it afterwards.
@@ -249,15 +383,21 @@ async function handleTask(ws, msg) {
   }
   _activeTasks++;
   clearIdleTimer();
-  try {
-    await runTask(ws, msg);
-  } finally {
-    _activeTasks--;
+  let slotReleased = false;
+  const releaseSlot = () => {
+    if (slotReleased) return;
+    slotReleased = true;
+    _activeTasks = Math.max(0, _activeTasks - 1);
     if (_activeTasks === 0) resetIdleTimer();
+  };
+  try {
+    await runTask(ws, msg, releaseSlot);
+  } finally {
+    releaseSlot();
   }
 }
 
-async function runTask(ws, msg) {
+async function runTask(ws, msg, releaseSlot = () => {}) {
   const taskId = msg.task_id;
   const eventId = msg.event_id || 'unknown';
   const prompt = msg.prompt;
@@ -270,11 +410,23 @@ async function runTask(ws, msg) {
   // Task-scoped only: NEVER write this to process.env (a busy-rejected task would clobber the running task's lock).
   const workStyle = msg.work_style || 'autonomous';
 
+  const boundEventId = process.env.EVENT_ID || EVENT_ID;
+  const isEph = Boolean(EPHEMERAL || process.env.EPHEMERAL === 'true' || boundEventId);
+  if (isEph && boundEventId && (!msg.event_id || msg.event_id !== boundEventId)) {
+    console.warn(`[${new Date().toISOString()}] Rejecting task ${taskId}: event_id ${msg.event_id || 'missing'} differs from bound EVENT_ID ${boundEventId}`);
+    sendMsg(_activeWs || ws, taskId, {
+      type: 'error',
+      event_id: msg.event_id || boundEventId,
+      message: `Event mismatch: ephemeral sidecar bound to ${boundEventId}, got ${msg.event_id || 'missing'}`,
+    });
+    return;
+  }
+
   if (!role) {
     sendMsg(ws, taskId, { type: 'error', event_id: eventId, message: 'No role specified' });
     return;
   }
-  if (state.getCurrentTask()) {
+  if (_activeTasks > 1 || state.getCurrentTask()) {
     sendMsg(ws, taskId, { type: 'busy', event_id: eventId, message: 'Agent busy, task rejected.' });
     return;
   }
@@ -283,277 +435,415 @@ async function runTask(ws, msg) {
     return;
   }
 
+  const startedWithActiveWs = _activeWs === ws;
+  const setupAbort = new AbortController();
+  const startingRef = {
+    taskId,
+    eventId: msg.event_id || '',
+    ws,
+    aborted: false,
+    abortController: setupAbort,
+    releaseSlot,
+  };
+  const isStartingAborted = () => (
+    startingRef.aborted
+    || setupAbort.signal.aborted
+    || (startedWithActiveWs && _activeWs !== ws)
+    || (ws.readyState !== undefined && ws.readyState !== WebSocket.OPEN)
+  );
+  _startingTask = startingRef;
   state.resetCallbackResult();
   state.clearBlackboardCache();
+  pruneInboundMessages(msg.event_id);
+  if (msg.task_token) state.setTaskToken(taskId, msg.task_token);
   console.log(`[${new Date().toISOString()}] Task ${taskId}: ${eventId} (${prompt.length} chars, session: ${sessionId})`);
-
-  if (hasGitHubCredentials()) {
-    try {
-      const tokenMap = await discoverAndGenerateTokens();
-      setupGitCredentials(tokenMap, workDir);
-      setupGitHubTooling(tokenMap);
-      sendMsg(ws, taskId, { type: 'progress', event_id: eventId, message: 'GitHub credentials configured' });
-    } catch (err) {
-      sendMsg(ws, taskId, { type: 'progress', event_id: eventId, message: `GitHub creds failed: ${err.message}, continuing...` });
-    }
-  }
-  if (hasGitLabCredentials()) {
-    try {
-      const glToken = readGitLabToken();
-      setupGitLabCredentials(glToken, workDir);
-      setupGitLabTooling(glToken);
-      sendMsg(ws, taskId, { type: 'progress', event_id: eventId, message: `GitLab credentials configured (${GITLAB_HOST})` });
-    } catch (err) {
-      sendMsg(ws, taskId, { type: 'progress', event_id: eventId, message: `GitLab creds failed: ${err.message}, continuing...` });
-    }
-  }
-  await setupArgoCDMCP(role);
-  sendMsg(ws, taskId, { type: 'progress', event_id: eventId, message: 'ArgoCD MCP configured' });
-  if (hasJenkinsCredentials() && ['sysadmin', 'developer'].includes(role)) {
-    await setupJenkinsMCP();
-  }
-  await setupCLILogins();
-  setupRemoteK8sMCPs();
-  setupRegistryCredentials();
-  await ensureEventDocument(workDir, eventId);
-  if (hasGoogleServiceAccount()) {
-    try {
-      await setupGoogleAuthForAgy();
-      sendMsg(ws, taskId, { type: 'progress', event_id: eventId, message: 'Google agy auth configured' });
-    } catch (err) {
-      sendMsg(ws, taskId, { type: 'progress', event_id: eventId, message: `Google agy auth failed: ${err.message}, continuing...` });
-    }
-  }
-
-  const mode = msg.mode || '';
-  const roleTimeoutMs = resolveTimeoutMs(role || AGENT_ROLE);
-  const timeoutSec = mode.includes('implement')
-    ? (parsePositiveInt(process.env.TASK_TIMEOUT_IMPLEMENT, 0) || Math.round(roleTimeoutMs / 1000))
-    : (parsePositiveInt(process.env.TASK_TIMEOUT_DEFAULT, 0) || Math.round(roleTimeoutMs / 1000));
-  const backstopMs = computeBackstopMs(timeoutSec);
-
-  // Outer safety backstop (see ai-rule 3). Bound to THIS task: a stale chunk from a previous/cancelled task's
-  // child must never reset or leak a timer onto whatever task is current now.
-  let backstopTimer = null; // local handle: guarantees teardown in finally even if the task object was already dropped
-  function resetTimer() {
-    const task = state.getCurrentTask();
-    if (!task || task.taskId !== taskId) return;
-    if (task.timer) clearTimeout(task.timer);
-    if (backstopTimer) clearTimeout(backstopTimer);
-    const timer = setTimeout(() => {
-      const t = state.getCurrentTask();
-      if (!t || t.taskId !== taskId) return;
-      console.log(`[${new Date().toISOString()}] Task ${taskId} backstop timer fired (${backstopMs}ms) -- executor watchdog did not resolve`);
-      if (t.child) killChild(t.child);
-      sendMsg(ws, taskId, {
-        type: 'error', event_id: eventId, retryable: true,
-        error: `Task timed out after ${timeoutSec}s`,
-      });
-      state.clearCurrentTask();
-    }, backstopMs);
-    backstopTimer = timer;
-    task.timer = timer;
-  }
-
-  const wsProxy = {
-    get readyState() { return ws ? ws.readyState : 3; },
-    send(raw) {
-      if (!ws) return;
-      try {
-        const obj = JSON.parse(raw);
-        obj.task_id = taskId;
-        ws.send(JSON.stringify(obj));
-        if (obj.type === 'progress') resetTimer();
-      } catch (e) { try { ws.send(raw); } catch {} }
-    },
-    onActivity() {
-      resetTimer();
-    },
-  };
-
-  const aggUsage = { used_model: null, provider: inferProvider(AGENT_CLI, process.env), usage: null, usage_by_provider: {} };
-
   try {
-    // Set full task state BEFORE execution so callbacks (sendResults, sendMessage)
-    // can access ws + taskId immediately. executeCLIStreaming will overwrite the child field.
-    state.setCurrentTask({ eventId, ws, taskId, cwd: workDir, child: null, mode, model, effort, role, workStyle });
-    resetTimer();
-
-    restoreAllSkills();
-    swapActiveRules(role);
-    filterSkillsByRole(role);
-    filterSkillsByMode(mode);
-
-    // Role-gated pre-warm: security_analyst downloads vulnerability DBs before CLI spawn.
-    // MUST use async exec -- execSync blocks the event loop, starving WS heartbeats,
-    // which causes Brain to close the connection (heartbeat timeout ~30s).
-    if (role === 'security_analyst') {
-      const { exec } = require('child_process');
-      const execPromise = (cmd) => new Promise((resolve) => {
-        const child = exec(cmd, { timeout: 60000 }, (err) => resolve(!err));
-        child.on('error', () => resolve(false));
-      });
-      sendMsg(ws, taskId, { type: 'progress', event_id: eventId, message: 'Updating vulnerability databases...' });
-      const trivyOk = await execPromise('trivy fs --download-db-only 2>/dev/null');
-      const grypeOk = await execPromise('grype db update 2>/dev/null');
-      if (trivyOk || grypeOk) {
-        sendMsg(ws, taskId, { type: 'progress', event_id: eventId, message: 'Databases ready. Starting security scan.' });
-      } else {
-        sendMsg(ws, taskId, { type: 'progress', event_id: eventId, message: 'DB update skipped (will retry during scan). Proceeding.' });
+    if (hasGitHubCredentials()) {
+      try {
+        const tokenMap = await discoverAndGenerateTokens();
+        if (isStartingAborted()) return;
+        setupGitCredentials(tokenMap, workDir);
+        setupGitHubTooling(tokenMap);
+        sendMsg(ws, taskId, { type: 'progress', event_id: eventId, message: 'GitHub credentials configured' });
+      } catch (err) {
+        if (isStartingAborted()) return;
+        sendMsg(ws, taskId, { type: 'progress', event_id: eventId, message: `GitHub creds failed: ${err.message}, continuing...` });
+      }
+    }
+    if (isStartingAborted()) return;
+    if (hasGitLabCredentials()) {
+      try {
+        const glToken = readGitLabToken();
+        setupGitLabCredentials(glToken, workDir);
+        setupGitLabTooling(glToken);
+        sendMsg(ws, taskId, { type: 'progress', event_id: eventId, message: `GitLab credentials configured (${GITLAB_HOST})` });
+      } catch (err) {
+        if (isStartingAborted()) return;
+        sendMsg(ws, taskId, { type: 'progress', event_id: eventId, message: `GitLab creds failed: ${err.message}, continuing...` });
+      }
+    }
+    await setupArgoCDMCP(role, { signal: setupAbort.signal, isAborted: isStartingAborted });
+    if (isStartingAborted()) return;
+    sendMsg(ws, taskId, { type: 'progress', event_id: eventId, message: 'ArgoCD MCP configured' });
+    if (hasJenkinsCredentials() && ['sysadmin', 'developer'].includes(role)) {
+      await setupJenkinsMCP();
+      if (isStartingAborted()) return;
+    }
+    await setupCLILogins({ signal: setupAbort.signal, isAborted: isStartingAborted });
+    if (isStartingAborted()) return;
+    setupRemoteK8sMCPs();
+    setupRegistryCredentials();
+    await ensureEventDocument(workDir, eventId, msg.task_token || state.getTaskToken(taskId), {
+      signal: setupAbort.signal,
+      isAborted: isStartingAborted,
+    });
+    if (isStartingAborted()) return;
+    if (hasGoogleServiceAccount()) {
+      try {
+        await setupGoogleAuthForAgy({ signal: setupAbort.signal, isAborted: isStartingAborted });
+        if (isStartingAborted()) return;
+        sendMsg(ws, taskId, { type: 'progress', event_id: eventId, message: 'Google agy auth configured' });
+      } catch (err) {
+        if (isStartingAborted()) return;
+        sendMsg(ws, taskId, { type: 'progress', event_id: eventId, message: `Google agy auth failed: ${err.message}, continuing...` });
       }
     }
 
-    // A cancel/disconnect during the pre-warm await clears currentTask (child is still null, so nothing was killed).
-    // Never spawn a CLI for a task that is no longer current -- it would run as an orphan.
-    if (state.getCurrentTask()?.taskId !== taskId) {
-      console.log(`[${new Date().toISOString()}] Task ${taskId} no longer current after pre-warm (cancelled?) -- not spawning CLI`);
-      return;
+    const mode = msg.mode || '';
+    const roleTimeoutMs = resolveTimeoutMs(role || AGENT_ROLE);
+    const timeoutSec = mode.includes('implement')
+      ? (parsePositiveInt(process.env.TASK_TIMEOUT_IMPLEMENT, 0) || Math.round(roleTimeoutMs / 1000))
+      : (parsePositiveInt(process.env.TASK_TIMEOUT_DEFAULT, 0) || Math.round(roleTimeoutMs / 1000));
+    const backstopMs = computeBackstopMs(timeoutSec);
+
+    // Outer safety backstop (see ai-rule 3). Bound to THIS task: a stale chunk from a previous/cancelled task's
+    // child must never reset or leak a timer onto whatever task is current now.
+    let backstopTimer = null; // local handle: guarantees teardown in finally even if the task object was already dropped
+    function resetTimer() {
+      const task = state.getCurrentTask();
+      if (!task || task.taskId !== taskId) return;
+      if (task.timer) clearTimeout(task.timer);
+      if (backstopTimer) clearTimeout(backstopTimer);
+      const timer = setTimeout(() => {
+        const t = state.getCurrentTask();
+        if (!t || t.taskId !== taskId) return;
+        console.log(`[${new Date().toISOString()}] Task ${taskId} backstop timer fired (${backstopMs}ms) -- executor watchdog did not resolve`);
+        t.abort?.();
+        if (t.child) killChild(t.child);
+        sendMsg(ws, taskId, {
+          type: 'error', event_id: eventId, retryable: true,
+          error: `Task timed out after ${timeoutSec}s`,
+        });
+        state.clearTaskToken(taskId);
+        state.clearCurrentTask();
+      }, backstopMs);
+      backstopTimer = timer;
+      task.timer = timer;
     }
 
-    let result;
-    let retryDelay = CLI_429_INITIAL_DELAY_MS;
-    let retriesTaken = 0;
-    const mergeUsageFrom = (res) => {
-      if (!res) return;
-      if (res.used_model) aggUsage.used_model = res.used_model;
-      if (res.provider) aggUsage.provider = res.provider;
-      if (res.usage) {
-        if (!aggUsage.usage) aggUsage.usage = { ...res.usage };
-        else for (const [k, v] of Object.entries(res.usage)) aggUsage.usage[k] = (aggUsage.usage[k] || 0) + (Number(v) || 0);
-      }
-      if (res.usage_by_provider) {
-        for (const [prov, u] of Object.entries(res.usage_by_provider)) {
-          if (!aggUsage.usage_by_provider[prov]) aggUsage.usage_by_provider[prov] = { ...u };
-          else for (const [k, v] of Object.entries(u)) aggUsage.usage_by_provider[prov][k] = (aggUsage.usage_by_provider[prov][k] || 0) + (Number(v) || 0);
-        }
-      }
+    const wsProxy = {
+      get readyState() { return ws ? ws.readyState : 3; },
+      send(raw) {
+        if (!ws) return;
+        try {
+          const obj = JSON.parse(raw);
+          obj.task_id = taskId;
+          ws.send(JSON.stringify(obj));
+          if (obj.type === 'progress') resetTimer();
+        } catch (e) { try { ws.send(raw); } catch {} }
+      },
+      onActivity() {
+        resetTimer();
+      },
     };
 
-    for (let attempt = 0; attempt <= CLI_429_MAX_RETRIES; attempt++) {
-      if (attempt > 0) {
-        resetTimer();
-        console.log(`[429-RETRY] attempt ${attempt}/${CLI_429_MAX_RETRIES}, waiting ${retryDelay / 1000}s (event: ${eventId})`);
-        sendMsg(ws, taskId, {
-          type: 'progress', event_id: eventId,
-          message: `Rate limited (429). Retrying in ${retryDelay / 1000}s... (attempt ${attempt + 1})`,
-        });
-        await new Promise(r => setTimeout(r, retryDelay));
-        retryDelay *= CLI_429_BACKOFF_MULTIPLIER;
-        if (state.getCurrentTask()?.taskId !== taskId) {
-          console.log(`[${new Date().toISOString()}] Task ${taskId} no longer current after 429 backoff (cancelled?) -- not retrying`);
-          return;
-        }
+    const aggUsage = { used_model: null, provider: inferProvider(AGENT_CLI, process.env), usage: null, usage_by_provider: {} };
+    let skillsFiltered = false;
+    const restoreSkillsOnce = () => {
+      if (!skillsFiltered) return;
+      skillsFiltered = false;
+      restoreAllSkills();
+    };
+    const taskAbortCtrl = new AbortController();
 
-        prepareResultsDir(workDir);
-        state.resetCallbackResult();
-        resetTimer();
-        retriesTaken = attempt;
+    try {
+      if (isStartingAborted()) {
+        console.log(`[${new Date().toISOString()}] Task ${taskId} aborted/disconnected during pre-CLI setup -- aborting`);
+        return;
+      }
+      // Re-prune right before publishing currentTask in case a message slipped in before setup fenced it.
+      pruneInboundMessages(msg.event_id);
+      // Set full task state BEFORE execution so callbacks (sendResults, sendMessage)
+      // can access ws + taskId immediately. executeCLIStreaming will overwrite the child field.
+      state.setCurrentTask({
+        eventId, ws, taskId, cwd: workDir, child: null, mode, model, effort, role, workStyle,
+        abort: () => { restoreSkillsOnce(); taskAbortCtrl.abort(); },
+        releaseSlot,
+      });
+      if (_startingTask === startingRef) _startingTask = null;
+      resetTimer();
+
+      skillsFiltered = true;
+      restoreAllSkills();
+      swapActiveRules(role);
+      filterSkillsByRole(role);
+      filterSkillsByMode(mode);
+
+      // Role-gated pre-warm: security_analyst downloads vulnerability DBs before CLI spawn.
+      // MUST use async exec -- execSync blocks the event loop, starving WS heartbeats,
+      // which causes Brain to close the connection (heartbeat timeout ~30s).
+      if (role === 'security_analyst') {
+        const { exec } = require('child_process');
+        const execPromise = (cmd) => new Promise((resolve) => {
+          if (taskAbortCtrl.signal.aborted) { resolve(false); return; }
+          let settled = false;
+          const finish = (ok) => {
+            if (settled) return;
+            settled = true;
+            taskAbortCtrl.signal.removeEventListener('abort', onAbort);
+            resolve(ok);
+          };
+          const child = exec(cmd, { env: stripTaskTokens(process.env), timeout: 60000 }, (err) => finish(!err));
+          const onAbort = () => {
+            killChild(child);
+            finish(false);
+          };
+          taskAbortCtrl.signal.addEventListener('abort', onAbort, { once: true });
+          child.on('error', () => finish(false));
+        });
+        sendMsg(ws, taskId, { type: 'progress', event_id: eventId, message: 'Updating vulnerability databases...' });
+        const trivyOk = await execPromise('trivy fs --download-db-only 2>/dev/null');
+        if (isStartingAborted() || taskAbortCtrl.signal.aborted || state.getCurrentTask()?.taskId !== taskId) return;
+        const grypeOk = await execPromise('grype db update 2>/dev/null');
+        if (isStartingAborted() || taskAbortCtrl.signal.aborted || state.getCurrentTask()?.taskId !== taskId) return;
+        if (trivyOk || grypeOk) {
+          sendMsg(ws, taskId, { type: 'progress', event_id: eventId, message: 'Databases ready. Starting security scan.' });
+        } else {
+          sendMsg(ws, taskId, { type: 'progress', event_id: eventId, message: 'DB update skipped (will retry during scan). Proceeding.' });
+        }
       }
 
-      try {
-        result = await executeCLIStreaming(wsProxy, eventId, prompt, {
-          autoApprove, cwd: workDir, sessionId, model, effort, role, workStyle,
-        });
-        mergeUsageFrom(result);
-      } catch (spawnErr) {
-        if (state.isPoisoned() || isPoisonedProcessFailure({ errorCode: spawnErr.code, errorMessage: spawnErr.message })) {
-          state.markPoisoned(spawnErr.message || String(spawnErr));
-          const errText = spawnErr.message || String(spawnErr);
-          result = { status: 'failed', poisoned: true, stderr: errText, output: errText, stdout: '' };
+      // A cancel/disconnect during the pre-warm await clears currentTask (child is still null, so nothing was killed).
+      // Never spawn a CLI for a task that is no longer current -- it would run as an orphan.
+      if (isStartingAborted() || taskAbortCtrl.signal.aborted || state.getCurrentTask()?.taskId !== taskId) {
+        console.log(`[${new Date().toISOString()}] Task ${taskId} no longer current after pre-warm (cancelled/disconnected?) -- not spawning CLI`);
+        return;
+      }
+
+      let result;
+      let retryDelay = CLI_429_INITIAL_DELAY_MS;
+      let retriesTaken = 0;
+      const mergeUsageFrom = (res) => {
+        if (!res) return;
+        if (res.used_model) aggUsage.used_model = res.used_model;
+        if (res.provider) aggUsage.provider = res.provider;
+        if (res.usage) {
+          if (!aggUsage.usage) aggUsage.usage = { ...res.usage };
+          else for (const [k, v] of Object.entries(res.usage)) aggUsage.usage[k] = (aggUsage.usage[k] || 0) + (Number(v) || 0);
+        }
+        if (res.usage_by_provider) {
+          for (const [prov, u] of Object.entries(res.usage_by_provider)) {
+            if (!aggUsage.usage_by_provider[prov]) aggUsage.usage_by_provider[prov] = { ...u };
+            else for (const [k, v] of Object.entries(u)) aggUsage.usage_by_provider[prov][k] = (aggUsage.usage_by_provider[prov][k] || 0) + (Number(v) || 0);
+          }
+        }
+      };
+
+      const isTaskAborted = () => isStartingAborted() || taskAbortCtrl.signal.aborted || state.getCurrentTask()?.taskId !== taskId;
+
+      for (let attempt = 0; attempt <= CLI_429_MAX_RETRIES; attempt++) {
+        if (attempt > 0) {
+          if (isTaskAborted()) break;
+          resetTimer();
+          console.log(`[429-RETRY] attempt ${attempt}/${CLI_429_MAX_RETRIES}, waiting ${retryDelay / 1000}s (event: ${eventId})`);
+          sendMsg(ws, taskId, {
+            type: 'progress', event_id: eventId,
+            message: `Rate limited (429). Retrying in ${retryDelay / 1000}s... (attempt ${attempt + 1})`,
+          });
+          await new Promise((resolve) => {
+            if (taskAbortCtrl.signal.aborted) { resolve(); return; }
+            const onAbort = () => { clearTimeout(t); resolve(); };
+            const t = setTimeout(() => {
+              taskAbortCtrl.signal.removeEventListener('abort', onAbort);
+              resolve();
+            }, retryDelay);
+            taskAbortCtrl.signal.addEventListener('abort', onAbort, { once: true });
+          });
+          retryDelay *= CLI_429_BACKOFF_MULTIPLIER;
+          if (isTaskAborted()) {
+            console.log(`[${new Date().toISOString()}] Task ${taskId} no longer current after 429 backoff (cancelled?) -- not retrying`);
+            return;
+          }
+
+          prepareResultsDir(workDir);
+          state.resetCallbackResult();
+          resetTimer();
+          retriesTaken = attempt;
+        }
+
+        try {
+          result = await executeCLIStreaming(wsProxy, eventId, prompt, {
+            autoApprove, cwd: workDir, sessionId, model, effort, role, workStyle,
+            signal: taskAbortCtrl.signal,
+            isAborted: () => taskAbortCtrl.signal.aborted || isStartingAborted(),
+          });
+          mergeUsageFrom(result);
+        } catch (spawnErr) {
+          if (state.isPoisoned() || isPoisonedProcessFailure({ errorCode: spawnErr.code, errorMessage: spawnErr.message })) {
+            state.markPoisoned(spawnErr.message || String(spawnErr));
+            const errText = spawnErr.message || String(spawnErr);
+            result = { status: 'failed', poisoned: true, stderr: errText, output: errText, stdout: '' };
+            break;
+          }
+          if (!isTaskAborted() && attempt < CLI_429_MAX_RETRIES && is429Error(spawnErr.message)) {
+            console.log(`[429-RETRY] spawn error on attempt ${attempt + 1}, will retry: ${spawnErr.message}`);
+            result = { status: 'failed', stderr: spawnErr.message, stdout: '' };
+            continue;
+          }
+          throw spawnErr;
+        } finally {
+          const cur = state.getCurrentTask();
+          if (cur && cur.taskId === taskId) cur.child = null;
+        }
+
+        if (isTaskAborted()) break;
+        if (result.status !== 'failed') break;
+        if (result.timedOut) break;
+        if (result.poisoned || state.isPoisoned()) break;
+        if (!is429Error(result.stderr)) break;
+        if (state.getCallbackResult()) {
+          result = { ...result, status: 'success', output: state.getCallbackResult(), source: 'callback' };
           break;
         }
-        if (attempt < CLI_429_MAX_RETRIES && is429Error(spawnErr.message)) {
-          console.log(`[429-RETRY] spawn error on attempt ${attempt + 1}, will retry: ${spawnErr.message}`);
-          result = { status: 'failed', stderr: spawnErr.message, stdout: '' };
-          continue;
-        }
-        throw spawnErr;
       }
 
-      if (result.status !== 'failed') break;
-      if (result.timedOut) break;
-      if (result.poisoned || state.isPoisoned()) break;
-      if (!is429Error(result.stderr)) break;
-      if (state.getCallbackResult()) {
-        result = { ...result, status: 'success', output: state.getCallbackResult(), source: 'callback' };
-        break;
+      if (isTaskAborted()) return;
+
+      if (result.status !== 'failed' && retriesTaken > 0) {
+        console.log(`[429-RETRY] Recovered after ${retriesTaken} retries for ${eventId}`);
       }
-    }
+      if (result.status === 'failed' && is429Error(result.stderr)) {
+        console.log(`[429-RETRY] All retries exhausted for ${eventId}, returning failed result`);
+      }
 
-    if (result.status !== 'failed' && retriesTaken > 0) {
-      console.log(`[429-RETRY] Recovered after ${retriesTaken} retries for ${eventId}`);
-    }
-    if (result.status === 'failed' && is429Error(result.stderr)) {
-      console.log(`[429-RETRY] All retries exhausted for ${eventId}, returning failed result`);
-    }
-
-    const cur = state.getCurrentTask();
-    if (cur?.timer) clearTimeout(cur.timer);
-    if (cur?.taskId === taskId) {
-      const hasByProv = Object.keys(aggUsage.usage_by_provider).length > 0;
-      sendMsg(ws, taskId, {
-        type: 'result', event_id: eventId, session_id: result.sessionId || null,
-        status: result.status, output: result.output || result.stdout || (result.status === 'failed' ? result.stderr : '') || '',
-        source: result.source || 'stdout',
-        poisoned: Boolean(result.poisoned || state.isPoisoned()),
-        callback_result: result.callback_result ?? state.getCallbackResult() ?? null,
-        used_model: aggUsage.used_model,
-        provider: aggUsage.provider,
-        usage: aggUsage.usage,
-        usage_by_provider: hasByProv ? aggUsage.usage_by_provider : null,
-      });
-      state.saveLastTaskContext({ sessionId: result.sessionId || null, eventId, cwd: workDir });
-      state.clearCurrentTask();
+      const cur = state.getCurrentTask();
+      if (cur?.timer) clearTimeout(cur.timer);
+      if (cur?.taskId === taskId) {
+        const hasByProv = Object.keys(aggUsage.usage_by_provider).length > 0;
+        sendMsg(ws, taskId, {
+          type: 'result', event_id: eventId, session_id: result.sessionId || null,
+          status: result.status, output: result.output || result.stdout || (result.status === 'failed' ? result.stderr : '') || '',
+          source: result.source || 'stdout',
+          poisoned: Boolean(result.poisoned || state.isPoisoned()),
+          callback_result: result.callback_result ?? state.getCallbackResult() ?? null,
+          used_model: aggUsage.used_model,
+          provider: aggUsage.provider,
+          usage: aggUsage.usage,
+          usage_by_provider: hasByProv ? aggUsage.usage_by_provider : null,
+        });
+        state.saveLastTaskContext({ sessionId: result.sessionId || null, eventId, cwd: workDir });
+        state.clearTaskToken(taskId);
+        state.clearCurrentTask();
+      }
+    } catch (err) {
+      const cur = state.getCurrentTask();
+      if (cur?.timer) clearTimeout(cur.timer);
+      if (cur?.taskId === taskId) {
+        sendMsg(ws, taskId, {
+          type: 'error', event_id: eventId, message: err.message,
+          poisoned: state.isPoisoned(),
+          callback_result: state.getCallbackResult() || null,
+          provider: inferProvider(AGENT_CLI, process.env),
+          ...(aggUsage.usage ? { usage: aggUsage.usage, usage_by_provider: aggUsage.usage_by_provider } : {}),
+        });
+        state.saveLastTaskContext({ sessionId: cur?.sessionId || null, eventId, cwd: workDir });
+        state.clearTaskToken(taskId);
+        state.clearCurrentTask();
+      }
+    } finally {
+      if (backstopTimer) { clearTimeout(backstopTimer); backstopTimer = null; }
+      restoreSkillsOnce();
     }
   } catch (err) {
+    const msgText = err?.message || String(err);
+    console.error(`[${new Date().toISOString()}] Task ${taskId} setup failed:`, msgText);
     const cur = state.getCurrentTask();
-    if (cur?.timer) clearTimeout(cur.timer);
     if (cur?.taskId === taskId) {
-      sendMsg(ws, taskId, {
-        type: 'error', event_id: eventId, message: err.message,
-        poisoned: state.isPoisoned(),
-        callback_result: state.getCallbackResult() || null,
-        provider: inferProvider(AGENT_CLI, process.env),
-        ...(aggUsage.usage ? { usage: aggUsage.usage, usage_by_provider: aggUsage.usage_by_provider } : {}),
-      });
-      state.saveLastTaskContext({ sessionId: cur?.sessionId || null, eventId, cwd: workDir });
+      if (cur.timer) clearTimeout(cur.timer);
       state.clearCurrentTask();
     }
+    if (!isStartingAborted()) {
+      sendMsg(ws, taskId, { type: 'error', event_id: eventId, message: msgText, error: msgText });
+    }
+    throw err;
   } finally {
-    if (backstopTimer) { clearTimeout(backstopTimer); backstopTimer = null; }
-    restoreAllSkills();
+    if (_startingTask === startingRef) _startingTask = null;
+    if (!startingRef.aborted) state.clearTaskToken(taskId);
   }
 }
 
 function handleCancel(msg) {
   const task = state.getCurrentTask();
-  if (!task || task.taskId !== msg.task_id) return;
-  console.log(`[${new Date().toISOString()}] Cancelling task ${msg.task_id}`);
-  if (task.timer) clearTimeout(task.timer);
-  if (task.child) killChild(task.child);
-  sendMsg(task.ws, msg.task_id, {
-    type: 'result', event_id: task.eventId,
-    output: 'Cancelled by Brain', source: 'cancel',
-  });
-  state.clearCurrentTask();
+  if (task && task.taskId === msg.task_id) {
+    console.log(`[${new Date().toISOString()}] Cancelling task ${msg.task_id}`);
+    if (task.timer) clearTimeout(task.timer);
+    if (task.child) {
+      task.abort?.();
+      killChild(task.child);
+    } else {
+      task.abort?.();
+      task.releaseSlot?.();
+    }
+    sendMsg(task.ws, msg.task_id, {
+      type: 'result', event_id: task.eventId,
+      output: 'Cancelled by Brain', source: 'cancel',
+    });
+    state.clearTaskToken(msg.task_id);
+    state.clearCurrentTask();
+    return;
+  }
+  if (_startingTask && _startingTask.taskId === msg.task_id) {
+    const starting = _startingTask;
+    _startingTask = null;
+    starting.aborted = true;
+    starting.abortController?.abort();
+    console.log(`[${new Date().toISOString()}] Cancelling pre-CLI task ${msg.task_id}`);
+    sendMsg(starting.ws, msg.task_id, {
+      type: 'result', event_id: starting.eventId || 'unknown',
+      output: 'Cancelled by Brain', source: 'cancel',
+    });
+    state.clearTaskToken(msg.task_id);
+    starting.releaseSlot();
+  }
 }
 
-function tryWake(from, content, eventId) {
+async function tryWake(from, content, eventId) {
   if (state.isPoisoned()) return;
-  if (state.getCurrentTask()) return;
+  if (_activeTasks > 0 || state.getCurrentTask()) return;
   if (_isWaking) return;
-  if (!_activeWs) return;
+  const ws = _activeWs;
+  if (!ws || ws.readyState !== WebSocket.OPEN) return;
 
   const ctx = state.getLastTaskContext();
-  const resolvedEventId = eventId || (ctx && ctx.eventId) || '';
+  const boundEnvEventId = process.env.EVENT_ID || EVENT_ID;
+  if (boundEnvEventId && eventId && eventId !== boundEnvEventId) {
+    console.warn(`[${new Date().toISOString()}] Wake refused: event_id ${eventId} differs from EVENT_ID ${boundEnvEventId}`);
+    return;
+  }
+  if (ctx?.eventId && eventId && eventId !== ctx.eventId) {
+    console.warn(`[${new Date().toISOString()}] Wake refused: event_id ${eventId} differs from bound session ${ctx.eventId}`);
+    return;
+  }
+  const resolvedEventId = eventId || boundEnvEventId || (ctx && ctx.eventId) || '';
   if (!resolvedEventId) return;
 
   _isWaking = true;
   clearIdleTimer(); // waking = work is imminent; handleTask also pauses/re-arms
   const wakeTaskMode = 'implement';
+  const wakeTaskId = `wake-${Date.now()}-${crypto.randomUUID().slice(0, 8)}`;
   const syntheticMsg = {
     type: 'task',
-    task_id: `wake-${Date.now()}`,
+    task_id: wakeTaskId,
     event_id: resolvedEventId,
     session_id: ctx?.sessionId || null,
     prompt: `You have a pending message from your teammate (${from}). Read the event document at events/event-${resolvedEventId}.md for context, then check your inbox with team_read_teammate_notes and respond.`,
@@ -561,17 +851,48 @@ function tryWake(from, content, eventId) {
     autoApprove: true,
     mode: wakeTaskMode,
   };
-  console.log(`[${new Date().toISOString()}] Wake triggered: event ${resolvedEventId} (from: ${from}, session: ${ctx?.sessionId || 'new'})`);
-  wsSend(_activeWs, {
-    type: 'wake_register',
-    task_id: syntheticMsg.task_id,
-    event_id: resolvedEventId,
-    role: AGENT_ROLE,
-    mode: wakeTaskMode,
-  });
-  handleTask(_activeWs, syntheticMsg)
-    .catch(err => console.error(`[${new Date().toISOString()}] Wake failed:`, err.message))
-    .finally(() => { _isWaking = false; });
+  try {
+    console.log(`[${new Date().toISOString()}] Wake triggered: event ${resolvedEventId} (from: ${from}, session: ${ctx?.sessionId || 'new'})`);
+    const ackPromise = waitForWakeAck(ws, wakeTaskId);
+    wsSend(ws, {
+      type: 'wake_register',
+      task_id: wakeTaskId,
+      event_id: resolvedEventId,
+      role: AGENT_ROLE,
+      mode: wakeTaskMode,
+    });
+    const ack = await ackPromise;
+    if (!ack.allowed) {
+      console.warn(`[${new Date().toISOString()}] Wake aborted for ${wakeTaskId}: ${ack.reason || 'rejected'}`);
+      return;
+    }
+    if (ack.taskToken) {
+      syntheticMsg.task_token = ack.taskToken;
+      state.setTaskToken(wakeTaskId, ack.taskToken);
+    }
+    if (state.isPoisoned() || _activeTasks > 0 || state.getCurrentTask() || _activeWs !== ws || ws.readyState !== WebSocket.OPEN) {
+      console.warn(`[${new Date().toISOString()}] Wake ${wakeTaskId} preempted after ack -- not spawning CLI`);
+      if (_activeWs === ws && _activeWs.readyState === WebSocket.OPEN) {
+        wsSend(_activeWs, {
+          type: 'busy',
+          task_id: wakeTaskId,
+          event_id: resolvedEventId,
+          message: 'Wake preempted',
+        });
+      }
+      return;
+    }
+    await handleTask(ws, syntheticMsg);
+  } catch (err) {
+    console.error(`[${new Date().toISOString()}] Wake failed:`, err.message);
+  } finally {
+    state.clearTaskToken(wakeTaskId);
+    settlePendingWake(wakeTaskId, false, 'finally');
+    _isWaking = false;
+    if (_activeWs === ws && ws.readyState === WebSocket.OPEN && !state.getCurrentTask() && _activeTasks === 0) {
+      resetIdleTimer();
+    }
+  }
 }
 
 module.exports = {
