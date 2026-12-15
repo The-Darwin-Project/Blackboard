@@ -1111,6 +1111,7 @@ class TestRevocationHooks:
         drv = TokenLifecycleDriver()
         drv.install_runtime_port()
         try:
+            await drv.persist_event("evt-res-1")
             tok = await drv.adapter.mint(TaskTokenClaims(
                 task_id="task-res-1",
                 event_id="evt-res-1",
@@ -1370,7 +1371,9 @@ class TestBatchCTokenLifecycleRegressions:
             assert 0 < ttl_old <= 60, f"H3: 1006 reconnect must set grace TTL <= 60s on R1, got {ttl_old}"
             assert await drv.adapter.verify_reconnect(r_new) == ("dev-h3-rot", "evt-h3-b", "developer")
 
-            await drv.redis.delete(f"darwin:ws_reconnect:{hashlib.sha256(r_old.encode('utf-8')).hexdigest()}")
+            await drv.adapter.revoke_reconnect(
+                "dev-h3-rot", "evt-h3-b", role="developer", exclude_token=r_new, grace_ttl_s=0,
+            )
             ws_replay = await drv.run_ws_session([
                 _register_frame("dev-h3-rot", role="developer", event_id="evt-h3-b", ephemeral=True, pod_name="pod-b1", reconnect_token=r_old),
             ])
@@ -1634,6 +1637,7 @@ class TestBatchCTokenLifecycleRegressions:
                 poll_interval_sec=0.05,
                 stall_timeout_sec=0.5,
                 token_port=failing_port,
+                nonce_secret_port=MagicMock(create_nonce_secret=AsyncMock(), delete_nonce_secret=AsyncMock()),
             )
             with (
                 patch("src.agents.ephemeral_provisioner.asyncio.sleep", AsyncMock()),
@@ -2509,16 +2513,23 @@ class TestRound3ReviewRegressions:
                 async def mint_reconnect(self, agent_id: str, event_id: str, role: str) -> str:
                     raise RedisError("mint reconnect down")
 
-                async def verify_reconnect(self, token: str) -> tuple[str, str, str] | None:
-                    return await drv.adapter.verify_reconnect(token)
+                async def verify_reconnect(self, token: str, *, consume_grace: bool = False) -> tuple[str, str, str] | None:
+                    return await drv.adapter.verify_reconnect(token, consume_grace=consume_grace)
 
                 async def renew_reconnect(self, agent_id: str, event_id: str) -> None:
                     await drv.adapter.renew_reconnect(agent_id, event_id)
 
                 async def revoke_reconnect(
-                    self, agent_id: str, event_id: str, role: str | None = None, exclude_token: str | None = None,
+                    self,
+                    agent_id: str,
+                    event_id: str,
+                    role: str | None = None,
+                    exclude_token: str | None = None,
+                    grace_ttl_s: int = 0,
                 ) -> None:
-                    await drv.adapter.revoke_reconnect(agent_id, event_id, role=role, exclude_token=exclude_token)
+                    await drv.adapter.revoke_reconnect(
+                        agent_id, event_id, role=role, exclude_token=exclude_token, grace_ttl_s=grace_ttl_s,
+                    )
 
             port = _ConsumeOnlyPort()
             assert not hasattr(port, "verify_reg_nonce")
@@ -2607,12 +2618,12 @@ class TestRound3ReviewRegressions:
             orig_vr = drv.adapter.verify_reconnect
             vr_calls = 0
 
-            async def _vr_fail_on_second(tok: str):
+            async def _vr_fail_on_second(tok: str, *, consume_grace: bool = False):
                 nonlocal vr_calls
                 vr_calls += 1
                 if vr_calls == 2:
                     raise exc_factory()
-                return await orig_vr(tok)
+                return await orig_vr(tok, consume_grace=consume_grace)
 
             with patch.object(drv.adapter, "verify_reconnect", side_effect=_vr_fail_on_second):
                 ws_vr2 = await drv.run_ws_session([
@@ -2656,8 +2667,12 @@ class TestRound3ReviewRegressions:
             ws1 = FakeAgentWS()
             ws1.receive_json = AsyncMock(side_effect=_ws1_recv)
 
+            ws1_r2 = ""
+
             async def _ws1_send(payload: dict) -> None:
+                nonlocal ws1_r2
                 if payload.get("type") == "register_ack":
+                    ws1_r2 = str(payload.get("reconnect_token") or "")
                     ws1_in_ack.set()
                     await release_ws1_ack.wait()
                 ws1.sent.append(dict(payload))
@@ -2665,15 +2680,17 @@ class TestRound3ReviewRegressions:
             ws1.send_json = AsyncMock(side_effect=_ws1_send)  # type: ignore[method-assign]
 
             ws2_prelock_verified = asyncio.Event()
+            release_ws2_post_verify = asyncio.Event()
             orig_vr = drv.adapter.verify_reconnect
             vr_count = 0
 
-            async def _spy_vr(tok: str):
+            async def _spy_vr(tok: str, *, consume_grace: bool = False):
                 nonlocal vr_count
                 vr_count += 1
-                res = await orig_vr(tok)
+                res = await orig_vr(tok, consume_grace=consume_grace)
                 if vr_count == 1:
                     ws2_prelock_verified.set()
+                    await release_ws2_post_verify.wait()
                 return res
 
             t1 = asyncio.create_task(
@@ -2696,7 +2713,10 @@ class TestRound3ReviewRegressions:
                 )
                 try:
                     await asyncio.wait_for(ws2_prelock_verified.wait(), timeout=2.0)
-                    await asyncio.sleep(0.02)
+                    await drv.adapter.revoke_reconnect(
+                        "dev-l305", "evt-l305", exclude_token=ws1_r2, grace_ttl_s=0,
+                    )
+                    release_ws2_post_verify.set()
                     release_ws1_ack.set()
                     await asyncio.wait_for(t2, timeout=2.0)
 
@@ -2708,6 +2728,7 @@ class TestRound3ReviewRegressions:
                     r2 = next(m for m in ws1.sent if m.get("type") == "register_ack")["reconnect_token"]
                     assert await drv.adapter.verify_reconnect(r2) == ("dev-l305", "evt-l305", "developer")
                 finally:
+                    release_ws2_post_verify.set()
                     release_ws1_ack.set()
                     release_ws1_conn.set()
                     await asyncio.gather(t1, t2, return_exceptions=True)

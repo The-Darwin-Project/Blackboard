@@ -488,7 +488,10 @@ class AgentRegistry:
 
     async def is_pod_poisoned(self, event_id: str, pod_name: str) -> bool:
         async with self._lock:
-            return pod_name in self._poisoned_pods.get(event_id, set())
+            poisoned = self._poisoned_pods.get(event_id, set())
+            if not pod_name:
+                return bool(poisoned)
+            return pod_name in poisoned
 
     async def clear_poisoned_pods(self, event_id: str) -> None:
         async with self._lock:

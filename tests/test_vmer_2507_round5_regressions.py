@@ -960,37 +960,30 @@ async def test_r5_m4_evict_locked_does_not_hold_lock_across_slow_ws_close() -> N
 async def test_r5_l3_l4_revoke_reconnect_typeerror_fallback_and_orphan_close_revokes_reconnect(
     monkeypatch,
 ) -> None:
-    """R5-L3 & R5-L4: _revoke_reconnect still revokes when custom TaskTokenPort raises TypeError on exclude_token; orphan WS close revokes reconnect_token."""
+    """R5-L3 (R3-M1 synced) & R5-L4: _revoke_reconnect forwards canonical args cleanly; orphan WS close revokes reconnect_token."""
     monkeypatch.setenv("DARWIN_TASK_TOKEN_MODE", "enforce")
     drv = Round5Driver()
     drv.install_runtime_port()
     try:
-        # R5-L3 (a): Custom port accepting (agent_id, event_id, role=None) without exclude_token
-        calls_role: list[tuple[str, str, str | None]] = []
+        # R3-M1 synchronized stub matching canonical TaskTokenPort.revoke_reconnect signature
+        calls_canonical: list[tuple[str, str, str | None, str | None, int]] = []
 
-        class _PortNoExclude:
-            async def revoke_reconnect(self, agent_id: str, event_id: str, role: str | None = None) -> None:
-                calls_role.append((agent_id, event_id, role))
-
-        await _revoke_reconnect(
-            _PortNoExclude(), "dev-l3", "evt-l3", role="developer", exclude_token="tok-new",  # type: ignore[arg-type]
-        )
-        assert calls_role == [("dev-l3", "evt-l3", "developer")], (
-            f"_revoke_reconnect skipped revocation on TypeError for exclude_token: {calls_role}"
-        )
-
-        # R5-L3 (b): Legacy port accepting only (agent_id, event_id)
-        calls_min: list[tuple[str, str]] = []
-
-        class _PortMinimal:
-            async def revoke_reconnect(self, agent_id: str, event_id: str) -> None:
-                calls_min.append((agent_id, event_id))
+        class _PortCanonical:
+            async def revoke_reconnect(
+                self,
+                agent_id: str,
+                event_id: str,
+                role: str | None = None,
+                exclude_token: str | None = None,
+                grace_ttl_s: int = 0,
+            ) -> None:
+                calls_canonical.append((agent_id, event_id, role, exclude_token, grace_ttl_s))
 
         await _revoke_reconnect(
-            _PortMinimal(), "dev-l3-min", "evt-l3-min", role="developer", exclude_token="tok-new",  # type: ignore[arg-type]
+            _PortCanonical(), "dev-l3", "evt-l3", role="developer", exclude_token="tok-new",  # type: ignore[arg-type]
         )
-        assert calls_min == [("dev-l3-min", "evt-l3-min")], (
-            f"_revoke_reconnect skipped minimal fallback on TypeError for exclude_token: {calls_min}"
+        assert calls_canonical == [("dev-l3", "evt-l3", "developer", "tok-new", 0)], (
+            f"_revoke_reconnect did not forward canonical signature args: {calls_canonical}"
         )
 
         # R5-L4: Orphaned WS close (event closed/missing at L632-637) revokes reconnect_token

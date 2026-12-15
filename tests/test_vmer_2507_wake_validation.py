@@ -249,22 +249,61 @@ async def test_t18_wake_missing_or_closed_event_rejected() -> None:
     drv = WakeValidationDriver()
     try:
         assert drv.bb is not None
-        # Case A: missing event (non-ephemeral bound to evt-missing so register doesn't orphan-terminate)
-        sent_missing = await drv.run_ws_session([
-            _register_frame("dev-miss", role="developer", event_id="evt-missing", ephemeral=False),
-            _wake_frame("wake-missing", event_id="evt-missing", role="developer"),
-        ])
+
+        async def _run_wake_after_mutation(agent_id: str, eid: str, task_id: str, mutate_bb) -> list[dict]:
+            sent: list[dict] = []
+            ws = AsyncMock()
+            step = 0
+
+            async def _recv() -> dict:
+                nonlocal step
+                step += 1
+                if step == 1:
+                    return _register_frame(agent_id, role="developer", event_id=eid, ephemeral=False)
+                if step == 2:
+                    await mutate_bb()
+                    return _wake_frame(task_id, event_id=eid, role="developer")
+                raise WebSocketDisconnect()
+
+            async def _on_wake(data: dict, aid: str) -> None:
+                drv.wake_calls.append((dict(data), aid))
+
+            ws.receive_json = AsyncMock(side_effect=_recv)
+            ws.send_json = AsyncMock(side_effect=lambda payload: sent.append(dict(payload)))
+            await agent_websocket_handler(
+                ws,
+                drv.registry,
+                drv.bridge,
+                blackboard=drv.bb,
+                on_wake=_on_wake,
+                session_store=drv.session_store,
+            )
+            await asyncio.sleep(0)
+            return sent
+
+        # Case A: event active at register, then removed/expired before wake_register arrives
+        await drv.persist_event("evt-missing", status=EventStatus.ACTIVE)
+
+        async def _expire_missing() -> None:
+            assert drv.bb is not None
+            await drv.bb.redis.delete(f"{drv.bb.EVENT_PREFIX}evt-missing")
+            await drv.bb.redis.srem(drv.bb.EVENT_ACTIVE, "evt-missing")
+
+        sent_missing = await _run_wake_after_mutation("dev-miss", "evt-missing", "wake-missing", _expire_missing)
+        assert any(m.get("type") == "register_ack" for m in sent_missing)
         assert any(m.get("type") == "wake_rejected" and m.get("task_id") == "wake-missing" for m in sent_missing)
         assert not any(m.get("type") == "wake_ack" for m in sent_missing)
         assert drv.wake_calls == []
         assert drv.bridge.get_queue("wake-missing") is None
 
-        # Case B: closed event
-        await drv.persist_event("evt-closed", status=EventStatus.CLOSED)
-        sent_closed = await drv.run_ws_session([
-            _register_frame("dev-closed", role="developer", event_id="evt-closed", ephemeral=False),
-            _wake_frame("wake-closed", event_id="evt-closed", role="developer"),
-        ])
+        # Case B: event active at register, then closed before wake_register arrives
+        await drv.persist_event("evt-closed", status=EventStatus.ACTIVE)
+
+        async def _close_evt() -> None:
+            await drv.persist_event("evt-closed", status=EventStatus.CLOSED)
+
+        sent_closed = await _run_wake_after_mutation("dev-closed", "evt-closed", "wake-closed", _close_evt)
+        assert any(m.get("type") == "register_ack" for m in sent_closed)
         assert any(m.get("type") == "wake_rejected" and m.get("task_id") == "wake-closed" for m in sent_closed)
         assert not any(m.get("type") == "wake_ack" for m in sent_closed)
         assert drv.wake_calls == []

@@ -7,7 +7,7 @@ from __future__ import annotations
 import json, secrets, time
 from dataclasses import asdict
 from typing import Any
-from src.adapters.task_token_reconnect import _NONCE, _REC, _REC_AGENT, _REC_EVT, REG_NONCE_TTL_S, TASK_TOKEN_TTL_S, TaskTokenReconnectMixin, _decode, loads_dict, parse_rec_member, sadd_ttl, sha256_hex
+from src.adapters.task_token_reconnect import _NONCE, REG_NONCE_TTL_S, TASK_TOKEN_TTL_S, TaskTokenReconnectMixin, _decode, loads_dict, sadd_ttl, sha256_hex
 from src.iam.ports_task_token import TaskTokenClaims
 
 _MAX_RENEW_SPAN_S = 86400
@@ -76,18 +76,14 @@ class TaskTokenRedisAdapter(TaskTokenReconnectMixin):
     async def revoke_event(self, event_id: str) -> None:
         if not event_id: return
         tok_m = await self._redis.smembers(f"{_BY_EVT}{event_id}") or set()
-        rec_m = await self._redis.smembers(f"{_REC_EVT}{event_id}") or set()
         pipe = self._redis.pipeline()
         for m in tok_m:
             dig, _, tid = _decode(m).partition(":")
             pipe.delete(f"{_TOK}{dig}")
             if tid: pipe.delete(f"{_BY_TASK}{tid}")
-        for m in rec_m:
-            dig, aid, m_role = parse_rec_member(_decode(m))
-            pipe.delete(f"{_REC}{dig}")
-            if aid: pipe.srem(f"{_REC_AGENT}{aid}", f"{dig}:{event_id}:{m_role}" if m_role is not None else f"{dig}:{event_id}")
-        pipe.delete(f"{_BY_EVT}{event_id}", f"{_REC_EVT}{event_id}")
+        pipe.delete(f"{_BY_EVT}{event_id}")
         await pipe.execute()
+        await self._revoke_rec_for_event(event_id)
     async def mint_reg_nonce(self, event_id: str, role: str) -> str:
         nonce = secrets.token_urlsafe(32)
         await self._redis.set(f"{_NONCE}{sha256_hex(nonce)}", json.dumps({"event_id": event_id, "role": role}), ex=REG_NONCE_TTL_S)

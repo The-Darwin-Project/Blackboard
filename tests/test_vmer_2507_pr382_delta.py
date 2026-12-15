@@ -1,7 +1,7 @@
 # BlackBoard/tests/test_vmer_2507_pr382_delta.py
 # @ai-rules:
-# 1. [Purpose]: 4-Layer Farley ATDD executable specifications for PR #382 review delta (Round 1 & Round 2)
-#    (H1-H5, MEDIUMs, R2-H1, R2-H1b, M2, M3, M4, M8, L2, CEL).
+# 1. [Purpose]: 4-Layer Farley ATDD executable specifications for PR #382 review delta (Rounds 1-3)
+#    (H1-H5, MEDIUMs, R2-H1, R2-H1b, M2-M8, L2, CEL, R3-H1, R3-T1, R3-T2, R3-M2, R3-M4).
 # 2. [Constraint]: Zero live Redis, K8s cluster, or LLM calls; uses FakeRedis, TaskTokenRedisAdapter,
 #    AgentRegistry, TaskBridge, FastAPI AsyncClient, mocked CoreV1Api, and Helm CLI.
 # 3. [Gotcha]: Always reset iam_runtime and _MISSING_COUNTS in teardown; never modify production files.
@@ -943,3 +943,381 @@ def test_cel_eventlistener_filters_validate_nonce_secret_name() -> None:
         assert expected_expr in cel_params["filter"], (
             f"CEL: {trig_name} filter missing {expected_expr!r}: {cel_params['filter']!r}"
         )
+
+
+# ---------------------------------------------------------------------------
+# Round 3 Delta: R3-H1, R3-T1, R3-T2, R3-M2, R3-M4
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_r3_h1_t1_grace_index_sweep_and_hard_deletion() -> None:
+    """R3-H1 / R3-T1: grace tokens tracked in _REC_GA/_REC_GE (not _REC_AGENT/_REC_EVT), renew_reconnect preserves grace TTLs, and both revoke_reconnect(grace_ttl_s=0) & revoke_event() hard-delete grace tokens."""
+    drv = PR382DeltaDriver()
+    try:
+        # Part A: revoke_reconnect(..., grace_ttl_s=0) hard-deletes grace tokens via _REC_GA / _REC_GE
+        old_a = await drv.adapter.mint_reconnect("dev-r3-t1a", "evt-r3-t1a", "developer")
+        new_a = await drv.adapter.mint_reconnect("dev-r3-t1a", "evt-r3-t1a", "developer")
+        old_a_dig, new_a_dig = _sha256(old_a), _sha256(new_a)
+
+        await drv.adapter.revoke_reconnect(
+            "dev-r3-t1a", "evt-r3-t1a", role="developer", exclude_token=new_a, grace_ttl_s=60,
+        )
+
+        rec_agent_a = await drv.redis.smembers("darwin:ws_reconnect_by_agent:dev-r3-t1a")
+        rec_evt_a = await drv.redis.smembers("darwin:ws_reconnect_by_event:evt-r3-t1a")
+        grace_agent_a = await drv.redis.smembers("darwin:ws_reconnect_grace_by_agent:dev-r3-t1a")
+        grace_evt_a = await drv.redis.smembers("darwin:ws_reconnect_grace_by_event:evt-r3-t1a")
+        assert not any(m == old_a_dig or m.startswith(f"{old_a_dig}:") for m in rec_agent_a)
+        assert not any(m == old_a_dig or m.startswith(f"{old_a_dig}:") for m in rec_evt_a)
+        assert any(m == old_a_dig or m.startswith(f"{old_a_dig}:") for m in grace_agent_a), (
+            f"R3-T1: grace digest missing from _REC_GA: {grace_agent_a}"
+        )
+        assert any(m == old_a_dig or m.startswith(f"{old_a_dig}:") for m in grace_evt_a), (
+            f"R3-T1: grace digest missing from _REC_GE: {grace_evt_a}"
+        )
+
+        # Lower new_a + grace index TTLs, then renew_reconnect() must refresh new_a to 3015 without extending grace TTLs
+        await drv.redis.expire(f"darwin:ws_reconnect:{new_a_dig}", 100)
+        await drv.redis.expire("darwin:ws_reconnect_grace_by_agent:dev-r3-t1a", 45)
+        await drv.redis.expire("darwin:ws_reconnect_grace_by_event:evt-r3-t1a", 45)
+        await drv.adapter.renew_reconnect("dev-r3-t1a", "evt-r3-t1a")
+
+        assert 3000 <= await drv.redis.ttl(f"darwin:ws_reconnect:{new_a_dig}") <= 3015
+        assert 0 < await drv.redis.ttl(f"darwin:ws_reconnect:{old_a_dig}") <= 60
+        assert 0 < await drv.redis.ttl("darwin:ws_reconnect_grace_by_agent:dev-r3-t1a") <= 60
+        assert 0 < await drv.redis.ttl("darwin:ws_reconnect_grace_by_event:evt-r3-t1a") <= 60
+
+        await drv.adapter.revoke_reconnect(
+            "dev-r3-t1a", "evt-r3-t1a", role="developer", exclude_token=new_a, grace_ttl_s=0,
+        )
+        assert await drv.redis.exists(f"darwin:ws_reconnect:{old_a_dig}") == 0, (
+            "R3-T1: revoke_reconnect(..., grace_ttl_s=0) failed to hard-delete grace token"
+        )
+        assert await drv.adapter.verify_reconnect(old_a) is None
+        assert not any(
+            m == old_a_dig or m.startswith(f"{old_a_dig}:")
+            for m in await drv.redis.smembers("darwin:ws_reconnect_grace_by_agent:dev-r3-t1a")
+        )
+        assert not any(
+            m == old_a_dig or m.startswith(f"{old_a_dig}:")
+            for m in await drv.redis.smembers("darwin:ws_reconnect_grace_by_event:evt-r3-t1a")
+        )
+        assert await drv.adapter.verify_reconnect(new_a) == ("dev-r3-t1a", "evt-r3-t1a", "developer")
+
+        # Part B: revoke_event(event_id) hard-deletes both active and grace tokens + clears _REC_GA/_REC_GE
+        old_b = await drv.adapter.mint_reconnect("dev-r3-t1b", "evt-r3-t1b", "developer")
+        new_b = await drv.adapter.mint_reconnect("dev-r3-t1b", "evt-r3-t1b", "developer")
+        old_b_dig, new_b_dig = _sha256(old_b), _sha256(new_b)
+        await drv.adapter.revoke_reconnect(
+            "dev-r3-t1b", "evt-r3-t1b", role="developer", exclude_token=new_b, grace_ttl_s=60,
+        )
+        await drv.adapter.revoke_event("evt-r3-t1b")
+
+        assert await drv.redis.exists(f"darwin:ws_reconnect:{old_b_dig}") == 0, (
+            "R3-T1: revoke_event() failed to hard-delete grace token"
+        )
+        assert await drv.redis.exists(f"darwin:ws_reconnect:{new_b_dig}") == 0
+        assert await drv.adapter.verify_reconnect(old_b) is None
+        assert await drv.adapter.verify_reconnect(new_b) is None
+        assert await drv.redis.smembers("darwin:ws_reconnect_grace_by_agent:dev-r3-t1b") == set()
+        assert await drv.redis.smembers("darwin:ws_reconnect_grace_by_event:evt-r3-t1b") == set()
+    finally:
+        await drv.close()
+
+
+@pytest.mark.asyncio
+async def test_r3_h1_t2_m2_single_use_grace_consumption_and_concurrent_ws_replay(monkeypatch) -> None:
+    """R3-H1 / R3-T2 / R3-M2: verify_reconnect(consume_grace=True) atomically consumes grace tokens (not active tokens), concurrent WS replay closes 4003, _RECONNECT_ROTATION_SEQ & TypeError fallback ladder removed."""
+    from fastapi import WebSocketDisconnect
+    from src.agents import agent_ws_handler as ws_mod
+
+    monkeypatch.setenv("DARWIN_TASK_TOKEN_MODE", "enforce")
+    drv = PR382DeltaDriver()
+    drv.install_runtime_port()
+    try:
+        # 1. R3-M2: _RECONNECT_ROTATION_SEQ and _revoke_reconnect TypeError fallback ladder must be gone
+        assert not hasattr(ws_mod, "_RECONNECT_ROTATION_SEQ"), (
+            "R3-M2: _RECONNECT_ROTATION_SEQ process-local state must be removed"
+        )
+        legacy_calls: list[tuple[str, str]] = []
+
+        class _LegacyNoKwargsPort:
+            async def revoke_reconnect(self, agent_id: str, event_id: str) -> None:
+                legacy_calls.append((agent_id, event_id))
+
+        await ws_mod._revoke_reconnect(
+            _LegacyNoKwargsPort(), "dev-m2", "evt-m2", role="developer", exclude_token="tok-x", grace_ttl_s=0,  # type: ignore[arg-type]
+        )
+        assert legacy_calls == [], (
+            f"R3-M2: _revoke_reconnect still fell back via TypeError ladder: {legacy_calls}"
+        )
+
+        # 2. Direct adapter: single-use grace consumption (sequential & concurrent gather) + non-grace active preservation
+        old_tok = await drv.adapter.mint_reconnect("dev-r3-t2", "evt-r3-t2", "developer")
+        new_tok = await drv.adapter.mint_reconnect("dev-r3-t2", "evt-r3-t2", "developer")
+        old_dig = _sha256(old_tok)
+        await drv.adapter.revoke_reconnect(
+            "dev-r3-t2", "evt-r3-t2", role="developer", exclude_token=new_tok, grace_ttl_s=60,
+        )
+
+        first = await drv.adapter.verify_reconnect(old_tok, consume_grace=True)
+        assert first == ("dev-r3-t2", "evt-r3-t2", "developer")
+        assert await drv.redis.exists(f"darwin:ws_reconnect:{old_dig}") == 0
+        assert not any(
+            m == old_dig or m.startswith(f"{old_dig}:")
+            for m in await drv.redis.smembers("darwin:ws_reconnect_grace_by_agent:dev-r3-t2")
+        )
+        assert not any(
+            m == old_dig or m.startswith(f"{old_dig}:")
+            for m in await drv.redis.smembers("darwin:ws_reconnect_grace_by_event:evt-r3-t2")
+        )
+        assert await drv.adapter.verify_reconnect(old_tok, consume_grace=True) is None
+        assert await drv.adapter.verify_reconnect(old_tok, consume_grace=False) is None
+
+        # Active token is NOT consumed when consume_grace=True
+        assert await drv.adapter.verify_reconnect(new_tok, consume_grace=True) == ("dev-r3-t2", "evt-r3-t2", "developer")
+        assert await drv.adapter.verify_reconnect(new_tok, consume_grace=True) == ("dev-r3-t2", "evt-r3-t2", "developer")
+
+        # Concurrent adapter gather on a grace token: strictly 1 winner
+        conc_old = await drv.adapter.mint_reconnect("dev-r3-t2", "evt-r3-t2", "developer")
+        conc_new = await drv.adapter.mint_reconnect("dev-r3-t2", "evt-r3-t2", "developer")
+        await drv.adapter.revoke_reconnect(
+            "dev-r3-t2", "evt-r3-t2", role="developer", exclude_token=conc_new, grace_ttl_s=60,
+        )
+        gather_results = await asyncio.gather(
+            *(drv.adapter.verify_reconnect(conc_old, consume_grace=True) for _ in range(5)),
+        )
+        winners = [r for r in gather_results if r is not None]
+        assert winners == [("dev-r3-t2", "evt-r3-t2", "developer")], (
+            f"R3-T2: concurrent consume_grace=True must have exactly 1 winner, got {gather_results}"
+        )
+
+        # 3. WS handler: lost-ack duplicate reconnect succeeds once, 2nd sequential AND concurrent replays close 4003
+        evt_doc = MagicMock()
+        evt_doc.status = MagicMock(value="active")
+        drv.bb.get_event = AsyncMock(return_value=evt_doc)  # type: ignore[method-assign]
+
+        nonce = await drv.adapter.mint_reg_nonce("evt-r3-ws", "developer")
+        ws1 = FakeAgentWS([{
+            "type": "register", "agent_id": "dev-r3-ws", "role": "developer",
+            "cli": "claude", "model": "claude-sonnet-5", "ephemeral": True,
+            "pod_name": "pod-r3-ws", "event_id": "evt-r3-ws", "reg_nonce": nonce,
+        }])
+        await agent_websocket_handler(
+            ws1, drv.registry, drv.bridge,  # type: ignore[arg-type]
+            blackboard=drv.bb, session_store=drv.session_store, token_port=drv.adapter,
+        )
+        r1 = next(m for m in ws1.sent if m.get("type") == "register_ack")["reconnect_token"]
+
+        async def _live_reconnect(rec_tok: str):
+            ack_ev = asyncio.Event()
+            rel_ev = asyncio.Event()
+            sent_flag = False
+
+            async def _recv():
+                nonlocal sent_flag
+                if not sent_flag:
+                    sent_flag = True
+                    return {
+                        "type": "register", "agent_id": "dev-r3-ws", "role": "developer",
+                        "cli": "claude", "model": "claude-sonnet-5", "ephemeral": True,
+                        "pod_name": "pod-r3-ws", "event_id": "evt-r3-ws", "reconnect_token": rec_tok,
+                    }
+                await rel_ev.wait()
+                raise WebSocketDisconnect()
+
+            ws = FakeAgentWS()
+            ws.receive_json = AsyncMock(side_effect=_recv)
+            orig_send = ws.send_json
+
+            async def _send(payload: dict) -> None:
+                await orig_send(payload)
+                if payload.get("type") == "register_ack":
+                    ack_ev.set()
+
+            ws.send_json = AsyncMock(side_effect=_send)  # type: ignore[method-assign]
+            task = asyncio.create_task(
+                agent_websocket_handler(
+                    ws, drv.registry, drv.bridge,  # type: ignore[arg-type]
+                    blackboard=drv.bb, session_store=drv.session_store, token_port=drv.adapter,
+                ),
+            )
+            await asyncio.wait_for(ack_ev.wait(), timeout=2.0)
+            r_next = next(m for m in ws.sent if m.get("type") == "register_ack")["reconnect_token"]
+            return ws, rel_ev, task, r_next
+
+        ws2, ws2_rel, t2, r2 = await _live_reconnect(r1)
+        try:
+            # First grace retry with r1 succeeds and consumes r1
+            ws3 = FakeAgentWS([{
+                "type": "register", "agent_id": "dev-r3-ws", "role": "developer",
+                "cli": "claude", "model": "claude-sonnet-5", "ephemeral": True,
+                "pod_name": "pod-r3-ws", "event_id": "evt-r3-ws", "reconnect_token": r1,
+            }])
+            await agent_websocket_handler(
+                ws3, drv.registry, drv.bridge,  # type: ignore[arg-type]
+                blackboard=drv.bb, session_store=drv.session_store, token_port=drv.adapter,
+            )
+            assert any(m.get("type") == "register_ack" and m.get("reconnect_token") for m in ws3.sent)
+            assert not any(c == 4003 for c, _ in ws3.closes)
+
+            # Second sequential replay with already-consumed r1 MUST close 4003
+            ws4 = FakeAgentWS([{
+                "type": "register", "agent_id": "dev-r3-ws", "role": "developer",
+                "cli": "claude", "model": "claude-sonnet-5", "ephemeral": True,
+                "pod_name": "pod-r3-ws", "event_id": "evt-r3-ws", "reconnect_token": r1,
+            }])
+            await agent_websocket_handler(
+                ws4, drv.registry, drv.bridge,  # type: ignore[arg-type]
+                blackboard=drv.bb, session_store=drv.session_store, token_port=drv.adapter,
+            )
+            assert any(c == 4003 for c, _ in ws4.closes), (
+                f"R3-T2: sequential replay of consumed grace token must close 4003, got {ws4.closes}"
+            )
+        finally:
+            ws2_rel.set()
+            await t2
+
+        # Concurrent WS replay on a fresh grace token r5 -> r6: strictly 1 ack, 3 close 4003
+        n2 = await drv.adapter.mint_reg_nonce("evt-r3-ws", "developer")
+        ws5_init = FakeAgentWS([{
+            "type": "register", "agent_id": "dev-r3-ws", "role": "developer",
+            "cli": "claude", "model": "claude-sonnet-5", "ephemeral": True,
+            "pod_name": "pod-r3-ws", "event_id": "evt-r3-ws", "reg_nonce": n2,
+        }])
+        await agent_websocket_handler(
+            ws5_init, drv.registry, drv.bridge,  # type: ignore[arg-type]
+            blackboard=drv.bb, session_store=drv.session_store, token_port=drv.adapter,
+        )
+        r5 = next(m for m in ws5_init.sent if m.get("type") == "register_ack")["reconnect_token"]
+
+        ws6, ws6_rel, t6, _r6 = await _live_reconnect(r5)
+        try:
+            replay_sockets = [
+                FakeAgentWS([{
+                    "type": "register", "agent_id": "dev-r3-ws", "role": "developer",
+                    "cli": "claude", "model": "claude-sonnet-5", "ephemeral": True,
+                    "pod_name": "pod-r3-ws", "event_id": "evt-r3-ws", "reconnect_token": r5,
+                }])
+                for _ in range(4)
+            ]
+            await asyncio.gather(*(
+                agent_websocket_handler(
+                    w, drv.registry, drv.bridge,  # type: ignore[arg-type]
+                    blackboard=drv.bb, session_store=drv.session_store, token_port=drv.adapter,
+                )
+                for w in replay_sockets
+            ))
+            ack_count = sum(1 for w in replay_sockets if any(m.get("type") == "register_ack" for m in w.sent))
+            close_4003_count = sum(1 for w in replay_sockets if any(c == 4003 for c, _ in w.closes))
+            assert ack_count == 1 and close_4003_count == 3, (
+                f"R3-T2: concurrent WS grace replay expected 1 ack + 3 closes(4003), got acks={ack_count}, 4003s={close_4003_count}"
+            )
+        finally:
+            ws6_rel.set()
+            await t6
+    finally:
+        await drv.close()
+
+
+@pytest.mark.asyncio
+async def test_r3_h1_fail_closed_pod_name_poison_and_closed_event_non_ephemeral(monkeypatch) -> None:
+    """R3-H1: record_poisoned_pod rejects empty/omitted pod_name on poisoned events (allowing pod-b); closed events terminate non-ephemeral non-sweep agents with 1000."""
+    monkeypatch.setenv("DARWIN_TASK_TOKEN_MODE", "enforce")
+    drv = PR382DeltaDriver()
+    drv.install_runtime_port()
+    try:
+        # Subtest A: mark_agent_poisoned records pod-a; empty/omitted pod_name fails closed (allowing pod-b)
+        await drv.registry.register(
+            "dev-pois-a", "developer", MagicMock(), [], "claude", "claude-sonnet-5",
+            ephemeral=True, event_id="evt-r3-pois", pod_name="pod-a",
+        )
+        await drv.registry.mark_agent_poisoned("dev-pois-a")
+        assert await drv.registry.is_pod_poisoned("evt-r3-pois", "pod-a") is True
+        assert await drv.registry.is_pod_poisoned("evt-r3-pois", "") is True, (
+            "R3-H1: is_pod_poisoned(event_id, '') must fail closed once any pod on event_id is poisoned"
+        )
+        assert await drv.registry.is_pod_poisoned("evt-r3-pois", "pod-b") is False
+
+        open_evt = MagicMock()
+        open_evt.status = MagicMock(value="active")
+        drv.bb.get_event = AsyncMock(return_value=open_evt)  # type: ignore[method-assign]
+
+        for bad_idx, pod_frame in enumerate(({}, {"pod_name": ""})):
+            nonce_bad = await drv.adapter.mint_reg_nonce("evt-r3-pois", "developer")
+            ws_bad = FakeAgentWS([{
+                "type": "register", "agent_id": f"dev-pois-{bad_idx}", "role": "developer",
+                "cli": "claude", "model": "claude-sonnet-5", "ephemeral": True,
+                "event_id": "evt-r3-pois", "reg_nonce": nonce_bad, **pod_frame,
+            }])
+            await agent_websocket_handler(
+                ws_bad, drv.registry, drv.bridge,  # type: ignore[arg-type]
+                blackboard=drv.bb, session_store=drv.session_store, token_port=drv.adapter,
+            )
+            assert any(c == 4003 for c, _ in ws_bad.closes), (
+                f"R3-H1: omitted/empty pod_name on poisoned event must close 4003, got {ws_bad.closes}"
+            )
+            assert not any(m.get("type") == "register_ack" for m in ws_bad.sent)
+
+        nonce_ok = await drv.adapter.mint_reg_nonce("evt-r3-pois", "developer")
+        ws_ok = FakeAgentWS([{
+            "type": "register", "agent_id": "dev-pois-ok", "role": "developer",
+            "cli": "claude", "model": "claude-sonnet-5", "ephemeral": True,
+            "pod_name": "pod-b", "event_id": "evt-r3-pois", "reg_nonce": nonce_ok,
+        }])
+        await agent_websocket_handler(
+            ws_ok, drv.registry, drv.bridge,  # type: ignore[arg-type]
+            blackboard=drv.bb, session_store=drv.session_store, token_port=drv.adapter,
+        )
+        assert any(m.get("type") == "register_ack" and m.get("reconnect_token") for m in ws_ok.sent)
+        assert not any(c == 4003 for c, _ in ws_ok.closes)
+
+        # Subtest B: closed event with ephemeral=False (and non-nw-sweep- event_id) MUST terminate (1000) without minting reconnect token
+        closed_evt = MagicMock()
+        closed_evt.status = MagicMock(value="closed")
+        drv.bb.get_event = AsyncMock(return_value=closed_evt)  # type: ignore[method-assign]
+
+        nonce_closed = await drv.adapter.mint_reg_nonce("evt-r3-closed", "developer")
+        ws_closed = FakeAgentWS([{
+            "type": "register", "agent_id": "dev-closed-nonephem", "role": "developer",
+            "cli": "claude", "model": "claude-sonnet-5", "ephemeral": False,
+            "pod_name": "pod-c", "event_id": "evt-r3-closed", "reg_nonce": nonce_closed,
+        }])
+        await agent_websocket_handler(
+            ws_closed, drv.registry, drv.bridge,  # type: ignore[arg-type]
+            blackboard=drv.bb, session_store=drv.session_store, token_port=drv.adapter,
+        )
+        assert any(m.get("type") == "terminate" for m in ws_closed.sent), (
+            f"R3-H1: closed event with ephemeral=False must send terminate, got {ws_closed.sent}"
+        )
+        assert any(c == 1000 for c, _ in ws_closed.closes), (
+            f"R3-H1: closed event with ephemeral=False must close 1000, got {ws_closed.closes}"
+        )
+        assert not any(m.get("type") == "register_ack" for m in ws_closed.sent)
+        assert await drv.redis.smembers("darwin:ws_reconnect_by_agent:dev-closed-nonephem") == set()
+    finally:
+        await drv.close()
+
+
+@pytest.mark.asyncio
+async def test_r3_m4_trigger_taskrun_fails_before_minting_reg_nonce_when_secret_port_missing(monkeypatch) -> None:
+    """R3-M4: When nonce_secret_port is None in enforce mode, _trigger_taskrun fails before calling token_port.mint_reg_nonce."""
+    monkeypatch.setenv("DARWIN_TASK_TOKEN_MODE", "enforce")
+    drv = PR382DeltaDriver()
+    try:
+        spy_token_port = MagicMock()
+        spy_token_port.mint_reg_nonce = AsyncMock(return_value="should-not-mint")
+        prov = EphemeralProvisioner(
+            registry=drv.registry,
+            event_listener_url="http://tekton-el.darwin.svc:8080",
+            token_port=spy_token_port,
+            nonce_secret_port=None,
+        )
+        with pytest.raises(RuntimeError, match="nonce_secret_port"):
+            await prov._trigger_taskrun("evt-r3-m4", "developer", None)
+        assert spy_token_port.mint_reg_nonce.await_count == 0, (
+            f"R3-M4: mint_reg_nonce called before nonce_secret_port guard ({spy_token_port.mint_reg_nonce.await_count} calls)"
+        )
+    finally:
+        await drv.close()

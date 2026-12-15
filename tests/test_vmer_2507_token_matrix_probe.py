@@ -153,16 +153,23 @@ class _ProtoTaskTokenStore:
         await pipe.execute()
         return raw
 
-    async def verify_reconnect(self, raw: str) -> tuple[str, str, str] | None:
-        if not raw:
+    async def verify_reconnect(self, token: str, *, consume_grace: bool = False) -> tuple[str, str, str] | None:
+        if not token:
             return None
-        payload = await self.redis.get(f"darwin:ws_reconnect:{_sha256(raw)}")
+        payload = await self.redis.get(f"darwin:ws_reconnect:{_sha256(token)}")
         if not payload:
             return None
         data = json.loads(payload)
         return data["agent_id"], data["event_id"], data["role"]
 
-    async def revoke_reconnect(self, agent_id: str, event_id: str) -> None:
+    async def revoke_reconnect(
+        self,
+        agent_id: str,
+        event_id: str,
+        role: str | None = None,
+        exclude_token: str | None = None,
+        grace_ttl_s: int = 0,
+    ) -> None:
         by_agent = f"darwin:ws_reconnect_by_agent:{agent_id}"
         members = await self.redis.smembers(by_agent)
         pipe = self.redis.pipeline()

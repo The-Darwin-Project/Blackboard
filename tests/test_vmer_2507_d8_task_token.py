@@ -110,8 +110,9 @@ class _FailingTaskTokenPort:
     async def mint_reg_nonce(self, event_id: str, role: str) -> str: return "unused"
     async def consume_reg_nonce(self, nonce: str) -> tuple[str, str] | None: return None
     async def mint_reconnect(self, agent_id: str, event_id: str, role: str) -> str: return "unused"
-    async def verify_reconnect(self, token: str) -> tuple[str, str, str] | None: return None
-    async def revoke_reconnect(self, agent_id: str, event_id: str) -> None: return None
+    async def verify_reconnect(self, token: str, *, consume_grace: bool = False) -> tuple[str, str, str] | None: return None
+    async def renew_reconnect(self, agent_id: str, event_id: str) -> None: return None
+    async def revoke_reconnect(self, agent_id: str, event_id: str, role: str | None = None, exclude_token: str | None = None, grace_ttl_s: int = 0) -> None: return None
 
 
 class _D8SurfaceDriver:
@@ -700,9 +701,9 @@ class _RenewSpyOrFailPort:
     async def mint_reg_nonce(self, event_id: str, role: str) -> str: return await self._inner.mint_reg_nonce(event_id, role)
     async def consume_reg_nonce(self, nonce: str) -> tuple[str, str] | None: return await self._inner.consume_reg_nonce(nonce)
     async def mint_reconnect(self, agent_id: str, event_id: str, role: str) -> str: return await self._inner.mint_reconnect(agent_id, event_id, role)
-    async def verify_reconnect(self, token: str) -> tuple[str, str, str] | None: return await self._inner.verify_reconnect(token)
+    async def verify_reconnect(self, token: str, *, consume_grace: bool = False) -> tuple[str, str, str] | None: return await self._inner.verify_reconnect(token, consume_grace=consume_grace)
     async def renew_reconnect(self, agent_id: str, event_id: str) -> None: return None
-    async def revoke_reconnect(self, agent_id: str, event_id: str, role: str | None = None) -> None: return None
+    async def revoke_reconnect(self, agent_id: str, event_id: str, role: str | None = None, exclude_token: str | None = None, grace_ttl_s: int = 0) -> None: return None
 
 
 @pytest.mark.asyncio
@@ -888,8 +889,8 @@ class _MissingTokenPortSpy:
     async def mint_reconnect(self, agent_id: str, event_id: str, role: str) -> str:
         return await self._inner.mint_reconnect(agent_id, event_id, role) if self._inner is not None else "unused"
 
-    async def verify_reconnect(self, token: str) -> tuple[str, str, str] | None:
-        return await self._inner.verify_reconnect(token) if self._inner is not None else None
+    async def verify_reconnect(self, token: str, *, consume_grace: bool = False) -> tuple[str, str, str] | None:
+        return await self._inner.verify_reconnect(token, consume_grace=consume_grace) if self._inner is not None else None
 
     async def renew_reconnect(self, agent_id: str, event_id: str) -> None:
         if self._inner is not None:
@@ -901,9 +902,12 @@ class _MissingTokenPortSpy:
         event_id: str,
         role: str | None = None,
         exclude_token: str | None = None,
+        grace_ttl_s: int = 0,
     ) -> None:
         if self._inner is not None:
-            await self._inner.revoke_reconnect(agent_id, event_id, role=role, exclude_token=exclude_token)
+            await self._inner.revoke_reconnect(
+                agent_id, event_id, role=role, exclude_token=exclude_token, grace_ttl_s=grace_ttl_s,
+            )
 
     async def record_missing_token(self, route: str) -> None:
         self.record_calls += 1

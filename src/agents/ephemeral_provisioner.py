@@ -422,7 +422,9 @@ class EphemeralProvisioner:
             payload["role"] = role
         created_secret: str | None = None
         if (token_port := self._get_token_port()) is not None:
-            if self._nonce_secret_port is None and get_task_token_mode() != "enforce":
+            if self._nonce_secret_port is None:
+                if get_task_token_mode() == "enforce":
+                    raise RuntimeError(f"nonce_secret_port is required in enforce mode for {event_id}")
                 logger.warning("nonce_secret_port is not configured for %s; spawning without reg_nonce secret", event_id)
             else:
                 try:
@@ -432,8 +434,6 @@ class EphemeralProvisioner:
                             nonces[f"reg_nonce_{sq_role}"] = await token_port.mint_reg_nonce(event_id, sq_role)
                     else:
                         nonces["reg_nonce"] = await token_port.mint_reg_nonce(event_id, "")
-                    if self._nonce_secret_port is None:
-                        raise RuntimeError(f"nonce_secret_port is required in enforce mode for {event_id}")
                     created_secret = await self._nonce_secret_port.create_nonce_secret(event_id, nonces)
                     payload["nonce_secret_name"] = created_secret
                 except Exception as exc:
