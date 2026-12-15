@@ -741,7 +741,8 @@ function classifyTool(name, args) {
     const toks = apiTokens(args);
     const scan = apiArgScan(['api', ...toks]);
     const m = httpMethod('glab', toks);
-    apiRead = isReadMethod(m);
+    // Both pflag-aware scan.method (clustered -iXPUT/-if) and httpMethod (-- -XPUT) must agree on read (mirrors apiShellGuard).
+    apiRead = isReadMethod(scan.method) && isReadMethod(m);
     if (!apiRead && (scan.opaque || apiWriteNeedsGuard(toks.join(' '), scan) || hasOpaqueTarget(toks))) guard = true;
   }
 
