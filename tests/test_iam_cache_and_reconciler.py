@@ -1,19 +1,23 @@
 # BlackBoard/tests/test_iam_cache_and_reconciler.py
 # @ai-rules:
-# 1. [Purpose]: 4-layer ATDD tests for T-6c, L11 (SlackAccessGate scope-leak), T-8 (stampede, L10 pre-revoke, shield cancel, real Lua, Security Invariant #1), T-9b, T-9c, T-9d.
+# 1. [Purpose]: 4-layer ATDD tests for T-6c, L11 (SlackAccessGate scope-leak), T-8 (stampede, L10 pre-revoke, shield cancel, real Lua, Security Invariant #1), T-9b, T-9c, T-9d, and VMER-2507 T01-T03 (cache_pubsub real-pool clone & retry logging).
 # 2. [Pattern]: Uses fakeredis.aioredis (with lupa Lua) and barrier-instrumented InMemoryIAMRepository; imports SUT lazily inside drivers/tests.
 """ATDD specs for RedisAuthzCache, JITIdentityReconciler, SlackAccessGate, and bootstrap recovery."""
 from __future__ import annotations
 
 import asyncio
 import dataclasses
+import json
+import logging
 import time
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import fakeredis.aioredis
 import pytest
+import redis.asyncio as aioredis
+from redis.asyncio.connection import SSLConnection
 from redis.exceptions import RedisError
 
 from src import auth
@@ -463,3 +467,210 @@ class TestT7MultiSurfaceR1AndCacheCoalescing:
                 assert getattr(rebound, f.name) == expected
         finally:
             await redis.aclose()
+
+
+class _InMemoryPubSub:
+    """Layer 3: In-memory Pub/Sub stub yielding injected messages without network I/O."""
+
+    def __init__(self, driver: RealPoolPubSubDriver, client: aioredis.Redis) -> None:
+        self._driver = driver
+        self._client = client
+        self._queue: asyncio.Queue[dict | None] = asyncio.Queue()
+
+    async def subscribe(self, channel: str) -> None:
+        self._driver.subscribed_channels.append(channel)
+        self._driver.subscribed_event.set()
+
+    async def get_message(self, *, ignore_subscribe_messages: bool = True, timeout: float = 5.0):
+        try:
+            return await asyncio.wait_for(self._queue.get(), timeout=0.05)
+        except asyncio.TimeoutError:
+            return None
+
+    async def aclose(self) -> None:
+        return None
+
+
+class RealPoolPubSubDriver:
+    """Layer 3 + Layer 2 DSL: Drives AuthzCacheSubscriber against a real aioredis pool without TCP connect."""
+
+    def __init__(self) -> None:
+        self.cloned_clients: list[aioredis.Redis] = []
+        self.subscribed_channels: list[str] = []
+        self.sleep_delays: list[float] = []
+        self.subscribed_event = asyncio.Event()
+        self.error_sleep_event = asyncio.Event()
+        self._active_pubsub: _InMemoryPubSub | None = None
+
+    def push_message(self, payload: dict) -> None:
+        assert self._active_pubsub is not None
+        self._active_pubsub._queue.put_nowait({"type": "message", "data": json.dumps(payload)})
+
+    async def start_subscriber_with_real_pool(
+        self,
+        redis_client: aioredis.Redis,
+        *,
+        on_user_cb=None,
+        on_global_cb=None,
+        publish_payloads: list[dict] | None = None,
+    ) -> list[aioredis.Redis]:
+        from src.iam.cache_pubsub import AuthzCacheSubscriber
+
+        user_cb = on_user_cb or (lambda _email: None)
+        global_cb = on_global_cb or (lambda: None)
+        sub = AuthzCacheSubscriber(redis_client, user_cb, global_cb)
+        orig_sleep = asyncio.sleep
+        driver = self
+
+        def _fake_pubsub(client_instance: aioredis.Redis) -> _InMemoryPubSub:
+            driver.cloned_clients.append(client_instance)
+            ps = _InMemoryPubSub(driver, client_instance)
+            driver._active_pubsub = ps
+            return ps
+
+        async def _fast_sleep(delay: float) -> None:
+            driver.sleep_delays.append(delay)
+            driver.error_sleep_event.set()
+            await orig_sleep(0)
+
+        with patch.object(aioredis.Redis, "pubsub", new=_fake_pubsub), \
+             patch("src.iam.cache_pubsub.asyncio.sleep", side_effect=_fast_sleep):
+            await sub.start()
+            sub_task = asyncio.create_task(driver.subscribed_event.wait())
+            err_task = asyncio.create_task(driver.error_sleep_event.wait())
+            try:
+                _done, pending = await asyncio.wait({sub_task, err_task}, timeout=2.0, return_when=asyncio.FIRST_COMPLETED)
+                for task in pending:
+                    task.cancel()
+                    try:
+                        await task
+                    except asyncio.CancelledError:
+                        pass
+                if driver.subscribed_event.is_set() and publish_payloads:
+                    for item in publish_payloads:
+                        driver.push_message(item)
+                    await orig_sleep(0.05)
+            finally:
+                await sub.stop()
+        return driver.cloned_clients
+
+    async def subscriber_fails_then_retries(self, failures: list[Exception], *, email: str) -> tuple[list[float], list[str]]:
+        from src.iam.cache_pubsub import AuthzCacheSubscriber
+
+        fake_redis = fakeredis.aioredis.FakeRedis(decode_responses=True)
+        user_events: list[str] = []
+        sub = AuthzCacheSubscriber(fake_redis, user_events.append, lambda: None)
+        orig_pubsub = fake_redis.pubsub
+        orig_sleep = asyncio.sleep
+        attempt = 0
+        ready_event = asyncio.Event()
+        sleep_delays: list[float] = []
+
+        class _FailingPubSub:
+            def __init__(self, idx: int) -> None:
+                self._idx = idx
+                self._inner = orig_pubsub()
+
+            async def subscribe(self, channel: str) -> None:
+                if self._idx <= len(failures):
+                    raise failures[self._idx - 1]
+                await self._inner.subscribe(channel)
+                ready_event.set()
+
+            async def get_message(self, **kw):
+                return await self._inner.get_message(**kw)
+
+            async def aclose(self) -> None:
+                await self._inner.aclose()
+
+        def _new_pubsub():
+            nonlocal attempt
+            attempt += 1
+            return _FailingPubSub(attempt)
+
+        async def _fast_sleep(delay: float) -> None:
+            sleep_delays.append(delay)
+            await orig_sleep(0)
+
+        try:
+            with patch.object(fake_redis, "pubsub", side_effect=_new_pubsub), \
+                 patch("src.iam.cache_pubsub.asyncio.sleep", side_effect=_fast_sleep):
+                await sub.start()
+                await asyncio.wait_for(ready_event.wait(), timeout=2.0)
+                await fake_redis.publish("darwin:iam:v1:invalidate", json.dumps({"type": "user", "email": email}))
+                for _ in range(40):
+                    if user_events:
+                        break
+                    await orig_sleep(0.01)
+                await sub.stop()
+        finally:
+            await fake_redis.aclose()
+        return sleep_delays, user_events
+
+
+class TestAuthzCacheSubscriberRealPool:
+    """Layer 1: VMER-2507 T01-T03 — real redis.asyncio pool clone, socket options, and failure class logging."""
+
+    @pytest.mark.asyncio
+    async def test_t01_given_real_redis_pool_when_subscriber_starts_then_subscribes_without_construction_error(self, caplog):
+        real_redis = aioredis.Redis(host="localhost", socket_timeout=5.0, decode_responses=True)
+        assert "himport_registry" in real_redis.connection_pool.connection_kwargs
+        driver = RealPoolPubSubDriver()
+        user_events: list[str] = []
+        global_events: list[int] = []
+        try:
+            with caplog.at_level(logging.WARNING, logger="darwin.iam.cache"):
+                cloned = await driver.start_subscriber_with_real_pool(
+                    real_redis,
+                    on_user_cb=user_events.append,
+                    on_global_cb=lambda: global_events.append(1),
+                    publish_payloads=[{"type": "user", "email": "alice@redhat.com"}, {"type": "global"}],
+                )
+            assert driver.subscribed_event.is_set(), f"Subscriber failed before subscribing; warnings={[r.getMessage() for r in caplog.records]}"
+            assert len(cloned) == 1
+            assert cloned[0] is not real_redis
+            assert cloned[0].connection_pool is not real_redis.connection_pool
+            assert user_events == ["alice@redhat.com"]
+            assert global_events == [1]
+        finally:
+            await real_redis.aclose()
+
+    @pytest.mark.asyncio
+    async def test_t02_given_pool_with_internal_kwargs_when_cloned_then_socket_timeout_none_keepalive_true_and_class_preserved(self, caplog):
+        default_redis = aioredis.Redis(host="localhost", socket_timeout=5.0, decode_responses=True)
+        ssl_redis = aioredis.Redis(
+            connection_pool=aioredis.ConnectionPool(
+                host="localhost", socket_timeout=7.0, socket_keepalive=False, connection_class=SSLConnection,
+            )
+        )
+        try:
+            for src_redis, expected_decode in ((default_redis, True), (ssl_redis, False)):
+                driver = RealPoolPubSubDriver()
+                with caplog.at_level(logging.WARNING, logger="darwin.iam.cache"):
+                    cloned = await driver.start_subscriber_with_real_pool(src_redis)
+                assert driver.subscribed_event.is_set(), f"Clone failed; warnings={[r.getMessage() for r in caplog.records]}"
+                assert len(cloned) == 1
+                cloned_pool = cloned[0].connection_pool
+                assert cloned_pool is not src_redis.connection_pool
+                assert cloned_pool.connection_kwargs["socket_timeout"] is None
+                assert cloned_pool.connection_kwargs["socket_keepalive"] is True
+                assert cloned_pool.connection_kwargs["decode_responses"] is expected_decode
+                assert cloned_pool.connection_class is src_redis.connection_pool.connection_class
+        finally:
+            await default_redis.aclose()
+            await ssl_redis.aclose()
+
+    @pytest.mark.asyncio
+    async def test_t03_given_subscriber_connection_failure_when_retrying_then_exception_class_logged_and_backoff_continues(self, caplog):
+        driver = RealPoolPubSubDriver()
+        with caplog.at_level(logging.WARNING, logger="darwin.iam.cache"):
+            sleep_delays, user_events = await driver.subscriber_fails_then_retries(
+                [ConnectionError("connection refused"), TimeoutError()],
+                email="retry@redhat.com",
+            )
+        warning_msgs = [r.getMessage() for r in caplog.records if r.name == "darwin.iam.cache" and r.levelno == logging.WARNING]
+        assert sleep_delays == [1.0, 2.0]
+        assert user_events == ["retry@redhat.com"]
+        assert len(warning_msgs) == 2
+        assert "ConnectionError" in warning_msgs[0]
+        assert "TimeoutError" in warning_msgs[1]
