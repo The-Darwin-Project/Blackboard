@@ -718,7 +718,7 @@ spec:
             name: "cel"
           params:
             - name: "filter"
-              value: "has(body.event_id) && body.event_id.matches('^[a-z]+-[a-f0-9]{8,}$') && (!has(body.action) || body.action == 'spawn') && has(body.roster) && body.roster == 'squad' && (!has(body.installation_id) || body.installation_id == '' || body.installation_id.matches('^[0-9]+$'))"
+              value: "has(body.event_id) && body.event_id.matches('^[a-z]+-[a-f0-9]{8,}$') && (!has(body.action) || body.action == 'spawn') && has(body.roster) && body.roster == 'squad' && (!has(body.installation_id) || body.installation_id == '' || body.installation_id.matches('^[0-9]+$')) && (!has(body.nonce_secret_name) || body.nonce_secret_name.matches('^darwin-reg-nonce-[a-z0-9-]+$'))"
       bindings:
         - ref: {{ .Release.Name }}-squad-agent
       template:
@@ -729,7 +729,7 @@ spec:
             name: "cel"
           params:
             - name: "filter"
-              value: "has(body.event_id) && body.event_id.matches('^[a-z]+-[a-f0-9]{8,}$') && (!has(body.action) || body.action == 'spawn') && (!has(body.roster) || body.roster == 'single') && (!has(body.installation_id) || body.installation_id == '' || body.installation_id.matches('^[0-9]+$'))"
+              value: "has(body.event_id) && body.event_id.matches('^[a-z]+-[a-f0-9]{8,}$') && (!has(body.action) || body.action == 'spawn') && (!has(body.roster) || body.roster == 'single') && (!has(body.installation_id) || body.installation_id == '' || body.installation_id.matches('^[0-9]+$')) && (!has(body.nonce_secret_name) || body.nonce_secret_name.matches('^darwin-reg-nonce-[a-z0-9-]+$'))"
       bindings:
         - ref: {{ .Release.Name }}-ephemeral-agent
       template:

@@ -12,7 +12,6 @@
 from __future__ import annotations
 
 import asyncio
-from collections import OrderedDict
 from contextlib import AsyncExitStack, asynccontextmanager
 import hashlib
 import inspect
@@ -56,29 +55,16 @@ _WAKE_TASK_ID_RE = re.compile(r"^wake-[A-Za-z0-9_-]{1,64}$")
 _RECONNECT_RENEW_INTERVAL_S = 300.0
 _RECONNECT_GRACE_TTL_S = 60
 _TRANSIENT_STORE_ERRORS = (RedisError, TimeoutError, OSError)
-_SUPERSEDED_RECONNECT_DIGESTS: OrderedDict[str, float] = OrderedDict()
+_RECONNECT_ROTATION_SEQ: dict[str, int] = {}
 
 
-def _mark_superseded_reconnect(token: str | None, ttl_s: int) -> None:
-    if not isinstance(token, str) or not token or ttl_s <= 0:
+def _bump_reconnect_rotation_seq(token: str | None) -> None:
+    if not isinstance(token, str) or not token:
         return
     dig = hashlib.sha256(token.encode("utf-8")).hexdigest()
-    now = time.monotonic()
-    _SUPERSEDED_RECONNECT_DIGESTS.pop(dig, None)
-    _SUPERSEDED_RECONNECT_DIGESTS[dig] = now + ttl_s
-    while len(_SUPERSEDED_RECONNECT_DIGESTS) > 4096:
-        _SUPERSEDED_RECONNECT_DIGESTS.popitem(last=False)
-
-
-def _is_superseded_reconnect(token: str) -> bool:
-    dig = hashlib.sha256(token.encode("utf-8")).hexdigest()
-    exp = _SUPERSEDED_RECONNECT_DIGESTS.get(dig)
-    if exp is None:
-        return False
-    if exp < time.monotonic():
-        _SUPERSEDED_RECONNECT_DIGESTS.pop(dig, None)
-        return False
-    return True
+    _RECONNECT_ROTATION_SEQ[dig] = _RECONNECT_ROTATION_SEQ.get(dig, 0) + 1
+    while len(_RECONNECT_ROTATION_SEQ) > 4096:
+        _RECONNECT_ROTATION_SEQ.pop(next(iter(_RECONNECT_ROTATION_SEQ)), None)
 
 
 _REG_LOCKS: weakref.WeakKeyDictionary[
@@ -121,7 +107,7 @@ async def _revoke_reconnect(
     try:
         if grace_ttl_s > 0:
             await port.revoke_reconnect(
-                agent_id, event_id, role=role, exclude_token=exclude_token, grace_ttl_s=grace_ttl_s,  # type: ignore[call-arg]
+                agent_id, event_id, role=role, exclude_token=exclude_token, grace_ttl_s=grace_ttl_s,
             )
         elif exclude_token is not None:
             await port.revoke_reconnect(agent_id, event_id, role=role, exclude_token=exclude_token)
@@ -463,7 +449,7 @@ async def _complete_registration(
             if auth_kind in ("nonce_pending", "nonce_consumed") and event_id:
                 await _revoke_reconnect(eff_token_port, "", event_id, role=reg_role, exclude_token=new_rec)
             elif auth_kind == "reconnect" and new_rec is not None:
-                _mark_superseded_reconnect(raw.get("reconnect_token"), _RECONNECT_GRACE_TTL_S)
+                _bump_reconnect_rotation_seq(raw.get("reconnect_token"))
                 await _revoke_reconnect(
                     eff_token_port, agent_id, event_id or "",
                     role=reg_role, exclude_token=new_rec, grace_ttl_s=_RECONNECT_GRACE_TTL_S,
@@ -723,6 +709,9 @@ async def agent_websocket_handler(
             reg_lock_keys: list[tuple[str, ...]] = [("agent", candidate_id)]
             if event_id:
                 reg_lock_keys.append(("event_role", event_id, reg_role))
+            raw_rec_tok = raw.get("reconnect_token") if auth_kind == "reconnect" else None
+            rec_dig = hashlib.sha256(raw_rec_tok.encode("utf-8")).hexdigest() if isinstance(raw_rec_tok, str) and raw_rec_tok else None
+            pre_rot_seq = _RECONNECT_ROTATION_SEQ.get(rec_dig, 0) if rec_dig else 0
 
             async with _acquire_reg_locks(*reg_lock_keys):
                 if auth_kind == "reconnect" and eff_token_port is not None and isinstance(raw.get("reconnect_token"), str):
@@ -732,16 +721,8 @@ async def agent_websocket_handler(
                         logger.warning("WS register reconnect re-check transient error for %s (%s)", candidate_id, type(exc).__name__)
                         await _close_quietly(websocket, 1013, "Credential store temporarily unavailable")
                         return
-                    if reverified is not None and _is_superseded_reconnect(raw["reconnect_token"]):
-                        live_peer = await _get_by_id_internal(
-                            registry, candidate_id, include_poisoned=True, include_pending=True,
-                        )
-                        if (
-                            live_peer is not None
-                            and getattr(live_peer, "ready", False)
-                            and getattr(live_peer, "ws", None) is not websocket
-                        ):
-                            reverified = None
+                    if reverified is not None and rec_dig and _RECONNECT_ROTATION_SEQ.get(rec_dig, 0) != pre_rot_seq:
+                        reverified = None
                     if reverified is None:
                         logger.warning("WS register rejected (rotated/expired reconnect_token) for agent=%s", candidate_id)
                         await _close_quietly(websocket, 4003, "Invalid reconnect token")

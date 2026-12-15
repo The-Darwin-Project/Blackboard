@@ -58,14 +58,14 @@ async def get_iam_health(principal: PrincipalContext = Depends(require_any_admin
     pool, gate, cache = get_iam_pool(), get_ocp_group_gate(), get_iam_cache()
     redis_ok = await cache.ping() if cache is not None else False
     pool_snap = pool.health_snapshot() if pool is not None else {"healthy": False, "connected": False}
-    missing: dict[str, int] | None = None
+    local = get_task_token_missing_counts()
+    remote: dict[str, int] = {}
     if (tp := get_task_token_port()) is not None and callable(getattr(tp, "get_missing_token_counts", None)):
         try:
-            missing = {str(k): int(v) for k, v in (await tp.get_missing_token_counts() or {}).items()}
+            remote = {str(k): int(v) for k, v in (await tp.get_missing_token_counts() or {}).items()}
         except Exception:
-            missing = None
-    if missing is None:
-        missing = get_task_token_missing_counts()
+            remote = {}
+    missing = {k: max(local.get(k, 0), remote.get(k, 0)) for k in set(local) | set(remote)}
     ws_cnt = missing.get("ws_register", 0)
     http_cnt = sum(v for k, v in missing.items() if k != "ws_register")
     return {

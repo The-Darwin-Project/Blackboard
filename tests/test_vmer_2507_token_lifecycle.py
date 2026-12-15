@@ -1370,7 +1370,7 @@ class TestBatchCTokenLifecycleRegressions:
             assert 0 < ttl_old <= 60, f"H3: 1006 reconnect must set grace TTL <= 60s on R1, got {ttl_old}"
             assert await drv.adapter.verify_reconnect(r_new) == ("dev-h3-rot", "evt-h3-b", "developer")
 
-            await drv.adapter.revoke_reconnect("dev-h3-rot", "evt-h3-b", role="developer", exclude_token=r_new)
+            await drv.redis.delete(f"darwin:ws_reconnect:{hashlib.sha256(r_old.encode('utf-8')).hexdigest()}")
             ws_replay = await drv.run_ws_session([
                 _register_frame("dev-h3-rot", role="developer", event_id="evt-h3-b", ephemeral=True, pod_name="pod-b1", reconnect_token=r_old),
             ])

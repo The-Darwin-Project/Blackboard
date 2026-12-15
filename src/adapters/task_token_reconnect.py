@@ -79,8 +79,7 @@ class TaskTokenReconnectMixin:
         if not hits: return
         pipe = self._redis.pipeline()
         for raw_m, dig, other, m_role in hits:
-            if grace_ttl_s > 0: pipe.expire(f"{_REC}{dig}", grace_ttl_s); continue
-            pipe.delete(f"{_REC}{dig}")
+            pipe.expire(f"{_REC}{dig}", grace_ttl_s) if grace_ttl_s > 0 else pipe.delete(f"{_REC}{dig}")
             pipe.srem(src_key, raw_m)
             peer_key = f"{_REC_EVT}{other}" if (agent_id and other) else (f"{_REC_AGENT}{other}" if (not agent_id and other) else "")
             if peer_key: pipe.srem(peer_key, (f"{dig}:{agent_id}:{m_role}" if agent_id else f"{dig}:{event_id}:{m_role}") if m_role is not None else f"{dig}:{agent_id or event_id}")

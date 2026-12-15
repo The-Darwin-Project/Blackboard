@@ -40,7 +40,7 @@ class TaskTokenRedisAdapter(TaskTokenReconnectMixin):
             pipe.set(f"{_TOK}{dig}", json.dumps(asdict(claims)), ex=ttl_s)
             sadd_ttl(pipe, f"{_BY_EVT}{claims.event_id}", f"{dig}:{claims.task_id}", ttl_s)
             await pipe.execute()
-        except Exception: await self._redis.delete(f"{_BY_TASK}{claims.task_id}"); raise
+        except BaseException: await self._redis.delete(f"{_BY_TASK}{claims.task_id}"); raise
         return token
     async def verify(self, token: str) -> TaskTokenClaims | None:
         if not (found := await self._get_hashed(_TOK, token)): return None

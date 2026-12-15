@@ -1,17 +1,16 @@
 # BlackBoard/tests/test_vmer_2507_pr382_delta.py
 # @ai-rules:
-# 1. [Purpose]: 4-Layer Farley ATDD executable specifications for PR #382 review delta
-#    (H1 K8sNonceSecretAdapter + EphemeralProvisioner + Helm RBAC/EventListener,
-#     H2 WS missing metrics + unified /api/iam/health, H3 reconnect grace TTL,
-#     H4 renew/revoke race + mint rollback, H5 DARWIN_TASK_TOKEN_MODE fail-closed,
-#     and Priority MEDIUMs: score-only report cursor + sameNamespaceTrustedProxy).
+# 1. [Purpose]: 4-Layer Farley ATDD executable specifications for PR #382 review delta (Round 1 & Round 2)
+#    (H1-H5, MEDIUMs, R2-H1, R2-H1b, M2, M3, M4, M8, L2, CEL).
 # 2. [Constraint]: Zero live Redis, K8s cluster, or LLM calls; uses FakeRedis, TaskTokenRedisAdapter,
 #    AgentRegistry, TaskBridge, FastAPI AsyncClient, mocked CoreV1Api, and Helm CLI.
 # 3. [Gotcha]: Always reset iam_runtime and _MISSING_COUNTS in teardown; never modify production files.
 """4-Layer ATDD executable specifications for PR #382 delta items (H1-H5 + MEDIUMs)."""
 from __future__ import annotations
 
+import asyncio
 import hashlib
+import inspect
 import json
 import logging
 import re
@@ -35,7 +34,7 @@ from src.adapters.task_token_redis import TaskTokenRedisAdapter
 from src.agents.agent_registry import AgentRegistry
 from src.agents.agent_session_store import AgentSessionStore
 from src.agents.agent_ws_handler import agent_websocket_handler
-from src.agents.ephemeral_provisioner import SQUAD_ROLES, EphemeralProvisioner
+from src.agents.ephemeral_provisioner import INFRA_SENTINEL, SQUAD_ROLES, EphemeralProvisioner, SpawnFailed
 from src.agents.task_bridge import TaskBridge
 from src.iam import runtime as iam_runtime
 from src.iam.authz_privilege import require_any_admin
@@ -382,37 +381,44 @@ async def test_h2_ws_register_audit_records_missing_metric_and_health_prefers_re
         assert get_task_token_missing_counts().get("ws_register") == 1
         assert await drv.adapter.get_missing_token_counts() == {"ws_register": 1}
 
-        # Seed Redis with authoritative counts while polluting in-process counts to detect split-brain
-        await drv.adapter.record_missing_token("ws_register")  # now 2 in Redis
+        # Seed Redis and in-process counts to verify M3 max(local, redis) merge without double-counting
+        await drv.adapter.record_missing_token("ws_register")  # now 2 in Redis vs 1 local -> max=2
         await drv.adapter.record_missing_token("/events/{event_id}/document")
         await drv.adapter.record_missing_token("/queue/active/sidecar")
         await drv.adapter.record_missing_token("/queue/active/sidecar")
-        # Pollute in-process counter to verify Redis is preferred (NOT max()-merged)
-        for _ in range(50):
-            record_task_token_missing("ws_register")
-            record_task_token_missing("/stale/inproc")
+        record_task_token_missing("/local-only")
 
         with _mount_iam_health_app() as app:
             async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
                 resp = await client.get("/api/iam/health")
                 assert resp.status_code == 200
                 missing = resp.json()["darwin_task_token_missing_total"]
-                assert missing["ws_register"] == 2, f"Expected Redis ws_register=2 (no split-brain max), got {missing}"
-                assert missing["http"] == 3, f"Expected aggregated http=3, got {missing}"
-                assert missing["total"] == 5, f"Expected total=5 (no double counting), got {missing}"
+                assert missing["ws_register"] == 2, f"Expected max(1, 2)=2 for ws_register, got {missing}"
+                assert missing["http"] == 4, f"Expected aggregated http=4 (1+2+1), got {missing}"
+                assert missing["total"] == 6, f"Expected total=6 (no double counting), got {missing}"
                 assert missing["/events/{event_id}/document"] == 1
                 assert missing["/queue/active/sidecar"] == 2
-                assert "/stale/inproc" not in missing
+                assert missing["/local-only"] == 1
+
+                # M3: When Redis returns {} (e.g., swallowed HINCRBY failure), local counts are still reflected via max(local, redis)
+                with patch.object(drv.adapter, "get_missing_token_counts", AsyncMock(return_value={})):
+                    resp_empty = await client.get("/api/iam/health")
+                    assert resp_empty.status_code == 200
+                    empty_m = resp_empty.json()["darwin_task_token_missing_total"]
+                    assert empty_m["ws_register"] == 1, f"Expected local ws_register=1 when Redis returns {{}}, got {empty_m}"
+                    assert empty_m["http"] == 1, f"Expected local http=1 when Redis returns {{}}, got {empty_m}"
+                    assert empty_m["total"] == 2, f"Expected local total=2 when Redis returns {{}}, got {empty_m}"
+                    assert empty_m["/local-only"] == 1
 
                 # Fallback to in-process counts when Redis get_missing_token_counts raises
                 with patch.object(drv.adapter, "get_missing_token_counts", AsyncMock(side_effect=RedisError("down"))):
                     resp_fb = await client.get("/api/iam/health")
                     assert resp_fb.status_code == 200
                     fb = resp_fb.json()["darwin_task_token_missing_total"]
-                    assert fb["ws_register"] == 51
-                    assert fb["http"] == 50
-                    assert fb["total"] == 101
-                    assert fb["/stale/inproc"] == 50
+                    assert fb["ws_register"] == 1
+                    assert fb["http"] == 1
+                    assert fb["total"] == 2
+                    assert fb["/local-only"] == 1
     finally:
         await drv.close()
 
@@ -440,12 +446,13 @@ async def test_h3_revoke_reconnect_grace_ttl_60_vs_immediate_delete() -> None:
         assert 0 < ttl_old <= 60, f"Expected grace TTL <= 60s on old_tok, got {ttl_old}"
         assert await drv.adapter.verify_reconnect(new_tok) == ("dev-h3", "evt-h3", "developer")
 
-        # grace_ttl_s=0 deletes immediately (eviction / poison / event close)
+        # grace_ttl_s=0 deletes immediately (eviction / poison / event close) on active indexed token
+        imm_tok = await drv.adapter.mint_reconnect("dev-h3", "evt-h3", "developer")
         await drv.adapter.revoke_reconnect(
             "dev-h3", "evt-h3", role="developer", exclude_token=new_tok, grace_ttl_s=0,  # type: ignore[call-arg]
         )
-        assert await drv.adapter.verify_reconnect(old_tok) is None
-        assert await drv.redis.exists(f"darwin:ws_reconnect:{_sha256(old_tok)}") == 0
+        assert await drv.adapter.verify_reconnect(imm_tok) is None
+        assert await drv.redis.exists(f"darwin:ws_reconnect:{_sha256(imm_tok)}") == 0
         assert await drv.adapter.verify_reconnect(new_tok) == ("dev-h3", "evt-h3", "developer")
     finally:
         await drv.close()
@@ -642,3 +649,297 @@ def test_medium_helm_same_namespace_trusted_proxy_renders_pod_selector_empty() -
     assert any(rule == {"podSelector": {}} for rule in from_rules), (
         f"Expected same-namespace podSelector: {{}} ingress rule, got {from_rules}"
     )
+
+
+# ---------------------------------------------------------------------------
+# Round 2 Delta: R2-H1, R2-H1b, M2, M4, M8, L2, CEL
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_r2_h1_revoke_reconnect_grace_srems_from_index_so_renew_does_not_reset_ttl() -> None:
+    """R2-H1: revoke_reconnect(..., grace_ttl_s=60) srem's old digest from _REC_AGENT & _REC_EVT so renew_reconnect keeps old TTL <= 60 while renewing new_tok to 3015."""
+    drv = PR382DeltaDriver()
+    try:
+        old_tok = await drv.adapter.mint_reconnect("dev-r2-h1", "evt-r2-h1", "developer")
+        new_tok = await drv.adapter.mint_reconnect("dev-r2-h1", "evt-r2-h1", "developer")
+        old_dig, new_dig = _sha256(old_tok), _sha256(new_tok)
+
+        await drv.adapter.revoke_reconnect(
+            "dev-r2-h1", "evt-r2-h1", role="developer", exclude_token=new_tok, grace_ttl_s=60,
+        )
+
+        # Lower new_tok TTL so we can prove renew_reconnect refreshes new_tok back to 3015
+        await drv.redis.expire(f"darwin:ws_reconnect:{new_dig}", 100)
+        await drv.adapter.renew_reconnect("dev-r2-h1", "evt-r2-h1")
+
+        agent_members = await drv.redis.smembers("darwin:ws_reconnect_by_agent:dev-r2-h1")
+        evt_members = await drv.redis.smembers("darwin:ws_reconnect_by_event:evt-r2-h1")
+        assert not any(m.startswith(f"{old_dig}:") for m in agent_members), (
+            f"R2-H1: old digest must be srem'd from _REC_AGENT during grace rotate, got {agent_members}"
+        )
+        assert not any(m.startswith(f"{old_dig}:") for m in evt_members), (
+            f"R2-H1: old digest must be srem'd from _REC_EVT during grace rotate, got {evt_members}"
+        )
+        assert any(m.startswith(f"{new_dig}:") for m in agent_members)
+        assert any(m.startswith(f"{new_dig}:") for m in evt_members)
+
+        ttl_old = await drv.redis.ttl(f"darwin:ws_reconnect:{old_dig}")
+        ttl_new = await drv.redis.ttl(f"darwin:ws_reconnect:{new_dig}")
+        assert 0 < ttl_old <= 60, f"R2-H1: renew_reconnect must NOT reset old grace token TTL to 3015, got {ttl_old}"
+        assert 3000 <= ttl_new <= 3015, f"R2-H1: new_tok TTL must be renewed to 3015, got {ttl_new}"
+
+        # Old token verifies during grace, then fails after grace expiry/deletion
+        assert await drv.adapter.verify_reconnect(old_tok) == ("dev-r2-h1", "evt-r2-h1", "developer")
+        await drv.redis.delete(f"darwin:ws_reconnect:{old_dig}")
+        assert await drv.adapter.verify_reconnect(old_tok) is None
+    finally:
+        await drv.close()
+
+
+@pytest.mark.asyncio
+async def test_r2_h1b_lost_register_ack_retry_with_superseded_token_succeeds_while_peer_ready(monkeypatch) -> None:
+    """R2-H1b: When live_peer.ready is True in AgentRegistry, retrying /agent/ws with superseded reconnect_token during 60s grace window MUST succeed (not 4003)."""
+    monkeypatch.setenv("DARWIN_TASK_TOKEN_MODE", "enforce")
+    drv = PR382DeltaDriver()
+    drv.install_runtime_port()
+    try:
+        from fastapi import WebSocketDisconnect
+
+        evt_doc = MagicMock()
+        evt_doc.status = MagicMock(value="active")
+        drv.bb.get_event = AsyncMock(return_value=evt_doc)  # type: ignore[method-assign]
+
+        nonce = await drv.adapter.mint_reg_nonce("evt-r2-h1b", "developer")
+        ws1 = FakeAgentWS([
+            {
+                "type": "register",
+                "agent_id": "dev-r2-h1b",
+                "role": "developer",
+                "cli": "claude",
+                "model": "claude-sonnet-5",
+                "ephemeral": True,
+                "pod_name": "pod-r2-h1b",
+                "event_id": "evt-r2-h1b",
+                "reg_nonce": nonce,
+            },
+        ])
+        await agent_websocket_handler(
+            ws1, drv.registry, drv.bridge,  # type: ignore[arg-type]
+            blackboard=drv.bb, session_store=drv.session_store, token_port=drv.adapter,
+        )
+        r1 = next(m for m in ws1.sent if m.get("type") == "register_ack")["reconnect_token"]
+
+        # ws2 reconnects with r1 (rotating r1 -> r2 with grace_ttl_s=60) and stays live & ready in registry
+        ws2_ack = asyncio.Event()
+        ws2_release = asyncio.Event()
+        ws2_reg_sent = False
+
+        async def _ws2_recv():
+            nonlocal ws2_reg_sent
+            if not ws2_reg_sent:
+                ws2_reg_sent = True
+                return {
+                    "type": "register",
+                    "agent_id": "dev-r2-h1b",
+                    "role": "developer",
+                    "cli": "claude",
+                    "model": "claude-sonnet-5",
+                    "ephemeral": True,
+                    "pod_name": "pod-r2-h1b",
+                    "event_id": "evt-r2-h1b",
+                    "reconnect_token": r1,
+                }
+            await ws2_release.wait()
+            raise WebSocketDisconnect()
+
+        ws2 = FakeAgentWS()
+        ws2.receive_json = AsyncMock(side_effect=_ws2_recv)
+        orig_ws2_send = ws2.send_json
+
+        async def _ws2_send(payload: dict) -> None:
+            await orig_ws2_send(payload)
+            if payload.get("type") == "register_ack":
+                ws2_ack.set()
+
+        ws2.send_json = AsyncMock(side_effect=_ws2_send)  # type: ignore[method-assign]
+        t2 = asyncio.create_task(
+            agent_websocket_handler(
+                ws2, drv.registry, drv.bridge,  # type: ignore[arg-type]
+                blackboard=drv.bb, session_store=drv.session_store, token_port=drv.adapter,
+            ),
+        )
+        try:
+            await asyncio.wait_for(ws2_ack.wait(), timeout=2.0)
+            live_peer = await drv.registry.get_by_id("dev-r2-h1b", include_pending=True)
+            assert live_peer is not None and live_peer.ready is True
+
+            # ws3 retries with r1 (simulating lost register_ack for r2 while ws2 still ready)
+            ws3 = FakeAgentWS([
+                {
+                    "type": "register",
+                    "agent_id": "dev-r2-h1b",
+                    "role": "developer",
+                    "cli": "claude",
+                    "model": "claude-sonnet-5",
+                    "ephemeral": True,
+                    "pod_name": "pod-r2-h1b",
+                    "event_id": "evt-r2-h1b",
+                    "reconnect_token": r1,
+                },
+            ])
+            await agent_websocket_handler(
+                ws3, drv.registry, drv.bridge,  # type: ignore[arg-type]
+                blackboard=drv.bb, session_store=drv.session_store, token_port=drv.adapter,
+            )
+
+            assert not any(code == 4003 for code, _ in ws3.closes), (
+                f"R2-H1b: retry with grace-window r1 must succeed even when live_peer.ready=True, got closes={ws3.closes}"
+            )
+            assert any(m.get("type") == "register_ack" and m.get("reconnect_token") for m in ws3.sent)
+        finally:
+            ws2_release.set()
+            await t2
+    finally:
+        await drv.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("exc_pair", [
+    (asyncio.TimeoutError("t1"), asyncio.TimeoutError("t2")),
+    (SpawnFailed("s1"), SpawnFailed("s2")),
+])
+async def test_m2_ensure_agent_cleans_up_nonce_secrets_on_spawn_and_retry_failure(exc_pair) -> None:
+    """M2: EphemeralProvisioner.ensure_agent calls delete_event_secrets(event_id) in BOTH first-spawn and retry except branches."""
+    drv = PR382DeltaDriver()
+    try:
+        secret_port = MagicMock()
+        secret_port.delete_event_secrets = AsyncMock()
+        prov = EphemeralProvisioner(
+            registry=drv.registry,
+            event_listener_url="http://tekton-el.darwin.svc:8080",
+            deadline_sec=5.0,
+            poll_interval_sec=0.05,
+            stall_timeout_sec=2.0,
+            token_port=drv.adapter,
+            nonce_secret_port=secret_port,
+        )
+        with (
+            patch.object(prov, "_spawn", AsyncMock()),
+            patch.object(prov, "_wait_for_registration", AsyncMock(side_effect=list(exc_pair))),
+            patch.object(prov, "_cancel_taskrun", AsyncMock()),
+            patch("src.agents.ephemeral_provisioner.asyncio.sleep", AsyncMock()),
+        ):
+            res = await prov.ensure_agent("evt-m2-cleanup", role="developer")
+
+        assert res == INFRA_SENTINEL
+        assert secret_port.delete_event_secrets.await_count >= 2, (
+            f"M2: expected delete_event_secrets called on both attempt 1 and retry failure, got {secret_port.delete_event_secrets.await_count}"
+        )
+        secret_port.delete_event_secrets.assert_any_await("evt-m2-cleanup")
+    finally:
+        await drv.close()
+
+
+@pytest.mark.asyncio
+async def test_m4_trigger_taskrun_without_nonce_secret_port_enforce_raises_and_audit_warns(monkeypatch, caplog) -> None:
+    """M4: _trigger_taskrun with token_port set and nonce_secret_port=None raises RuntimeError in enforce mode and logs WARNING in audit mode."""
+    drv = PR382DeltaDriver()
+    drv.install_runtime_port()
+    try:
+        prov = EphemeralProvisioner(
+            registry=drv.registry,
+            event_listener_url="http://tekton-el.darwin.svc:8080",
+            token_port=drv.adapter,
+            nonce_secret_port=None,
+        )
+
+        mock_client = AsyncMock()
+        mock_resp = MagicMock(status_code=202)
+        mock_resp.raise_for_status = MagicMock()
+        mock_client.post = AsyncMock(return_value=mock_resp)
+        mock_cm = MagicMock()
+        mock_cm.__aenter__ = AsyncMock(return_value=mock_client)
+        mock_cm.__aexit__ = AsyncMock(return_value=False)
+
+        monkeypatch.setenv("DARWIN_TASK_TOKEN_MODE", "enforce")
+        with (
+            patch("src.agents.ephemeral_provisioner.httpx.AsyncClient", return_value=mock_cm),
+            pytest.raises(RuntimeError),
+        ):
+            await prov._trigger_taskrun("evt-m4-enf", roster="single", role="developer")
+        mock_client.post.assert_not_awaited()
+
+        caplog.clear()
+        monkeypatch.setenv("DARWIN_TASK_TOKEN_MODE", "audit")
+        with (
+            caplog.at_level(logging.WARNING),
+            patch("src.agents.ephemeral_provisioner.httpx.AsyncClient", return_value=mock_cm),
+        ):
+            await prov._trigger_taskrun("evt-m4-aud", roster="single", role="developer")
+        assert any(rec.levelno >= logging.WARNING for rec in caplog.records), (
+            "M4: expected WARNING log when nonce_secret_port is None in audit mode"
+        )
+        mock_client.post.assert_awaited_once()
+        assert mock_client.post.call_args.kwargs["json"]["nonce_secret_name"] == "darwin-reg-nonce-none"
+    finally:
+        await drv.close()
+
+
+@pytest.mark.asyncio
+async def test_m8_and_l2_port_revoke_reconnect_signature_and_cancelled_error_mint_rollback() -> None:
+    """M8 & L2: TaskTokenPort.revoke_reconnect accepts grace_ttl_s; mint() rolls back _BY_TASK on asyncio.CancelledError."""
+    from src.iam.ports_task_token import TaskTokenPort
+
+    sig = inspect.signature(TaskTokenPort.revoke_reconnect)
+    assert "grace_ttl_s" in sig.parameters, (
+        f"M8: TaskTokenPort.revoke_reconnect must declare grace_ttl_s, got {list(sig.parameters)}"
+    )
+    assert sig.parameters["grace_ttl_s"].default == 0
+
+    drv = PR382DeltaDriver()
+    try:
+        claims = TaskTokenClaims(
+            task_id="task-l2-cancel",
+            event_id="evt-l2-cancel",
+            role="developer",
+            workspace_scope="global",
+            team_id=None,
+            created_by_email=None,
+            expires_at=time.time() + 120,
+        )
+        orig_pipeline = drv.redis.pipeline
+
+        def _cancelled_pipeline(*args, **kwargs):
+            p = orig_pipeline(*args, **kwargs)
+            p.execute = AsyncMock(side_effect=asyncio.CancelledError())
+            return p
+
+        with (
+            patch.object(drv.redis, "pipeline", side_effect=_cancelled_pipeline),
+            pytest.raises(asyncio.CancelledError),
+        ):
+            await drv.adapter.mint(claims)
+
+        assert await drv.redis.exists("darwin:task_token_by_task:task-l2-cancel") == 0, (
+            "L2: mint() leaked _BY_TASK key on asyncio.CancelledError"
+        )
+        tok = await drv.adapter.mint(claims)
+        assert await drv.adapter.verify(tok) == claims
+    finally:
+        await drv.close()
+
+
+def test_cel_eventlistener_filters_validate_nonce_secret_name() -> None:
+    """CEL: Single & squad EventListener CEL filters validate body.nonce_secret_name.matches('^darwin-reg-nonce-[a-z0-9-]+$')."""
+    proc = _helm_render("ephemeralAgents.enabled=true", template="templates/tekton-eventlistener.yaml")
+    assert proc.returncode == 0, proc.stderr
+    docs = [d for d in yaml.safe_load_all(proc.stdout) if isinstance(d, dict)]
+    el = next(d for d in docs if d.get("kind") == "EventListener")
+    triggers = {t["name"]: t for t in el["spec"]["triggers"]}
+    expected_expr = "body.nonce_secret_name.matches('^darwin-reg-nonce-[a-z0-9-]+$')"
+    for trig_name in ("spawn-squad-agent", "spawn-ephemeral-agent"):
+        cel_params = {p["name"]: p["value"] for p in triggers[trig_name]["interceptors"][0]["params"]}
+        assert expected_expr in cel_params["filter"], (
+            f"CEL: {trig_name} filter missing {expected_expr!r}: {cel_params['filter']!r}"
+        )
