@@ -28,6 +28,7 @@
 //    HTTP PreToolUse hook (payload `cwd` -> git lookups). `--verdict` CLI mode shares approvalVerdict with the
 //    agy shell hook. Dynamic words ($ { ` * ?) in the command/sub-command position, stdin-fed shells
 //    (`| bash`, heredocs, `bash -s`) and `-c "$(...)"` payloads are treated as merge-class (fail closed). `[`/`[[` excepted.
+//    Exception: `gh|glab api <endpoint>` — a READ (apiArgScan AND httpMethod agree) with a static argv shape is allowed even with `?query`/quoted `"$VAR"`; a runtime-shaped argv (SPLIT side channel: unquoted expansions, "$@"/"${A[@]}", dynamic flag names, expansion-leading positionals) always guards. `graphql` is never read-exempt (guarded if EXP-expanded query, `@file`, `--input`, or merge mutation). gh/glab enforce a top-level command allowlist (+ `extension exec` blocked); curl `-K`/`--config` and wget `-e`/`--execute`/`--config` are opaque.
 // 7. [Contract]: Tokenizer handles heredocs (<<, <<-, quoted/unquoted delimiters; unquoted bodies' $( ) are analyzed),
 //    # comments, $'..' ANSI-C (escapes decoded), $"..", quoted vs unquoted < > (only unquoted ones are redirections).
 //    git state is read via gitQuery(): ok=false (budget/spawn-cap/timeout/not-a-repo) is UNKNOWN and always guards;
@@ -40,6 +41,7 @@
 // 9. [Contract]: matchParen is heredoc-aware and returns n+1 for UNTERMINATED constructs; parseShell reports `unsafe`
 //    for any unterminated quote/$( )/backtick/$'..'/heredoc and analyzeString then guards (fail closed). Wrapper table
 //    WRAP covers sudo/doas/env(-S payloads)/xargs/parallel/ionice/taskset/chrt/flock/chroot/nsenter/unshare/watch/busybox;
+//    xargs/parallel set stdinArgs (gh/glab/http always guarded; git guarded unless XARGS_GIT_OK subcommand);
 //    su/script -c, `sudo -s 'cmd'` and `bash -s` are handled in analyzeTokens. `--readonly <role>` exposes ../roles.js.
 // 6. [Pattern]: MCP tools are classified by NAME TOKENS (camelCase + snake_case split), so `mergePullRequest`,
 //    `merge_pull_request` and `glab_mr_merge` all yield the verb `merge`; `merge_request` (the noun) does not.
@@ -50,430 +52,22 @@ const cp = require('child_process');
 const os = require('os');
 const fs = require('fs');
 const path = require('path');
+const {
+  UNSAFE_WS_RE, DYN, SPLIT, withShellMarks,
+  scanAnsiC, matchBacktick, isWordStart, readHeredocStart, skipHeredocBodies,
+  matchBrace, matchParen, bodySubstitutions, parseShell,
+} = require('./shell-parse.js');
+const {
+  isProtected, positionals, GH_CMDS, GLAB_CMDS, hasSubseq,
+  apiWriteNeedsGuard, hasHttpConfigFlag, httpMethod, isReadMethod, hasOpaqueTarget,
+  httpGuard, apiArgScan, isGqlOpaque, apiShellGuard,
+} = require('./merge-guard-api.js');
 
-const PROTECTED = new Set(['main', 'master']);
 const SHELLS = new Set(['bash', 'sh', 'zsh', 'dash', 'ksh', 'ash']);
 const HTTP_CLIENTS = new Set(['curl', 'wget', 'http', 'https', 'xh', 'xhs']);
 const MAX_DEPTH = 4;
-const UNSAFE_WS_RE = /[\x0b\x0c\u0085\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000\ufeff]/;
-
-// ---------------------------------------------------------------------------------------------
-// Shell tokenizer
-// ---------------------------------------------------------------------------------------------
-// Decode the body of an ANSI-C quoted string $'...' (\xHH, \NNN, \uHHHH, \n ...): `git $'m\x65rge'` IS `git merge`.
-function decodeAnsiC(s) {
-  const simple = { n: '\n', t: '\t', r: '\r', a: '\x07', b: '\b', e: '\x1b', E: '\x1b', f: '\f', v: '\v', '\\': '\\', "'": "'", '"': '"', '?': '?' };
-  let out = '';
-  for (let i = 0; i < s.length; i++) {
-    const c = s[i];
-    if (c !== '\\' || i + 1 >= s.length) { out += c; continue; }
-    const d = s[++i];
-    if (Object.prototype.hasOwnProperty.call(simple, d)) { out += simple[d]; continue; }
-    let m;
-    if (d === 'x' && (m = /^[0-9a-fA-F]{1,2}/.exec(s.slice(i + 1)))) { out += String.fromCharCode(parseInt(m[0], 16)); i += m[0].length; continue; }
-    if ((d === 'u' || d === 'U') && (m = new RegExp(`^[0-9a-fA-F]{1,${d === 'u' ? 4 : 8}}`).exec(s.slice(i + 1)))) {
-      try { out += String.fromCodePoint(parseInt(m[0], 16)); } catch { /* invalid code point */ }
-      i += m[0].length; continue;
-    }
-    if (/[0-7]/.test(d) && (m = /^[0-7]{1,3}/.exec(s.slice(i)))) { out += String.fromCharCode(parseInt(m[0], 8) & 0xff); i += m[0].length - 1; continue; }
-    if (d === 'c' && i + 1 < s.length) { out += String.fromCharCode(s[++i].charCodeAt(0) & 0x1f); continue; }
-    out += `\\${d}`;
-  }
-  return out;
-}
-// Index just past the closing quote of an ANSI-C string whose body starts at `start` (\' is an escaped quote).
-function scanAnsiC(str, start) {
-  let j = start;
-  while (j < str.length && str[j] !== "'") j += str[j] === '\\' ? 2 : 1;
-  const end = Math.min(j, str.length);
-  return { text: decodeAnsiC(str.slice(start, end)), end: Math.min(end + 1, str.length), closed: j < str.length };
-}
-
-// Index of the closing backtick (honouring \` escapes), or n if unterminated.
-function matchBacktick(str, start) {
-  let j = start;
-  while (j < str.length && str[j] !== '`') j += str[j] === '\\' ? 2 : 1;
-  return Math.min(j, str.length);
-}
-
-function isWordStart(str, j, lo) {
-  if (j === lo) return true;
-  if (!/[ \t\n;&|()]/.test(str[j - 1])) return false;
-  let bs = 0;
-  for (let k = j - 2; k >= lo && str[k] === '\\'; k--) bs++;
-  return (bs % 2) === 0;
-}
-
-// Parse `<<[-]WORD` starting at str[i] === '<' (not `<<<`). Returns { delim, strip, quoted, next } or null.
-function readHeredocStart(str, i) {
-  if (!(str[i] === '<' && str[i + 1] === '<' && str[i + 2] !== '<')) return null;
-  const n = str.length;
-  let j = i + 2;
-  const strip = str[j] === '-';
-  if (strip) j++;
-  while (str[j] === ' ' || str[j] === '\t') j++;
-  let delim = '';
-  let quoted = false;
-  while (j < n && !/[\s;&|()<>]/.test(str[j])) {
-    const ch = str[j];
-    if (ch === "'" || ch === '"') {
-      quoted = true;
-      const k = str.indexOf(ch, j + 1);
-      const e = k === -1 ? n : k;
-      delim += str.slice(j + 1, e); j = e + 1; continue;
-    }
-    if (ch === '\\') { quoted = true; delim += str[j + 1] ?? ''; j += 2; continue; }
-    delim += ch; j++;
-  }
-  return { delim, strip, quoted, next: j };
-}
-
-// Skip heredoc bodies starting at str[i] (just after a newline). Returns { next, bodies, ok } -- ok=false when a
-// terminator line is missing (unterminated heredoc).
-function skipHeredocBodies(str, i, pending) {
-  const n = str.length;
-  const bodies = [];
-  let ok = true;
-  for (const hd of pending) {
-    const body = [];
-    let found = false;
-    while (i < n) {
-      let e = str.indexOf('\n', i);
-      if (e === -1) e = n;
-      const line = str.slice(i, e);
-      i = Math.min(e + 1, n);
-      if ((hd.strip ? line.replace(/^\t+/, '') : line) === hd.delim) { found = true; break; }
-      body.push(line);
-    }
-    if (!found) ok = false;
-    bodies.push({ hd, text: body.join('\n') });
-  }
-  return { next: i, bodies, ok };
-}
-
-function matchBrace(str, start, depth = 0) {
-  if (depth > 32) return str.length + 1;
-  const n = str.length;
-  const UNTERM = n + 1;
-  let j = start;
-  while (j < n) {
-    const c = str[j];
-    if (c === '}') return j + 1;
-    if (c === '\\') {
-      if (j + 1 >= n) return UNTERM;
-      j += 2;
-      continue;
-    }
-    if (c === '$' && str[j + 1] === "'") {
-      const r = scanAnsiC(str, j + 2);
-      if (!r.closed) return UNTERM;
-      j = r.end;
-      continue;
-    }
-    if (c === "'") {
-      const k = str.indexOf("'", j + 1);
-      if (k === -1) return UNTERM;
-      j = k + 1;
-      continue;
-    }
-    if (c === '"') {
-      j++;
-      while (j < n && str[j] !== '"') {
-        if (str[j] === '\\') {
-          if (j + 1 >= n) return UNTERM;
-          j += 2;
-          continue;
-        }
-        if (str[j] === '$' && str[j + 1] === '(') {
-          j = matchParen(str, j + 2, depth + 1);
-          if (j > n) return UNTERM;
-          continue;
-        }
-        if (str[j] === '$' && str[j + 1] === '{') {
-          j = matchBrace(str, j + 2, depth + 1);
-          if (j > n) return UNTERM;
-          continue;
-        }
-        if (str[j] === '`') {
-          const k = matchBacktick(str, j + 1);
-          if (k >= n) return UNTERM;
-          j = k + 1;
-          continue;
-        }
-        j++;
-      }
-      if (j >= n) return UNTERM;
-      j++;
-      continue;
-    }
-    if (c === '$' && str[j + 1] === '(') {
-      j = matchParen(str, j + 2, depth + 1);
-      if (j > n) return UNTERM;
-      continue;
-    }
-    if (c === '$' && str[j + 1] === '{') {
-      j = matchBrace(str, j + 2, depth + 1);
-      if (j > n) return UNTERM;
-      continue;
-    }
-    if (c === '`') {
-      const k = matchBacktick(str, j + 1);
-      if (k >= n) return UNTERM;
-      j = k + 1;
-      continue;
-    }
-    j++;
-  }
-  return UNTERM;
-}
-
-// Quote-, comment-, heredoc- and nesting-aware: returns the index just past the ')' matching the '(' before `start`,
-// or n + 1 when the construct is UNTERMINATED (callers must fail closed). Quotes ('..', "..", $'..'), backticks,
-// ${..}, `# comments`, heredoc bodies and nested $( ) must not close the substitution early; otherwise the remainder
-// of the command is re-parsed with the wrong state and a trailing `git push origin main` hides.
-function matchParen(str, start, rdepth = 0) {
-  if (rdepth > 32) return str.length + 1;
-  const n = str.length;
-  const UNTERM = n + 1;
-  let depth = 1;
-  let j = start;
-  const pending = [];
-  while (j < n && depth > 0) {
-    const c = str[j];
-    if (c === '\\') { j += 2; continue; }
-    if (c === "'") { const k = str.indexOf("'", j + 1); if (k === -1) return UNTERM; j = k + 1; continue; }
-    if (c === '$' && str[j + 1] === "'") { const r = scanAnsiC(str, j + 2); if (!r.closed) return UNTERM; j = r.end; continue; }
-    if (c === '"') {
-      j++;
-      while (j < n && str[j] !== '"') {
-        if (str[j] === '\\') { j += 2; continue; }
-        if (str[j] === '$' && str[j + 1] === '(') { j = matchParen(str, j + 2, rdepth + 1); if (j > n) return UNTERM; continue; }
-        if (str[j] === '$' && str[j + 1] === '{') { j = matchBrace(str, j + 2, rdepth + 1); if (j > n) return UNTERM; continue; }
-        if (str[j] === '`') { const k = matchBacktick(str, j + 1); if (k >= n) return UNTERM; j = k + 1; continue; }
-        j++;
-      }
-      if (j >= n) return UNTERM;
-      j++; continue;
-    }
-    if (c === '`') { const k = matchBacktick(str, j + 1); if (k >= n) return UNTERM; j = k + 1; continue; }
-    if (c === '$' && str[j + 1] === '{') { j = matchBrace(str, j + 2, rdepth + 1); if (j > n) return UNTERM; continue; }
-    if (c === '#' && isWordStart(str, j, start)) { const k = str.indexOf('\n', j); j = k === -1 ? n : k; continue; }
-    if (c === '<' && str[j + 1] === '<' && str[j + 2] !== '<') {
-      const hd = readHeredocStart(str, j);
-      pending.push(hd); j = hd.next; continue;
-    }
-    if (c === '\n' && pending.length) {
-      const r = skipHeredocBodies(str, j + 1, pending.splice(0));
-      if (!r.ok) return UNTERM;
-      j = r.next; continue;
-    }
-    if (c === '$' && str[j + 1] === '(') { depth++; j += 2; continue; }
-    if (c === '(') depth++;
-    else if (c === ')') depth--;
-    j++;
-  }
-  return depth === 0 ? j : UNTERM;
-}
-
-// Collect $( ) / backtick substitutions that an UNQUOTED heredoc body would execute. Returns true if one is
-// unterminated (caller treats the whole command as unanalyzable => guarded).
-// quoteAware=true is for array-assignment bodies `arr=('$(x)' "$(y)")`: inside '...' nothing expands (skip it), inside
-// "..." substitutions are live. Heredoc bodies MUST stay quoteAware=false: a single quote there is a literal character
-// and `$( )` still executes.
-function bodySubstitutions(body, nested, quoteAware = false) {
-  let unsafe = false;
-  let inDouble = false;
-  for (let i = 0; i < body.length; i++) {
-    if (body[i] === '\\') { i++; continue; }
-    if (quoteAware) {
-      if (body[i] === '"') { inDouble = !inDouble; continue; }
-      if (body[i] === "'" && !inDouble) {
-        const k = body.indexOf("'", i + 1);
-        if (k === -1) { unsafe = true; break; } // unterminated '...' => unanalyzable
-        i = k; continue;
-      }
-    }
-    if (body[i] === '$' && body[i + 1] === '(') {
-      const end = matchParen(body, i + 2);
-      if (end > body.length) { unsafe = true; nested.push(body.slice(i + 2)); break; }
-      nested.push(body.slice(i + 2, Math.max(i + 2, end - 1)));
-      i = end - 1;
-    } else if ((body[i] === '<' || body[i] === '>') && body[i + 1] === '(') {
-      const end = matchParen(body, i + 2);
-      if (end > body.length) { unsafe = true; nested.push(body.slice(i + 2)); break; }
-      nested.push(body.slice(i + 2, Math.max(i + 2, end - 1)));
-      i = end - 1;
-    } else if (body[i] === '$' && body[i + 1] === '{') {
-      const end = matchBrace(body, i + 2);
-      if (end > body.length) { unsafe = true; nested.push(body.slice(i + 2)); break; }
-      if (bodySubstitutions(body.slice(i + 2, Math.max(i + 2, end - 1)), nested, false)) unsafe = true;
-      i = end - 1;
-    } else if (body[i] === '`') {
-      const end = matchBacktick(body, i + 1);
-      if (end >= body.length) { unsafe = true; nested.push(body.slice(i + 1)); break; }
-      nested.push(body.slice(i + 1, end));
-      i = end;
-    }
-  }
-  return unsafe;
-}
-
-// Returns { cmds, nested, unsafe }; unsafe=true when ANY construct is unterminated (quote, $( ), backtick, $'..', heredoc
-// without terminator) -- the shell would reject or mis-split it, so it is analyzed as guarded. `f[k]` marks token k as a redirection operator
-// (built from an UNQUOTED < or >, so a quoted '>' argument is never mistaken for one). `nested` holds the bodies of
-// $(...), `...`, <(...), >(...) and of command substitutions inside unquoted heredocs, to be analyzed as commands.
-function parseShell(str) {
-  const cmds = [];
-  const nested = [];
-  const pending = []; // heredocs whose bodies start after the next newline
-  let unsafe = false;
-  let tokens = [];
-  let flags = [];
-  let cur = '';
-  let has = false; // a token is in progress (so '' counts as a token)
-  let curRedir = false;
-  let redirTail = false; // previous char appended was an unquoted < or >
-  const pushTok = () => { if (has) { tokens.push(cur); flags.push(curRedir); } cur = ''; has = false; curRedir = false; };
-  const pushCmd = () => { pushTok(); if (tokens.length) cmds.push({ t: tokens, f: flags }); tokens = []; flags = []; };
-  const n = str.length;
-  let i = 0;
-
-  const grabParen = (start) => { // start points just after '('
-    const end = matchParen(str, start);
-    const closed = end <= n;
-    if (!closed) unsafe = true;
-    const body = str.slice(start, closed ? end - 1 : n);
-    nested.push(body);
-    // `case x in a) ...;; esac` has unbalanced ')' of its own: also analyze everything that follows.
-    if (/\bcase\b/.test(body)) nested.push(str.slice(start));
-    return Math.min(end, n);
-  };
-  const grabTick = (start) => { // start points just after the opening backtick
-    const end = matchBacktick(str, start);
-    if (end >= n) unsafe = true;
-    nested.push(str.slice(start, end));
-    return end + 1;
-  };
-  const grabBrace = (start) => {
-    const end = matchBrace(str, start);
-    const closed = end <= n;
-    if (!closed) unsafe = true;
-    const body = str.slice(start, closed ? end - 1 : n);
-    if (bodySubstitutions(body, nested, false)) unsafe = true;
-    cur += '${' + body.replace(/\s+/g, '_') + '}';
-    return Math.min(end, n);
-  };
-  const readHeredocBodies = () => {
-    const r = skipHeredocBodies(str, i, pending);
-    i = r.next;
-    if (!r.ok) unsafe = true; // heredoc never terminated
-    for (const { hd, text } of r.bodies) if (!hd.quoted && bodySubstitutions(text, nested)) unsafe = true;
-    pending.length = 0;
-  };
-
-  while (i < n) {
-    const c = str[i];
-    const prevRedir = redirTail;
-    redirTail = false;
-    if (c === '\\') {
-      if (str[i + 1] === '\n') { i += 2; continue; }
-      if (str[i + 1] === '\r' || UNSAFE_WS_RE.test(str[i + 1] || '')) unsafe = true;
-      cur += str[i + 1] ?? ''; has = true; i += 2; continue;
-    }
-    if (c === "'") {
-      const j = str.indexOf("'", i + 1);
-      if (j === -1) unsafe = true;
-      const end = j === -1 ? n : j;
-      cur += str.slice(i + 1, end); has = true; i = end + 1; continue;
-    }
-    if (c === '$' && str[i + 1] === "'") { const r = scanAnsiC(str, i + 2); if (!r.closed) unsafe = true; cur += r.text; has = true; i = r.end; continue; }
-    if (c === '$' && str[i + 1] === '"') { i++; continue; } // $"..." locale quoting: same as "..."
-    if (c === '"') {
-      i++; has = true;
-      while (i < n && str[i] !== '"') {
-        if (str[i] === '\\' && i + 1 < n) { if (str[i + 1] === '\n') { i += 2; continue; } cur += str[i + 1]; i += 2; continue; }
-        if (str[i] === '$' && str[i + 1] === '(') { i = grabParen(i + 2); cur += '$SUBST'; continue; }
-        if (str[i] === '$' && str[i + 1] === '{') { i = grabBrace(i + 2); continue; }
-        if (str[i] === '`') { i = grabTick(i + 1); cur += '$SUBST'; continue; }
-        cur += str[i]; i++;
-      }
-      if (i >= n) unsafe = true; // unterminated "..."
-      i++; continue;
-    }
-    if (c === '$' && str[i + 1] === '(') { i = grabParen(i + 2); cur += '$SUBST'; has = true; continue; }
-    if (c === '$' && str[i + 1] === '{') { i = grabBrace(i + 2); has = true; continue; }
-    if ((c === '<' || c === '>') && str[i + 1] === '(') { i = grabParen(i + 2); cur += '$SUBST'; has = true; continue; }
-    if (c === '`') { i = grabTick(i + 1); cur += '$SUBST'; has = true; continue; }
-    if (c === '#' && !has) { const e = str.indexOf('\n', i); i = e === -1 ? n : e; continue; } // comment to end of line
-    if (c === '<' && str[i + 1] === '<' && str[i + 2] !== '<') { // heredoc: <<WORD / <<-WORD / <<'WORD'
-      if (/^\d+$/.test(cur)) { cur = ''; has = false; } // fd prefix (3<<EOF)
-      pushTok();
-      const hd = readHeredocStart(str, i);
-      pending.push(hd);
-      i = hd.next; continue;
-    }
-    if (c === '(' && isArrayAssignPrefix(cur)) {
-      const end = matchParen(str, i + 1);
-      const closed = end <= n;
-      if (!closed) unsafe = true;
-      const body = str.slice(i + 1, closed ? end - 1 : n);
-      if (bodySubstitutions(body, nested, true)) unsafe = true;
-      const normBody = body.replace(/\r?\n/g, ' ');
-      cur += '(' + normBody + ')';
-      has = true;
-      i = Math.min(end, n);
-      continue;
-    }
-    if (c === ';' || c === '&' || c === '|' || c === '\n' || c === '(' || c === ')') {
-      // `>&` / `2>&1` / `&>` / `>|` are redirections, not command separators.
-      if (c === '|' && prevRedir && /^\d*>$/.test(cur)) { cur += c; has = true; i++; continue; }
-      if (c === '&' && (prevRedir || str[i + 1] === '>')) {
-        if (has && !prevRedir && !/^\d*$/.test(cur)) pushTok();
-        cur += c; has = true; i++; continue;
-      }
-      pushCmd(); i++;
-      if (c === '\n' && pending.length) readHeredocBodies();
-      continue;
-    }
-    if (c === '\r' && str[i + 1] === '\n') { pushCmd(); i += 2; if (pending.length) readHeredocBodies(); continue; }
-    if (c === ' ' || c === '\t') { pushTok(); i++; continue; }
-    if (c === '\r' || UNSAFE_WS_RE.test(c)) { unsafe = true; cur += c; has = true; i++; continue; }
-    if (c === '<' || c === '>') {
-      if (has && !curRedir && !/^\d+$/.test(cur) && cur !== '&') pushTok();
-      else if (curRedir && !/^\d*(>>?\|?|<<?<?|>&|<&|&>>?)$/.test(cur + c)) pushTok();
-      curRedir = true;
-      redirTail = true;
-    }
-    cur += c; has = true; i++;
-  }
-  if (pending.length) unsafe = true; // heredoc operator with no body at all
-  pushCmd();
-
-  // Drop redirections (`> file`, `2>/dev/null`, `<<<`) so they don't pollute positional parsing. A bare operator
-  // token consumes the next token (its target). Quoted '>' arguments are NOT flagged and are kept.
-  // Redirection TARGETS are kept on `out.redirs` (`echo x >> .git/config` must stay visible to the config-file check).
-  const cleaned = cmds.map(({ t, f }) => {
-    const out = [];
-    out.redirs = [];
-    for (let k = 0; k < t.length; k++) {
-      if (f[k]) {
-        const m = /^\d*(>>?\|?|<<?<?|>&|<&|&>>?)/.exec(t[k]);
-        const attached = m ? t[k].slice(m[0].length) : '';
-        if (attached) out.redirs.push(attached);
-        else if (m && k + 1 < t.length) { out.redirs.push(t[k + 1]); k++; }
-        continue;
-      }
-      out.push(t[k]);
-    }
-    return out;
-  }).filter((t) => t.length || t.redirs.length);
-  return { cmds: cleaned, nested, unsafe };
-}
 
 const base = (p) => p.replace(/\/+$/, '').split('/').pop();
-// Word that is only known at runtime (variable, substitution, brace expansion, glob) -- cannot be proven safe.
-const DYN = /[$`{*?[]/;
-const isArrayAssignPrefix = (s) => /^[A-Za-z_][A-Za-z0-9_]*(\[[^\]]*\])?\+?=$/.test(s);
 const isAssign = (t) => /^[A-Za-z_][A-Za-z0-9_]*(\[[^\]]*\])?\+?=/.test(t);
 
 // Wrapper commands that merely run another command: option set (with values) and leading positionals.
@@ -492,9 +86,10 @@ const WRAP = {
   timeout: { valued: new Set(['-k', '-s', '--kill-after', '--signal']), pos: 1 },
   stdbuf: { valued: new Set(['-i', '-o', '-e']), pos: 0 },
   setsid: { valued: NOVAL, pos: 0 },
-  xargs: { valued: new Set(['-I', '-n', '-P', '-d', '-L', '-s', '-E', '-a', '-l', '--max-args', '--max-procs', '--delimiter', '--arg-file',
-    '--max-lines', '--max-chars', '--eof']), pos: 0 },
-  parallel: { valued: new Set(['-j', '--jobs', '-n', '--max-args', '-N', '-I', '-S', '--sshlogin', '-a', '--arg-file']), pos: 0 },
+  xargs: { valued: new Set(['-I', '-n', '-P', '-d', '-L', '-s', '-E', '-a', '--max-args', '--max-procs', '--delimiter', '--arg-file',
+    '--max-chars']), pos: 0 },
+  parallel: { valued: new Set(['-j', '--jobs', '-n', '--max-args', '-N', '-I', '-S', '--sshlogin', '-a', '--arg-file',
+    '--workdir', '--colsep', '--results', '--tagstring', '--env', '-C']), pos: 0 },
   ionice: { valued: new Set(['-c', '-n', '-p', '-P', '-u', '--class', '--classdata', '--pid', '--pgid', '--uid']), pos: 0 },
   taskset: { valued: NOVAL, pos: 1 }, // `taskset [-c] MASK cmd`
   chrt: { valued: NOVAL, pos: 1 }, // `chrt [opts] PRIORITY cmd`
@@ -518,11 +113,15 @@ function stripPrefix(tokens) {
   const extras = []; // `env -S 'cmd args'` split-string payloads: more command text to analyze
   t.assigns = assigns;
   t.extras = extras;
+  t.stdinArgs = false;
+  t.parallel = false;
   for (;;) {
     while (t.length && isAssign(t[0])) assigns.push(t.shift());
     if (!t.length) return t;
     const b = base(t[0]).toLowerCase();
     if (!Object.prototype.hasOwnProperty.call(WRAP, b)) return t;
+    if (b === 'xargs' || b === 'parallel') t.stdinArgs = true;
+    if (b === 'parallel') t.parallel = true;
     const spec = WRAP[b];
     t.shift();
     while (t.length) {
@@ -566,10 +165,6 @@ function gitQuery(args) {
   if (r.status === 1 && !out) return { ok: true, out: '' }; // `git config --get` / --get-regexp: no such key
   return { ok: false, out: '' };
 }
-
-// `heads/main`, `refs/heads/main`, `+main` all name the same branch.
-const normRef = (r) => r.trim().replace(/^\+/, '').replace(/^(refs\/)?heads\//, '').toLowerCase();
-const isProtected = (r) => PROTECTED.has(normRef(r));
 
 function bareBranchProtected(hasDirOverride) {
   if (hasDirOverride) return true; // -C/--git-dir: cwd's repo state is not the target's
@@ -742,105 +337,7 @@ function gitGuard(args, depth) {
   return false;
 }
 
-// Positional tokens of gh/glab, skipping the values of flags that take one.
-const API_VALUED = new Set(['-R', '--repo', '--hostname', '-H', '--header', '-X', '--method', '-f', '--raw-field', '-F',
-  '--field', '--input', '-q', '--jq', '-t', '--template', '--cache', '-p', '--preview', '-b', '--branch']);
-function positionals(args) {
-  const out = [];
-  for (let i = 0; i < args.length; i++) {
-    const a = args[i];
-    if (a.startsWith('-')) { if (API_VALUED.has(a)) i++; continue; }
-    out.push(a);
-  }
-  return out;
-}
-const hasSubseq = (arr, seq) => { let k = 0; for (const x of arr) { if (x.toLowerCase() === seq[k]) k++; if (k === seq.length) return true; } return false; };
-
-// Endpoints/mutations that merge or rewrite a branch regardless of which branch the body names.
-const MERGE_ENDPOINT_RE = new RegExp([
-  '\\/merges?(?![A-Za-z0-9_-])', '\\/merge-upstream', 'merge_when_pipeline_succeeds', 'mergePullRequest',
-  'enablePullRequestAutoMerge', 'mergeBranch', 'merge_pull_request', '\\/auto[-_]?merge', 'createCommitOnBranch', 'updateRef',
-].join('|'), 'i');
-// Direct writes to the default branch's ref / branch resource.
-const REFS_MAIN_RE = /refs\/heads\/(main|master)(?![\w.-])|\/git\/refs\/(heads\/)?(main|master)(?![\w.-])|\/branches\/(main|master)(?![\w.-])/i;
-// Contents/commit APIs write to the DEFAULT branch unless a non-default `branch` is given.
-const CONTENTS_RE = /\/contents\/|\/repository\/files\/|\/repository\/commits(?![\w-])/i;
-function branchValues(text) {
-  const out = [];
-  const re = /\bbranch(?:Name)?["']?\s*[:=]\s*["']?([^"'&\s,}]+)/gi;
-  let m;
-  while ((m = re.exec(text))) out.push(m[1]);
-  return out;
-}
-// text = URL + body/fields of a NON-GET API call (shell curl/wget/gh api/glab api and the glab_api MCP tool).
-function apiWriteNeedsGuard(text) {
-  if (MERGE_ENDPOINT_RE.test(text) || REFS_MAIN_RE.test(text)) return true;
-  if (CONTENTS_RE.test(text)) {
-    const b = branchValues(text);
-    return !(b.length && b.every((v) => !isProtected(v)));
-  }
-  return false;
-}
-
-const BODY_FLAG = {
-  curl: /^(-d|--data|--data-[a-z]+|--json|-F|--form|--form-string|-T|--upload-file)(=.*)?$|^-[dFT]./,
-  wget: /^--(post-data|post-file|body-data|body-file)(=.*)?$/,
-  api: /^(-f|-F|--field|--raw-field|--input)(=.*)?$|^-[fF]./,
-};
-// Flags whose NEXT token is a value, not the request target (used to find the URL/endpoint candidates).
-const HTTP_VALUED = new Set(['-H', '--header', '-d', '--data', '--data-raw', '--data-binary', '--data-urlencode', '-X', '--request',
-  '--method', '-o', '--output', '-u', '--user', '-F', '--form', '--form-string', '-T', '--upload-file', '-A', '--user-agent', '-e',
-  '--referer', '-b', '--cookie', '-c', '--cookie-jar', '-w', '--write-out', '-m', '--max-time', '--connect-timeout', '--json',
-  '-O', '-U', '--post-data', '--post-file', '--body-data', '--body-file', '--password', '--proxy', '-x', ...API_VALUED]);
-
-// Request method of an http-client invocation: explicit flag (incl. attached -XPUT for curl, gh and glab) or implied by body flags.
-function httpMethod(bin, args) {
-  let method = null;
-  let body = false;
-  let getFlag = false;
-  const kind = (bin === 'gh' || bin === 'glab') ? 'api' : (BODY_FLAG[bin] ? bin : null);
-  for (let i = 0; i < args.length; i++) {
-    const a = args[i];
-    if (bin === 'curl' && /^-[A-Za-z]{2,}/.test(a)) { // combined short flags: -sXPUT, -sX PUT, -sd '{}', -fsSLd
-      const SHORT_VALUED = 'XdFTHoUuAebcDEwymxKCrtQ';
-      for (let k = 1; k < a.length; k++) {
-        const ch = a[k];
-        if (ch === 'G') getFlag = true;
-        if (!SHORT_VALUED.includes(ch)) continue;
-        const val = a.slice(k + 1) || args[i + 1] || '';
-        if (ch === 'X') method = val.toUpperCase();
-        else if ('dFT'.includes(ch)) body = true;
-        if (!a.slice(k + 1)) i++; // value was the next token
-        break;
-      }
-      continue;
-    }
-    if (a === '-X' || a === '--request' || a === '--method') { method = (args[i + 1] || '').toUpperCase(); i++; continue; }
-    if (/^--(request|method)=/.test(a)) { method = a.split('=')[1].toUpperCase(); continue; }
-    if ((bin === 'curl' || kind === 'api') && /^-X./.test(a)) { method = a.slice(2).toUpperCase().replace(/^=/, ''); continue; } // -XPUT (curl, gh api, glab api)
-    if (bin === 'curl' && (a === '-G' || a === '--get')) getFlag = true;
-    if (kind && BODY_FLAG[kind].test(a)) body = true;
-    if (!kind && /^[A-Za-z0-9_.-]+(=|:=|=@|@)/.test(a) && !/[:/]\/|^\//.test(a)) body = true; // httpie items
-  }
-  if (!method && !kind) { const p = args.find((x) => !x.startsWith('-')); if (p && /^(GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)$/i.test(p)) method = p.toUpperCase(); }
-  return method || ((body && !getFlag) ? 'POST' : 'GET');
-}
-const isReadMethod = (m) => m === 'GET' || m === 'HEAD' || m === 'OPTIONS';
-
-// A request target that is ENTIRELY runtime-determined ($URL) cannot be checked against the endpoint lists.
-function hasOpaqueTarget(args) {
-  for (let i = 0; i < args.length; i++) {
-    const a = args[i];
-    if (a.startsWith('-')) { if (HTTP_VALUED.has(a)) i++; continue; }
-    if (DYN.test(a) && !a.includes('/') && !a.includes('=')) return true;
-  }
-  return false;
-}
-
-function httpGuard(bin, args) {
-  if (isReadMethod(httpMethod(bin, args))) return false;
-  return apiWriteNeedsGuard(args.join(' ')) || hasOpaqueTarget(args);
-}
+const XARGS_GIT_OK = new Set(['add', 'rm', 'restore', 'ls-files', 'blame', 'status']);
 
 const OPERATIONAL_BINS = new Set(['kargo', 'oc', 'kubectl', 'helm', 'argocd', 'tkn']);
 // Operational classification is a READ ALLOWLIST: for an operational binary every invocation is 'operational' unless
@@ -1033,6 +530,12 @@ function extractShellWrapperPayload(bin, rest) {
 function analyzeTokens(tokens, depth, strict) {
   const redirs = tokens.redirs || [];
   const t = stripPrefix(tokens);
+  if (t.parallel) return 'git_merge';
+  const preBin = t.length ? base(t[0]).toLowerCase() : '';
+  const preRest = t.slice(1);
+  if (t.stdinArgs && ((t.extras && t.extras.length) || (t.length && (/\s/.test(t[0]) || extractShellWrapperPayload(preBin, preRest) || preBin === 'find' || preBin === 'eval' || preBin === 'source' || preBin === '.')))) {
+    return 'git_merge';
+  }
   const assigns = t.assigns || [];
   const src = SRC.cur;
   if (t.extras && t.extras.length) return analyzeString(`${t.extras.join(' ')} ${t.join(' ')}`, depth + 1, true); // env -S 'git merge x'
@@ -1078,14 +581,21 @@ function analyzeTokens(tokens, depth, strict) {
     }
     return category;
   }
+  if (t.stdinArgs && (bin === 'gh' || bin === 'glab' || HTTP_CLIENTS.has(bin))) return 'git_merge';
+  if (t.stdinArgs && bin === 'git' && (!rest.length || rest[0].startsWith('-') || !XARGS_GIT_OK.has(rest[0].toLowerCase()))) return 'git_merge';
   if (bin === 'git') return gitGuard(rest, depth) ? 'git_merge' : null;
   if (bin === 'gh' || bin === 'glab') {
     const pos = positionals(rest);
-    // Only the command path (group/action) being dynamic is suspicious (`gh pr $ACT 5`); a dynamic ID/arg in a
-    // read-style call (`gh pr view "$PR"`, `glab mr list --label "$L"`) is not.
-    if (pos.slice(0, 2).some((x) => DYN.test(x))) return 'git_merge';
+    // A dynamic group word is always suspicious (`glab $ACTION`). For `api`, pos[1] is the ENDPOINT, judged by
+    // apiShellGuard (method + argv shape); for other groups a dynamic action is suspicious (`gh pr $ACT 5`) while a
+    // dynamic ID/arg in a read-style call (`gh pr view "$PR"`, `glab mr list --label "$L"`) is not.
+    if (DYN.test(pos[0] || '')) return 'git_merge';
+    const cmds = bin === 'gh' ? GH_CMDS : GLAB_CMDS;
+    if (pos[0] && !cmds.has(pos[0].toLowerCase())) return 'git_merge';
+    if (/^(extension|extensions|ext)$/i.test(pos[0] || '') && (pos[1] || '').toLowerCase() === 'exec') return 'git_merge';
     if (hasSubseq(pos, bin === 'gh' ? ['pr', 'merge'] : ['mr', 'merge'])) return 'git_merge';
-    if (pos[0] && pos[0].toLowerCase() === 'api') return httpGuard(bin, rest) ? 'git_merge' : null;
+    if (pos[0] && pos[0].toLowerCase() === 'api') return apiShellGuard(bin, rest) ? 'git_merge' : null;
+    if (DYN.test(pos[1] || '')) return 'git_merge';
     return null;
   }
   if (HTTP_CLIENTS.has(bin)) return httpGuard(bin, rest) ? 'git_merge' : null;
@@ -1120,7 +630,9 @@ function analyzeString(str, depth, strict) {
 }
 
 function shellCategory(cmd) {
-  try { return analyzeString(cmd, 0); } catch { return 'git_merge'; }
+  return withShellMarks(() => {
+    try { return analyzeString(cmd, 0); } catch { return 'git_merge'; }
+  });
 }
 
 function shellNeedsGuard(cmd) {
@@ -1177,9 +689,9 @@ function apiTokens(args) {
   if (typeof a.flags === 'string') toks.push(...asTokens(a.flags));
   else if (a.flags && typeof a.flags === 'object') {
     const f = a.flags;
-    if (f.method) toks.push('--method', String(f.method));
-    for (const k of ['field', 'raw_field', 'form', 'input']) {
-      if (f[k] !== undefined && f[k] !== false) toks.push('--field', ...[].concat(f[k]).map(String));
+    if (f.method) for (const m of [].concat(f.method)) toks.push('--method', String(m));
+    for (const [k, flag] of [['field', '--field'], ['raw_field', '--raw-field'], ['form', '--field'], ['input', '--input']]) {
+      if (f[k] !== undefined && f[k] !== false) for (const v of [].concat(f[k])) toks.push(flag, String(v));
     }
   }
   if (Array.isArray(a.args)) toks.push(...a.args.map(String));
@@ -1227,9 +739,11 @@ function classifyTool(name, args) {
   let apiRead = false;
   if (isApi) {
     const toks = apiTokens(args);
+    const scan = apiArgScan(['api', ...toks]);
     const m = httpMethod('glab', toks);
-    apiRead = isReadMethod(m);
-    if (!apiRead && (apiWriteNeedsGuard(toks.join(' ')) || hasOpaqueTarget(toks))) guard = true;
+    // Both pflag-aware scan.method (clustered -iXPUT/-if) and httpMethod (-- -XPUT) must agree on read (mirrors apiShellGuard).
+    apiRead = isReadMethod(scan.method) && isReadMethod(m);
+    if (!apiRead && (scan.opaque || apiWriteNeedsGuard(toks.join(' '), scan) || hasOpaqueTarget(toks))) guard = true;
   }
 
   if (guard) guardCategory = 'git_merge'; // VCS merge / default-branch write / merge-endpoint API call
@@ -1278,19 +792,21 @@ function classifyTool(name, args) {
 // category 'git_merge' (default; anything that is not exactly 'operational'): approval AND approved_mr_sha === local HEAD.
 // category 'operational': approval only (no commit to bind to); the ROLE gate (sysadmin) is enforced by the callers.
 // `approved` must be the boolean true: truthy non-booleans ("false", 1, {}) are rejected.
+const MERGE_HINT = ' Hint: if this was a read-only call, wrap shell variables in double quotes, start endpoints/URLs with literal text, and run gh/glab/git/curl directly (not via xargs, aliases or extensions).';
+
 function approvalVerdict(approval, localSha, category = 'git_merge') {
   if (category !== 'operational') category = 'git_merge';
   if (!approval || typeof approval !== 'object' || approval.approved !== true) {
     if (category === 'operational') {
       return { allow: false, reason: 'Operational mutation REFUSED: event not approved by authorized maintainer (bb_get_approval/proxy/approval reports approved=false or was unreachable).' };
     }
-    return { allow: false, reason: 'Merge REFUSED: event not approved by authorized maintainer (bb_get_approval/proxy/approval reports approved=false or was unreachable).' };
+    return { allow: false, reason: 'Merge REFUSED: event not approved by authorized maintainer (bb_get_approval/proxy/approval reports approved=false or was unreachable).' + MERGE_HINT };
   }
   if (category === 'operational') {
     return { allow: true, reason: '' };
   }
   if (!approval.approved_mr_sha || !localSha || approval.approved_mr_sha !== localSha) {
-    return { allow: false, reason: `Merge REFUSED: live HEAD (${localSha || ''}) differs from authenticated approval SHA (${approval.approved_mr_sha}).` };
+    return { allow: false, reason: `Merge REFUSED: live HEAD (${localSha || ''}) differs from authenticated approval SHA (${approval.approved_mr_sha}).` + MERGE_HINT };
   }
   return { allow: true, reason: '' };
 }
@@ -1406,7 +922,7 @@ if (require.main === module) {
   }
 }
 
-module.exports = { shellNeedsGuard, classifyTool, classify, approvalVerdict, parseShell, nameTokens, SHELL_TOOLS, NATIVE_MUTATION, hasReadOnlyHttpMutation, hasConflictingEnvelopes, extractShellWrapperPayload };
+module.exports = { shellNeedsGuard, classifyTool, classify, approvalVerdict, parseShell, nameTokens, SHELL_TOOLS, NATIVE_MUTATION, hasReadOnlyHttpMutation, hasConflictingEnvelopes, extractShellWrapperPayload, withShellMarks };
 
 
 
@@ -1915,10 +1431,17 @@ function maskQuotes(str, depth = 0) {
 
 function hasReadOnlyHttpMutation(str, depth = 0) {
   if (depth > MAX_DEPTH) return true;
+  if (depth === 0 || SPLIT.cur === null) {
+    return withShellMarks(() => _hasReadOnlyHttpMutation(str, depth));
+  }
+  return _hasReadOnlyHttpMutation(str, depth);
+}
+
+function _hasReadOnlyHttpMutation(str, depth) {
   let parsed = parseShell(str);
   if (parsed.unsafe) return true;
-  for (let sub of parsed.nested) if (hasReadOnlyHttpMutation(sub, depth+1)) return true;
-  
+  for (let sub of parsed.nested) if (hasReadOnlyHttpMutation(sub, depth + 1)) return true;
+
   let hasHttpBin = false;
   for (let cmd of parsed.cmds) {
     let t = stripPrefix(cmd);
@@ -1926,7 +1449,7 @@ function hasReadOnlyHttpMutation(str, depth = 0) {
     let b = base(t[0]).toLowerCase();
     if (HTTP_CLIENTS.has(b)) hasHttpBin = true;
   }
-  
+
   for (let cmd of parsed.cmds) {
     if (httpMutationInTokens(cmd, hasHttpBin, depth)) return true;
   }
@@ -1936,6 +1459,10 @@ function hasReadOnlyHttpMutation(str, depth = 0) {
 function httpMutationInTokens(cmd, hasHttpBin, depth) {
   if (depth > MAX_DEPTH) return true;
   let t = stripPrefix(cmd);
+  if (t.parallel) return true;
+  const preBin = t.length ? base(t[0]).toLowerCase() : '';
+  const preRest = t.slice(1);
+  if (t.stdinArgs && (t.extras.length || (t.length && (/\s/.test(t[0]) || extractShellWrapperPayload(preBin, preRest) || preBin === 'find' || preBin === 'eval' || preBin === 'source' || preBin === '.' || preBin === 'gh' || preBin === 'glab' || HTTP_CLIENTS.has(preBin))))) return true;
   for (let sub of t.extras) if (hasReadOnlyHttpMutation(sub, depth+1)) return true;
   for (let a of t.assigns) {
      let n = a.split('=')[0].replace(/^\+/, '');
@@ -1981,13 +1508,30 @@ function httpMutationInTokens(cmd, hasHttpBin, depth) {
        }
      }
   }
+  if (bin === 'gh' || bin === 'glab') {
+     const pos = positionals(rest);
+     if (DYN.test(pos[0] || '')) return true;
+     const cmds = bin === 'gh' ? GH_CMDS : GLAB_CMDS;
+     if (pos[0] && !cmds.has(pos[0].toLowerCase())) return true;
+     if (/^(extension|extensions|ext)$/i.test(pos[0] || '') && (pos[1] || '').toLowerCase() === 'exec') return true;
+     if (hasSubseq(pos, bin === 'gh' ? ['pr', 'merge'] : ['mr', 'merge'])) return true;
+     if (pos[0] && pos[0].toLowerCase() === 'api') {
+       const s = apiArgScan(rest);
+       if (s.opaque) return true;
+       const text = rest.join(' ');
+       const pos1 = s.pos[1] || '';
+       if (/(^|\/)graphql\/?([?#]|$)/i.test(pos1)) return isGqlOpaque(s, pos1, text) || /\bmutation\b/i.test(text);
+       return !(isReadMethod(s.method) && isReadMethod(httpMethod(bin, rest)));
+     }
+  }
   if (HTTP_CLIENTS.has(bin)) {
      let preDash = rest.includes('--') ? rest.slice(0, rest.indexOf('--')) : rest;
+     if (hasHttpConfigFlag(bin, preDash)) return true;
      if (!isReadMethod(httpMethod(bin, preDash))) return true;
      if (bin === 'curl') {
        for (let j = 0; j < preDash.length; j++) {
          let arg = preDash[j];
-         if (/^-[A-Za-z0-9]*[dFTK]/.test(arg)) return true;
+         if (/^-[A-Za-z0-9]*[dFT]/.test(arg)) return true;
          if (/^-X=/i.test(arg)) {
            if (!isReadMethod(arg.slice(3).toUpperCase())) return true;
          }
@@ -2000,11 +1544,6 @@ function httpMutationInTokens(cmd, hasHttpBin, depth) {
      } else if (bin === 'wget') {
        for (let j = 0; j < preDash.length; j++) {
          let arg = preDash[j];
-         if (arg === '-e' || arg === '--execute') return true;
-         if (/^-[A-Za-z0-9]+/.test(arg) && !arg.startsWith('--')) {
-           let strippedArg = arg.replace(/[tOoPiBUTwQaDXIRA][^\s]*/g, '');
-           if (strippedArg.includes('e')) return true;
-         }
          if (/^--(post-d|post-f|body-d|body-f|exe|conf)[a-z-]*(=|$)/i.test(arg)) return true;
          if (/^--meth[a-z-]*(=|$)/i.test(arg)) {
            let val = arg.includes('=') ? arg.split('=')[1] : preDash[j+1];
