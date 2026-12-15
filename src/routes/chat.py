@@ -175,6 +175,8 @@ async def create_chat_event(
                 req_scope = "private"
             try: stamp = resolve_interactive_scope(user, requested_scope=req_scope, requested_team=req_team)
             except IAMForbiddenError as exc: raise HTTPException(status_code=403, detail=str(exc)) from exc
+            if stamp.workspace_scope == "global":
+                stamp = resolve_interactive_scope(user, requested_scope="private")
 
         display_label = (
             user.label.split("@")[0]

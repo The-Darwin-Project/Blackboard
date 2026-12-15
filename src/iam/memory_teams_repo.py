@@ -53,7 +53,8 @@ class MemoryTeamsMixin:
                 if m.role in ("maintainer", "team_admin"): self._store.memberships[k] = replace(m, source="manual"); promoted.append(m.user_email)
                 else: del self._store.memberships[k]; removed.append(m.user_email)
             if promoted or removed: self._store.append_audit(actor_email, "idp_groups_cleared_reconcile", "team", slug, {"promoted": promoted, "removed": removed})
-        self._store.append_audit(actor_email, "update_team", "team", slug, ({"slack_channel_id": {"old": cur.slack_channel_id, "new": new_cid}} if new_cid != cur.slack_channel_id else None))
+        detail = {**({"slack_channel_id": {"old": cur.slack_channel_id, "new": new_cid}} if new_cid != cur.slack_channel_id else {}), **({"idp_groups": {"old": list(cur.idp_groups), "new": list(updated.idp_groups)}} if updated.idp_groups != cur.idp_groups else {})}
+        self._store.append_audit(actor_email, "update_team", "team", slug, detail or None)
         return updated
     async def list_teams(self) -> list[TeamRecord]:
         return [self._store.teams[k] for k in sorted(self._store.teams)]
@@ -65,11 +66,11 @@ class MemoryTeamsMixin:
         return sum(1 for (s, _), m in self._store.memberships.items() if s == team_slug and m.role == "team_admin")
     async def upsert_membership(self, *, team_slug: str, user_email: str, role: TeamRole, source: MembershipSource = "manual", actor_email: str = "system") -> TeamMemberRecord:
         norm, actor = require_email(user_email), require_email(actor_email)
-        if team_slug not in self._store.teams or norm not in self._store.users:
-            raise IAMNotFoundError(f"Team or user not found: {team_slug}/{norm}")
-        cur = self._store.memberships.get((team_slug, norm))
-        validate_membership_change(action="upsert", role=role, current_role=cur.role if cur else None, current_source=cur.source if cur else None, team_admin_count=self._team_admin_count(team_slug))
-        eff: MembershipSource = "idp" if (cur and cur.source == "idp") else source
+        if team_slug not in self._store.teams or norm not in self._store.users: raise IAMNotFoundError(f"Team or user not found: {team_slug}/{norm}")
+        cur, t = self._store.memberships.get((team_slug, norm)), self._store.teams[team_slug]
+        eff_cur: MembershipSource | None = ("manual" if (cur.source == "idp" and not t.idp_groups) else cur.source) if cur else None
+        validate_membership_change(action="upsert", role=role, current_role=cur.role if cur else None, current_source=eff_cur, team_admin_count=self._team_admin_count(team_slug))
+        eff: MembershipSource = "idp" if eff_cur == "idp" else source
         rec = TeamMemberRecord(team_slug, norm, role, eff, actor, cur.created_at if cur else now_utc())
         self._store.memberships[(team_slug, norm)] = rec
         self._store.append_audit(actor, "upsert_membership", "team_membership", f"{team_slug}:{norm}", {"role": role, "source": eff})
@@ -85,7 +86,7 @@ class MemoryTeamsMixin:
     async def reconcile_idp_memberships(self, email: str, matched_team_slugs: Sequence[str], revocable_team_slugs: Sequence[str]) -> None:
         norm = require_email(email)
         for slug in dict.fromkeys(matched_team_slugs):
-            if slug in self._store.teams and (slug, norm) not in self._store.memberships:
+            if (t := self._store.teams.get(slug)) is not None and t.idp_groups and (slug, norm) not in self._store.memberships:
                 self._store.memberships[(slug, norm)] = TeamMemberRecord(slug, norm, "member", "idp", "idp_sync", now_utc())
                 self._store.append_audit("idp_sync", "idp_membership_grant", "team_membership", f"{slug}:{norm}")
         for slug in dict.fromkeys(revocable_team_slugs):

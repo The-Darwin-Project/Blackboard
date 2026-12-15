@@ -49,7 +49,7 @@ async def reconcile_idp_memberships(pool: IAMDatabasePool, email: str, matched_t
             if all_teams:
                 await conn.execute("SELECT pg_advisory_xact_lock(hashtext('team:' || s)) FROM unnest($1::text[]) AS s ORDER BY s", all_teams)
             if matched:
-                inserted = await conn.fetch("INSERT INTO team_memberships (team_slug, user_email, role, source, granted_by) SELECT t.slug, $2, 'member', 'idp', 'idp_sync' FROM teams t WHERE t.slug = ANY($1::text[]) ON CONFLICT (team_slug, user_email) DO NOTHING RETURNING team_slug", matched, norm)
+                inserted = await conn.fetch("INSERT INTO team_memberships (team_slug, user_email, role, source, granted_by) SELECT t.slug, $2, 'member', 'idp', 'idp_sync' FROM teams t WHERE t.slug = ANY($1::text[]) AND jsonb_array_length(t.idp_groups) > 0 ON CONFLICT (team_slug, user_email) DO NOTHING RETURNING team_slug", matched, norm)
                 for r in inserted:
                     await append_audit_log(conn, actor_email="idp_sync", action="idp_membership_grant", target_type="team_membership", target_id=f"{r['team_slug']}:{norm}", detail={"role": "member", "source": "idp"})
             if revocable:

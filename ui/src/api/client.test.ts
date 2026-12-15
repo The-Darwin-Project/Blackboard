@@ -345,12 +345,14 @@ describe('api/client getReports (M-12)', () => {
 
 describe('api/client createChatEvent scope header override', () => {
   afterEach(() => {
+    setTokenGetter(() => null);
     setScopeHeaderGetter(null);
     vi.restoreAllMocks();
   });
 
-  it('overrides X-Darwin-Scope from global to private when creating a chat event', async () => {
-    setScopeHeaderGetter(() => ({ 'X-Darwin-Scope': 'global' }));
+  it('overrides X-Darwin-Scope from global to private while preserving Authorization when creating a chat event', async () => {
+    setTokenGetter(() => 'secret-jwt');
+    setScopeHeaderGetter(() => ({ 'X-Darwin-Scope': 'global', 'X-Darwin-Team': 'stale-team' }));
     const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(
       new Response(JSON.stringify({ event_id: 'evt-chat-1', status: 'created' }), {
         status: 200,
@@ -366,13 +368,15 @@ describe('api/client createChatEvent scope header override', () => {
         method: 'POST',
         headers: expect.objectContaining({
           'Content-Type': 'application/json',
+          Authorization: 'Bearer secret-jwt',
           'X-Darwin-Scope': 'private',
         }),
       }),
     );
   });
 
-  it('preserves X-Darwin-Scope=team and X-Darwin-Team when creating a chat event in team scope', async () => {
+  it('preserves Authorization, X-Darwin-Scope=team, and X-Darwin-Team when creating a chat event in team scope', async () => {
+    setTokenGetter(() => 'secret-jwt');
     setScopeHeaderGetter(() => ({ 'X-Darwin-Scope': 'team', 'X-Darwin-Team': 'alpha' }));
     const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(
       new Response(JSON.stringify({ event_id: 'evt-chat-2', status: 'created' }), {
@@ -389,6 +393,7 @@ describe('api/client createChatEvent scope header override', () => {
         method: 'POST',
         headers: expect.objectContaining({
           'Content-Type': 'application/json',
+          Authorization: 'Bearer secret-jwt',
           'X-Darwin-Scope': 'team',
           'X-Darwin-Team': 'alpha',
         }),
