@@ -327,6 +327,25 @@ async def _complete_registration(
             conn = await _get_by_id_internal(registry, agent_id, include_poisoned=True, include_pending=True)
             if not conn or conn.ws is not websocket:
                 logger.info("Registration superseded for agent %s before ack; aborting without revoking newcomer", agent_id)
+                await _close_quietly(websocket, 4003, "Registration superseded")
+                return False
+
+        if auth_kind == "reconnect" and eff_token_port is not None and isinstance(raw.get("reconnect_token"), str):
+            try:
+                reverified = await eff_token_port.verify_reconnect(raw["reconnect_token"])
+            except _TRANSIENT_STORE_ERRORS as exc:
+                logger.warning("WS register reconnect pre-ack check transient error for %s (%s)", agent_id, type(exc).__name__)
+                await _abort_pending_registration(
+                    websocket, registry, eff_token_port, agent_id, event_id or "", reg_role,
+                    close_code=1013, close_reason="Credential store temporarily unavailable",
+                )
+                return False
+            if reverified is None:
+                logger.warning("WS register rejected before ack (consumed/expired reconnect_token) for agent=%s", agent_id)
+                await _abort_pending_registration(
+                    websocket, registry, eff_token_port, agent_id, event_id or "", reg_role,
+                    close_code=4003, close_reason="Invalid reconnect token",
+                )
                 return False
 
         nonce_consumed_ok = auth_kind == "nonce_consumed"
@@ -413,6 +432,12 @@ async def _complete_registration(
             if auth_kind in ("nonce_pending", "nonce_consumed") and event_id:
                 await _revoke_reconnect(eff_token_port, "", event_id, role=reg_role, exclude_token=new_rec)
             elif auth_kind == "reconnect" and new_rec is not None:
+                presented_tok = raw.get("reconnect_token")
+                if isinstance(presented_tok, str) and presented_tok:
+                    try:
+                        await eff_token_port.verify_reconnect(presented_tok, consume_grace=True)
+                    except Exception as exc:
+                        logger.warning("Failed best-effort grace consumption for %s (%s)", agent_id, type(exc).__name__)
                 await _revoke_reconnect(
                     eff_token_port, agent_id, event_id or "",
                     role=reg_role, exclude_token=new_rec, grace_ttl_s=_RECONNECT_GRACE_TTL_S,
@@ -676,7 +701,7 @@ async def agent_websocket_handler(
             async with _acquire_reg_locks(*reg_lock_keys):
                 if auth_kind == "reconnect" and eff_token_port is not None and isinstance(raw.get("reconnect_token"), str):
                     try:
-                        reverified = await eff_token_port.verify_reconnect(raw["reconnect_token"], consume_grace=True)
+                        reverified = await eff_token_port.verify_reconnect(raw["reconnect_token"])
                     except _TRANSIENT_STORE_ERRORS as exc:
                         logger.warning("WS register reconnect re-check transient error for %s (%s)", candidate_id, type(exc).__name__)
                         await _close_quietly(websocket, 1013, "Credential store temporarily unavailable")
@@ -766,7 +791,7 @@ async def agent_websocket_handler(
                     return
                 if not event or event.status.value == "closed":
                     logger.info(
-                        "Terminating orphan ephemeral agent %s: event %s is %s",
+                        "Terminating orphan agent %s: event %s is %s",
                         agent_id, event_id, event.status.value if event else "missing",
                     )
                     await _abort_pending_registration(

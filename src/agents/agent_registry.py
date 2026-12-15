@@ -487,6 +487,7 @@ class AgentRegistry:
             return conn
 
     async def is_pod_poisoned(self, event_id: str, pod_name: str) -> bool:
+        """Fail closed (True) on empty/omitted pod_name whenever any pod on event_id is poisoned."""
         async with self._lock:
             poisoned = self._poisoned_pods.get(event_id, set())
             if not pod_name:

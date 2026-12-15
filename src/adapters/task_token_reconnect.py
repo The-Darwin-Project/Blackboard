@@ -6,7 +6,6 @@
 from __future__ import annotations
 import hashlib, json, secrets
 from typing import Any
-
 TASK_TOKEN_TTL_S, REG_NONCE_TTL_S = 3015, 600
 _NONCE, _REC, _MISSING = "darwin:task_reg_nonce:", "darwin:ws_reconnect:", "darwin:iam:task_token_missing"
 _REC_AGENT, _REC_EVT = "darwin:ws_reconnect_by_agent:", "darwin:ws_reconnect_by_event:"
@@ -49,7 +48,8 @@ class TaskTokenReconnectMixin:
                 for dm in hits:
                     pipe.srem(f"{_REC_GA}{aid}", dm)
                     if eid: pipe.srem(f"{_REC_GE}{eid}", _rec_mem(dig, aid, parse_rec_member(dm)[2]))
-                await pipe.execute()
+                try: await pipe.execute()
+                except Exception: pass
         return (aid, eid, role)
     async def renew_reconnect(self, agent_id: str, event_id: str) -> None:
         if not agent_id: return

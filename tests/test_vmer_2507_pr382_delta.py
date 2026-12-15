@@ -1,7 +1,7 @@
 # BlackBoard/tests/test_vmer_2507_pr382_delta.py
 # @ai-rules:
-# 1. [Purpose]: 4-Layer Farley ATDD executable specifications for PR #382 review delta (Rounds 1-3)
-#    (H1-H5, MEDIUMs, R2-H1, R2-H1b, M2-M8, L2, CEL, R3-H1, R3-T1, R3-T2, R3-M2, R3-M4).
+# 1. [Purpose]: 4-Layer Farley ATDD executable specifications for PR #382 review delta (Rounds 1-4)
+#    (H1-H5, MEDIUMs, R2-H1, R2-H1b, M2-M8, L2, CEL, R3-H1, R3-T1, R3-T2, R3-M2, R3-M4, R4-H1, R4-M4).
 # 2. [Constraint]: Zero live Redis, K8s cluster, or LLM calls; uses FakeRedis, TaskTokenRedisAdapter,
 #    AgentRegistry, TaskBridge, FastAPI AsyncClient, mocked CoreV1Api, and Helm CLI.
 # 3. [Gotcha]: Always reset iam_runtime and _MISSING_COUNTS in teardown; never modify production files.
@@ -1319,5 +1319,304 @@ async def test_r3_m4_trigger_taskrun_fails_before_minting_reg_nonce_when_secret_
         assert spy_token_port.mint_reg_nonce.await_count == 0, (
             f"R3-M4: mint_reg_nonce called before nonce_secret_port guard ({spy_token_port.mint_reg_nonce.await_count} calls)"
         )
+    finally:
+        await drv.close()
+
+
+# ---------------------------------------------------------------------------
+# Round 4 Delta: R4-H1 (including F1b), R4-M4
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_r4_h1_grace_token_survives_pre_commit_aborts_and_consumes_on_commit(monkeypatch) -> None:
+    """R4-H1: Grace token MUST survive pre-commit aborts (get_event 1013, mint_reconnect 1013, send_json RuntimeError) and only be consumed on commit."""
+    monkeypatch.setenv("DARWIN_TASK_TOKEN_MODE", "enforce")
+    drv = PR382DeltaDriver()
+    drv.install_runtime_port()
+    try:
+        open_evt = MagicMock()
+        open_evt.status = MagicMock(value="active")
+        drv.bb.get_event = AsyncMock(return_value=open_evt)  # type: ignore[method-assign]
+
+        n1 = await drv.adapter.mint_reg_nonce("evt-r4-h1", "developer")
+        ws0 = FakeAgentWS([{
+            "type": "register", "agent_id": "dev-r4-h1", "role": "developer",
+            "cli": "claude", "model": "claude-sonnet-5", "ephemeral": True,
+            "pod_name": "pod-r4-h1", "event_id": "evt-r4-h1", "reg_nonce": n1,
+        }])
+        await agent_websocket_handler(
+            ws0, drv.registry, drv.bridge,  # type: ignore[arg-type]
+            blackboard=drv.bb, session_store=drv.session_store, token_port=drv.adapter,
+        )
+        r1 = next(m for m in ws0.sent if m.get("type") == "register_ack")["reconnect_token"]
+
+        # Rotate r1 -> r2 so r1 sits in 60s grace (_REC_GA / _REC_GE)
+        ws_rot = FakeAgentWS([{
+            "type": "register", "agent_id": "dev-r4-h1", "role": "developer",
+            "cli": "claude", "model": "claude-sonnet-5", "ephemeral": True,
+            "pod_name": "pod-r4-h1", "event_id": "evt-r4-h1", "reconnect_token": r1,
+        }])
+        await agent_websocket_handler(
+            ws_rot, drv.registry, drv.bridge,  # type: ignore[arg-type]
+            blackboard=drv.bb, session_store=drv.session_store, token_port=drv.adapter,
+        )
+        assert await drv.adapter.verify_reconnect(r1) == ("dev-r4-h1", "evt-r4-h1", "developer")
+
+        # Abort path A: get_event transient RedisError -> 1013, grace token r1 intact
+        with patch.object(drv.bb, "get_event", AsyncMock(side_effect=RedisError("transient"))):
+            ws_a = FakeAgentWS([{
+                "type": "register", "agent_id": "dev-r4-h1", "role": "developer",
+                "cli": "claude", "model": "claude-sonnet-5", "ephemeral": True,
+                "pod_name": "pod-r4-h1", "event_id": "evt-r4-h1", "reconnect_token": r1,
+            }])
+            await agent_websocket_handler(
+                ws_a, drv.registry, drv.bridge,  # type: ignore[arg-type]
+                blackboard=drv.bb, session_store=drv.session_store, token_port=drv.adapter,
+            )
+        assert any(c == 1013 for c, _ in ws_a.closes), f"R4-H1 path A expected 1013 close, got {ws_a.closes}"
+        assert await drv.adapter.verify_reconnect(r1) == ("dev-r4-h1", "evt-r4-h1", "developer"), (
+            "R4-H1 path A: grace token r1 was destroyed on get_event 1013 abort"
+        )
+
+        # Abort path B: mint_reconnect raises RedisError -> 1013, grace token r1 intact
+        with patch.object(drv.adapter, "mint_reconnect", AsyncMock(side_effect=RedisError("mint fail"))):
+            ws_b = FakeAgentWS([{
+                "type": "register", "agent_id": "dev-r4-h1", "role": "developer",
+                "cli": "claude", "model": "claude-sonnet-5", "ephemeral": True,
+                "pod_name": "pod-r4-h1", "event_id": "evt-r4-h1", "reconnect_token": r1,
+            }])
+            await agent_websocket_handler(
+                ws_b, drv.registry, drv.bridge,  # type: ignore[arg-type]
+                blackboard=drv.bb, session_store=drv.session_store, token_port=drv.adapter,
+            )
+        assert any(c == 1013 for c, _ in ws_b.closes), f"R4-H1 path B expected 1013 close, got {ws_b.closes}"
+        assert await drv.adapter.verify_reconnect(r1) == ("dev-r4-h1", "evt-r4-h1", "developer"), (
+            "R4-H1 path B: grace token r1 was destroyed on mint_reconnect 1013 abort"
+        )
+
+        # Abort path C: websocket.send_json raises RuntimeError on register_ack -> minted new_rec revoked, r1 intact
+        orig_mint = drv.adapter.mint_reconnect
+        minted_c: list[str] = []
+
+        async def _spy_mint(agent_id: str, event_id: str, role: str) -> str:
+            tok = await orig_mint(agent_id, event_id, role)
+            minted_c.append(tok)
+            return tok
+
+        ws_c = FakeAgentWS([{
+            "type": "register", "agent_id": "dev-r4-h1", "role": "developer",
+            "cli": "claude", "model": "claude-sonnet-5", "ephemeral": True,
+            "pod_name": "pod-r4-h1", "event_id": "evt-r4-h1", "reconnect_token": r1,
+        }])
+
+        async def _drop_on_ack(payload: dict) -> None:
+            if payload.get("type") == "register_ack":
+                raise RuntimeError("socket drop")
+            ws_c.sent.append(dict(payload))
+
+        ws_c.send_json = AsyncMock(side_effect=_drop_on_ack)  # type: ignore[method-assign]
+        with patch.object(drv.adapter, "mint_reconnect", side_effect=_spy_mint):
+            await agent_websocket_handler(
+                ws_c, drv.registry, drv.bridge,  # type: ignore[arg-type]
+                blackboard=drv.bb, session_store=drv.session_store, token_port=drv.adapter,
+            )
+        assert not any(m.get("type") == "register_ack" for m in ws_c.sent)
+        assert len(minted_c) == 1
+        assert await drv.adapter.verify_reconnect(minted_c[0]) is None, (
+            "R4-H1 path C: minted reconnect token was not revoked after send_json abort"
+        )
+        assert await drv.adapter.verify_reconnect(r1) == ("dev-r4-h1", "evt-r4-h1", "developer"), (
+            "R4-H1 path C: grace token r1 was destroyed on send_json abort"
+        )
+
+        # Commit path: normal reconnect with r1 succeeds and consumes r1; follow-up replay closes 4003
+        ws_ok = FakeAgentWS([{
+            "type": "register", "agent_id": "dev-r4-h1", "role": "developer",
+            "cli": "claude", "model": "claude-sonnet-5", "ephemeral": True,
+            "pod_name": "pod-r4-h1", "event_id": "evt-r4-h1", "reconnect_token": r1,
+        }])
+        await agent_websocket_handler(
+            ws_ok, drv.registry, drv.bridge,  # type: ignore[arg-type]
+            blackboard=drv.bb, session_store=drv.session_store, token_port=drv.adapter,
+        )
+        assert any(m.get("type") == "register_ack" and m.get("reconnect_token") for m in ws_ok.sent)
+        assert not any(c in (1013, 4003) for c, _ in ws_ok.closes)
+        assert await drv.adapter.verify_reconnect(r1) is None, (
+            "R4-H1 commit path: grace token r1 must be consumed on successful commit"
+        )
+
+        ws_replay = FakeAgentWS([{
+            "type": "register", "agent_id": "dev-r4-h1", "role": "developer",
+            "cli": "claude", "model": "claude-sonnet-5", "ephemeral": True,
+            "pod_name": "pod-r4-h1", "event_id": "evt-r4-h1", "reconnect_token": r1,
+        }])
+        await agent_websocket_handler(
+            ws_replay, drv.registry, drv.bridge,  # type: ignore[arg-type]
+            blackboard=drv.bb, session_store=drv.session_store, token_port=drv.adapter,
+        )
+        assert any(c == 4003 for c, _ in ws_replay.closes)
+    finally:
+        await drv.close()
+
+
+@pytest.mark.asyncio
+async def test_r4_h1_f1b_post_getdel_grace_index_cleanup_failure_is_best_effort() -> None:
+    """R4-H1 F1b: When post-GETDEL SREM index cleanup raises RedisError, verify_reconnect(consume_grace=True) returns verified tuple cleanly and r1 is gone."""
+    drv = PR382DeltaDriver()
+    try:
+        r1 = await drv.adapter.mint_reconnect("dev-r4-f1b", "evt-r4-f1b", "developer")
+        r2 = await drv.adapter.mint_reconnect("dev-r4-f1b", "evt-r4-f1b", "developer")
+        await drv.adapter.revoke_reconnect(
+            "dev-r4-f1b", "evt-r4-f1b", role="developer", exclude_token=r2, grace_ttl_s=60,
+        )
+
+        orig_pipeline = drv.redis.pipeline
+
+        def _failing_cleanup_pipeline(*args, **kwargs):
+            pipe = orig_pipeline(*args, **kwargs)
+            pipe.execute = AsyncMock(side_effect=RedisError("srem fail"))
+            return pipe
+
+        with patch.object(drv.redis, "pipeline", side_effect=_failing_cleanup_pipeline):
+            res = await drv.adapter.verify_reconnect(r1, consume_grace=True)
+
+        assert res == ("dev-r4-f1b", "evt-r4-f1b", "developer")
+        assert await drv.adapter.verify_reconnect(r1) is None
+    finally:
+        await drv.close()
+
+
+@pytest.mark.asyncio
+async def test_r4_m4_deterministic_grace_interleaving_and_ws_guard_edges(monkeypatch) -> None:
+    """R4-M4: Deterministic 2-socket grace lock interleaving grants 1 ack + 4003; missing, nw-sweep-, and empty-pod poisoned guards behave strictly."""
+    monkeypatch.setenv("DARWIN_TASK_TOKEN_MODE", "enforce")
+    drv = PR382DeltaDriver()
+    drv.install_runtime_port()
+    try:
+        open_evt = MagicMock()
+        open_evt.status = MagicMock(value="active")
+        drv.bb.get_event = AsyncMock(return_value=open_evt)  # type: ignore[method-assign]
+
+        n1 = await drv.adapter.mint_reg_nonce("evt-r4-m4", "developer")
+        ws0 = FakeAgentWS([{
+            "type": "register", "agent_id": "dev-r4-m4", "role": "developer",
+            "cli": "claude", "model": "claude-sonnet-5", "ephemeral": True,
+            "pod_name": "pod-r4-m4", "event_id": "evt-r4-m4", "reg_nonce": n1,
+        }])
+        await agent_websocket_handler(
+            ws0, drv.registry, drv.bridge,  # type: ignore[arg-type]
+            blackboard=drv.bb, session_store=drv.session_store, token_port=drv.adapter,
+        )
+        r1 = next(m for m in ws0.sent if m.get("type") == "register_ack")["reconnect_token"]
+
+        ws_rot = FakeAgentWS([{
+            "type": "register", "agent_id": "dev-r4-m4", "role": "developer",
+            "cli": "claude", "model": "claude-sonnet-5", "ephemeral": True,
+            "pod_name": "pod-r4-m4", "event_id": "evt-r4-m4", "reconnect_token": r1,
+        }])
+        await agent_websocket_handler(
+            ws_rot, drv.registry, drv.bridge,  # type: ignore[arg-type]
+            blackboard=drv.bb, session_store=drv.session_store, token_port=drv.adapter,
+        )
+
+        # Deterministic 2-socket grace lock interleaving
+        ws1_in_ack = asyncio.Event()
+        release_ws1_ack = asyncio.Event()
+        ws1 = FakeAgentWS([{
+            "type": "register", "agent_id": "dev-r4-m4", "role": "developer",
+            "cli": "claude", "model": "claude-sonnet-5", "ephemeral": True,
+            "pod_name": "pod-r4-m4", "event_id": "evt-r4-m4", "reconnect_token": r1,
+        }])
+        orig_ws1_send = ws1.send_json
+
+        async def _ws1_send(payload: dict) -> None:
+            if payload.get("type") == "register_ack":
+                ws1_in_ack.set()
+                await release_ws1_ack.wait()
+            await orig_ws1_send(payload)
+
+        ws1.send_json = AsyncMock(side_effect=_ws1_send)  # type: ignore[method-assign]
+
+        ws2 = FakeAgentWS([{
+            "type": "register", "agent_id": "dev-r4-m4", "role": "developer",
+            "cli": "claude", "model": "claude-sonnet-5", "ephemeral": True,
+            "pod_name": "pod-r4-m4", "event_id": "evt-r4-m4", "reconnect_token": r1,
+        }])
+        t1 = asyncio.create_task(
+            agent_websocket_handler(
+                ws1, drv.registry, drv.bridge,  # type: ignore[arg-type]
+                blackboard=drv.bb, session_store=drv.session_store, token_port=drv.adapter,
+            ),
+        )
+        t2 = None
+        try:
+            await asyncio.wait_for(ws1_in_ack.wait(), timeout=2.0)
+            t2 = asyncio.create_task(
+                agent_websocket_handler(
+                    ws2, drv.registry, drv.bridge,  # type: ignore[arg-type]
+                    blackboard=drv.bb, session_store=drv.session_store, token_port=drv.adapter,
+                ),
+            )
+            await asyncio.sleep(0.02)
+            release_ws1_ack.set()
+            await asyncio.wait_for(asyncio.gather(t1, t2), timeout=2.0)
+        finally:
+            release_ws1_ack.set()
+            await asyncio.gather(*(t for t in (t1, t2) if t is not None), return_exceptions=True)
+
+        assert sum(1 for m in ws1.sent if m.get("type") == "register_ack") == 1
+        assert not ws1.closes
+        assert any(c == 4003 for c, _ in ws2.closes), f"R4-M4: ws2 must close 4003, got {ws2.closes}"
+        assert not any(m.get("type") == "register_ack" for m in ws2.sent)
+
+        # Guard edge 1: missing event with ephemeral=False & reconnect auth -> terminate + 1000
+        drv.bb.get_event = AsyncMock(return_value=None)  # type: ignore[method-assign]
+        r_miss = await drv.adapter.mint_reconnect("dev-r4-miss", "evt-r4-missing", "developer")
+        ws_miss = FakeAgentWS([{
+            "type": "register", "agent_id": "dev-r4-miss", "role": "developer",
+            "cli": "claude", "model": "claude-sonnet-5", "ephemeral": False,
+            "pod_name": "pod-r4-miss", "event_id": "evt-r4-missing", "reconnect_token": r_miss,
+        }])
+        await agent_websocket_handler(
+            ws_miss, drv.registry, drv.bridge,  # type: ignore[arg-type]
+            blackboard=drv.bb, session_store=drv.session_store, token_port=drv.adapter,
+        )
+        assert any(m.get("type") == "terminate" for m in ws_miss.sent)
+        assert any(c == 1000 for c, _ in ws_miss.closes)
+
+        # Guard edge 2: nw-sweep-r4 missing from Blackboard & ephemeral=False -> exempted, gets register_ack
+        r_sweep = await drv.adapter.mint_reconnect("dev-r4-sweep", "nw-sweep-r4", "developer")
+        ws_sweep = FakeAgentWS([{
+            "type": "register", "agent_id": "dev-r4-sweep", "role": "developer",
+            "cli": "claude", "model": "claude-sonnet-5", "ephemeral": False,
+            "pod_name": "pod-r4-sweep", "event_id": "nw-sweep-r4", "reconnect_token": r_sweep,
+        }])
+        await agent_websocket_handler(
+            ws_sweep, drv.registry, drv.bridge,  # type: ignore[arg-type]
+            blackboard=drv.bb, session_store=drv.session_store, token_port=drv.adapter,
+        )
+        assert any(m.get("type") == "register_ack" for m in ws_sweep.sent)
+        assert not ws_sweep.closes
+
+        # Guard edge 3: reconnect-auth with pod_name="" on event with poisoned pod -> closes 4003
+        drv.bb.get_event = AsyncMock(return_value=open_evt)  # type: ignore[method-assign]
+        await drv.registry.register(
+            "dev-r4-pois-a", "developer", MagicMock(), [], "claude", "claude-sonnet-5",
+            ephemeral=True, event_id="evt-r4-pois", pod_name="pod-r4-a",
+        )
+        await drv.registry.mark_agent_poisoned("dev-r4-pois-a")
+        r_pois = await drv.adapter.mint_reconnect("dev-r4-pois-b", "evt-r4-pois", "developer")
+        ws_pois = FakeAgentWS([{
+            "type": "register", "agent_id": "dev-r4-pois-b", "role": "developer",
+            "cli": "claude", "model": "claude-sonnet-5", "ephemeral": True,
+            "pod_name": "", "event_id": "evt-r4-pois", "reconnect_token": r_pois,
+        }])
+        await agent_websocket_handler(
+            ws_pois, drv.registry, drv.bridge,  # type: ignore[arg-type]
+            blackboard=drv.bb, session_store=drv.session_store, token_port=drv.adapter,
+        )
+        assert any(c == 4003 for c, _ in ws_pois.closes)
+        assert not any(m.get("type") == "register_ack" for m in ws_pois.sent)
     finally:
         await drv.close()
