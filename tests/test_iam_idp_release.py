@@ -1,7 +1,7 @@
 # BlackBoard/tests/test_iam_idp_release.py
 # @ai-rules:
-# 1. [Purpose]: Regression tests for IdP release-on-empty-groups in upsert_membership, update_team, and reconcile_idp_memberships.
-# 2. [Constraint]: <= 200L; covers both InMemoryIAMRepository parity and PG-SQL mock execution assertions.
+# 1. [Purpose]: Regression tests for IdP release-on-empty-groups and team member auto-pre-provisioning routes.
+# 2. [Constraint]: <= 250L; covers InMemoryIAMRepository parity, PG-SQL mock execution, and FastAPI route behavior.
 """Regression specs for IdP lock release when team idp_groups is empty and reconcile filtering."""
 from __future__ import annotations
 
@@ -160,3 +160,67 @@ class TestPostgresSqlMockIdpRelease:
         await repo.reconcile_idp_memberships("alice@redhat.com", ["t1"], [])
         ins_sqls = [sql for kind, sql, _ in conn.calls if kind == "fetch" and "INSERT INTO team_memberships" in sql]
         assert len(ins_sqls) == 1 and "jsonb_array_length(t.idp_groups) > 0" in ins_sqls[0]
+
+
+@asynccontextmanager
+async def _iam_http_client(monkeypatch):
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock
+    import fakeredis.aioredis
+    from httpx import ASGITransport, AsyncClient
+    from src import auth
+    from src.iam.cache import RedisAuthzCache
+    from src.iam.reconciler import JITIdentityReconciler
+    from src.iam.runtime import reset_iam_runtime, set_iam_runtime
+    from src.main import app
+
+    monkeypatch.setenv("IAM_ENABLED", "true")
+    monkeypatch.setattr(auth, "DEX_ENABLED", True)
+    monkeypatch.setattr(auth, "TRUSTED_PROXY_ENABLED", False)
+    monkeypatch.setattr(auth, "_validate_jwt", lambda _tok: {"sub": "admin@redhat.com", "email": "admin@redhat.com", "name": "Admin", "groups": []})
+
+    repo = InMemoryIAMRepository()
+    await repo.upsert_jit_user(email="admin@redhat.com", display_name="Admin", full_name="Admin", is_platform_admin=True, is_platform_admin_source="bootstrap")
+    await repo.create_team(slug="t-alpha", name="Alpha", idp_groups=[], actor_email="admin@redhat.com")
+
+    redis = fakeredis.aioredis.FakeRedis(decode_responses=True)
+    pool = SimpleNamespace(is_healthy=True, health_snapshot=lambda: {"healthy": True})
+    gate = MagicMock()
+    gate.get_user_group_snapshot = MagicMock(return_value=(frozenset(), frozenset(), True))
+    cache = RedisAuthzCache(redis, JITIdentityReconciler(repo, group_provider=gate), pool=pool, ttl_s=60, micro_ttl_s=5.0)
+    set_iam_runtime(pool=pool, repo=repo, cache=cache, ocp_group_gate=gate)
+    try:
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            yield client, repo, {"Authorization": "Bearer test-jwt"}
+    finally:
+        reset_iam_runtime()
+        await redis.aclose()
+
+
+class TestTeamMemberAutoPreProvisioning:
+    @pytest.mark.asyncio
+    async def test_put_member_preprovisions_unknown_user_on_existing_team(self, monkeypatch):
+        async with _iam_http_client(monkeypatch) as (client, repo, hdr):
+            resp = await client.put("/api/iam/teams/t-alpha/members/newcomer@redhat.com", json={"role": "member"}, headers=hdr)
+            assert resp.status_code == 200, resp.text
+            body = resp.json()
+            assert body["source"] == "manual" and body["role"] == "member" and body["user_email"] == "newcomer@redhat.com"
+            user = await repo.fetch_principal("newcomer@redhat.com")
+            assert user is not None
+            assert user.is_platform_admin is False
+            assert user.onboarding_completed_at is None
+
+    @pytest.mark.asyncio
+    async def test_put_member_nonexistent_team_returns_404_without_orphan_user(self, monkeypatch):
+        async with _iam_http_client(monkeypatch) as (client, repo, hdr):
+            resp = await client.put("/api/iam/teams/no-such-team/members/ghost@redhat.com", json={"role": "member"}, headers=hdr)
+            assert resp.status_code == 404, resp.text
+            assert await repo.fetch_principal("ghost@redhat.com") is None
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("bad_email", ["@bad", "bad@", "a b@redhat.com"])
+    async def test_put_member_invalid_email_returns_400(self, monkeypatch, bad_email):
+        async with _iam_http_client(monkeypatch) as (client, _repo, hdr):
+            resp = await client.put(f"/api/iam/teams/t-alpha/members/{bad_email}", json={"role": "member"}, headers=hdr)
+            assert resp.status_code == 400, resp.text
+

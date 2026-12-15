@@ -2,22 +2,21 @@
 // @ai-rules:
 // 1. [Constraint]: <= 100L; source='idp' with idp_groups disables Remove and 'viewer' ("Managed by IdP") while enabling >= member promotion.
 // 2. [Gotcha]: Keep Add Member form collapsed by default so member row <select> role options remain unambiguous.
-import { useState } from 'react';
+import { useId, useState } from 'react';
 import { extractIamError, removeTeamMember, TEAM_ROLES, updateIamTeam, upsertTeamMember } from '../../api/iam';
 import type { IamTeam, TeamRole } from '../../api/types';
-import { useIamInvalidation, useTeamMembers } from '../../hooks/useIam';
+import { useIamInvalidation, useIamUsers, useTeamMembers } from '../../hooks/useIam';
 import { AdminBtn, AdminCard, AdminInput, AdminSelect, Badge, EmptyHint, ErrorBanner } from './AdminPrimitives';
 
 export default function AdminTeamMembersPanel({ team, isPlatformAdmin }: { team: IamTeam; isPlatformAdmin: boolean }) {
   const { data: members = [], isLoading, error: loadErr } = useTeamMembers(team.slug);
   const invalidate = useIamInvalidation();
-  const [showAdd, setShowAdd] = useState(false);
-  const [newEmail, setNewEmail] = useState('');
-  const [newRole, setNewRole] = useState<TeamRole>('member');
-  const [groupsDraft, setGroupsDraft] = useState(team.idp_groups.join(', '));
-  const [editingGroups, setEditingGroups] = useState(false);
-  const [busy, setBusy] = useState(false);
-  const [err, setErr] = useState<string | null>(null);
+  const listId = useId();
+  const [showAdd, setShowAdd] = useState(false); const [newEmail, setNewEmail] = useState('');
+  const [newRole, setNewRole] = useState<TeamRole>('member'); const [busy, setBusy] = useState(false);
+  const [groupsDraft, setGroupsDraft] = useState(team.idp_groups.join(', ')); const [editingGroups, setEditingGroups] = useState(false); const [err, setErr] = useState<string | null>(null);
+  const { data: allUsers = [] } = useIamUsers(isPlatformAdmin && showAdd);
+  const available = allUsers.filter(u => !members.some(m => m.user_email === u.email));
 
   const runMut = async (fn: () => Promise<unknown>, ...scopes: Array<'members' | 'teams'>) => {
     setBusy(true); setErr(null);
@@ -53,7 +52,15 @@ export default function AdminTeamMembersPanel({ team, isPlatformAdmin }: { team:
       {showAdd && (
         <form onSubmit={e => { e.preventDefault(); if (newEmail.trim()) void runMut(async () => { await upsertTeamMember(team.slug, newEmail.trim(), newRole); setNewEmail(''); setShowAdd(false); }); }}
           className="flex flex-wrap items-center gap-2 rounded border border-border bg-bg-primary p-2.5 text-xs">
-          <AdminInput className="flex-1" placeholder="user@redhat.com" value={newEmail} onChange={e => setNewEmail(e.target.value)} required />
+          {isPlatformAdmin && available.length > 0 && (
+            <AdminSelect aria-label="Existing users" value="" className="max-w-[240px]"
+              onChange={e => { if (e.target.value) setNewEmail(e.target.value); }}>
+              <option value="">Pick existing user ({available.length})…</option>
+              {available.map(u => <option key={u.email} value={u.email}>{u.display_name ? `${u.display_name} (${u.email})` : u.email}</option>)}
+            </AdminSelect>
+          )}
+          <AdminInput type="email" list={listId} className="min-w-[200px] flex-1" placeholder="user@redhat.com (existing or new)" value={newEmail} onChange={e => setNewEmail(e.target.value)} required />
+          <datalist id={listId}>{available.map(u => <option key={u.email} value={u.email}>{u.display_name || u.email}</option>)}</datalist>
           <AdminSelect value={newRole} onChange={e => setNewRole(e.target.value as TeamRole)}>
             {TEAM_ROLES.map(r => <option key={r} value={r} disabled={!isPlatformAdmin && r === 'team_admin'}>{r}</option>)}
           </AdminSelect>
