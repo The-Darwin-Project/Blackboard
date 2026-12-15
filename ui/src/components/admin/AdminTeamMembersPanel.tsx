@@ -1,6 +1,6 @@
 // BlackBoard/ui/src/components/admin/AdminTeamMembersPanel.tsx
 // @ai-rules:
-// 1. [Constraint]: <= 100L; source='idp' disables Remove and 'viewer' ("Managed by IdP") while enabling >= member promotion.
+// 1. [Constraint]: <= 100L; source='idp' with idp_groups disables Remove and 'viewer' ("Managed by IdP") while enabling >= member promotion.
 // 2. [Gotcha]: Keep Add Member form collapsed by default so member row <select> role options remain unambiguous.
 import { useState } from 'react';
 import { extractIamError, removeTeamMember, TEAM_ROLES, updateIamTeam, upsertTeamMember } from '../../api/iam';
@@ -19,11 +19,12 @@ export default function AdminTeamMembersPanel({ team, isPlatformAdmin }: { team:
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState<string | null>(null);
 
-  const runMut = async (fn: () => Promise<unknown>, scope: 'members' | 'teams' = 'members') => {
+  const runMut = async (fn: () => Promise<unknown>, ...scopes: Array<'members' | 'teams'>) => {
     setBusy(true); setErr(null);
     try {
       await fn();
-      await Promise.all([invalidate(scope), invalidate('users')]);
+      const targets = scopes.length ? scopes : (['members'] as const);
+      await Promise.all([...targets.map(s => invalidate(s)), invalidate('users')]);
     } catch (e) { setErr(extractIamError(e)); } finally { setBusy(false); }
   };
 
@@ -39,7 +40,7 @@ export default function AdminTeamMembersPanel({ team, isPlatformAdmin }: { team:
             <AdminBtn variant="primary" disabled={busy} onClick={() => runMut(async () => {
               await updateIamTeam(team.slug, { idp_groups: groupsDraft.split(',').map(s => s.trim()).filter(Boolean) });
               setEditingGroups(false);
-            }, 'teams')}>Save</AdminBtn>
+            }, 'teams', 'members')}>Save</AdminBtn>
             <AdminBtn onClick={() => setEditingGroups(false)}>Cancel</AdminBtn>
           </div>
         ) : (
@@ -62,7 +63,7 @@ export default function AdminTeamMembersPanel({ team, isPlatformAdmin }: { team:
       {isLoading ? <EmptyHint text="Loading members..." /> : members.length === 0 ? <EmptyHint text="No members yet." /> : (
         <div className="space-y-1.5">
           {members.map(m => {
-            const isIdp = m.source === 'idp';
+            const isIdp = m.source === 'idp' && team.idp_groups.length > 0;
             return (
               <div key={m.user_email} className="flex flex-wrap items-center justify-between gap-2 rounded border border-border bg-bg-primary px-3 py-2 text-xs">
                 <div className="flex items-center gap-2">

@@ -150,7 +150,7 @@ describe('WorkspaceScopeContext & Scoped UI ATDD (T-15)', () => {
     const { default: WorkspaceSessionsHub } = await import('../components/workspace/WorkspaceSessionsHub');
     const qc = createQc(), wrap = (node: ReactNode, client = qc) => createElement(QueryClientProvider, { client }, createElement(MemoryRouter, null, createElement(WorkspaceScopeProvider, null, node)));
     render(wrap(createElement('div', null, createElement(Header, { tabs: [{ id: 'ops', label: 'Ops' }], activeTab: 'ops', onSelectTab: vi.fn() }), createElement(WorkspaceSessionsHub, { isOpen: true, onNewTask: vi.fn() }))));
-    await waitFor(() => expect(screen.getAllByText(/Team:\s*alpha/i).length).toBeGreaterThanOrEqual(2));
+    await waitFor(() => expect(screen.getAllByText(/Team:\s*alpha/i)).toHaveLength(1));
     const { useGraph } = await import('../hooks/useGraph'); const { useQueueInvalidation } = await import('../hooks/useQueue');
     localStorage.setItem('darwin:workspaceScope', 'team:alpha'); const qc2 = createQc();
     qc2.setQueryData(['activeEvents', 'team:alpha'], [makeEvent('evt-scoped-1')]);

@@ -257,6 +257,77 @@ class TestInMemoryIAMParity:
                 actor_email="admin@redhat.com",
             )
 
+    @pytest.mark.asyncio
+    async def test_t6_clearing_idp_groups_reconciles_and_allows_orphan_removal(self):
+        from src.iam.models import IdpManagedError
+        from src.iam.memory_store import now_utc
+        from src.iam.records import TeamMemberRecord
+
+        repo = InMemoryIAMDriver().create_repo()
+        dsl = IAMRepositoryDSL(repo)
+        for em in ("alice@redhat.com", "bob@redhat.com", "carol@redhat.com", "dave@redhat.com", "orphan@redhat.com"):
+            await dsl.seed_user(em)
+        await dsl.seed_user("admin@redhat.com", is_platform_admin=True, admin_source="bootstrap")
+        await dsl.seed_team("ci-release", "CI Release", idp_groups=["ci-release-team"])
+
+        for em in ("alice@redhat.com", "bob@redhat.com", "carol@redhat.com"):
+            await repo.reconcile_idp_memberships(em, ["ci-release"], [])
+        await repo.upsert_membership(team_slug="ci-release", user_email="bob@redhat.com", role="maintainer", source="manual", actor_email="admin@redhat.com")
+        await repo.upsert_membership(team_slug="ci-release", user_email="carol@redhat.com", role="team_admin", source="manual", actor_email="admin@redhat.com")
+        await repo.upsert_membership(team_slug="ci-release", user_email="dave@redhat.com", role="member", source="manual", actor_email="admin@redhat.com")
+
+        # While idp_groups is non-empty, IdP member cannot be manually removed
+        with pytest.raises(IdpManagedError):
+            await repo.remove_membership(team_slug="ci-release", user_email="alice@redhat.com", actor_email="admin@redhat.com")
+
+        # Clearing idp_groups=[] promotes maintainer/team_admin -> manual and removes unpromoted member
+        updated = await repo.update_team(slug="ci-release", idp_groups=[], actor_email="admin@redhat.com")
+        assert updated.idp_groups == ()
+        members = {m.user_email: m for m in await repo.list_team_members("ci-release")}
+        assert "alice@redhat.com" not in members
+        assert members["bob@redhat.com"].role == "maintainer" and members["bob@redhat.com"].source == "manual"
+        assert members["carol@redhat.com"].role == "team_admin" and members["carol@redhat.com"].source == "manual"
+        assert members["dave@redhat.com"].role == "member" and members["dave@redhat.com"].source == "manual"
+        assert any(a.action == "idp_groups_cleared_reconcile" and a.target_id == "ci-release" for a in await repo.list_audit_log(limit=10))
+
+        # Pre-existing orphaned source='idp' row on a team with idp_groups=() can be removed
+        repo._store.memberships[("ci-release", "orphan@redhat.com")] = TeamMemberRecord("ci-release", "orphan@redhat.com", "member", "idp", "idp_sync", now_utc())
+        await repo.remove_membership(team_slug="ci-release", user_email="orphan@redhat.com", actor_email="admin@redhat.com")
+        assert all(m.user_email != "orphan@redhat.com" for m in await repo.list_team_members("ci-release"))
+
+    @pytest.mark.asyncio
+    async def test_t6_pg_repo_teams_clearing_idp_groups_and_orphan_removal_sql(self):
+        from contextlib import asynccontextmanager
+        from datetime import datetime, timezone
+        from unittest.mock import AsyncMock, MagicMock
+        from src.iam.repo_teams import remove_membership, update_team
+
+        executed: list[tuple[str, tuple]] = []
+        conn = AsyncMock()
+        conn.transaction = MagicMock(return_value=AsyncMock(__aenter__=AsyncMock(), __aexit__=AsyncMock()))
+        async def _execute(sql, *args): executed.append((sql, args)); return "DELETE 1"
+        conn.execute = _execute
+        async def _fetchrow(sql, *args):
+            if "FROM teams" in sql: return {"slug": "t1", "name": "T1", "description": "", "idp_groups": ["g1"], "slack_channel_id": None, "created_at": datetime.now(timezone.utc)}
+            if "UPDATE teams" in sql: return {"slug": "t1", "name": "T1", "description": "", "idp_groups": [], "slack_channel_id": None, "created_at": datetime.now(timezone.utc)}
+            return {"role": "member", "source": "idp"}
+        async def _fetch(sql, *args):
+            executed.append((sql, args))
+            return [{"user_email": "bob@redhat.com"}] if "UPDATE team_memberships" in sql else [{"user_email": "alice@redhat.com"}]
+        async def _fetchval(sql, *args):
+            return "[]" if "SELECT idp_groups" in sql else 1
+        conn.fetchrow, conn.fetch, conn.fetchval = _fetchrow, _fetch, _fetchval
+        @asynccontextmanager
+        async def _acq(): yield conn
+        pool = MagicMock(acquire=_acq)
+
+        rec = await update_team(pool, slug="t1", idp_groups=[], actor_email="admin@redhat.com")
+        assert rec.idp_groups == ()
+        assert any("UPDATE team_memberships SET source = 'manual'" in s for s, _ in executed)
+        assert any("DELETE FROM team_memberships" in s for s, _ in executed)
+        await remove_membership(pool, team_slug="t1", user_email="orphan@redhat.com", actor_email="admin@redhat.com")
+        assert any("DELETE FROM team_memberships WHERE team_slug = $1 AND user_email = $2" in s for s, _ in executed)
+
 
 # =============================================================================
 # Live PostgreSQL 16 Integration Tests (Skipped ONLY if IAM_TEST_DATABASE_URL unset)
@@ -375,5 +446,31 @@ class TestPostgres16IAMIntegration:
             await repo.reconcile_idp_memberships("bob@redhat.com", [], ["ci-release"])
             p_after = await repo.fetch_principal("bob@redhat.com")
             assert any(m.team_slug == "ci-release" and m.role == "team_admin" for m in p_after.team_memberships)
+        finally:
+            await pool.close()
+
+    @pytest.mark.asyncio
+    async def test_t6_pg16_clearing_idp_groups_reconciles_and_allows_orphan_removal(self):
+        pool, repo = await PostgresIAMDriver().open_clean()
+        try:
+            for em in ("alice@redhat.com", "bob@redhat.com", "carol@redhat.com", "orphan@redhat.com"):
+                await repo.upsert_jit_user(email=em, display_name=em, full_name=em)
+            await repo.upsert_jit_user(email="admin@redhat.com", display_name="Admin", full_name="Admin", is_platform_admin=True, is_platform_admin_source="bootstrap")
+            await repo.create_team(slug="ci-release", name="CI", description="", idp_groups=["g1"], actor_email="admin@redhat.com")
+            for em in ("alice@redhat.com", "bob@redhat.com", "carol@redhat.com"):
+                await repo.reconcile_idp_memberships(em, ["ci-release"], [])
+            await repo.upsert_membership(team_slug="ci-release", user_email="bob@redhat.com", role="maintainer", source="manual", actor_email="admin@redhat.com")
+            await repo.upsert_membership(team_slug="ci-release", user_email="carol@redhat.com", role="team_admin", source="manual", actor_email="admin@redhat.com")
+
+            updated = await repo.update_team(slug="ci-release", idp_groups=[], actor_email="admin@redhat.com")
+            assert updated.idp_groups == ()
+            members = {m.user_email: m for m in await repo.list_team_members("ci-release")}
+            assert "alice@redhat.com" not in members
+            assert members["bob@redhat.com"].source == "manual" and members["carol@redhat.com"].source == "manual"
+
+            async with pool.acquire() as conn:
+                await conn.execute("INSERT INTO team_memberships (team_slug, user_email, role, source, granted_by) VALUES ('ci-release', 'orphan@redhat.com', 'member', 'idp', 'idp_sync')")
+            await repo.remove_membership(team_slug="ci-release", user_email="orphan@redhat.com", actor_email="admin@redhat.com")
+            assert all(m.user_email != "orphan@redhat.com" for m in await repo.list_team_members("ci-release"))
         finally:
             await pool.close()

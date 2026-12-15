@@ -171,6 +171,8 @@ async def create_chat_event(
             if getattr(user, "iam_degraded", False): raise HTTPException(status_code=503, detail="iam_unavailable")
             if is_onboarding_enforced(): assert_onboarded(user)
             req_scope, req_team = extract_requested_scope(http_request)
+            if req_scope == "global":
+                req_scope = "private"
             try: stamp = resolve_interactive_scope(user, requested_scope=req_scope, requested_team=req_team)
             except IAMForbiddenError as exc: raise HTTPException(status_code=403, detail=str(exc)) from exc
 

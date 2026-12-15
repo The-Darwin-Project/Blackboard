@@ -2,7 +2,7 @@
 # @ai-rules:
 # 1. [Purpose]: 4-layer ATDD specs for PR 3 IAM schema_v3, authz_tenancy, binding_resolver, 18 event producers, G-3 legacy inference, and unenforced onboarding mode (T-1..T-5).
 # 2. [Pattern]: Layer 3 drivers wrap Live PG16 asyncpg, InMemoryIAMRepository, fakeredis BlackboardState, and FastAPI AsyncClient; imports PR 3 modules lazily inside tests.
-# 3. [Constraint]: <= 330L; pytestmark enforces zero RuntimeWarnings; never touch production files; keep PG16 skip gated strictly on unset IAM_TEST_DATABASE_URL.
+# 3. [Constraint]: <= 380L; pytestmark enforces zero RuntimeWarnings; never touch production files; keep PG16 skip gated strictly on unset IAM_TEST_DATABASE_URL.
 """ATDD specs for PR 3 Tenancy Domain, Schema v3, Binding Cache, 18 Producers & G-3 Inference (T-1..T-5)."""
 from __future__ import annotations
 import asyncio, os, time
@@ -220,6 +220,45 @@ class TestT2InteractiveScopingAndClamping:
                 assert (await drv.bb.get_event(await drv.bb.get_event_by_slack_thread("D_MEM", "1.1"))).workspace_scope == "private"
                 await sc._ingest_mention("alpha incident", "U_MEM", "C01ALPHA1", "2.1", "2.1", client=mc)
                 assert (await drv.bb.get_event(await drv.bb.get_event_by_slack_thread("C01ALPHA1", "2.1"))).team_id == "alpha"
+
+    @pytest.mark.asyncio
+    async def test_t2_global_browse_scope_decoupled_from_chat_creation(self, monkeypatch):
+        from src.adapters.dashboard_ws import DashboardWSAdapter
+        from src.routes import chat as chat_routes
+        monkeypatch.setenv("IAM_ENABLED", "true"); monkeypatch.setenv("IAM_ENFORCE_ONBOARDING", "true")
+        async with _IamTenancyDriver() as drv:
+            await _seed_tenancy_users(drv.repo); await _onboard_all(drv.repo, "pa@example.com", "alpha-member@example.com")
+            await drv.repo.upsert_membership(team_slug="alpha", user_email="pa@example.com", role="team_admin", source="manual", actor_email="pa@example.com")
+            mock_brain = _mock_brain(); monkeypatch.setattr(chat_routes, "spawn_event_namer_task", lambda *a, **kw: None)
+            with _override_app(drv, brain=mock_brain):
+                async with drv.client() as client:
+                    hdr_pa, hdr_mem = _jwt_headers(monkeypatch, "pa@example.com", name="PA"), _jwt_headers(monkeypatch, "alpha-member@example.com", name="Mem")
+                    r_rest = await client.post("/chat/", headers={**hdr_pa, "X-Darwin-Scope": "global"}, json={"message": "pa global browse chat"})
+                    assert r_rest.status_code == 200; eid_rest = r_rest.json()["event_id"]
+                    ev_rest = await drv.bb.get_event(eid_rest)
+                    assert ev_rest.workspace_scope == "private" and ev_rest.workspace_id == "private:pa@example.com"
+                    assert eid_rest in {r["id"] for r in (await client.get("/queue/active", headers={**hdr_pa, "X-Darwin-Scope": "private"})).json()}
+                    assert eid_rest in {r["id"] for r in (await client.get("/queue/active", headers={**hdr_pa, "X-Darwin-Scope": "global"})).json()}
+                    assert eid_rest not in {r["id"] for r in (await client.get("/queue/active", headers={**hdr_mem, "X-Darwin-Scope": "global"})).json()}
+                    r_team = await client.post("/chat/", headers={**hdr_pa, "X-Darwin-Scope": "team", "X-Darwin-Team": "alpha"}, json={"message": "pa team chat"})
+                    assert r_team.status_code == 200 and (await drv.bb.get_event(r_team.json()["event_id"])).workspace_id == "team:alpha"
+                ws_ad = DashboardWSAdapter(brain=mock_brain, blackboard=drv.bb, auth_enabled=True)
+                ws, in_q, out_q = AsyncMock(), asyncio.Queue(), asyncio.Queue()
+                ws.headers, ws.query_params = {}, {"token": _jwt_headers(monkeypatch, "pa@example.com", name="PA")["Authorization"].split(" ", 1)[1], "scope": "global"}
+                ws.send_json = AsyncMock(side_effect=lambda d: out_q.put_nowait(d))
+                async def _ws_recv():
+                    v = await in_q.get()
+                    if isinstance(v, BaseException): raise v
+                    return v
+                ws.receive_json = _ws_recv; ws_task = asyncio.create_task(ws_ad.websocket_handler(ws))
+                try:
+                    assert (await out_q.get())["type"] == "kargo_stages_update"
+                    in_q.put_nowait({"type": "chat", "message": "ws global browse chat"})
+                    ack = await out_q.get()
+                finally:
+                    in_q.put_nowait(WebSocketDisconnect()); await ws_task
+                ev_ws = await drv.bb.get_event(ack["event_id"])
+                assert ev_ws.workspace_scope == "private" and ev_ws.workspace_id == "private:pa@example.com"
 
 class TestT3All18ProducersAndOffModeZeroIO:
     """Layer 1: T-3 — All 18 create_event sites, CR-02 Brain.create_kargo_event, ReportMeta/TicketNode, & off-mode 0-I/O."""

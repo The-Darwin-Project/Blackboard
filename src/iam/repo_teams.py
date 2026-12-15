@@ -5,6 +5,7 @@
 """PostgreSQL IAM repository helpers for teams, memberships, and SQL D2 IdP reconciliation."""
 from __future__ import annotations
 
+import json
 from typing import Any, Sequence
 
 import asyncpg
@@ -39,10 +40,17 @@ async def create_team(pool: IAMDatabasePool, *, slug: str, name: str, descriptio
 async def update_team(pool: IAMDatabasePool, *, slug: str, name: str | None = None, description: str | None = None, idp_groups: Sequence[str] | None = None, slack_channel_id: Any = _UNSET, actor_email: str = "system") -> TeamRecord:
     try:
         async with pool.acquire() as conn, conn.transaction():
+            if idp_groups is not None and len(idp_groups) == 0:
+                await conn.execute("SELECT pg_advisory_xact_lock(hashtext('team:' || $1))", slug)
             cur = await conn.fetchrow("SELECT * FROM teams WHERE slug = $1 FOR UPDATE", slug)
             if cur is None: raise IAMNotFoundError(f"Team not found: {slug}")
             new_cid = cur["slack_channel_id"] if slack_channel_id is _UNSET else (slack_channel_id or None)
             row = await conn.fetchrow("UPDATE teams SET name = $2, description = $3, idp_groups = $4, slack_channel_id = $5 WHERE slug = $1 RETURNING *", slug, name if name is not None else cur["name"], description if description is not None else cur["description"], list(idp_groups) if idp_groups is not None else list(cur["idp_groups"] or ()), new_cid)
+            if idp_groups is not None and len(idp_groups) == 0:
+                promoted = await conn.fetch("UPDATE team_memberships SET source = 'manual' WHERE team_slug = $1 AND source = 'idp' AND role IN ('maintainer', 'team_admin') RETURNING user_email", slug)
+                removed = await conn.fetch("DELETE FROM team_memberships WHERE team_slug = $1 AND source = 'idp' AND role NOT IN ('maintainer', 'team_admin') RETURNING user_email", slug)
+                if promoted or removed:
+                    await append_audit_log(conn, actor_email=actor_email, action="idp_groups_cleared_reconcile", target_type="team", target_id=slug, detail={"promoted": [r["user_email"] for r in promoted], "removed": [r["user_email"] for r in removed]})
             await append_audit_log(conn, actor_email=actor_email, action="update_team", target_type="team", target_id=slug, detail=({"slack_channel_id": {"old": cur["slack_channel_id"], "new": new_cid}} if new_cid != cur["slack_channel_id"] else None))
     except asyncpg.UniqueViolationError as exc: _raise_team_unique(exc, slug, slack_channel_id)
     return row_to_team(row)
@@ -74,8 +82,11 @@ async def remove_membership(pool: IAMDatabasePool, *, team_slug: str, user_email
             await conn.execute("SELECT pg_advisory_xact_lock(hashtext('team:' || $1))", team_slug)
             cur = await conn.fetchrow("SELECT role, source FROM team_memberships WHERE team_slug = $1 AND user_email = $2 FOR UPDATE", team_slug, norm)
             if cur is None: raise IAMNotFoundError(f"Membership not found: {team_slug}:{norm}")
+            t_groups = await conn.fetchval("SELECT idp_groups FROM teams WHERE slug = $1", team_slug)
+            has_groups = bool(json.loads(t_groups) if isinstance(t_groups, str) else t_groups)
+            eff_source = "manual" if (cur["source"] == "idp" and not has_groups) else cur["source"]
             cnt = int(await conn.fetchval("SELECT COUNT(*) FROM team_memberships WHERE team_slug = $1 AND role = 'team_admin'", team_slug))
-            validate_membership_change(action="remove", role=None, current_role=cur["role"], current_source=cur["source"], team_admin_count=cnt, force=force)
+            validate_membership_change(action="remove", role=None, current_role=cur["role"], current_source=eff_source, team_admin_count=cnt, force=force)
             await conn.execute("DELETE FROM team_memberships WHERE team_slug = $1 AND user_email = $2", team_slug, norm)
             await append_audit_log(conn, actor_email=actor, action="remove_membership", target_type="team_membership", target_id=f"{team_slug}:{norm}")
 

@@ -28,7 +28,6 @@ import { useOpsControl } from '../../contexts/OpsStateContext';
 import { useAuth } from '../../contexts/AuthContext';
 import { useWorkspaceScope } from '../../contexts/WorkspaceScopeContext';
 import { SCOPE_STORAGE_KEY } from '../../utils/workspaceScope';
-import ScopeSwitcher from '../ScopeSwitcher';
 import WorkspaceTaskItem from './WorkspaceTaskItem';
 import ContextMenu, { type ContextMenuItem } from '../ops/ContextMenu';
 import { eventMenuItems } from '../ops/sidebarMenus';
@@ -271,57 +270,57 @@ export default function WorkspaceSessionsHub({
         </button>
       </div>
 
-      {/* Scope Segmented Control: WorkspaceScopeSwitcher (IAM) or Legacy My Workspace vs Global */}
-      <div className="p-2 border-b border-border/60 bg-bg-tertiary/20 flex flex-col gap-2">
-        {iamEnabled ? (
-          <ScopeSwitcher className="w-full" />
-        ) : (
-          <div className="grid grid-cols-2 p-0.5 rounded-md bg-bg-tertiary/60 border border-border/40 text-xs">
-            <button
-              onClick={() => handleScopeChange('mine')}
-              className={`flex items-center justify-center gap-1.5 py-1 px-2 rounded font-medium transition-colors ${
-                scope === 'mine'
-                  ? 'bg-bg-primary text-text-primary shadow-xs'
-                  : 'text-text-muted hover:text-text-secondary'
-              }`}
-              title="Show tasks triggered by you"
-            >
-              <User size={12} />
-              <span>My Tasks</span>
-            </button>
-            <button
-              onClick={() => handleScopeChange('all')}
-              className={`flex items-center justify-center gap-1.5 py-1 px-2 rounded font-medium transition-colors ${
-                scope === 'all'
-                  ? 'bg-bg-primary text-text-primary shadow-xs'
-                  : 'text-text-muted hover:text-text-secondary'
-              }`}
-              title="Show all cluster and automated tasks"
-            >
-              <Globe size={12} />
-              <span>Global</span>
-            </button>
-          </div>
-        )}
+      {/* Legacy My Workspace vs Global toggle (when IAM disabled) + Project Selector (Team/Global view) */}
+      {(!iamEnabled || (showGlobalProjectFilter && availableProjects.length > 0)) && (
+        <div className="p-2 border-b border-border/60 bg-bg-tertiary/20 flex flex-col gap-2">
+          {!iamEnabled && (
+            <div className="grid grid-cols-2 p-0.5 rounded-md bg-bg-tertiary/60 border border-border/40 text-xs">
+              <button
+                onClick={() => handleScopeChange('mine')}
+                className={`flex items-center justify-center gap-1.5 py-1 px-2 rounded font-medium transition-colors ${
+                  scope === 'mine'
+                    ? 'bg-bg-primary text-text-primary shadow-xs'
+                    : 'text-text-muted hover:text-text-secondary'
+                }`}
+                title="Show tasks triggered by you"
+              >
+                <User size={12} />
+                <span>My Tasks</span>
+              </button>
+              <button
+                onClick={() => handleScopeChange('all')}
+                className={`flex items-center justify-center gap-1.5 py-1 px-2 rounded font-medium transition-colors ${
+                  scope === 'all'
+                    ? 'bg-bg-primary text-text-primary shadow-xs'
+                    : 'text-text-muted hover:text-text-secondary'
+                }`}
+                title="Show all cluster and automated tasks"
+              >
+                <Globe size={12} />
+                <span>Global</span>
+              </button>
+            </div>
+          )}
 
-        {/* Project Selector (shown in Team/Global view when projects exist) */}
-        {showGlobalProjectFilter && availableProjects.length > 0 && (
-          <div className="flex items-center gap-1.5 px-1 text-xs text-text-muted">
-            <Filter size={11} className="flex-shrink-0" />
-            <select
-              value={effectiveProject}
-              onChange={(e) => setSelectedProject(e.target.value)}
-              className="w-full bg-bg-primary border border-border/50 rounded px-1.5 py-0.5 text-xs text-text-secondary focus:outline-none focus:border-accent"
-              aria-label="Filter by project"
-            >
-              <option value="all">All Repositories / Projects</option>
-              {availableProjects.map(proj => (
-                <option key={proj} value={proj}>{proj}</option>
-              ))}
-            </select>
-          </div>
-        )}
-      </div>
+          {/* Project Selector (shown in Team/Global view when projects exist) */}
+          {showGlobalProjectFilter && availableProjects.length > 0 && (
+            <div className="flex items-center gap-1.5 px-1 text-xs text-text-muted">
+              <Filter size={11} className="flex-shrink-0" />
+              <select
+                value={effectiveProject}
+                onChange={(e) => setSelectedProject(e.target.value)}
+                className="w-full bg-bg-primary border border-border/50 rounded px-1.5 py-0.5 text-xs text-text-secondary focus:outline-none focus:border-accent"
+                aria-label="Filter by project"
+              >
+                <option value="all">All Repositories / Projects</option>
+                {availableProjects.map(proj => (
+                  <option key={proj} value={proj}>{proj}</option>
+                ))}
+              </select>
+            </div>
+          )}
+        </div>
+      )}
 
       {/* Accordion Lists */}
       <div className="flex-1 overflow-y-auto p-2 space-y-3">

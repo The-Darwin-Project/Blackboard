@@ -466,7 +466,9 @@ class DashboardWSAdapter:
         if self._auth_enabled and is_iam_enabled():
             if getattr(user, "iam_degraded", False) is True: await self._ws_err(ws, "iam_unavailable", "", "IAM service temporarily unavailable"); return
             session, raw_scope, raw_team = self._sessions.get(ws), data.get("scope"), data.get("team_id")
-            req_scope = raw_scope if isinstance(raw_scope, str) and raw_scope.strip() else (session.active_scope if session else None)
+            explicit_scope = raw_scope.strip().lower() if isinstance(raw_scope, str) and raw_scope.strip() else None
+            session_scope = session.active_scope if session else None
+            req_scope = explicit_scope or ("private" if session_scope == "global" else session_scope)
             req_team = raw_team if isinstance(raw_team, str) and raw_team.strip() else (session.active_team if session else None)
             try: stamp = resolve_interactive_scope(user, requested_scope=req_scope, requested_team=req_team)
             except IAMForbiddenError as exc: await self._ws_err(ws, "auth_rejected", "", str(exc)); return
