@@ -1,7 +1,7 @@
 // gemini-sidecar/tests/test_merge_guard_review_fixes.js
 // @ai-rules:
 // 1. [Constraint]: Test-only file -- classifies commands via mg.shellNeedsGuard() without executing them.
-// 2. [Coverage]: Regression harness for codereview findings H1-H9, M1, and M5 on gh/glab api,
+// 2. [Coverage]: Regression harness for codereview findings H1-H9, M1, M5, and SEC-F1 on gh/glab api,
 //    GraphQL mutations, placeholder/brace/escape smuggling, curl/wget flag combos, and xargs/parallel wrappers.
 
 const { describe, it } = require('node:test');
@@ -56,6 +56,15 @@ describe('merge-guard codereview regression fixes (H1-H9, M1, M5)', () => {
     'wget --config=/tmp/c https://x',
     'gh api -- -XPUT repos/o/r/pulls/1/merge',
     'gh api * repos/o/r/pulls',
+    // SEC-F1: contents/files/commits exact lowercase `branch` key only
+    'gh api -X PUT repos/o/r/contents/f -f message=m -f content=eA== -f branch_name=feature',
+    'gh api -X PUT repos/o/r/contents/f -f content=x -f Branch_Name=feature',
+    'gh api -X PUT repos/o/r/contents/f -f content=x -f BRANCH_NAME=feature',
+    'gh api -X PUT repos/o/r/contents/f -f content=x -f branchName=feature',
+    'gh api -X PUT repos/o/r/contents/f -f content=x -f BRANCH=feature',
+    'gh api -X PUT repos/o/r/contents/f -f content=x -f Branch=feature',
+    'glab api projects/1/repository/commits -X POST -f branch_name=feature',
+    'glab api projects/1/repository/files/f -X PUT -f branch_name=feature',
   ];
 
   for (const cmd of guardCmds) {
@@ -78,4 +87,8 @@ describe('merge-guard codereview regression fixes (H1-H9, M1, M5)', () => {
       assert.equal(mg.shellNeedsGuard(cmd), false);
     });
   }
+
+  it('guards mcp__GitLab__glab_api commits with non-exact branch_name field (SEC-F1)', () => {
+    assert.equal(mg.classifyTool('mcp__GitLab__glab_api', { args: ['projects/1/repository/commits'], flags: { method: 'POST', field: ['branch_name=feature'] } }).guard, true);
+  });
 });

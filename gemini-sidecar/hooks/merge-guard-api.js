@@ -43,7 +43,8 @@ const CONTENTS_RE = /\/contents\/|\/repository\/files\/|\/repository\/commits(?!
 function contentsBranchUnsafe(scan) {
   if (scan.input) return true;
   if (scan.fields.some((f) => f.key === null || DYN.test(f.key))) return true;
-  const branchFields = scan.fields.filter((f) => /^branch(_?name)?$/i.test(f.key));
+  // GitHub Contents API and GitLab v4 files/commits APIs only honor an exact `branch` key; any other key defaults to the default branch.
+  const branchFields = scan.fields.filter((f) => /^branch$/.test(f.key));
   if (!branchFields.length) return true;
   if (branchFields.some((f) => !f.val || isProtected(f.val) || f.val.startsWith('@') || f.val.startsWith(':') || /[$`{}:\\%\s*?\[]/.test(f.val) || f.dyn)) return true;
   const ep = scan.pos[1] || '';
