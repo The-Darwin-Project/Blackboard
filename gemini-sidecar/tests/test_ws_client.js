@@ -1099,7 +1099,7 @@ describe('s06-eviction-reconnect-storm: T12, T13, T37', () => {
     } finally { restore(); }
   });
 
-  it('T37 (authRejectExit): close 4003 with empty AGENT_ROLE cancels reconnectTimer, stops reconnecting, never writes .terminate, and exits 0', async (t) => {
+  it('T37 (authRejectExit): close 4003 with empty AGENT_ROLE cancels reconnectTimer, stops reconnecting, never writes .terminate, and exits 1', async (t) => {
     const { exit, writes } = wsHarness(t);
     const { mod, sockets, restore } = freshClient({
       env: { EVENT_ID: 'evt-1', AGENT_ROLE: '', IDLE_TIMEOUT_MS: '120000' },
@@ -1113,7 +1113,7 @@ describe('s06-eviction-reconnect-storm: T12, T13, T37', () => {
       dropSocket(sockets[0], 4003, 'rejected');
 
       assert.equal(exit.mock.callCount(), 1);
-      assert.deepEqual(exit.mock.calls[0].arguments, [0]);
+      assert.deepEqual(exit.mock.calls[0].arguments, [1], 'H3: close 4003 must call process.exit(1)');
       assert.equal(
         writes.mock.calls.some((c) => {
           const p = String(c.arguments[0]);
@@ -1128,7 +1128,7 @@ describe('s06-eviction-reconnect-storm: T12, T13, T37', () => {
     } finally { restore(); }
   });
 
-  it('T37 (authRejectExit squad role): close 4003 with non-empty AGENT_ROLE writes .idle-<role>, never writes .terminate, stops reconnecting, and exits 0', async (t) => {
+  it('T37 (authRejectExit squad role): close 4003 with non-empty AGENT_ROLE writes .idle-<role>, never writes .terminate, stops reconnecting, and exits 1', async (t) => {
     const { exit, writes } = wsHarness(t);
     const { mod, sockets, restore } = freshClient({
       env: { EVENT_ID: 'evt-1', AGENT_ROLE: 'qe', IDLE_TIMEOUT_MS: '120000' },
@@ -1142,7 +1142,7 @@ describe('s06-eviction-reconnect-storm: T12, T13, T37', () => {
       dropSocket(sockets[0], 4003, 'rejected');
 
       assert.equal(exit.mock.callCount(), 1);
-      assert.deepEqual(exit.mock.calls[0].arguments, [0]);
+      assert.deepEqual(exit.mock.calls[0].arguments, [1], 'H3: close 4003 must call process.exit(1)');
       assert.ok(writes.mock.calls.some((c) => String(c.arguments[0]) === '/data/workspace/.idle-qe'));
       assert.equal(writes.mock.calls.some((c) => String(c.arguments[0]).includes('.terminate')), false);
 
@@ -1398,7 +1398,7 @@ describe('s08-wake-validation: T35 & sidecar wake hardening', () => {
       await wakePromise2;
       assert.equal(calls.execute.length, 0, 'WS 4003 close must abort tryWake without CLI spawn');
       assert.equal(exit.mock.callCount(), 1);
-      assert.deepEqual(exit.mock.calls[0].arguments, [0]);
+      assert.deepEqual(exit.mock.calls[0].arguments, [1], 'H3: close 4003 must call process.exit(1)');
     } finally { restore(); }
   });
 

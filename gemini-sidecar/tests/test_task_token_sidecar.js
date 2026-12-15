@@ -446,7 +446,7 @@ describe('s15-sidecar-attach-token: T31 WS nonce, reconnect_token, and task_toke
     } finally { restore(); }
   });
 
-  it('T31 / D12: close 4001 and 4003 clear stored reconnectToken and taskToken on eviction', async (t) => {
+  it('T31 / D12: close 4001 (exit 0) and 4003 (exit 1) clear stored reconnectToken and taskToken on eviction', async (t) => {
     const { exit } = wsHarness(t);
     for (const code of [4001, 4003]) {
       exit.mock.resetCalls();
@@ -463,7 +463,8 @@ describe('s15-sidecar-attach-token: T31 WS nonce, reconnect_token, and task_toke
         dropSocket(sockets[0], code, 'evicted');
 
         assert.equal(exit.mock.callCount(), 1);
-        assert.deepEqual(exit.mock.calls[0].arguments, [0]);
+        const expectedExit = code === 4003 ? 1 : 0;
+        assert.deepEqual(exit.mock.calls[0].arguments, [expectedExit], `close ${code} must exit ${expectedExit}`);
         assert.ok(!state.getReconnectToken(), `close ${code} must clear reconnectToken`);
         assert.ok(!state.getTaskToken('t-evict'), `close ${code} must clear taskToken`);
       } finally { restore(); }

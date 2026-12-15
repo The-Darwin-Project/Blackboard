@@ -141,7 +141,12 @@ class TokenLifecycleDriver:
         brain._get_journal_cached = AsyncMock(return_value=[])
         return brain
 
-    def make_provisioner(self, *, use_port_arg: bool = False) -> EphemeralProvisioner:
+    def make_provisioner(
+        self,
+        *,
+        use_port_arg: bool = False,
+        nonce_secret_port=None,
+    ) -> EphemeralProvisioner:
         kwargs: dict = {
             "registry": self.registry,
             "event_listener_url": "http://tekton-el.darwin.svc:8080",
@@ -149,8 +154,11 @@ class TokenLifecycleDriver:
             "poll_interval_sec": 0.05,
             "stall_timeout_sec": 2.0,
         }
-        if use_port_arg and "token_port" in inspect.signature(EphemeralProvisioner.__init__).parameters:
+        init_params = inspect.signature(EphemeralProvisioner.__init__).parameters
+        if use_port_arg and "token_port" in init_params:
             kwargs["token_port"] = self.adapter
+        if nonce_secret_port is not None and "nonce_secret_port" in init_params:
+            kwargs["nonce_secret_port"] = nonce_secret_port
         return EphemeralProvisioner(**kwargs)
 
     async def run_ws_session(
@@ -784,35 +792,41 @@ class TestHelmAndProvisionerBootstrap:
                 assert "default" not in p, f"TriggerBinding {bname} param {p['name']} must never set default (unsupported in Tekton v1beta1)"
 
         single_b_params = {p["name"]: p["value"] for p in bindings["darwin-ephemeral-agent"]["spec"]["params"]}
-        assert single_b_params.get("reg_nonce") == "$(body.reg_nonce)"
+        assert single_b_params.get("nonce_secret_name") == "$(body.nonce_secret_name)"
 
         squad_b_params = {p["name"]: p["value"] for p in bindings["darwin-squad-agent"]["spec"]["params"]}
-        for role in SQUAD_ROLES:
-            assert squad_b_params.get(f"reg_nonce_{role}") == f"$(body.reg_nonce_{role})"
+        assert squad_b_params.get("nonce_secret_name") == "$(body.nonce_secret_name)"
 
         prune_b_params = [p["name"] for p in bindings["darwin-ephemeral-prune"]["spec"]["params"]]
         assert prune_b_params == ["event_id"]
 
-        # TriggerTemplates declare default: "" and inject DARWIN_REG_NONCE
+        # TriggerTemplates declare default: "darwin-reg-nonce-none" and inject DARWIN_REG_NONCE via secretKeyRef
         single_tt = templates["darwin-ephemeral-agent"]
         single_tt_params = {p["name"]: p for p in single_tt["spec"]["params"]}
-        assert single_tt_params["reg_nonce"].get("default") == ""
+        assert single_tt_params["nonce_secret_name"].get("default") == "darwin-reg-nonce-none"
         single_env = {
-            e["name"]: e.get("value")
+            e["name"]: e
             for e in single_tt["spec"]["resourcetemplates"][0]["spec"]["taskSpec"]["steps"][0]["env"]
         }
-        assert single_env.get("DARWIN_REG_NONCE") == "$(tt.params.reg_nonce)"
+        assert single_env["DARWIN_REG_NONCE"]["valueFrom"]["secretKeyRef"] == {
+            "name": "$(tt.params.nonce_secret_name)",
+            "key": "reg_nonce",
+            "optional": True,
+        }
 
         squad_tt = templates["darwin-squad-agent"]
         squad_tt_params = {p["name"]: p for p in squad_tt["spec"]["params"]}
-        for role in SQUAD_ROLES:
-            assert squad_tt_params[f"reg_nonce_{role}"].get("default") == ""
+        assert squad_tt_params["nonce_secret_name"].get("default") == "darwin-reg-nonce-none"
         squad_sidecars = {
-            sc["name"]: {e["name"]: e.get("value") for e in sc["env"]}
+            sc["name"]: {e["name"]: e for e in sc["env"]}
             for sc in squad_tt["spec"]["resourcetemplates"][0]["spec"]["taskSpec"]["sidecars"]
         }
         for role in SQUAD_ROLES:
-            assert squad_sidecars[role].get("DARWIN_REG_NONCE") == f"$(tt.params.reg_nonce_{role})"
+            assert squad_sidecars[role]["DARWIN_REG_NONCE"]["valueFrom"]["secretKeyRef"] == {
+                "name": "$(tt.params.nonce_secret_name)",
+                "key": f"reg_nonce_{role}",
+                "optional": True,
+            }
 
         # EventListener trigger -> binding wiring
         triggers = {t["name"]: t for t in el["spec"]["triggers"]}
@@ -822,25 +836,39 @@ class TestHelmAndProvisionerBootstrap:
 
     @pytest.mark.asyncio
     async def test_s13_t29_ephemeral_provisioner_mints_single_and_squad_reg_nonces(self) -> None:
-        """T29: _trigger_taskrun mints (event_id, '') for single and 4 per-role nonces for squad."""
+        """T29 / H1: _trigger_taskrun mints (event_id, '') for single and 4 per-role nonces for squad into K8s Secret, sending only nonce_secret_name."""
         drv = TokenLifecycleDriver()
         drv.install_runtime_port()
         try:
-            prov = drv.make_provisioner(use_port_arg=True)
+            created_secrets: list[dict[str, str]] = []
+            secret_port = MagicMock()
+
+            async def _create_sec(eid: str, nonces: dict[str, str]) -> str:
+                created_secrets.append(dict(nonces))
+                return f"darwin-reg-nonce-{eid}-abc12345"
+
+            secret_port.create_nonce_secret = AsyncMock(side_effect=_create_sec)
+            secret_port.delete_nonce_secret = AsyncMock()
+            prov = drv.make_provisioner(use_port_arg=True, nonce_secret_port=secret_port)
 
             # Single-agent shapeshifter (roster="single")
             single_payload = await trigger_spawn_and_capture_payload(prov, event_id="evt-single-1", roster="single", role="developer")
-            assert "reg_nonce" in single_payload and isinstance(single_payload["reg_nonce"], str)
-            assert await drv.adapter.consume_reg_nonce(single_payload["reg_nonce"]) == ("evt-single-1", "")
+            assert single_payload.get("nonce_secret_name") == "darwin-reg-nonce-evt-single-1-abc12345"
+            assert "reg_nonce" not in single_payload
+            assert len(created_secrets) == 1
+            assert await drv.adapter.consume_reg_nonce(created_secrets[0]["reg_nonce"]) == ("evt-single-1", "")
 
             # Squad 4-role (roster="squad")
             squad_payload = await trigger_spawn_and_capture_payload(prov, event_id="evt-squad-1", roster="squad", role="developer")
+            assert squad_payload.get("nonce_secret_name") == "darwin-reg-nonce-evt-squad-1-abc12345"
+            assert not any(k.startswith("reg_nonce") for k in squad_payload)
+            assert len(created_secrets) == 2
             seen_nonces: set[str] = set()
             for role in SQUAD_ROLES:
                 key = f"reg_nonce_{role}"
-                assert key in squad_payload and isinstance(squad_payload[key], str)
-                seen_nonces.add(squad_payload[key])
-                assert await drv.adapter.consume_reg_nonce(squad_payload[key]) == ("evt-squad-1", role)
+                assert key in created_secrets[1] and isinstance(created_secrets[1][key], str)
+                seen_nonces.add(created_secrets[1][key])
+                assert await drv.adapter.consume_reg_nonce(created_secrets[1][key]) == ("evt-squad-1", role)
             assert len(seen_nonces) == 4
         finally:
             await drv.close()
@@ -1018,8 +1046,18 @@ class TestWSRegistrationCredentialsAndSquadConcurrency:
         drv.install_runtime_port()
         try:
             await drv.persist_event("evt-sq-conc")
-            prov = drv.make_provisioner(use_port_arg=True)
+            squad_nonces: dict[str, str] = {}
+            secret_port = MagicMock()
+
+            async def _capture_sq(eid: str, nonces: dict[str, str]) -> str:
+                squad_nonces.update(nonces)
+                return f"darwin-reg-nonce-{eid}-sq123456"
+
+            secret_port.create_nonce_secret = AsyncMock(side_effect=_capture_sq)
+            secret_port.delete_nonce_secret = AsyncMock()
+            prov = drv.make_provisioner(use_port_arg=True, nonce_secret_port=secret_port)
             payload = await trigger_spawn_and_capture_payload(prov, event_id="evt-sq-conc", roster="squad", role="architect")
+            assert payload.get("nonce_secret_name") == "darwin-reg-nonce-evt-sq-conc-sq123456"
 
             async def _connect_role(role: str):
                 release = asyncio.Event()
@@ -1034,7 +1072,7 @@ class TestWSRegistrationCredentialsAndSquadConcurrency:
                             event_id="evt-sq-conc",
                             ephemeral=True,
                             pod_name="squad-pod-1",
-                            reg_nonce=payload[f"reg_nonce_{role}"],
+                            reg_nonce=squad_nonces[f"reg_nonce_{role}"],
                         )
                     await release.wait()
                     raise WebSocketDisconnect()
@@ -1328,9 +1366,11 @@ class TestBatchCTokenLifecycleRegressions:
             ack_b2 = next(m for m in ws_b2.sent if m.get("type") == "register_ack")
             r_new = ack_b2.get("reconnect_token")
             assert isinstance(r_new, str) and r_new != r_old
-            assert await drv.adapter.verify_reconnect(r_old) is None, "1006 reconnect must revoke old reconnect_token R1"
+            ttl_old = await drv.redis.ttl(f"darwin:ws_reconnect:{hashlib.sha256(r_old.encode('utf-8')).hexdigest()}")
+            assert 0 < ttl_old <= 60, f"H3: 1006 reconnect must set grace TTL <= 60s on R1, got {ttl_old}"
             assert await drv.adapter.verify_reconnect(r_new) == ("dev-h3-rot", "evt-h3-b", "developer")
 
+            await drv.adapter.revoke_reconnect("dev-h3-rot", "evt-h3-b", role="developer", exclude_token=r_new)
             ws_replay = await drv.run_ws_session([
                 _register_frame("dev-h3-rot", role="developer", event_id="evt-h3-b", ephemeral=True, pod_name="pod-b1", reconnect_token=r_old),
             ])
@@ -1944,7 +1984,8 @@ class TestRound2ReviewRegressions:
             r2 = next(m for m in ws_retry_a.sent if m.get("type") == "register_ack")["reconnect_token"]
             assert r2 != r1
             assert await drv.adapter.verify_reconnect(r2) == ("dev-rr-h2", "evt-rr-h2", "developer")
-            assert await drv.adapter.verify_reconnect(r1) is None
+            ttl_r1 = await drv.redis.ttl(f"darwin:ws_reconnect:{hashlib.sha256(r1.encode('utf-8')).hexdigest()}")
+            assert 0 < ttl_r1 <= 60, f"H3: R1 must get grace TTL <= 60s after 1006 rotation, got {ttl_r1}"
 
             # 2. send_json(register_ack) raises -> R2 stays valid for subsequent 1006 retry
             ws_send_fail = FakeAgentWS([
@@ -1973,7 +2014,8 @@ class TestRound2ReviewRegressions:
             r3 = next(m for m in ws_retry_b.sent if m.get("type") == "register_ack")["reconnect_token"]
             assert r3 != r2
             assert await drv.adapter.verify_reconnect(r3) == ("dev-rr-h2", "evt-rr-h2", "developer")
-            assert await drv.adapter.verify_reconnect(r2) is None
+            ttl_r2 = await drv.redis.ttl(f"darwin:ws_reconnect:{hashlib.sha256(r2.encode('utf-8')).hexdigest()}")
+            assert 0 < ttl_r2 <= 60, f"H3: R2 must get grace TTL <= 60s after 1006 rotation, got {ttl_r2}"
         finally:
             await drv.close()
 

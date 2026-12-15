@@ -310,9 +310,9 @@ function startWSClient(brainUrl) {
           reconnectTimer = null;
         }
         clearIdleTimer();
-        console.log(`[${new Date().toISOString()}] Closed with ${code} -- exiting cleanly without reconnect`);
+        console.log(`[${new Date().toISOString()}] Closed with ${code} -- exiting ${code === 4003 ? 'with code 1' : 'cleanly'} without reconnect`);
         signalIdleExit({ isEviction: true });
-        process.exit(0);
+        process.exit(code === 4003 ? 1 : 0);
         return;
       }
       scheduleReconnect();

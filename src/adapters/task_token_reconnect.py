@@ -67,7 +67,7 @@ class TaskTokenReconnectMixin:
         if event_id: pipe.expire(f"{_REC_EVT}{event_id}", TASK_TOKEN_TTL_S)
         await pipe.execute()
 
-    async def revoke_reconnect(self, agent_id: str, event_id: str, role: str | None = None, exclude_token: str | None = None) -> None:
+    async def revoke_reconnect(self, agent_id: str, event_id: str, role: str | None = None, exclude_token: str | None = None, grace_ttl_s: int = 0) -> None:
         if not agent_id and not event_id: return
         exclude_dig = sha256_hex(exclude_token) if exclude_token else None
         src_key = f"{_REC_AGENT}{agent_id}" if agent_id else f"{_REC_EVT}{event_id}"
@@ -79,12 +79,11 @@ class TaskTokenReconnectMixin:
         if not hits: return
         pipe = self._redis.pipeline()
         for raw_m, dig, other, m_role in hits:
+            if grace_ttl_s > 0: pipe.expire(f"{_REC}{dig}", grace_ttl_s); continue
             pipe.delete(f"{_REC}{dig}")
             pipe.srem(src_key, raw_m)
             peer_key = f"{_REC_EVT}{other}" if (agent_id and other) else (f"{_REC_AGENT}{other}" if (not agent_id and other) else "")
-            if peer_key:
-                peer_mid = f"{dig}:{agent_id}:{m_role}" if agent_id else f"{dig}:{event_id}:{m_role}"
-                pipe.srem(peer_key, peer_mid if m_role is not None else f"{dig}:{agent_id or event_id}")
+            if peer_key: pipe.srem(peer_key, (f"{dig}:{agent_id}:{m_role}" if agent_id else f"{dig}:{event_id}:{m_role}") if m_role is not None else f"{dig}:{agent_id or event_id}")
         await pipe.execute()
 
     async def restore_reg_nonce(self, nonce: str, event_id: str, role: str) -> None:

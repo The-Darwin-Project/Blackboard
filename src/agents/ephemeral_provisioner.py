@@ -25,6 +25,7 @@ from ..iam.runtime import get_task_token_mode, get_task_token_port
 from src.observers.k8s_constants import SpawnStatus, SpawnPollResult
 
 if TYPE_CHECKING:
+    from ..adapters.k8s_nonce_secret import RegNonceSecretPort
     from .agent_registry import AgentConnection, AgentRegistry
 
 
@@ -92,6 +93,7 @@ class EphemeralProvisioner:
         poll_interval_sec: float = 10,
         stall_timeout_sec: float = 60,
         token_port: TaskTokenPort | None = None,
+        nonce_secret_port: RegNonceSecretPort | None = None,
     ) -> None:
         self._registry = registry
         self._url = event_listener_url
@@ -100,6 +102,7 @@ class EphemeralProvisioner:
         self._poll_interval_sec = poll_interval_sec
         self._stall_timeout_sec = stall_timeout_sec
         self._token_port = token_port
+        self._nonce_secret_port = nonce_secret_port
         self._pending: dict[str, asyncio.Event] = {}
         self._pending_registrations: dict[tuple[str, str | None], list[asyncio.Event]] = {}
         # event_id -> monotonic time of the last darwin-squad-agent spawn POST. One squad
@@ -391,6 +394,11 @@ class EphemeralProvisioner:
         self._infra_failures.pop(event_id, None)
         if self._health_port:
             self._health_port.clear_event(event_id)
+        if self._nonce_secret_port is not None:
+            try:
+                await self._nonce_secret_port.delete_event_secrets(event_id)
+            except Exception as exc:
+                logger.warning("Failed to delete nonce secrets for %s (%s)", event_id, type(exc).__name__)
         if clear_tracking:
             await self.clear_event_tracking(event_id)
         
@@ -401,7 +409,10 @@ class EphemeralProvisioner:
         cli: str = "", roster: str = "", role: str = "",
     ) -> None:
         payload = {
-            "event_id": event_id, "action": "spawn", "installation_id": installation_id,
+            "event_id": event_id,
+            "action": "spawn",
+            "installation_id": installation_id,
+            "nonce_secret_name": "darwin-reg-nonce-none",
         }
         if model:
             payload["model"] = model
@@ -411,21 +422,35 @@ class EphemeralProvisioner:
             payload["roster"] = roster
         if role:
             payload["role"] = role
+        created_secret: str | None = None
         if (token_port := self._get_token_port()) is not None:
             try:
+                nonces: dict[str, str] = {}
                 if roster == "squad":
                     for sq_role in SQUAD_ROLES:
-                        payload[f"reg_nonce_{sq_role}"] = await token_port.mint_reg_nonce(event_id, sq_role)
+                        nonces[f"reg_nonce_{sq_role}"] = await token_port.mint_reg_nonce(event_id, sq_role)
                 else:
-                    payload["reg_nonce"] = await token_port.mint_reg_nonce(event_id, "")
+                    nonces["reg_nonce"] = await token_port.mint_reg_nonce(event_id, "")
+                if self._nonce_secret_port is not None:
+                    created_secret = await self._nonce_secret_port.create_nonce_secret(event_id, nonces)
+                    payload["nonce_secret_name"] = created_secret
             except Exception as exc:
                 if get_task_token_mode() == "enforce":
                     raise
-                logger.warning("Failed to mint reg_nonce for %s (%s)", event_id, type(exc).__name__)
-        async with httpx.AsyncClient(timeout=10) as client:
-            resp = await client.post(self._url, json=payload)
-            resp.raise_for_status()
-            logger.info("Triggered TaskRun for %s (roster=%s, status=%d)", event_id, roster or "single", resp.status_code)
+                logger.warning("Failed to mint/store reg_nonce secret for %s (%s)", event_id, type(exc).__name__)
+                payload["nonce_secret_name"] = "darwin-reg-nonce-none"
+        try:
+            async with httpx.AsyncClient(timeout=10) as client:
+                resp = await client.post(self._url, json=payload)
+                resp.raise_for_status()
+                logger.info("Triggered TaskRun for %s (roster=%s, status=%d)", event_id, roster or "single", resp.status_code)
+        except Exception:
+            if created_secret and self._nonce_secret_port is not None:
+                try:
+                    await self._nonce_secret_port.delete_nonce_secret(created_secret)
+                except Exception as del_exc:
+                    logger.warning("Failed to clean up nonce secret %s (%s)", created_secret, type(del_exc).__name__)
+            raise
 
     async def _cancel_taskrun(self, event_id: str) -> None:
         """Trigger prune TaskRun to delete stuck TaskRuns for this event."""

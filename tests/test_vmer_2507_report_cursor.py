@@ -202,7 +202,7 @@ async def test_list_reports_offset_without_cursor_exact_has_more_and_next_cursor
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "bad_cursor",
-    ["no-colon", "1234.5:", ":evt-1", "not-a-float:evt-1", "nan:evt-1", "inf:evt-1", "-inf:evt-1"],
+    ["no-colon", ":", ":evt-1", "not-a-float:evt-1", "nan:evt-1", "inf:evt-1", "-inf:evt-1"],
 )
 async def test_strict_cursor_validation_rejects_malformed_cursors_in_list_and_search(bad_cursor: str) -> None:
     """Given a malformed cursor, both list_reports and search_reports raise ValueError."""
@@ -223,7 +223,7 @@ async def test_http_reports_list_and_search_return_400_on_invalid_cursor_and_pag
             [(f"evt-http-{i}", base_ts + 50.0 - i, "alpha", "alpha-svc") for i in range(3)],
         )
         async with drv.http_client() as client:
-            for bad in ("bad", "123:", "nan:evt-1", "inf:evt-1"):
+            for bad in ("bad", ":", "nan:evt-1", "inf:evt-1"):
                 r_list_bad = await client.get("/reports/list", params={"cursor": bad})
                 r_search_bad = await client.get("/reports/search", params={"cursor": bad})
                 assert r_list_bad.status_code == 400, f"GET /reports/list?cursor={bad} returned {r_list_bad.status_code}"

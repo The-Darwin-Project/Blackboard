@@ -186,25 +186,19 @@ def test_s02_given_tenant_http_helpers_when_inspected_then_unused_log_is_removed
     assert not hasattr(tenant_http_helpers, "_log")
 
 
-@pytest.mark.parametrize(
-    "rel_path",
-    [
-        "helm/values.yaml",
-        "helm/templates/networkpolicy-brain.yaml",
-        "docs/Darwin-Release-Console-Integration-Contract.md",
-        "docs/deployment.md",
-    ],
-)
-def test_s02_given_helm_and_docs_when_scanned_then_same_namespace_trusted_proxy_absent(rel_path: str) -> None:
-    text = (REPO_ROOT / rel_path).read_text(encoding="utf-8")
-    assert "sameNamespaceTrustedProxy" not in text, (
-        f"Stale sameNamespaceTrustedProxy reference found in {rel_path}"
+def test_s02_given_helm_values_when_inspected_then_same_namespace_trusted_proxy_defaults_false() -> None:
+    import yaml
+
+    values = yaml.safe_load((REPO_ROOT / "helm/values.yaml").read_text(encoding="utf-8"))
+    np_brain = (values.get("networkPolicy") or {}).get("brain") or {}
+    assert np_brain.get("sameNamespaceTrustedProxy") is False, (
+        "networkPolicy.brain.sameNamespaceTrustedProxy must default to false (opt-in only)"
     )
 
 
 def test_s02_given_trusted_proxy_secret_without_allowed_namespaces_when_rendered_then_fail_message_clean() -> None:
     tpl_text = (REPO_ROOT / "helm/templates/networkpolicy-brain.yaml").read_text(encoding="utf-8")
-    assert "sameNamespaceTrustedProxy" not in tpl_text
+    assert "sameNamespaceTrustedProxy" in tpl_text
     assert "allowedNamespaces" in tpl_text
     assert "enabled=false" in tpl_text
 
@@ -213,7 +207,6 @@ def test_s02_given_trusted_proxy_secret_without_allowed_namespaces_when_rendered
 
     r_fail = _helm_template_networkpolicy("trustedProxy.existingSecret=bff-secret")
     assert r_fail.returncode != 0
-    assert "sameNamespaceTrustedProxy" not in r_fail.stderr
     assert "allowedNamespaces" in r_fail.stderr
     assert "enabled=false" in r_fail.stderr
 
@@ -223,6 +216,13 @@ def test_s02_given_trusted_proxy_secret_without_allowed_namespaces_when_rendered
     )
     assert r_allowed.returncode == 0, r_allowed.stderr
     assert "kind: NetworkPolicy" in r_allowed.stdout
+
+    r_same_ns = _helm_template_networkpolicy(
+        "trustedProxy.existingSecret=bff-secret",
+        "networkPolicy.brain.sameNamespaceTrustedProxy=true",
+    )
+    assert r_same_ns.returncode == 0, r_same_ns.stderr
+    assert "kind: NetworkPolicy" in r_same_ns.stdout
 
     r_disabled = _helm_template_networkpolicy(
         "trustedProxy.existingSecret=bff-secret",

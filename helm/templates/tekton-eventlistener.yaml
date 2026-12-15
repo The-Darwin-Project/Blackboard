@@ -29,9 +29,9 @@ spec:
     - name: cli
       description: Per-role CLI binary override (claude or agy)
       default: {{ .Values.ephemeralAgents.cli | quote }}
-    - name: reg_nonce
-      description: Single-use registration nonce for agent WS handshake
-      default: ""
+    - name: nonce_secret_name
+      description: K8s Secret name holding single-use registration nonce for agent WS handshake
+      default: "darwin-reg-nonce-none"
   resourcetemplates:
     - apiVersion: tekton.dev/v1
       kind: TaskRun
@@ -85,7 +85,11 @@ spec:
                 - name: GITHUB_INSTALLATION_ID
                   value: $(tt.params.installation_id)
                 - name: DARWIN_REG_NONCE
-                  value: $(tt.params.reg_nonce)
+                  valueFrom:
+                    secretKeyRef:
+                      name: $(tt.params.nonce_secret_name)
+                      key: reg_nonce
+                      optional: true
                 - name: BRAIN_WS_URL
                   value: "ws://{{ .Release.Name }}-brain:8000{{ .Values.app.agentWsPath }}"
                 - name: BRAIN_HTTP_URL
@@ -292,18 +296,9 @@ spec:
     - name: cli
       description: Per-role CLI binary override (claude or agy)
       default: {{ .Values.ephemeralAgents.cli | quote }}
-    - name: reg_nonce_architect
-      description: Single-use registration nonce for architect sidecar WS handshake
-      default: ""
-    - name: reg_nonce_developer
-      description: Single-use registration nonce for developer sidecar WS handshake
-      default: ""
-    - name: reg_nonce_sysadmin
-      description: Single-use registration nonce for sysadmin sidecar WS handshake
-      default: ""
-    - name: reg_nonce_qe
-      description: Single-use registration nonce for qe sidecar WS handshake
-      default: ""
+    - name: nonce_secret_name
+      description: K8s Secret name holding per-role registration nonces for squad WS handshakes
+      default: "darwin-reg-nonce-none"
   resourcetemplates:
     - apiVersion: tekton.dev/v1
       kind: TaskRun
@@ -366,7 +361,11 @@ spec:
                 - name: GITHUB_INSTALLATION_ID
                   value: $(tt.params.installation_id)
                 - name: DARWIN_REG_NONCE
-                  value: $(tt.params.reg_nonce_{{ $role }})
+                  valueFrom:
+                    secretKeyRef:
+                      name: $(tt.params.nonce_secret_name)
+                      key: reg_nonce_{{ $role }}
+                      optional: true
                 - name: BRAIN_WS_URL
                   value: "ws://{{ $.Release.Name }}-brain:8000{{ $.Values.app.agentWsPath }}"
                 - name: BRAIN_HTTP_URL
@@ -655,8 +654,8 @@ spec:
       value: $(body.model)
     - name: cli
       value: $(body.cli)
-    - name: reg_nonce
-      value: $(body.reg_nonce)
+    - name: nonce_secret_name
+      value: $(body.nonce_secret_name)
 ---
 apiVersion: triggers.tekton.dev/v1beta1
 kind: TriggerBinding
@@ -675,14 +674,8 @@ spec:
       value: $(body.model)
     - name: cli
       value: $(body.cli)
-    - name: reg_nonce_architect
-      value: $(body.reg_nonce_architect)
-    - name: reg_nonce_developer
-      value: $(body.reg_nonce_developer)
-    - name: reg_nonce_sysadmin
-      value: $(body.reg_nonce_sysadmin)
-    - name: reg_nonce_qe
-      value: $(body.reg_nonce_qe)
+    - name: nonce_secret_name
+      value: $(body.nonce_secret_name)
 ---
 apiVersion: triggers.tekton.dev/v1beta1
 kind: TriggerBinding

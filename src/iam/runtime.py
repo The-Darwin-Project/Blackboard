@@ -5,8 +5,7 @@
 """Runtime state holder and feature flags for the IAM subsystem."""
 from __future__ import annotations
 
-import asyncio
-import os
+import asyncio, logging, os
 from typing import Any
 
 
@@ -47,7 +46,6 @@ class _IamRuntime:
 _RUNTIME = _IamRuntime()
 _UNSET = object()
 
-
 def set_iam_runtime(
     *,
     pool: Any = None,
@@ -83,9 +81,11 @@ def reset_iam_runtime() -> None:
 
 def get_task_token_mode() -> str:
     """Return active DARWIN_TASK_TOKEN_MODE ('off' | 'audit' | 'enforce', default 'audit')."""
-    mode = os.getenv("DARWIN_TASK_TOKEN_MODE", "audit").strip().lower()
-    return mode if mode in ("off", "audit", "enforce") else "audit"
-
+    mode = os.getenv("DARWIN_TASK_TOKEN_MODE", "").strip().lower()
+    if not mode: return "audit"
+    if mode in ("off", "audit", "enforce"): return mode
+    logging.getLogger("darwin.iam.runtime").error("Unrecognized DARWIN_TASK_TOKEN_MODE=%r; failing closed to 'enforce'", mode)
+    return "enforce"
 
 def get_iam_pool() -> Any: return _RUNTIME.pool
 def get_iam_repo() -> Any: return _RUNTIME.repo

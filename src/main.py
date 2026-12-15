@@ -240,6 +240,15 @@ async def lifespan(app: FastAPI):
             except Exception:
                 logger.warning("SpawnHealthAdapter unavailable — provisioner will use blind wait", exc_info=True)
 
+            nonce_secret_port = None
+            try:
+                from .adapters.k8s_nonce_secret import K8sNonceSecretAdapter
+                nonce_secret_port = K8sNonceSecretAdapter(
+                    namespace=os.getenv("POD_NAMESPACE", "darwin"),
+                )
+            except Exception:
+                logger.warning("K8sNonceSecretAdapter unavailable — registration nonces will not use K8s Secrets", exc_info=True)
+
             provisioner = EphemeralProvisioner(
                 registry=agent_registry,
                 event_listener_url=el_url,
@@ -248,6 +257,7 @@ async def lifespan(app: FastAPI):
                 poll_interval_sec=float(os.getenv("EPHEMERAL_POLL_INTERVAL_SEC", "10")),
                 stall_timeout_sec=float(os.getenv("EPHEMERAL_STALL_TIMEOUT_SEC", "60")),
                 token_port=task_token_port,
+                nonce_secret_port=nonce_secret_port,
             )
             agent_registry.set_ephemeral_registered_callback(provisioner.on_ephemeral_registered)
             brain.set_ephemeral_provisioner(provisioner)

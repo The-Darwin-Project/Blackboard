@@ -3521,8 +3521,8 @@ return 1
         if ":" not in cursor:
             raise ValueError(f"Invalid report cursor format: {cursor!r}")
         score_str, event_id = cursor.split(":", 1)
-        if not event_id:
-            raise ValueError(f"Invalid report cursor (empty event_id): {cursor!r}")
+        if not score_str:
+            raise ValueError(f"Invalid report cursor (empty score): {cursor!r}")
         score = float(score_str)
         if not math.isfinite(score):
             raise ValueError(f"Invalid report cursor (non-finite score): {cursor!r}")
@@ -3551,7 +3551,10 @@ return 1
                 eid, score = item if withscores else (item, None)
                 if score is not None: last_seen = (eid, score)
                 if not past_cursor:
-                    if score == cursor_score and eid == cursor_event_id: past_cursor = True; continue
+                    if cursor_event_id == "":
+                        if score < cursor_score: past_cursor = True  # type: ignore[operator]
+                        else: continue
+                    elif score == cursor_score and eid == cursor_event_id: past_cursor = True; continue
                     elif score < cursor_score or (score == cursor_score and eid <= (cursor_event_id or "")): past_cursor = True  # type: ignore[operator]
                     else: continue
                 if score is not None: last_scanned = (eid, score)
@@ -3592,7 +3595,9 @@ return 1
         page = results[effective_offset:]
         if not zset_exhausted and last_scanned is not None:
             l_eid, l_score = last_scanned
-            return {"items": page, "next_cursor": f"{l_score}:{l_eid}", "has_more": True}
+            if page and page[-1].get("event_id") == l_eid:
+                return {"items": page, "next_cursor": f"{l_score}:{l_eid}", "has_more": True}
+            return {"items": page, "next_cursor": f"{l_score}:", "has_more": True}
         return {"items": page, "next_cursor": None, "has_more": False}
 
     async def search_reports(
@@ -3630,7 +3635,9 @@ return 1
             return {"items": page, "next_cursor": f"{last['indexed_at']}:{last['event_id']}", "has_more": True}
         if not zset_exhausted and last_scanned is not None:
             l_eid, l_score = last_scanned
-            return {"items": results, "next_cursor": f"{l_score}:{l_eid}", "has_more": True}
+            if results and results[-1].get("event_id") == l_eid:
+                return {"items": results, "next_cursor": f"{l_score}:{l_eid}", "has_more": True}
+            return {"items": results, "next_cursor": f"{l_score}:", "has_more": True}
         return {"items": results, "next_cursor": None, "has_more": False}
 
     async def get_report(self, event_id: str) -> Optional[dict]:

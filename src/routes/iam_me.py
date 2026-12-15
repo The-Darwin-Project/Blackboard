@@ -58,19 +58,22 @@ async def get_iam_health(principal: PrincipalContext = Depends(require_any_admin
     pool, gate, cache = get_iam_pool(), get_ocp_group_gate(), get_iam_cache()
     redis_ok = await cache.ping() if cache is not None else False
     pool_snap = pool.health_snapshot() if pool is not None else {"healthy": False, "connected": False}
-    missing = get_task_token_missing_counts()
+    missing: dict[str, int] | None = None
     if (tp := get_task_token_port()) is not None and callable(getattr(tp, "get_missing_token_counts", None)):
         try:
-            for k, v in (await tp.get_missing_token_counts() or {}).items():
-                missing[str(k)] = max(missing.get(str(k), 0), int(v))
+            missing = {str(k): int(v) for k, v in (await tp.get_missing_token_counts() or {}).items()}
         except Exception:
-            pass
+            missing = None
+    if missing is None:
+        missing = get_task_token_missing_counts()
+    ws_cnt = missing.get("ws_register", 0)
+    http_cnt = sum(v for k, v in missing.items() if k != "ws_register")
     return {
         "healthy": bool(pool_snap.get("healthy")) and redis_ok and not principal.iam_degraded,
         "iam_enabled": is_effective_iam_active(), "degraded": principal.iam_degraded,
         "uptime_seconds": round(time.monotonic() - _START_MONOTONIC, 1),
         "pool": pool_snap, "redis": {"healthy": redis_ok},
-        "darwin_task_token_missing_total": {"total": sum(missing.values()), **missing},
+        "darwin_task_token_missing_total": {"total": ws_cnt + http_cnt, "ws_register": ws_cnt, "http": http_cnt, **missing},
         "ocp_group_sync": {
             "healthy": getattr(gate, "is_healthy", False) if gate is not None else False,
             "fetched_groups": sorted(getattr(gate, "fetched_groups", ())) if (gate is not None and principal.is_platform_admin is True) else [],

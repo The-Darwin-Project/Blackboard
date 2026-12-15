@@ -263,8 +263,9 @@ route:
 networkPolicy:
   brain:
     enabled: true
-    # Required at render time whenever trustedProxy.existingSecret is set (list the release namespace if BFF is co-located)
+    # Required at render time whenever trustedProxy.existingSecret is set (list the release namespace if BFF is co-located, or set sameNamespaceTrustedProxy=true)
     allowedNamespaces: [] # e.g. ["bff-namespace"]
+    sameNamespaceTrustedProxy: false
     # Required at render time when ingress.enabled=true
     ingressNamespaceLabels: {}
 # =============================================================================
