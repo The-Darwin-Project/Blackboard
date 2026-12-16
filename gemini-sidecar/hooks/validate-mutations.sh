@@ -436,7 +436,7 @@ BLOCK_PATTERN+="\bcd[[:space:]]+(\.git|\"[^\"]*\.git\")[[:space:]]*[;&].*(>>?|>[
 BLOCK_PATTERN+="|\\bgit${_G}[[:space:]]+(commit|commit-tree|push|merge|send-pack|config|credential(-[a-z0-9_-]+)?)($|[^-[:alnum:]_])"
 # Direct credential helper execution and CLI auth dumps
 BLOCK_PATTERN+="|\\b(git-credential-[a-zA-Z0-9_-]+)\\b|([^[:space:]]*/)?git-credential-darwin\\b"
-BLOCK_PATTERN+="|\\b(gh|glab)([[:space:]]+-[^[:space:]]+([[:space:]]+[^[:space:]]+)?)*[[:space:]]+auth\\b"
+BLOCK_PATTERN+="|(^|[^[:alnum:]_])(\\.?gh(-real)?|glab)([[:space:]]+-[^[:space:]]+([[:space:]]+[^[:space:]]+)?)*[[:space:]]+auth\\b"
 # Git alias and config injection bypasses
 BLOCK_PATTERN+='|\bgit\s+.*(-c\s*(alias|credential|core\.hooksPath|core\.sshCommand|http\.proxy|uploadpack|receivepack)\b|--config-env\b)|\b(GIT_CONFIG_[A-Za-z0-9_]*|GIT_SSH_COMMAND)\b'
 # Config and hook file redirection/writes or copy/moves
@@ -456,7 +456,7 @@ BLOCK_PATTERN+='|\btkn\s+(pipeline\s+start|taskrun\s+create|pipelinerun\s+cancel
 # Kargo mutations
 BLOCK_PATTERN+='|\bkargo\s+(promote|verify)\b'
 # PR / MR merge via CLI
-BLOCK_PATTERN+='|\b(gh|glab)([[:space:]]+-[^[:space:]]+([[:space:]]+[^[:space:]]+)?)*[[:space:]]+(pr|mr)([[:space:]]+-[^[:space:]]+([[:space:]]+[^[:space:]]+)?)*[[:space:]]+merge\b'
+BLOCK_PATTERN+='|(^|[^[:alnum:]_])(\.?gh(-real)?|glab)([[:space:]]+-[^[:space:]]+([[:space:]]+[^[:space:]]+)?)*[[:space:]]+(pr|mr)([[:space:]]+-[^[:space:]]+([[:space:]]+[^[:space:]]+)?)*[[:space:]]+merge\b'
 # Package publish and versioning
 BLOCK_PATTERN+='|\bnpm\s+(publish|version)\b'
 # Symlinking sensitive directories

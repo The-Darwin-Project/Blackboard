@@ -68,6 +68,7 @@ const HTTP_CLIENTS = new Set(['curl', 'wget', 'http', 'https', 'xh', 'xhs']);
 const MAX_DEPTH = 4;
 
 const base = (p) => p.replace(/\/+$/, '').split('/').pop();
+const normBin = (s) => { const b = base(s).toLowerCase(); return (b === '.gh-real' || b === 'gh-real') ? 'gh' : b; };
 const isAssign = (t) => /^[A-Za-z_][A-Za-z0-9_]*(\[[^\]]*\])?\+?=/.test(t);
 
 // Wrapper commands that merely run another command: option set (with values) and leading positionals.
@@ -531,7 +532,7 @@ function analyzeTokens(tokens, depth, strict) {
   const redirs = tokens.redirs || [];
   const t = stripPrefix(tokens);
   if (t.parallel) return 'git_merge';
-  const preBin = t.length ? base(t[0]).toLowerCase() : '';
+  const preBin = t.length ? normBin(t[0]) : '';
   const preRest = t.slice(1);
   if (t.stdinArgs && ((t.extras && t.extras.length) || (t.length && (/\s/.test(t[0]) || extractShellWrapperPayload(preBin, preRest) || preBin === 'find' || preBin === 'eval' || preBin === 'source' || preBin === '.')))) {
     return 'git_merge';
@@ -543,7 +544,7 @@ function analyzeTokens(tokens, depth, strict) {
     return (configEnvGuard(assigns, '') || configFileWriteGuard('', [], redirs, src)) ? 'git_merge' : null;
   }
   const rawBin = t[0];
-  const bin = base(rawBin).toLowerCase();
+  const bin = normBin(rawBin);
   const rest = t.slice(1);
   if (/\s/.test(rawBin)) return analyzeString(t.join(' '), depth + 1, true); // `sudo -s 'git merge x'`: the "command" is a script
   if (configEnvGuard(assigns, bin)) return 'git_merge';
@@ -1460,7 +1461,7 @@ function httpMutationInTokens(cmd, hasHttpBin, depth) {
   if (depth > MAX_DEPTH) return true;
   let t = stripPrefix(cmd);
   if (t.parallel) return true;
-  const preBin = t.length ? base(t[0]).toLowerCase() : '';
+  const preBin = t.length ? normBin(t[0]) : '';
   const preRest = t.slice(1);
   if (t.stdinArgs && (t.extras.length || (t.length && (/\s/.test(t[0]) || extractShellWrapperPayload(preBin, preRest) || preBin === 'find' || preBin === 'eval' || preBin === 'source' || preBin === '.' || preBin === 'gh' || preBin === 'glab' || HTTP_CLIENTS.has(preBin))))) return true;
   for (let sub of t.extras) if (hasReadOnlyHttpMutation(sub, depth+1)) return true;
@@ -1475,7 +1476,7 @@ function httpMutationInTokens(cmd, hasHttpBin, depth) {
     if (t.length > 1 && t.slice(1).every((x) => x === '--help' || x === '-h' || x === '--version' || x === '-v')) return false;
     return true;
   }
-  let bin = base(t[0]).toLowerCase();
+  let bin = normBin(t[0]);
   let rest = t.slice(1);
   if (bin === 'source' || bin === '.') {
     if (!rest.length || DYN.test(rest[0]) || /^(\/dev\/(stdin|fd\/)|\/proc\/[^/]+\/fd\/)/.test(rest[0])) return true;
