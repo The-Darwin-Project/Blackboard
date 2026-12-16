@@ -193,18 +193,14 @@ class TestCodeReviewerPermissionsFile:
             "Bash(*git-credential-darwin*)",
             "Bash(*git-credential-*)",
             "Bash(gh auth*)",
-            "Bash(*gh*auth*)",
             "Bash(glab auth*)",
-            "Bash(*glab*auth*)",
             "Bash(*git push*)",
             "Bash(*git config*)",
-            "Bash(*gh*pr*merge*)",
-            "Bash(*glab*mr*merge*)",
         ):
             assert required in deny, f"Expected deny rule {required!r} missing"
 
-        assert "Bash(*git commit*)" not in deny, "Expected generic catchall Bash(*git commit*) to be removed"
-        assert "Bash(*git merge*)" not in deny, "Expected generic catchall Bash(*git merge*) to be removed"
+        for removed in ("Bash(*git commit*)", "Bash(*git merge*)", "Bash(*gh*auth*)", "Bash(*glab*auth*)", "Bash(*gh*pr*merge*)", "Bash(*glab*mr*merge*)"):
+            assert removed not in deny, f"Expected catchall {removed!r} to be removed"
 
         verbs = ['commit', 'commit-tree', 'merge']
         seps = [';', '|', '&', '>', '<', '`', '$', "'", '"', '\\', '\t']
@@ -216,11 +212,40 @@ class TestCodeReviewerPermissionsFile:
             assert f"Bash(*git -C * {verb} *)" in deny, f"Bash(*git -C * {verb} *) missing"
             assert f"Bash(*git -C * {verb})" in deny, f"Bash(*git -C * {verb}) missing"
             for sep in seps:
-                act = sep
-                if sep == '\\': act = '\\'
-                if sep == '\t': act = '\t'
-                s = f"Bash(*{act}git {verb}*)"
+                s = f"Bash(*{sep}git {verb}*)"
                 assert s in deny, f"{s!r} missing"
+
+        cmds = ("gh auth", "glab auth", "gh pr merge", "glab mr merge", "glab mr accept")
+        flags = ("-R *", "--repo *", "--repo=*")
+        gh_patterns = [
+            *cmds,
+            *(f"{cli} {flag} {sub}" for cli, sub in (("gh", "auth"), ("gh", "pr merge"), ("glab", "auth"), ("glab", "mr merge"), ("glab", "mr accept")) for flag in flags),
+            *(f"{cli} {noun} {flag} {verb}" for cli, noun, verb in (("gh", "pr", "merge"), ("glab", "mr", "merge"), ("glab", "mr", "accept")) for flag in flags),
+        ]
+        gh_seps = (";", "|", "&", ">", "<", "`", "$", "'", '"', "\\", "\t", "/")
+        for p in gh_patterns:
+            for pat in (f"Bash({p})", f"Bash({p} *)", f"Bash(* {p})", f"Bash(* {p} *)", *(f"Bash(*{sep}{p}{sfx})" for sep in gh_seps for sfx in ("", " *"))):
+                assert pat in deny, f"{pat!r} missing"
+
+        globs = [re.compile("^" + re.escape(e[5:-1]).replace(r"\*", r"[\s\S]*") + "$", re.DOTALL) for e in deny if e.startswith("Bash(") and e.endswith(")")]
+        allowed = (
+            "gh pr view 384 --repo The-Darwin-Project/Blackboard --json state,headRefOid,mergeable,mergeStateStatus,autoMergeRequest,labels",
+            "gh pr view 5 --json author,mergeCommit", "gh api repos/o/r/pulls/5 --jq .merge_commit_sha",
+            "gh pr list --state merged --author bot", "glab mr view 7 --output json", "gh api repos/o/r/compare/a5cd40bd...HEAD",
+            "gh pr -R o/r view 384 --json state,mergeable,mergeStateStatus,autoMergeRequest", "glab mr --repo=g/p view 7 --output json",
+        )
+        denied = (
+            "gh pr merge 5", "gh auth token", "glab auth status", "cd /x && gh pr merge 5 --squash",
+            "x;gh pr merge 5", "/usr/bin/gh pr merge 5", "gh -R o/r pr merge 5", "gh --repo=o/r pr merge 5",
+            "glab mr merge 7", "glab mr accept 7", "glab -R g/p mr accept 7",
+            "/usr/bin/gh -R o/r pr merge 5", "/usr/bin/gh --repo o/r pr merge 5", "/usr/bin/gh --repo=o/r auth token",
+            "x;gh -R o/r pr merge 5", "/usr/bin/glab -R g/p mr accept 7", "gh pr -R o/r merge 5",
+            "gh pr --repo=o/r merge 5", "glab mr -R g/p merge 7", "glab mr -R g/p accept 7", "/usr/bin/glab mr --repo=g/p accept 7",
+        )
+        for cmd in allowed:
+            assert not any(rx.match(cmd) for rx in globs), f"Expected allowed: {cmd}"
+        for cmd in denied:
+            assert any(rx.match(cmd) for rx in globs), f"Expected denied: {cmd}"
 
 
 
