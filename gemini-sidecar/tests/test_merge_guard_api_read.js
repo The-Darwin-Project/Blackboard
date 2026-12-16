@@ -58,7 +58,10 @@ describe('gh/glab api read exemption and fail-closed bypasses', () => {
     'glab api "$CI_API_V4_URL/projects/$ID/merge_requests"',
     'glab api projects/$ID/merge_requests',
     'glab api projects/1/repository/commits --form branch=main',
-    'glab api --output json -X PUT "projects/$ID/merge_requests/$IID/$ACTION"'
+    'glab api --output json -X PUT "projects/$ID/merge_requests/$IID/$ACTION"',
+    '.gh-real pr merge 5',
+    '/usr/local/bin/.gh-real pr merge 5',
+    '/usr/local/bin/.gh-real api -X PUT repos/o/r/pulls/1/merge'
   ];
 
   for (const cmd of guardInvariants) {
@@ -138,5 +141,11 @@ describe('gh/glab api read exemption and fail-closed bypasses', () => {
     assert.ok(mg.approvalVerdict(null, 'a').reason.includes('Hint:'));
     assert.ok(mg.approvalVerdict({ approved: true, approved_mr_sha: 'b' }, 'a').reason.includes('Hint:'));
     assert.ok(!mg.approvalVerdict(null, '', 'operational').reason.includes('Hint:'));
+  });
+
+  it('.gh-real normalizes to gh for read-only HTTP and merge checks', () => {
+    assert.equal(mg.hasReadOnlyHttpMutation('.gh-real api -X POST repos/o/r/issues/1/comments'), true);
+    assert.equal(mg.shellNeedsGuard('.gh-real pr view 5'), false);
+    assert.equal(mg.shellNeedsGuard('gh pr view 5'), false);
   });
 });

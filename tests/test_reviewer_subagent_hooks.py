@@ -196,6 +196,8 @@ class TestCodeReviewerPermissionsFile:
             "Bash(glab auth*)",
             "Bash(*git push*)",
             "Bash(*git config*)",
+            "Bash(*gh-real*auth*)",
+            "Bash(*gh-real*pr*merge*)",
         ):
             assert required in deny, f"Expected deny rule {required!r} missing"
 
@@ -233,6 +235,7 @@ class TestCodeReviewerPermissionsFile:
             "gh pr view 5 --json author,mergeCommit", "gh api repos/o/r/pulls/5 --jq .merge_commit_sha",
             "gh pr list --state merged --author bot", "glab mr view 7 --output json", "gh api repos/o/r/compare/a5cd40bd...HEAD",
             "gh pr -R o/r view 384 --json state,mergeable,mergeStateStatus,autoMergeRequest", "glab mr --repo=g/p view 7 --output json",
+            "grep .gh-real gemini-sidecar/Dockerfile",
         )
         denied = (
             "gh pr merge 5", "gh auth token", "glab auth status", "cd /x && gh pr merge 5 --squash",
@@ -241,6 +244,7 @@ class TestCodeReviewerPermissionsFile:
             "/usr/bin/gh -R o/r pr merge 5", "/usr/bin/gh --repo o/r pr merge 5", "/usr/bin/gh --repo=o/r auth token",
             "x;gh -R o/r pr merge 5", "/usr/bin/glab -R g/p mr accept 7", "gh pr -R o/r merge 5",
             "gh pr --repo=o/r merge 5", "glab mr -R g/p merge 7", "glab mr -R g/p accept 7", "/usr/bin/glab mr --repo=g/p accept 7",
+            ".gh-real auth token", "/usr/local/bin/.gh-real auth token", "/usr/local/bin/.gh-real pr merge 5",
         )
         for cmd in allowed:
             assert not any(rx.match(cmd) for rx in globs), f"Expected allowed: {cmd}"
@@ -303,6 +307,7 @@ class TestValidateReviewerBashScript:
         'bash -lc "curl -D - https://example.com"',
         'grep -n "curl -X POST" foo.js',
         'cd gemini-sidecar && cat .claude/skills/foo/SKILL.md',
+        'grep .gh-real gemini-sidecar/Dockerfile',
     ])
     def test_local_operations_allowed(self, cmd: str):
         res = self._run_hook(cmd)
@@ -340,6 +345,8 @@ class TestValidateReviewerBashScript:
         "tkn pipeline start my-pipe",
         "kargo promote my-stage",
         "gh pr merge 123",
+        ".gh-real auth token",
+        "/usr/local/bin/.gh-real pr merge 5",
         "gh -R org/repo pr merge 123",
         "glab mr merge 456",
         "glab -R org/repo mr merge 456",

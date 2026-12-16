@@ -97,6 +97,8 @@ describe('readonly-role-permissions.json (Claude engine-enforced deny list)', ()
       'Bash(glab auth*)',
       'Bash(*git push*)',
       'Bash(*git config*)',
+      'Bash(*gh-real*auth*)',
+      'Bash(*gh-real*pr*merge*)',
     ]) {
       assert.ok(deny.includes(r), r);
     }
@@ -166,6 +168,7 @@ describe('readonly-role-permissions.json (Claude engine-enforced deny list)', ()
       'gh api repos/o/r/compare/a5cd40bd...HEAD',
       'gh pr -R o/r view 384 --json state,mergeable,mergeStateStatus,autoMergeRequest',
       'glab mr --repo=g/p view 7 --output json',
+      'grep .gh-real gemini-sidecar/Dockerfile',
     ];
     for (const cmd of allowed) {
       assert.equal(bashDenyRegexes.some((rx) => rx.test(cmd)), false, `Expected allowed: ${cmd}`);
@@ -193,6 +196,11 @@ describe('readonly-role-permissions.json (Claude engine-enforced deny list)', ()
       'glab mr -R g/p merge 7',
       'glab mr -R g/p accept 7',
       '/usr/bin/glab mr --repo=g/p accept 7',
+      '.gh-real auth token',
+      '/usr/local/bin/.gh-real auth token',
+      '.gh-real pr merge 5',
+      '/usr/local/bin/.gh-real pr merge 5',
+      '/usr/local/bin/.gh-real -R o/r pr merge 5',
     ];
     for (const cmd of denied) {
       assert.equal(bashDenyRegexes.some((rx) => rx.test(cmd)), true, `Expected denied: ${cmd}`);

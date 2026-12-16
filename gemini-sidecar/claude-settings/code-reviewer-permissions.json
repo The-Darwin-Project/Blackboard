@@ -727,6 +727,8 @@
       "Bash(*`glab mr accept)",
       "Bash(*`glab mr merge *)",
       "Bash(*`glab mr merge)",
+      "Bash(*gh-real*auth*)",
+      "Bash(*gh-real*pr*merge*)",
       "Bash(*git -C * commit *)",
       "Bash(*git -C * commit)",
       "Bash(*git -C * commit-tree *)",
