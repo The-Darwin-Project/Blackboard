@@ -19,6 +19,7 @@ import json
 import logging
 import os
 from typing import Any
+from ..utils.prompt_sanitize import sanitize_untrusted_line, strip_all_xml_tags
 
 from pydantic import BaseModel, Field
 
@@ -40,6 +41,8 @@ class Relationship(BaseModel):
     rel_type: str
     to_type: str
     to_id: str
+    evidence: str = ""
+    source_event_id: str = ""
 
 
 class KnowledgeGraphEntities(BaseModel):
@@ -84,6 +87,7 @@ _RESPONSE_SCHEMA = {
                     "rel_type": {"type": "STRING"},
                     "to_type": {"type": "STRING"},
                     "to_id": {"type": "STRING"},
+                    "evidence": {"type": "STRING"},
                 },
                 "required": ["from_type", "from_id", "rel_type", "to_type", "to_id"],
             },
@@ -101,7 +105,10 @@ _EXTRACTION_PROMPT = (
     "Relationship types:\n"
     "- AFFECTED: Event -> Service\n"
     "- APPLIED_TO: Fix -> Service\n"
-    "- RESOLVED_BY: Event -> Fix\n\n"
+    "- RESOLVED_BY: Event -> Fix\n"
+    "- DEPENDS_ON: Service -> Service\n"
+    "- CALLS: Service -> Service\n\n"
+    "For relationships, you may provide an `evidence` string (<= 200 chars) explaining the link.\n"
     "Be precise with service names -- use the exact canonical name.\n"
     "If no service is identifiable, omit the Service entity."
 )
@@ -197,6 +204,19 @@ async def extract_entities(
         for entity in entities:
             if entity.type.lower() == "event":
                 entity.id = canonical_event_id
+            elif entity.type.lower() == "service" and not entity.id.lower().startswith("service:"):
+                entity.id = "service:" + entity.id.lower()
+
+        for rel in relationships:
+            rel.source_event_id = eid
+            if rel.evidence:
+                rel.evidence = sanitize_untrusted_line(strip_all_xml_tags(rel.evidence), max_len=200, redact=True)
+            if rel.from_type.lower() == "service" and not rel.from_id.lower().startswith("service:"):
+                rel.from_id = "service:" + rel.from_id.lower()
+            if rel.to_type.lower() == "service" and not rel.to_id.lower().startswith("service:"):
+                rel.to_id = "service:" + rel.to_id.lower()
+            if rel.rel_type in ("DEPENDS_ON", "CALLS"):
+                pass # Already handled normalization for endpoints above if they are Services
 
         return KnowledgeGraphEntities(entities=entities, relationships=relationships)
 

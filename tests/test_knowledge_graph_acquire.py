@@ -121,12 +121,13 @@ class TestAcquire:
             
         mock_conn.fetch.side_effect = delayed_fetch
         
-        task = asyncio.create_task(store.get_full_graph())
+        task1 = asyncio.create_task(store.get_full_graph())
+        task2 = asyncio.create_task(store.get_full_graph())
         await asyncio.sleep(0.005)
         # Should have semaphore acquired while in fetch
         assert _KG_PUBLIC_SEMAPHORE.locked()
         
-        await task
+        await asyncio.gather(task1, task2)
         # Should release context before return
-        assert mock_cm.__aexit__.call_count == 1
+        assert mock_cm.__aexit__.call_count == 2
 

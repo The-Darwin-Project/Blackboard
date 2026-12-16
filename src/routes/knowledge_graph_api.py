@@ -18,7 +18,14 @@ import logging
 
 from fastapi import APIRouter, Depends, HTTPException
 
-from ..auth import require_authenticated_if_enabled
+
+from .tenant_http_helpers import is_tenant_iam_active
+from fastapi import Request
+
+from ..auth import is_auth_enabled, require_authenticated_if_enabled
+
+from typing import Optional
+from fastapi import Query
 from ..dependencies import get_kg_store
 
 logger = logging.getLogger(__name__)
@@ -77,3 +84,34 @@ async def get_stats(_user=Depends(require_authenticated_if_enabled)):
     if not store:
         return {"entities": {}, "relationships": {}, "last_updated": None}
     return await store.get_stats()
+
+
+@router.get("/graph")
+async def get_knowledge_graph(
+    days: int = Query(30, ge=1, le=365),
+    include_events: bool = True,
+    entity_type: Optional[str] = Query(None, pattern=r"^[A-Za-z_][A-Za-z0-9_]*$"),
+    _user=Depends(require_authenticated_if_enabled),
+):
+    from ..memory.topology_assembler import scrub_kg_graph_for_tenant
+    store = await get_kg_store()
+    if not store:
+        return {"entities": [], "relationships": [], "days": days}
+        
+    is_iam = is_tenant_iam_active()
+    is_admin = getattr(_user, "is_platform_admin", False) is True
+    break_glass = getattr(_user, "break_glass_eligible", False) is True
+    iam_degraded = getattr(_user, "iam_degraded", False) is True
+    
+    if is_iam and iam_degraded and not (is_admin or break_glass):
+        return {"entities": [], "relationships": [], "days": days}
+        
+    try:
+        graph = await store.get_full_graph(days=days, include_events=include_events, entity_types=[entity_type] if entity_type else None)
+    except ValueError as e:
+        raise HTTPException(422, str(e))
+        
+    if is_iam and not (is_admin or break_glass):
+        graph = scrub_kg_graph_for_tenant(graph, allow_events=False)
+        
+    return {**graph, "days": days}

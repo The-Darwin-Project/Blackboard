@@ -57,8 +57,8 @@ class TestUpsertEntities:
         rel_call = [c for c in mock_conn.execute.call_args_list if "kg_relationships" in c.args[0]][0]
         sql = rel_call.args[0]
         assert "ON CONFLICT" in sql
-        assert "jsonb_build_array($7::text)" in sql
-        assert "source_event_ids ? $7::text" in sql
+        assert "? $7::text" in sql
+        assert "|| to_jsonb($7::text)" in sql
         assert "to_jsonb($7::text)" in sql
         assert "evidence = " in sql
         assert "source_event_id =" in sql
@@ -219,7 +219,7 @@ class TestFullGraph:
         assert res == "service:foo"
         
         call_args = mock_conn.fetchrow.call_args.args
-        assert "ESCAPE '\\\\'" in call_args[0]
+        assert "ESCAPE '\\'" in call_args[0]
         # Should escape % _ \
         assert "\\%" in call_args[1] or "\\_" in call_args[1] or "\\\\" in call_args[1]
 
@@ -261,3 +261,28 @@ class TestFullGraph:
         assert "type != 'Event'" in ent_call.args[0] # include_events=False
         assert "make_interval(days => $1)" in ent_call.args[0]
 
+
+    @pytest.mark.asyncio
+    async def test_param_count_validation(self):
+        from src.memory.knowledge_graph import KnowledgeGraphStore
+        store = KnowledgeGraphStore.__new__(KnowledgeGraphStore)
+        store._url = "postgresql://test:5432/kg"
+        store._pool = MagicMock()
+        store._initialized = True
+        
+        mock_conn = AsyncMock()
+        mock_conn.fetch.return_value = []
+        mock_conn.fetchrow.return_value = {"entity_id": "service:a", "properties": {}, "last_seen": "2023-01-01"}
+        mock_cm = AsyncMock()
+        mock_cm.__aenter__ = AsyncMock(return_value=mock_conn)
+        mock_cm.__aexit__ = AsyncMock(return_value=False)
+        store._pool.acquire.return_value = mock_cm
+
+        await store.list_services(days=7)
+        assert len(mock_conn.fetch.call_args.args) == 2 # SQL, $1
+        
+        mock_conn.fetch.reset_mock()
+        mock_conn.fetchrow.reset_mock()
+        await store.get_service_detail("service:a", days=7)
+        assert len(mock_conn.fetchrow.call_args.args) == 2 # node query: SQL, $1
+        assert len(mock_conn.fetch.call_args.args) == 3 # edge query: SQL, $1, $2

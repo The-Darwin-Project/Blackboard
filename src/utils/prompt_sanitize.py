@@ -98,6 +98,23 @@ CONTROL_TOKEN_NAMES = (
 )
 CONTROL_TOKEN_PATTERN = r"<\/?(?:" + "|".join(CONTROL_TOKEN_NAMES) + r")\s*>"
 CONTROL_TOKEN_RE = re.compile(CONTROL_TOKEN_PATTERN, re.IGNORECASE)
+
+
+_FENCE_MAX_PASSES = 8
+_ALL_XML_TAG_RE = re.compile(r"<[^<>]*>?")
+
+def strip_all_xml_tags(text: str) -> str:
+    """Strip all XML-like tags until convergence."""
+    if not text:
+        return ""
+    for _ in range(_FENCE_MAX_PASSES):
+        cleaned = _ALL_XML_TAG_RE.sub("", text)
+        if cleaned == text:
+            return cleaned
+        text = cleaned
+    return text.replace("<", "")
+
+
 _FENCE_RE = re.compile(
     "|".join(
         [_EVIDENCE_OPEN, _BRAIN_FENCE_PATTERN, _HEADHUNTER_FENCE_PATTERN, CONTROL_TOKEN_PATTERN]
@@ -107,7 +124,7 @@ _FENCE_RE = re.compile(
 )
 _DASH_RUN_RE = re.compile(r"-{3,}")
 # Nested-split depth beyond this is adversarial; bounding the passes keeps the sanitizer O(passes * n).
-_FENCE_MAX_PASSES = 8
+
 
 
 # Nested-wrapper depth beyond this is adversarial (each level needs one pass to peel).
