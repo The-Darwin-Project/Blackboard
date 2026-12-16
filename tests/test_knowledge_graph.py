@@ -45,12 +45,54 @@ class TestUpsertEntities:
                 "rel_type": "AFFECTED",
                 "to_type": "Service",
                 "to_id": "service:darwin-brain",
+                "evidence": "found it",
+                "source_event_id": "evt-1"
             },
         ]
 
         await store.upsert_entities(entities, relationships)
 
         assert mock_conn.execute.call_count >= 3  # 2 entities + 1 relationship
+        
+        rel_call = [c for c in mock_conn.execute.call_args_list if "kg_relationships" in c.args[0]][0]
+        sql = rel_call.args[0]
+        assert "ON CONFLICT" in sql
+        assert "jsonb_build_array($7::text)" in sql
+        assert "source_event_ids ? $7::text" in sql
+        assert "to_jsonb($7::text)" in sql
+        assert "evidence = " in sql
+        assert "source_event_id =" in sql
+        
+        ent_call = [c for c in mock_conn.execute.call_args_list if "kg_entities" in c.args[0]][0]
+        sql = ent_call.args[0]
+        assert "COALESCE(kg_entities.properties, '{}'::jsonb) || $3::jsonb" in sql
+        assert "summary = COALESCE(NULLIF($4, ''), kg_entities.summary)" in sql
+
+    async def test_upsert_pydantic_like(self):
+        from src.memory.knowledge_graph import KnowledgeGraphStore
+        store = KnowledgeGraphStore.__new__(KnowledgeGraphStore)
+        store._url = "postgresql://test:5432/kg"
+        store._pool = MagicMock()
+        store._initialized = True
+        
+        class MockEntity:
+            def __init__(self, id, type, properties):
+                self.id = id
+                self.type = type
+                self.properties = properties
+        
+        entities = [MockEntity("e1", "Event", {})]
+        mock_conn = AsyncMock()
+        mock_conn.fetchrow.return_value = None
+        mock_conn.fetch.return_value = []
+        mock_cm = AsyncMock()
+        mock_cm.__aenter__ = AsyncMock(return_value=mock_conn)
+        mock_cm.__aexit__ = AsyncMock(return_value=False)
+        store._pool.acquire.return_value = mock_cm
+
+        await store.upsert_entities(entities, [])
+        assert mock_conn.execute.call_count >= 1
+
 
     async def test_upsert_is_idempotent(self):
         """T-2: Same entity twice — ON CONFLICT UPDATE last_seen."""
@@ -143,3 +185,79 @@ class TestHealthCheck:
 
         result = await store.health_check()
         assert result is False
+
+@pytest.mark.asyncio
+class TestFullGraph:
+    async def test_get_full_graph_fail_open(self):
+        from src.memory.knowledge_graph import KnowledgeGraphStore
+        store = KnowledgeGraphStore.__new__(KnowledgeGraphStore)
+        store._url = "postgresql://test:5432/kg"
+        store._pool = AsyncMock()
+        store._initialized = True
+        store._pool.acquire.side_effect = Exception("fail")
+        
+        res = await store.get_full_graph()
+        assert res == {"entities": [], "relationships": []}
+
+    def test_schema_ddl(self):
+        from src.memory.knowledge_graph import _SCHEMA_DDL
+        assert "ALTER TABLE kg_entities ADD COLUMN IF NOT EXISTS summary" in _SCHEMA_DDL
+        assert "ADD COLUMN IF NOT EXISTS evidence" in _SCHEMA_DDL
+        assert "ADD COLUMN IF NOT EXISTS source_event_id" in _SCHEMA_DDL
+        assert "ADD COLUMN IF NOT EXISTS source_event_ids" in _SCHEMA_DDL
+        assert "ADD COLUMN IF NOT EXISTS weight" in _SCHEMA_DDL
+
+    @pytest.mark.asyncio
+    async def test_resolve_service_id(self):
+        from src.memory.knowledge_graph import KnowledgeGraphStore
+        store = KnowledgeGraphStore.__new__(KnowledgeGraphStore)
+        
+        mock_conn = AsyncMock()
+        mock_conn.fetchrow.return_value = {"id": "service:foo"}
+        
+        res = await store._resolve_service_id(mock_conn, "f%o_o\\bar")
+        assert res == "service:foo"
+        
+        call_args = mock_conn.fetchrow.call_args.args
+        assert "ESCAPE '\\\\'" in call_args[0]
+        # Should escape % _ \
+        assert "\\%" in call_args[1] or "\\_" in call_args[1] or "\\\\" in call_args[1]
+
+    @pytest.mark.asyncio
+    async def test_get_full_graph_logic(self):
+        from src.memory.knowledge_graph import KnowledgeGraphStore
+        store = KnowledgeGraphStore.__new__(KnowledgeGraphStore)
+        store._url = "postgresql://test:5432/kg"
+        store._pool = MagicMock()
+        store._initialized = True
+        
+        mock_conn = AsyncMock()
+        
+        from datetime import datetime
+        mock_conn.fetch.side_effect = [
+            [{"id": "e1", "type": "Service", "summary": "sum", "properties": '{"k":"v"}', "last_seen": datetime(2023, 1, 1)}],
+            [{"from_id": "e1", "to_id": "e2", "rel_type": "CALLS", "evidence": "text", "source_event_id": "evt1", "source_event_ids": '["evt1"]', "weight": 1, "last_seen": datetime(2023, 1, 1)}]
+        ]
+        
+        mock_cm = AsyncMock()
+        mock_cm.__aenter__ = AsyncMock(return_value=mock_conn)
+        mock_cm.__aexit__ = AsyncMock(return_value=False)
+        store._pool.acquire.return_value = mock_cm
+
+        res = await store.get_full_graph(days=30, include_events=False)
+        
+        # Check invalid entity type rejection
+        with pytest.raises(ValueError):
+            await store.get_full_graph(entity_types=["DROP TABLE"])
+
+        assert len(res["entities"]) == 1
+        assert res["entities"][0]["properties"] == {"k": "v"}  # parsed jsonb
+        assert res["entities"][0]["last_seen"] == "2023-01-01T00:00:00"
+        
+        assert len(res["relationships"]) == 1
+        assert res["relationships"][0]["source_event_ids"] == ["evt1"]  # parsed jsonb
+        
+        ent_call = mock_conn.fetch.call_args_list[0]
+        assert "type != 'Event'" in ent_call.args[0] # include_events=False
+        assert "make_interval(days => $1)" in ent_call.args[0]
+

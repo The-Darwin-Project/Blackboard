@@ -32,6 +32,56 @@ import pytest
 
 @pytest.mark.asyncio
 class TestExtractEntities:
+    async def test_normalization_and_evidence_cap_via_public_api(self):
+        from src.agents.entity_extractor import extract_entities
+        import json
+        
+        mock_response = MagicMock()
+        long_ev = "A" * 190 + " user@redhat.com " + "B" * 20
+        mock_response.text = json.dumps({
+            "entities": [
+                {"type": "service", "id": "darwin-brain", "properties": {}},
+                {"type": "service", "id": "other", "properties": {}},
+            ],
+            "relationships": [
+                {
+                    "from_type": "service",
+                    "from_id": "darwin-brain",
+                    "rel_type": "CALLS",
+                    "to_type": "service",
+                    "to_id": "other",
+                    "evidence": long_ev
+                },
+            ],
+        })
+
+        with patch("src.agents.entity_extractor._get_client") as mock_get_client:
+            mock_client = MagicMock()
+            mock_client.aio.models.generate_content = AsyncMock(return_value=mock_response)
+            mock_get_client.return_value = mock_client
+
+            result = await extract_entities(
+                event_summary={"symptom": "a", "root_cause": "b", "fix_action": "c"},
+                service="darwin-brain",
+                event_id="evt-123"
+            )
+
+        assert len(result.relationships) == 1
+        rel = result.relationships[0]
+        assert rel.from_id == "service:darwin-brain"
+        assert rel.to_id == "service:other"
+        assert rel.source_event_id == "evt-123"
+        assert "user@redhat.com" not in rel.evidence
+        assert len(rel.evidence) <= 200
+        
+        call_kwargs = mock_client.aio.models.generate_content.call_args.kwargs
+        prompt = call_kwargs["contents"]
+        assert "DEPENDS_ON" in prompt or "CALLS" in prompt
+        # We don't have _EXTRACTION_PROMPT exposed, but the prompt passed to generate_content contains it.
+        # We can check schema
+        schema = call_kwargs["config"].response_schema
+        assert "evidence" in str(schema)
+
     """Unit tests for src.agents.entity_extractor.extract_entities."""
 
     async def test_returns_structured_entities_from_valid_llm_json(self):

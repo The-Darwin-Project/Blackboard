@@ -99,3 +99,34 @@ class TestAcquire:
         func_def = tree.body[0]
         body_without_docstring = ast.get_source_segment(source, func_def.body[-1])
         assert "wait_for" not in body_without_docstring
+
+    async def test_get_full_graph_acquires_via_semaphore(self):
+        from src.memory.knowledge_graph import KnowledgeGraphStore, _KG_PUBLIC_SEMAPHORE
+        store = KnowledgeGraphStore.__new__(KnowledgeGraphStore)
+        store._url = "postgresql://test:5432/kg"
+        store._pool = MagicMock()
+        store._initialized = True
+        
+        mock_conn = AsyncMock()
+        mock_conn.fetch.return_value = []
+        mock_cm = AsyncMock()
+        mock_cm.__aenter__ = AsyncMock(return_value=mock_conn)
+        mock_cm.__aexit__ = AsyncMock(return_value=False)
+        store._pool.acquire.return_value = mock_cm
+
+        import asyncio
+        async def delayed_fetch(*args, **kwargs):
+            await asyncio.sleep(0.01)
+            return []
+            
+        mock_conn.fetch.side_effect = delayed_fetch
+        
+        task = asyncio.create_task(store.get_full_graph())
+        await asyncio.sleep(0.005)
+        # Should have semaphore acquired while in fetch
+        assert _KG_PUBLIC_SEMAPHORE.locked()
+        
+        await task
+        # Should release context before return
+        assert mock_cm.__aexit__.call_count == 1
+
