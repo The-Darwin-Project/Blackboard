@@ -23,25 +23,7 @@ export function assignParallelEdgeCurves(edges: GraphKernelEdge[], baseCurvature
   for (const [, group] of groups.entries()) {
     if (group.length === 1) {
       const e = group[0];
-      if (e.source === e.target) {
-        results.push({
-          edgeId: e.id,
-          source: e.source,
-          target: e.target,
-          type: 'line',
-          direction: 'straight',
-          curvature: 0
-        });
-      } else {
-        results.push({
-          edgeId: e.id,
-          source: e.source,
-          target: e.target,
-          type: 'line',
-          direction: 'straight',
-          curvature: 0
-        });
-      }
+      results.push({ edgeId: e.id, source: e.source, target: e.target, type: 'line', direction: 'straight', curvature: 0 });
     } else {
       for (let i = 0; i < group.length; i++) {
         const e = group[i];

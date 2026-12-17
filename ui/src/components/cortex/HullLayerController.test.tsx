@@ -31,7 +31,7 @@ import { useSigma } from '@react-sigma/core';
 import { animateNodes } from 'sigma/utils';
 import type Sigma from 'sigma';
 import type { NodeDisplayData } from 'sigma/types';
-import type Graph from 'graphology';
+import type Graph from 'graphology-types';
 
 describe('HullLayerController (T-12)', () => {
   afterEach(() => {
@@ -105,7 +105,7 @@ describe('HullLayerController (T-12)', () => {
       expect(resize).toHaveBeenCalledWith(true);
       expect(on).toHaveBeenCalledWith('afterRender', expect.any(Function));
       
-      const afterRenderCb = on.mock.calls.find(c => c[0] === 'afterRender')![1];
+      const afterRenderCb = [...on.mock.calls].reverse().find(c => c[0] === 'afterRender')![1];
       
       afterRenderCb();
       expect(ctx.save).toHaveBeenCalled();
@@ -213,22 +213,25 @@ describe('HullLayerController (T-12)', () => {
       expect(array[2]).toBe(5);
     });
 
-    it('createLensAnimator calls animateNodes with done wrapper and clamps duration 0 to 1', () => {
+    it('createLensAnimator calls animateNodes with done wrapper, clamps duration 0 to 1, and does not mutate targets', () => {
       const cancelPrev = vi.fn();
       vi.mocked(animateNodes).mockReturnValue(cancelPrev as unknown as ReturnType<typeof animateNodes>);
 
-      const graphMock = { hasNode: () => true } as unknown as Graph;
-      const targets = { n1: { x: 1, y: 1 } };
+      const graphMock = { hasNode: (id: string) => id !== 'n_missing' } as unknown as Graph;
+      const originalTargets = { n1: { x: 1, y: 1 }, n_missing: { x: 2, y: 2 } };
+      const targets = { ...originalTargets };
       
       const animator = createLensAnimator();
       
-      animator.animate(graphMock as unknown as Sigma, targets, { duration: 0 });
+      animator.animate(graphMock, targets, { duration: 0 });
       expect(animateNodes).toHaveBeenCalledWith(
         graphMock,
-        targets,
+        { n1: { x: 1, y: 1 } },
         expect.objectContaining({ duration: 1 }), // clamped
         expect.any(Function)
       );
+      
+      expect(targets).toEqual(originalTargets);
       
       const doneCb = vi.mocked(animateNodes).mock.calls[0][3] as () => void;
       

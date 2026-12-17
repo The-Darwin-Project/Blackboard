@@ -271,7 +271,7 @@ describe('graphKernel (T-11)', () => {
       
       const ctr: CognitiveTopologyResponse = {
         nodes: [{ id: 'service:kargo', type: 'Service', label: 'kargo', properties: {}, heat: 0, degree: 0, community: 'C0', community_id: '0', store_origin: 'pg' }],
-        edges: [{ source: 'a', target: 'b', label: 'label', evidence: 'e', store_origin: 'pg' }],
+        edges: [{ id: 'a--DEPENDS_ON--b', source: 'a', target: 'b', rel_type: 'DEPENDS_ON', weight: 1, evidence: 'e', source_event_id: 'evt-1', store_origin: 'pg' }],
         communities: [{ id: 'C0', label: 'C0', node_count: 1, services: ['service:kargo'], is_global: false }],
         stats: { node_count: 1, edge_count: 0, community_count: 1, kg_degraded: false, cache_hit: false },
         kg_degraded: false, days: 30, generated_at: 123

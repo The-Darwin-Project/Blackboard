@@ -1,7 +1,7 @@
 // BlackBoard/ui/src/components/cortex/lensAnimator.ts
 /**
  * @ai-rules
- * - pure functions
+ * - Stateful closure managing active animateNodes cancellation; never mutates caller targets
  */
 import { animateNodes } from 'sigma/utils';
 import type { AnimateOptions } from 'sigma/utils';
@@ -25,17 +25,20 @@ export function createLensAnimator() {
         onComplete?.();
       };
 
+      let resolvedTargets = targets;
       if (typeof (graph as { hasNode?: (k: string) => boolean }).hasNode === 'function') {
         const hasNode = (graph as { hasNode: (k: string) => boolean }).hasNode.bind(graph);
+        const filtered: PlainObject<PlainObject<number>> = {};
         for (const k in targets) {
-          if (!hasNode(k)) {
-            delete targets[k];
+          if (Object.prototype.hasOwnProperty.call(targets, k) && hasNode(k)) {
+            filtered[k] = targets[k];
           }
         }
+        resolvedTargets = filtered;
       }
 
       let isEmpty = true;
-      for (const k in targets) {
+      for (const k in resolvedTargets) {
         void k; // avoid TS6133
         isEmpty = false;
         break;
@@ -49,7 +52,7 @@ export function createLensAnimator() {
 
       cancelCallback = animateNodes(
         graph,
-        targets,
+        resolvedTargets,
         {
           duration,
           easing: opts?.easing ?? 'quadraticInOut'
