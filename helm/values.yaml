@@ -11,7 +11,7 @@ global:
 # =============================================================================
 image:
   repository: ghcr.io/the-darwin-project/blackboard
-  tag: "5e2058d" # Updated by CI to commit SHA
+  tag: "077bbdb" # Updated by CI to commit SHA
   pullPolicy: IfNotPresent
 replicaCount: 1
 # =============================================================================
@@ -36,7 +36,7 @@ redis:
   maxmemory: ""
   resources:
     requests:
-      memory: 256Mi
+      memory: 8Gi
       cpu: 100m
     limits:
       memory: 8Gi
@@ -102,11 +102,11 @@ knowledgeGraph:
     size: 20Gi # VMER-2983: hosts darwin_events cold archive + knowledge_graph + darwin_iam (grow-only)
   resources:
     requests:
-      memory: 256Mi
-      cpu: 100m
+      memory: 4Gi
+      cpu: 250m
     limits:
-      memory: 2Gi
-      cpu: "1"
+      memory: 4Gi
+      cpu: "2"
   database: knowledge_graph
   secretName: "" # External Secret name containing 'password' key. If empty, defaults to {release}-kg-postgres.
   # Connection URL built from these (or override with knowledgeGraph.url)
@@ -344,6 +344,7 @@ archivistWorker:
   enabled: false
   tpmLimit: "" # Optional worker-only LLM_TPM_LIMIT override (empty = inherit gcp.tpmLimit from ConfigMap)
   livenessMaxAgeSeconds: 300 # Progress watchdog: max age of /tmp/.archivist_healthy before liveness fails
+  sweeperLivenessMaxAgeSeconds: 720 # Progress watchdog: max age of /tmp/.archivist_sweeper_healthy (or /tmp/.archivist_boot) before liveness fails
   resources:
     requests:
       memory: 256Mi

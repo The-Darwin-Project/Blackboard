@@ -8568,6 +8568,8 @@ class Brain:
         self._running = True
         await self._cleanup_stale_events()
         await self._recover_hold_watch_orphans()
+        if not self._running:
+            return
         asyncio.create_task(self._sweep_waiting_approval_zombies())
 
         self._scheduler = ReconcileScheduler(
@@ -8601,9 +8603,17 @@ class Brain:
             is_deferred=self._is_event_deferred,
         )
         await self._state_watcher.start()
+        if not self._running:
+            await self._state_watcher.stop()
+            return
 
         from ..observers.flow_collector import FlowCollector
-        from ..dependencies import get_registry_and_bridge
+        from ..dependencies import (
+            archivist_worker_external,
+            get_infra_notify,
+            get_registry_and_bridge,
+            set_flow_collector,
+        )
         registry = None
         try:
             registry, _ = get_registry_and_bridge()
@@ -8623,8 +8633,11 @@ class Brain:
             token_meter=get_token_meter(),
             quota_tracker=get_quota_tracker,
             quota_registry=get_quota_registry,
+            infra_notify=get_infra_notify,
+            worker_external=archivist_worker_external(),
             interval=60.0,
         )
+        set_flow_collector(self._flow_collector)
         await self._flow_collector.start()
 
         logger.info("Brain event loop started (ReconcileScheduler, workers=%d)", self._scheduler._worker_count)
@@ -8708,9 +8721,13 @@ class Brain:
 
     async def stop_event_loop(self) -> None:
         """Stop the event loop."""
+        from ..dependencies import set_flow_collector
+
         self._running = False
         if self._flow_collector:
             await self._flow_collector.stop()
+            self._flow_collector = None
+        set_flow_collector(None)
         if self._state_watcher:
             await self._state_watcher.stop()
         if self._scheduler:

@@ -2009,6 +2009,28 @@ class SlackChannel:
             logger.warning("Nightwatcher Slack summary failed: %s (detail: %s)", e, error_detail)
             raise RuntimeError(f"Slack post failed: {error_detail or e}") from e
 
+    async def post_infra_alert(self, text: str) -> None:
+        """Post an archive infrastructure alert/recovery notice to #darwin-infra (non-fatal)."""
+        if not self._infra_channel or self._app is None or not text:
+            return
+        from .slack_iam_blocks import _escape_mrkdwn
+
+        escaped = _escape_mrkdwn(text)
+        if len(escaped) > 3900:
+            truncated = escaped[:3900]
+            amp = truncated.rfind("&")
+            if amp != -1 and amp >= len(truncated) - 4 and ";" not in truncated[amp:]:
+                truncated = truncated[:amp]
+        else:
+            truncated = escaped
+        try:
+            await asyncio.wait_for(
+                self._app.client.chat_postMessage(channel=self._infra_channel, text=truncated),
+                timeout=_SLACK_API_TIMEOUT,
+            )
+        except Exception as exc:  # noqa: BLE001 -- infra alerting must remain non-fatal
+            logger.warning("post_infra_alert failed (%s): %s", type(exc).__name__, exc)
+
     async def open_infra_thread(self, event_doc: Any, summary: str) -> None:
         """Post an event to its resolved team or #darwin-infra channel and store thread_ts (Phase 2)."""
         target_channel = await resolve_slack_target_channel(event_doc, self._infra_channel)

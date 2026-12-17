@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import json
 import logging
 import time
 from types import SimpleNamespace
@@ -18,7 +19,9 @@ import asyncpg.exceptions as pgx
 import pytest
 import redis.exceptions as rx
 
-from tests.archive_dsl import FakeColdRepo, make_event, make_lua_redis, seed_event, sut
+from tests.archive_dsl import (
+    FakeColdRepo, make_blackboard, make_event, make_event_dict, make_lua_redis, seed_event, sut,
+)
 
 EV = "darwin:event:{}"
 QUEUE, PENDING = "darwin:archive:queue", "darwin:archive:pending"
@@ -475,3 +478,215 @@ class TestM9ForcedReliefCaps:
     async def test_unforced_relief_is_noop_without_maxmemory(self, redis):
         _, relief, _ = await self._relief(redis, 10, 1)
         assert await relief.relieve_if_needed() == 0 and relief._relieve_one.await_count == 0
+
+
+class TestT3SweeperCorruptJsonGuard:
+    """VMER-3027 T-3: safe_doc_version and sweeper._reconcile isolate corrupt JSON without aborting."""
+
+    @pytest.mark.parametrize("raw", [
+        "{bad",
+        "[1, 2]",
+        "123",
+        '"hello"',
+        "null",
+        '{"doc_version": true}',
+        '{"doc_version": false}',
+        '{"doc_version": -1}',
+        '{"doc_version": "3"}',
+        '{"doc_version": 1.5}',
+    ])
+    def test_safe_doc_version_rejects_corrupt_non_dict_bool_and_negative(self, raw: str):
+        fetch = sut("src.state.archive_sweep_fetch")
+        assert fetch.safe_doc_version(raw) is None
+
+    def test_safe_doc_version_handles_deeply_nested_json_recursion_error(self, monkeypatch):
+        fetch = sut("src.state.archive_sweep_fetch")
+        deep_raw = ('{"a":' * 1150) + "1" + ("}" * 1150)
+        # Python <=3.14 _json raises RecursionError (-> None); Python 3.15+ iterative _json parses dict (-> 0).
+        assert fetch.safe_doc_version(deep_raw) in (None, 0)
+        monkeypatch.setattr(fetch.json, "loads", MagicMock(side_effect=RecursionError("max depth")))
+        assert fetch.safe_doc_version('{"doc_version": 1}') is None
+
+    @pytest.mark.parametrize(("raw", "expected"), [
+        ('{"id": "evt-1"}', 0),
+        ('{"doc_version": null}', 0),
+        ('{"doc_version": 0}', 0),
+        ('{"doc_version": 3}', 3),
+    ])
+    def test_safe_doc_version_normalizes_valid_dicts(self, raw: str, expected: int):
+        fetch = sut("src.state.archive_sweep_fetch")
+        assert fetch.safe_doc_version(raw) == expected
+
+    async def test_reconcile_skips_corrupt_doc_enqueues_quarantine_and_keeps_good_doc(self, redis):
+        poison_eid, good_eid = "evt-poison01", "evt-good0001"
+        good_raw = json.dumps(make_event_dict(good_eid, doc_version=2))
+        await redis.set(EV.format(poison_eid), "{bad_json")
+        await redis.set(EV.format(good_eid), good_raw)
+
+        repo = FakeColdRepo("FOUND", make_event(good_eid, doc_version=2), pg_doc_version=2)
+        bb = make_blackboard(redis, archivist_worker_external=True)
+        sweeper = sut("src.state.archive_sweeper").ArchiveBackfillSweeper(
+            redis=redis, event_repo=repo, blackboard=bb,
+        )
+        stats = {"ttl_set": 0, "enqueued": 0}
+        await sweeper._reconcile({poison_eid: "{bad_json", good_eid: good_raw}, stats)
+
+        assert stats == {"ttl_set": 1, "enqueued": 1}
+        assert await redis.ttl(EV.format(poison_eid)) == -1
+        assert await redis.lrange(QUEUE, 0, -1) == [poison_eid]
+        assert await redis.zscore(PENDING, poison_eid) is not None
+        assert await redis.ttl(EV.format(good_eid)) > 0
+
+
+class TestT4DualLoopHeartbeats:
+    """VMER-3027 T-4: consumer and sweeper maintain independent heartbeat files and boot marker."""
+
+    def test_worker_exposes_sweeper_health_and_boot_file_defaults(self):
+        worker = sut("src.archivist_worker")
+        assert worker.SWEEP_HEALTH_FILE == "/tmp/.archivist_sweeper_healthy"
+        assert worker.BOOT_FILE == "/tmp/.archivist_boot"
+
+    async def test_loop_custom_health_file_does_not_touch_consumer_health_file(self, tmp_path, monkeypatch):
+        worker = sut("src.archivist_worker")
+        consumer_health = tmp_path / "consumer_healthy"
+        sweeper_health = tmp_path / "sweeper_healthy"
+        monkeypatch.setattr(worker, "HEALTH_FILE", str(consumer_health))
+        stop = asyncio.Event()
+
+        async def _step():
+            stop.set()
+
+        await worker._loop(
+            stop, _step, "sweeper", interval_s=0.0,
+            healthy=lambda: True, health_file=str(sweeper_health),
+        )
+        assert sweeper_health.exists() is True
+        assert consumer_health.exists() is False
+
+    async def test_loop_none_health_file_uses_dynamic_health_file_lookup(self, tmp_path, monkeypatch):
+        worker = sut("src.archivist_worker")
+        dyn_health = tmp_path / "dyn_healthy"
+        monkeypatch.setattr(worker, "HEALTH_FILE", str(dyn_health))
+        stop = asyncio.Event()
+
+        async def _step():
+            stop.set()
+
+        await worker._loop(
+            stop, _step, "consumer", interval_s=0.0,
+            healthy=lambda: True, health_file=None,
+        )
+        assert dyn_health.exists() is True
+
+    async def test_loop_step_error_skips_touch_and_on_tick_fires_on_error_and_backs_off(self, tmp_path, monkeypatch):
+        worker = sut("src.archivist_worker")
+        health_f = tmp_path / "consumer_healthy"
+        stop = asyncio.Event()
+        waits: list[float] = []
+        tick_calls = 0
+        error_calls = 0
+
+        async def _step():
+            raise RuntimeError("boom")
+
+        async def _on_tick():
+            nonlocal tick_calls
+            tick_calls += 1
+
+        async def _on_error():
+            nonlocal error_calls
+            error_calls += 1
+            raise RuntimeError("on_error failure must be suppressed")
+
+        async def _fake_wait_for(coro, timeout):
+            waits.append(timeout)
+            coro.close()
+            stop.set()
+
+        monkeypatch.setattr(worker.asyncio, "wait_for", _fake_wait_for)
+        await worker._loop(
+            stop, _step, "consumer", interval_s=0.0,
+            healthy=lambda: True, health_file=str(health_f),
+            on_tick=_on_tick, on_error=_on_error,
+        )
+        assert health_f.exists() is False
+        assert waits and waits[0] >= 5.0
+        assert tick_calls == 0
+        assert error_calls == 1
+
+    async def test_loop_sweeper_unhealthy_skips_health_touch_but_runs_on_tick(self, tmp_path):
+        worker = sut("src.archivist_worker")
+        sweeper_f = tmp_path / "sweeper_healthy"
+        stop = asyncio.Event()
+        tick_calls = 0
+
+        async def _step():
+            stop.set()
+
+        async def _on_tick():
+            nonlocal tick_calls
+            tick_calls += 1
+            raise RuntimeError("on_tick failure must be suppressed")
+
+        await worker._loop(
+            stop, _step, "sweeper", interval_s=0.0,
+            healthy=lambda: False, health_file=str(sweeper_f),
+            on_tick=_on_tick,
+        )
+        assert sweeper_f.exists() is False
+        assert tick_calls == 1
+
+    async def test_worker_main_touches_boot_file_and_reports_initial_consumer(self, tmp_path, monkeypatch):
+        worker = sut("src.archivist_worker")
+        wiring_mod = sut("src.archivist_wiring")
+        selftest_mod = sut("src.state.archive_selftest")
+        redis_mod = sut("src.state.redis_client")
+
+        boot_f = tmp_path / "boot"
+        health_f = tmp_path / "healthy"
+        sweep_f = tmp_path / "sweeper_healthy"
+        monkeypatch.setattr(worker, "BOOT_FILE", str(boot_f))
+        monkeypatch.setattr(worker, "HEALTH_FILE", str(health_f))
+        monkeypatch.setattr(worker, "SWEEP_HEALTH_FILE", str(sweep_f))
+
+        stop_callbacks: list[Any] = []
+        loop = asyncio.get_running_loop()
+        monkeypatch.setattr(loop, "add_signal_handler", lambda _sig, cb: stop_callbacks.append(cb))
+
+        reporter = SimpleNamespace(report=AsyncMock(return_value=True))
+        boot_seen_at_drain: list[bool] = []
+
+        async def _drain_once():
+            boot_seen_at_drain.append(boot_f.exists())
+            for cb in stop_callbacks:
+                cb()
+
+        consumer = SimpleNamespace(
+            boot_recover=AsyncMock(),
+            drain_once=_drain_once,
+            next_delay_s=0.0,
+            healthy=True,
+            status_reporter=reporter,
+        )
+        sweeper = SimpleNamespace(sweep_once=AsyncMock())
+        closed: list[str] = []
+
+        async def _close():
+            closed.append("closed")
+
+        async def _fake_build(_redis, closers):
+            closers.append(_close)
+            return consumer, sweeper
+
+        fake_client = SimpleNamespace(connect=AsyncMock(return_value=object()), close=AsyncMock())
+        monkeypatch.setattr(redis_mod, "RedisClient", lambda **_kw: fake_client)
+        monkeypatch.setattr(selftest_mod, "redis_selftest", AsyncMock())
+        monkeypatch.setattr(wiring_mod, "build", _fake_build)
+
+        await worker.main()
+        assert boot_seen_at_drain == [True]
+        consumer.boot_recover.assert_awaited_once()
+        assert reporter.report.await_args_list[0].args == ("consumer",)
+        assert reporter.report.await_args_list[0].kwargs == {"force": True}
+        assert closed == ["closed"]
+        fake_client.close.assert_awaited_once()
