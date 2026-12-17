@@ -8,7 +8,7 @@
 _ensure_one_db() {
   local psql_user="$1" owner="$2" db="$3"
   if [[ ! "$db" =~ ^[a-zA-Z_][a-zA-Z0-9_]{0,62}$ ]]; then
-    echo "[WARN] darwin_iam init skipped: invalid database identifier '$db'" >&2
+    echo "[WARN] database '$db' init skipped: invalid database identifier '$db'" >&2
     return 1
   fi
   if ! psql -v ON_ERROR_STOP=1 -U "$psql_user" -d postgres \
@@ -30,12 +30,14 @@ _darwin_ensure_dbs() {
   archive_db="${ARCHIVE_PG_DB:-darwin_events}"
   psql_user="${POSTGRES_USER:-postgres}"
 
-  for ident in "$owner" "$psql_user"; do
-    if [[ ! "$ident" =~ ^[a-zA-Z_][a-zA-Z0-9_]{0,62}$ ]]; then
-      echo "[WARN] darwin_iam init skipped: invalid identifier '$ident'" >&2
-      return 1
-    fi
-  done
+  if [[ ! "$owner" =~ ^[a-zA-Z_][a-zA-Z0-9_]{0,62}$ ]]; then
+    echo "[WARN] darwin_iam init skipped: invalid owner identifier '$owner'" >&2
+    return 1
+  fi
+  if [[ ! "$psql_user" =~ ^[a-zA-Z0-9_.-]{1,63}$ ]]; then
+    echo "[WARN] darwin_iam init skipped: invalid psql user '$psql_user'" >&2
+    return 1
+  fi
 
   for db in "$iam_db" "$kg_db" "$archive_db"; do
     _ensure_one_db "$psql_user" "$owner" "$db" || rc=1

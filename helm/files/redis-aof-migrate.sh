@@ -9,7 +9,7 @@
 # 3. [Gotcha]: Password only via REDISCLI_AUTH env (never argv). Unset REDISCLI_AUTH unconditionally before exec.
 set -eu
 DATA_DIR="${REDIS_DATA_DIR:-/var/lib/redis/data}"
-PING_MAX="${AOF_PING_TIMEOUT_S:-60}"
+PING_MAX="${AOF_PING_TIMEOUT_S:-300}"
 REWRITE_MAX="${AOF_REWRITE_TIMEOUT_S:-300}"
 SHUTDOWN_MAX="${AOF_SHUTDOWN_TIMEOUT_S:-30}"
 if [ -n "${REDIS_PASSWORD:-}" ]; then
@@ -18,6 +18,8 @@ fi
 
 RDB_KEYS_FILE="$DATA_DIR/.rdb_keys.tmp"
 AOF_KEYS_FILE="$DATA_DIR/.aof_keys.tmp"
+RDB_EXP_FILE="$DATA_DIR/.rdb_exp.tmp"
+AOF_EXP_FILE="$DATA_DIR/.aof_exp.tmp"
 INFO_FILE="$DATA_DIR/.aof_info.tmp"
 PRE_AOF_TMP="$DATA_DIR/dump.rdb.pre-aof.tmp"
 pid=""
@@ -27,7 +29,7 @@ log() { echo "redis-aof-migrate: $*" >&2; }
 has_manifest() { ls "$DATA_DIR"/appendonlydir/*.manifest >/dev/null 2>&1; }
 
 cleanup_tmp() {
-  rm -f "$RDB_KEYS_FILE" "$AOF_KEYS_FILE" "$INFO_FILE" "$PRE_AOF_TMP" 2>/dev/null || true
+  rm -f "$RDB_KEYS_FILE" "$AOF_KEYS_FILE" "$RDB_EXP_FILE" "$AOF_EXP_FILE" "$INFO_FILE" "$PRE_AOF_TMP" 2>/dev/null || true
 }
 
 stop_bg() {
@@ -57,13 +59,14 @@ abort_migration() {
 
 if has_manifest && [ -f "$DATA_DIR/.aof_migrated_ok" ]; then
   rm -f "$DATA_DIR/dump.rdb.pre-aof" "$PRE_AOF_TMP" "$DATA_DIR/.aof_migrated_ok" \
-    "$RDB_KEYS_FILE" "$AOF_KEYS_FILE"
+    "$RDB_KEYS_FILE" "$AOF_KEYS_FILE" "$RDB_EXP_FILE" "$AOF_EXP_FILE"
 elif [ -f "$DATA_DIR/dump.rdb" ] && ! has_manifest; then
   log "dump.rdb without AOF manifest: one-time RDB->AOF migration"
   rm -rf "$DATA_DIR/appendonlydir"
   cleanup_tmp
   if [ ! -f "$DATA_DIR/dump.rdb.pre-aof" ]; then
-    cp "$DATA_DIR/dump.rdb" "$PRE_AOF_TMP" && mv -f "$PRE_AOF_TMP" "$DATA_DIR/dump.rdb.pre-aof"
+    cp "$DATA_DIR/dump.rdb" "$PRE_AOF_TMP"
+    mv -f "$PRE_AOF_TMP" "$DATA_DIR/dump.rdb.pre-aof"
   fi
   trap 'cleanup_tmp' EXIT
   trap 'stop_bg; cleanup_tmp; exit 143' TERM INT
@@ -79,6 +82,7 @@ elif [ -f "$DATA_DIR/dump.rdb" ] && ! has_manifest; then
   done
 
   cli DBSIZE | sed 's/^(integer) //' | tr -d '\r' > "$RDB_KEYS_FILE"
+  cli INFO stats 2>/dev/null | tr -d '\r' | sed -n 's/^expired_keys://p' | head -n 1 > "$RDB_EXP_FILE" || true
   cli CONFIG SET appendonly yes >/dev/null || abort_migration "CONFIG SET appendonly yes failed"
 
   w=""
@@ -97,13 +101,24 @@ elif [ -f "$DATA_DIR/dump.rdb" ] && ! has_manifest; then
   done
 
   cli DBSIZE | sed 's/^(integer) //' | tr -d '\r' > "$AOF_KEYS_FILE"
-  awk '
+  cli INFO stats 2>/dev/null | tr -d '\r' | sed -n 's/^expired_keys://p' | head -n 1 > "$AOF_EXP_FILE" || true
+  exp_before=0
+  if [ -r "$RDB_EXP_FILE" ] && read -r v < "$RDB_EXP_FILE" 2>/dev/null; then
+    case "$v" in ''|*[!0-9]*) ;; *) exp_before=$v ;; esac
+  fi
+  exp_after=0
+  if [ -r "$AOF_EXP_FILE" ] && read -r v < "$AOF_EXP_FILE" 2>/dev/null; then
+    case "$v" in ''|*[!0-9]*) ;; *) exp_after=$v ;; esac
+  fi
+  awk -v exp_before="$exp_before" -v exp_after="$exp_after" '
     NR == FNR { pre_n++; pre = $0; next }
     { post_n++; post = $0 }
     END {
       if (pre_n != 1 || post_n != 1) exit 1
       if (pre !~ /^[0-9]+$/ || post !~ /^[0-9]+$/) exit 1
-      if ((post + 0) < (pre + 0)) exit 1
+      delta = (exp_after + 0) - (exp_before + 0)
+      if (delta < 0) delta = 0
+      if ((post + delta) < (pre + 0)) exit 1
     }
   ' "$RDB_KEYS_FILE" "$AOF_KEYS_FILE" || abort_migration "DBSIZE parity check failed"
   cleanup_tmp

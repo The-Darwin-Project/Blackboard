@@ -361,6 +361,33 @@ class TestWorkerStatusCodecAndReporter:
         parsed = mod.parse_worker_status(await redis.get(WORKER_STATUS_KEY))
         assert parsed is not None and parsed["consumer_ts"] == pytest.approx(clock())
 
+    async def test_worker_status_reporter_advance_ts_false_publishes_status_without_refreshing_consumer_ts(self) -> None:
+        mod = sut("src.state.archive_worker_status")
+        redis = await make_lua_redis()
+        clock = Clock()
+        boot_ts = clock()
+        pool = FakePoolStatus(breaker_state="closed", last_error=None)
+        guard = FakeSchemaGuardStatus(wedged=False, attempts=0)
+        reporter = mod.WorkerStatusReporter(redis, pool=pool, schema_guard=guard, clock=clock)
+
+        assert await reporter.report("consumer", force=True) is True
+        clock.t += 120.0
+        pool.breaker_state = "open"
+        pool.last_error = "OSError"
+        guard.wedged = True
+        guard.attempts = 2
+
+        assert await reporter.report("consumer", advance_ts=False, force=True) is True
+        assert reporter.consumer_ts == pytest.approx(boot_ts)
+        parsed = mod.parse_worker_status(await redis.get(WORKER_STATUS_KEY))
+        assert parsed is not None
+        assert parsed["consumer_ts"] == pytest.approx(boot_ts)
+        assert parsed["updated_at"] == pytest.approx(clock())
+        assert parsed["breaker_state"] == "open"
+        assert parsed["last_error"] == "OSError"
+        assert parsed["schema_wedged"] is True
+        assert parsed["schema_attempts"] == 2
+
 
 class TestArchiveAlertEvaluatorHysteresis:
     """T-5 / T-6 / Probe 3: 3-signal hysteresis, cooldown, worker_external gate, and [RESOLVED]."""
@@ -661,6 +688,29 @@ class TestObservabilityWiringAndEndpoint:
         c_cancel.redis_health = _health_snapshot(clock, archive_dead=1)
         with pytest.raises(asyncio.CancelledError):
             await c_cancel._evaluate_archive_alerts()
+
+    async def test_flow_collector_evaluate_archive_alerts_catches_unexpected_evaluate_error(self) -> None:
+        fc_mod = sut("src.observers.flow_collector")
+        clock = Clock()
+        bb = SimpleNamespace(redis=None)
+        sched = SimpleNamespace(metrics={"reconcile_count": 0, "error_count": 0})
+        sent: list[str] = []
+
+        async def _notify(msg: str) -> None:
+            sent.append(msg)
+
+        def _boom(_health: Any) -> list[str]:
+            raise RuntimeError("eval boom")
+
+        collector = fc_mod.FlowCollector(
+            scheduler=sched,
+            blackboard=bb,
+            infra_notify=_notify,
+            alert_evaluator=SimpleNamespace(evaluate=_boom),
+        )
+        collector.redis_health = _health_snapshot(clock, archive_dead=2)
+        await collector._evaluate_archive_alerts()
+        assert sent == []
 
     async def test_slack_post_infra_alert_guards_escapes_truncates_and_times_out(self, monkeypatch) -> None:
         # Empty channel / None app guards

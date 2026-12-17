@@ -130,6 +130,14 @@ if cmd == "INFO persistence":
         sys.stdout.write("# Persistence\\r\\naof_rewrite_in_progress:1\\r\\naof_rewrite_scheduled:0\\r\\naof_last_bgrewrite_status:ok\\r\\n")
     sys.exit(0)
 
+if cmd == "INFO stats":
+    if (stub_dir / "aof_configured").exists():
+        exp = os.environ.get("STUB_POST_EXPIRED", "0")
+    else:
+        exp = os.environ.get("STUB_PRE_EXPIRED", "0")
+    sys.stdout.write("# Stats\\r\\nexpired_keys:" + exp + "\\r\\n")
+    sys.exit(0)
+
 if cmd == "SHUTDOWN":
     (stub_dir / "shutdown.req").write_text("1")
     sys.exit(0)
@@ -445,5 +453,70 @@ class TestRedisAofMigrationHardening:
         assert res.proc.returncode != 0
         assert res.read_json("death_state.json") is not None
         assert not (data_dir / "appendonlydir").exists()
+        assert not (data_dir / ".aof_migrated_ok").exists()
+        assert res.read_json("exec_env.json") is None
+
+    def test_l_ttl_key_expiry_during_rewrite_passes_parity_check(self, tmp_path):
+        data_dir = tmp_path / "data"
+        data_dir.mkdir()
+        (data_dir / "dump.rdb").write_bytes(b"RDB_PAYLOAD")
+
+        res = AofMigrateDriver().run(
+            tmp_path,
+            env_overrides={
+                "STUB_PRE_DBSIZE": "(integer) 10",
+                "STUB_POST_DBSIZE": "8",
+                "STUB_PRE_EXPIRED": "5",
+                "STUB_POST_EXPIRED": "7",
+            },
+        )
+        assert res.proc.returncode == 0, res.proc.stderr
+        assert (data_dir / ".aof_migrated_ok").exists()
+        assert not (data_dir / ".rdb_exp.tmp").exists()
+        assert not (data_dir / ".aof_exp.tmp").exists()
+        assert res.read_json("exec_env.json") is not None
+
+    def test_m_uncompensated_key_drop_with_equal_expired_keys_aborts(self, tmp_path):
+        data_dir = tmp_path / "data"
+        data_dir.mkdir()
+        (data_dir / "dump.rdb").write_bytes(b"RDB_PAYLOAD")
+
+        res = AofMigrateDriver().run(
+            tmp_path,
+            env_overrides={
+                "STUB_PRE_DBSIZE": "(integer) 10",
+                "STUB_POST_DBSIZE": "8",
+                "STUB_PRE_EXPIRED": "5",
+                "STUB_POST_EXPIRED": "5",
+            },
+        )
+        assert res.proc.returncode != 0
+        assert res.read_json("death_state.json") is not None
+        assert not (data_dir / "appendonlydir").exists()
+        assert not (data_dir / ".aof_migrated_ok").exists()
+        assert (data_dir / "dump.rdb.pre-aof").read_bytes() == b"RDB_PAYLOAD"
+        assert res.read_json("exec_env.json") is None
+
+    def test_n_cp_failure_aborts_nonzero_before_starting_redis_server(self, tmp_path):
+        data_dir = tmp_path / "data"
+        data_dir.mkdir()
+        rdb = data_dir / "dump.rdb"
+        rdb.write_bytes(b"RDB_PAYLOAD")
+        if os.geteuid() != 0:
+            rdb.chmod(0o000)
+        else:
+            bin_dir = tmp_path / "bin"
+            bin_dir.mkdir(parents=True, exist_ok=True)
+            cp_stub = bin_dir / "cp"
+            cp_stub.write_text("#!/bin/sh\nexit 1\n")
+            cp_stub.chmod(0o755)
+        try:
+            res = AofMigrateDriver().run(tmp_path)
+        finally:
+            rdb.chmod(0o644)
+
+        assert res.proc.returncode != 0
+        assert res.events() == []
+        assert not (data_dir / "dump.rdb.pre-aof").exists()
         assert not (data_dir / ".aof_migrated_ok").exists()
         assert res.read_json("exec_env.json") is None

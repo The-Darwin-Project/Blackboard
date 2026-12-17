@@ -78,9 +78,9 @@ class WorkerStatusReporter:
         self.consumer_ts = self.sweeper_ts = float(clock())
         self._last_publish: float | None = None
 
-    async def report(self, loop_name: str, *, force: bool = False) -> bool:
+    async def report(self, loop_name: str, *, force: bool = False, advance_ts: bool = True) -> bool:
         now = float(self._clock())
-        if loop_name == "consumer": self.consumer_ts = now
+        if loop_name == "consumer" and advance_ts: self.consumer_ts = now
         elif loop_name == "sweeper": self.sweeper_ts = now
         if not force and loop_name == "consumer" and self._last_publish is not None and (now - self._last_publish) < self._interval:
             return True

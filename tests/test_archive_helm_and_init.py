@@ -199,7 +199,7 @@ class TestHelmRedisHardening:
         sp = redis_c["startupProbe"]
         assert sp["tcpSocket"]["port"] == 6379
         assert sp["periodSeconds"] == 10
-        assert sp["failureThreshold"] == 42
+        assert sp["failureThreshold"] == 72
         assert redis_c["resources"] == {
             "requests": {"memory": "8Gi", "cpu": "100m"},
             "limits": {"memory": "8Gi", "cpu": 6},

@@ -350,8 +350,8 @@ The `darwin-archivist` worker moves closed events from Redis into the PostgreSQL
 | `archive.readEnabled` | `false` | Brain `ARCHIVE_READ_ENABLED`: cold read fallback for events, reports, and the closed list |
 | `redis.maxmemory` | `""` | When empty, Redis runs unbounded. When set (for example `"4608mb"`), Helm renders `--maxmemory <v> --maxmemory-policy noeviction`. Keep it at or below about 55–60% of the memory limit to leave fork headroom. |
 | `redis.persistence.enabled` | `true` | AOF (`everysec`) plus hourly RDB, migrated once from `dump.rdb` by `files/redis-aof-migrate.sh`. |
-| `redis.persistence.size` / `redis.resources` | `20Gi` / req `8Gi`/`100m`, lim `8Gi`/`6` | Guaranteed `8Gi`/`8Gi` memory sized for archive headroom. The PVC is grow-only (`Prune=false`). |
-| `knowledgeGraph.resources` | req `4Gi`/`250m`, lim `4Gi`/`"2"` CPU | Guaranteed `4Gi`/`4Gi` memory (`250m` CPU request, `"2"` CPU limit) sized for the archive database load |
+| `redis.persistence.size` / `redis.resources` | `20Gi` / req `8Gi`/`100m`, lim `8Gi`/`6` | Memory-guaranteed `8Gi`/`8Gi` reservation (`requests.memory == limits.memory`, `Burstable` QoS due to bursty CPU limits) sized for archive headroom. The PVC is grow-only (`Prune=false`). |
+| `knowledgeGraph.resources` | req `4Gi`/`250m`, lim `4Gi`/`"2"` CPU | Memory-guaranteed `4Gi`/`4Gi` reservation (`requests.memory == limits.memory`, `Burstable` QoS due to `250m` CPU request / `"2"` CPU limit) sized for the archive database load |
 
 ### Environment Variables
 
@@ -397,7 +397,7 @@ curl -s http://<brain-host>/health/archive
 
 ### Runbooks
 
-- **Redis AOF migration (one-time).** Turning on AOF over an existing `dump.rdb` would start Redis empty. When there is no AOF manifest, the entrypoint atomically backs up `dump.rdb` via `dump.rdb.pre-aof.tmp` to `dump.rdb.pre-aof`, starts a temporary server with `--save "" --bind 127.0.0.1 --appendonly no` (skipping a final RDB save on `SHUTDOWN` and keeping PodIP closed to clients during migration), loads `dump.rdb`, switches AOF on, waits for the rewrite (failing fast on `aof_last_bgrewrite_status:err`), verifies strict numeric `DBSIZE` parity (`post >= pre`), executes bounded `SHUTDOWN`, writes `.aof_migrated_ok` only after a clean exit, and runs `unset REDISCLI_AUTH` before `exec redis-server`. A `420s` `startupProbe` (`periodSeconds: 10`, `failureThreshold: 42`) guards multi-GB RDB loads and migration before `livenessProbe` runs.
+- **Redis AOF migration (one-time).** Turning on AOF over an existing `dump.rdb` would start Redis empty. When there is no AOF manifest, the entrypoint atomically backs up `dump.rdb` via `dump.rdb.pre-aof.tmp` to `dump.rdb.pre-aof`, starts a temporary server with `--save "" --bind 127.0.0.1 --appendonly no` (skipping a final RDB save on `SHUTDOWN` and keeping PodIP closed to clients during migration), loads `dump.rdb` (bounded by `AOF_PING_TIMEOUT_S`, default `300s`), switches AOF on, waits for the rewrite (failing fast on `aof_last_bgrewrite_status:err`), verifies strict numeric `DBSIZE` parity accounting for keys expired during migration via `INFO stats` `expired_keys` delta (`post + max(0, exp_after - exp_before) >= pre`), executes bounded `SHUTDOWN`, writes `.aof_migrated_ok` only after a clean exit, and runs `unset REDISCLI_AUTH` before `exec redis-server`. A `720s` `startupProbe` (`periodSeconds: 10`, `failureThreshold: 72`) guards multi-GB RDB loads and migration before `livenessProbe` runs.
   - Before: record `DBSIZE`, confirm free disk is at least 2× `dump.rdb`, and test in staging.
   - After: `DBSIZE` matches, `appendonlydir/` has a manifest (`has_manifest`), and `.aof_migrated_ok` is written. `dump.rdb.pre-aof` is kept across Boot #1 (and across any failed/aborted migration) and deleted on Boot #2+ only when both `has_manifest` and `.aof_migrated_ok` are present.
   - Rollback: scale to 0, restore `dump.rdb.pre-aof` over `dump.rdb`, delete `appendonlydir/`, and deploy the previous chart.

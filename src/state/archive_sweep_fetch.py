@@ -18,7 +18,7 @@ def safe_doc_version(raw: str) -> int | None:
     """Parse Redis event JSON for sweeper CAS TTL: missing/None->0, corrupt/non-dict/bool/<0->None."""
     try:
         doc = json.loads(raw)
-    except (ValueError, TypeError):
+    except (ValueError, TypeError, RecursionError):
         return None
     if not isinstance(doc, dict):
         return None

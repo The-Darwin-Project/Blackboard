@@ -499,6 +499,14 @@ class TestT3SweeperCorruptJsonGuard:
         fetch = sut("src.state.archive_sweep_fetch")
         assert fetch.safe_doc_version(raw) is None
 
+    def test_safe_doc_version_handles_deeply_nested_json_recursion_error(self, monkeypatch):
+        fetch = sut("src.state.archive_sweep_fetch")
+        deep_raw = ('{"a":' * 1150) + "1" + ("}" * 1150)
+        # Python <=3.14 _json raises RecursionError (-> None); Python 3.15+ iterative _json parses dict (-> 0).
+        assert fetch.safe_doc_version(deep_raw) in (None, 0)
+        monkeypatch.setattr(fetch.json, "loads", MagicMock(side_effect=RecursionError("max depth")))
+        assert fetch.safe_doc_version('{"doc_version": 1}') is None
+
     @pytest.mark.parametrize(("raw", "expected"), [
         ('{"id": "evt-1"}', 0),
         ('{"doc_version": null}', 0),

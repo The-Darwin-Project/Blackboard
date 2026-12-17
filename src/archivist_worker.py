@@ -76,11 +76,12 @@ async def main() -> None:
         touch_health(BOOT_FILE)
         if reporter is not None:
             await reporter.report("consumer", force=True)
-        report_consumer = (lambda: reporter.report("consumer")) if reporter else None
+        on_tick_c = (lambda: reporter.report("consumer", advance_ts=consumer.healthy)) if reporter else None
+        on_err_c = (lambda: reporter.report("consumer", advance_ts=False)) if reporter else None
         await asyncio.gather(  # BLMOVE blocks block_s when idle; backoff only grows on outage
             _loop(stop, consumer.drain_once, "consumer", interval_s=0.1,
                   delay_s=lambda: consumer.next_delay_s, healthy=lambda: consumer.healthy,
-                  on_tick=report_consumer, on_error=report_consumer),
+                  on_tick=on_tick_c, on_error=on_err_c),
             _loop(stop, sweeper.sweep_once, "sweeper", interval_s=SWEEP_INTERVAL_S,
                   healthy=lambda: consumer.healthy, health_file=SWEEP_HEALTH_FILE,
                   on_tick=(lambda: reporter.report("sweeper")) if reporter else None))

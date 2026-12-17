@@ -205,7 +205,13 @@ class FlowCollector:
                 pass
         if target is None:
             return
-        alerts = self._alert_evaluator.evaluate(self.redis_health)
+        try:
+            alerts = self._alert_evaluator.evaluate(self.redis_health)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.warning("FlowCollector: alert evaluation failed (%s)", type(exc).__name__)
+            return
         for msg in alerts:
             try:
                 res = target(msg)

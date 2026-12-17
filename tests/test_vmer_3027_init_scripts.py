@@ -142,3 +142,18 @@ class TestEnsureDatabasesIsolation:
         assert "SURVIVED_SOURCE" in res.proc.stdout
         assert "WARN" in res.proc.stderr
         assert res.psql_calls == []
+
+    def test_valid_unix_hyphenated_postgres_user_creates_all_three_databases(self, tmp_path):
+        res = ShellInitIsolationDriver().run_sourced(
+            tmp_path / "pg_admin",
+            env_overrides={"POSTGRESQL_USER": "darwin", "POSTGRES_USER": "pg-admin"},
+        )
+        assert res.proc.returncode == 0, res.proc.stderr
+        assert "SURVIVED_SOURCE" in res.proc.stdout
+        assert len(res.psql_calls) == 3
+        for call in res.psql_calls:
+            assert "-U pg-admin" in call
+            assert "-v owner=darwin" in call
+        joined = "\n".join(res.psql_calls)
+        for db in ("darwin_iam", "knowledge_graph", "darwin_events"):
+            assert f"-v db={db}" in joined

@@ -11,7 +11,7 @@
 #    <= ~55-60% of limits.memory for fork COW headroom. No AOF when persistence is off (no volume).
 # 6. [Gotcha]: persistence on => command is files/redis-aof-migrate.sh (D-1: one-time RDB->AOF migration;
 #    plain --appendonly yes on a legacy PVC starts EMPTY). args stay the redis-server flag list ($@).
-# 7. [Pattern]: startupProbe (420s) guards multi-GB RDB load and one-time AOF migration before livenessProbe runs.
+# 7. [Pattern]: startupProbe (720s: cp + 300s RDB load + 300s AOF rewrite + 30s shutdown) protects Boot #1 RDB->AOF migration duration before opening PodIP:6379 and before livenessProbe runs.
 {{- if .Values.redis.enabled }}
 apiVersion: apps/v1
 kind: Deployment
@@ -96,7 +96,7 @@ spec:
             tcpSocket:
               port: {{ .Values.redis.port | default 6379 }}
             periodSeconds: 10
-            failureThreshold: 42
+            failureThreshold: 72
           livenessProbe:
             tcpSocket:
               port: {{ .Values.redis.port | default 6379 }}
