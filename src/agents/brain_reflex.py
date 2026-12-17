@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
 import re
 
 logger = logging.getLogger(__name__)
@@ -104,6 +105,15 @@ class ReflexSearcher:
         task = asyncio.create_task(self._search(query))
         self._pending_tasks.append(task)
 
+    def cancel(self) -> None:
+        """Cancel pending tasks and clear attempt-local state."""
+        for task in self._pending_tasks:
+            if not task.done():
+                task.cancel()
+        self._pending_tasks = []
+        self._seen_keys = set()
+        self.matched_lessons = []
+
     async def _search(self, query: str) -> list[dict]:
         """Execute lesson + knowledge search against the archivist."""
         try:
@@ -150,25 +160,38 @@ class ReflexSearcher:
                     task.cancel()
         except Exception as e:
             logger.warning(f"Reflex gather error for {self._event_id}: {e}")
+            self.cancel()
             return []
+        except BaseException:
+            self.cancel()
+            raise
 
         for task in done:
             try:
                 results = task.result()
-                for hit in results:
-                    score = hit.get("score", 0)
-                    if score < self._score_threshold:
-                        continue
-                    if hit.get("stale"):
-                        continue
-                    payload = hit.get("payload", {})
-                    key = payload.get("title") or f"{payload.get('topic', '')}:{payload.get('scope', '')}"
-                    if not key or key == ":" or key in self._seen_keys:
-                        continue
-                    self._seen_keys.add(key)
-                    self.matched_lessons.append(hit)
+            except asyncio.CancelledError:
+                continue
             except Exception as e:
                 logger.warning(f"Reflex task result error: {e}")
+                continue
+                
+            for hit in results:
+                try:
+                    score = float(hit.get("score", 0))
+                except (TypeError, ValueError):
+                    continue
+                if not math.isfinite(score):
+                    continue
+                if score < self._score_threshold:
+                    continue
+                if hit.get("stale"):
+                    continue
+                payload = hit.get("payload", {})
+                key = payload.get("title") or f"{payload.get('topic', '')}:{payload.get('scope', '')}"
+                if not key or key == ":" or key in self._seen_keys:
+                    continue
+                self._seen_keys.add(key)
+                self.matched_lessons.append(hit)
 
         self._pending_tasks = []
-        return self.matched_lessons
+        return list(self.matched_lessons)

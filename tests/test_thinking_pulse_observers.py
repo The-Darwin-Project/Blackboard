@@ -173,3 +173,71 @@ class TestPulseHistoryThinkingTally:
         a._blackboard = MagicMock()
         a._blackboard.get_event = AsyncMock(return_value=None)
         assert "Thinking pulses: 0" in await a._tool_get_pulse_history("evt-1", 10)
+
+# ---------------------------------------------------------------------------
+# T-9d: End-to-end recall drain logic
+# ---------------------------------------------------------------------------
+class TestEndToEndRecallDrain:
+    @pytest.mark.asyncio
+    async def test_executive_pulse_drains_buffer_and_adds_injected(self):
+        from src.agents.brain import Brain
+        from src.memory.pulse import Pulse
+
+        brain = Brain.__new__(Brain)
+        brain.pulse_port = MagicMock()
+        brain.pulse_port.on_pulse_batch = AsyncMock()
+        brain.blackboard = MagicMock()
+        brain.blackboard.get_event = AsyncMock(return_value=None)
+        brain._defer_wake_events = set()
+        brain._reasoning_by_event = {}
+        brain._recall_pulses_by_event = {
+            "evt-1": {
+                "service:svc": Pulse("service:svc", "service", 1.0, True),
+                "event:evt": Pulse("event:evt", "event", 1.0, True),
+                "fix:fix": Pulse("fix:fix", "fix", 1.0, True),
+                "lesson:1": Pulse("lesson:1", "lesson", 0.36, True),
+                "knowledge:2": Pulse("knowledge:2", "knowledge", 0.8, True)
+            }
+        }
+        
+        # Setup PulseTracker and LiveAPIAdapter mock
+        tracker = PulseTracker(MagicMock(), AsyncMock())
+        adapter = _observer_adapter()
+        tracker.add_observer(adapter)
+        
+        async def mock_post_batch(batch):
+            await tracker.on_pulse_batch(batch)
+            
+        brain.pulse_port.on_pulse_batch = AsyncMock(side_effect=mock_post_batch)
+
+        # 1. Preceding thinking-only pulse stays throttled and does NOT drain
+        await brain._emit_thinking_pulse("evt-1", "first thought", 0)
+        import asyncio
+        await asyncio.sleep(0)
+        assert adapter._session.send.await_count == 1
+        assert "evt-1" in brain._recall_pulses_by_event
+        
+        await brain._emit_thinking_pulse("evt-1", "first thought + more", 13)
+        await asyncio.sleep(0)
+        assert adapter._session.send.await_count == 1
+        assert "evt-1" in brain._recall_pulses_by_event
+
+        await brain._emit_executive_pulse("evt-1", [("tool:classify_event", "tool")])
+
+        # Buffer should be drained
+        assert "evt-1" not in brain._recall_pulses_by_event
+        
+        import asyncio
+        await asyncio.sleep(0)  # let observer task run
+        
+        # Verify adapter's session was called twice total (1st thinking, 2nd executive with INJECTED)
+        assert adapter._session.send.await_count == 2
+        args, kwargs = adapter._session.send.await_args
+        assert kwargs.get("end_of_turn") is True
+        text = kwargs.get("input", "")
+        assert "service:svc (1.00, INJECTED)" in text
+        assert "event:evt (1.00, INJECTED)" in text
+        assert "fix:fix (1.00, INJECTED)" in text
+        assert "lesson:1 (0.36, INJECTED)" in text
+        assert "knowledge:2 (0.80, INJECTED)" in text
+        assert "tool:classify_event (1.00, INJECTED)" in text
