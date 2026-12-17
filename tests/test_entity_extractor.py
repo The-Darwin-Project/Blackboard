@@ -32,13 +32,29 @@ import pytest
 
 @pytest.mark.asyncio
 class TestExtractEntities:
+
     async def test_normalization_and_evidence_cap_via_public_api(self):
         from src.agents.entity_extractor import extract_entities
         import json
         
         mock_response = MagicMock()
-        long_ev = "A" * 190 + " user@redhat.com " + "B" * 20
-        mock_response.text = json.dumps({"entities": [{"type": "service", "id": "darwin-brain", "properties": {}}, {"type": "service", "id": "other", "properties": {}}], "relationships": [{"from_type": "service", "from_id": "darwin-brain", "rel_type": "CALLS", "to_type": "service", "to_id": "other", "evidence": long_ev}]})
+        long_ev = "A" * 190 + " user@example.com " + "B" * 20
+        mock_response.text = json.dumps({
+            "entities": [
+                {"type": "service", "id": "darwin-brain", "properties": {}},
+                {"type": "service", "id": "other", "properties": {}},
+            ],
+            "relationships": [
+                {
+                    "from_type": "Event",
+                    "from_id": "evt-wrong",
+                    "rel_type": "AFFECTED",
+                    "to_type": "service",
+                    "to_id": "darwin-brain",
+                    "evidence": long_ev
+                },
+            ],
+        })
 
         with patch("src.agents.entity_extractor._get_client") as mock_get_client:
             mock_client = MagicMock()
@@ -53,10 +69,10 @@ class TestExtractEntities:
 
         assert len(result.relationships) == 1
         rel = result.relationships[0]
-        assert rel.from_id == "service:darwin-brain"
-        assert rel.to_id == "service:other"
+        assert rel.from_id == "event:evt-123"
+        assert rel.to_id == "service:darwin-brain"
         assert rel.source_event_id == "evt-123"
-        assert "user@redhat.com" not in rel.evidence
+        assert "user@example.com" not in rel.evidence
         assert len(rel.evidence) <= 200
         
         call_kwargs = mock_client.aio.models.generate_content.call_args.kwargs
@@ -68,6 +84,27 @@ class TestExtractEntities:
         assert "evidence" in str(schema)
 
     """Unit tests for src.agents.entity_extractor.extract_entities."""
+
+    async def test_normalization_mixed_case_service_id(self):
+        """A13: pre-prefixed mixed-case Service IDs normalize to lowercase."""
+        from src.agents.entity_extractor import extract_entities
+        import json
+        
+        mock_response = MagicMock(text=json.dumps({"entities": [{"type": "Service", "id": "Service:Darwin-Brain", "properties": {"version": "2.0"}}], "relationships": []}))
+
+        with patch("src.agents.entity_extractor._get_client") as mock_get_client:
+            mock_client = MagicMock()
+            mock_client.aio.models.generate_content = AsyncMock(return_value=mock_response)
+            mock_get_client.return_value = mock_client
+
+            result = await extract_entities(
+                event_summary={"symptom": "a"},
+                service="darwin-brain",
+            )
+
+        assert len(result.entities) == 1
+        assert result.entities[0].id == "service:darwin-brain"
+        assert result.entities[0].type == "Service"
 
     async def test_returns_structured_entities_from_valid_llm_json(self):
         """T-6: Mocked LLM returning valid JSON produces KnowledgeGraphEntities."""
@@ -93,26 +130,6 @@ class TestExtractEntities:
         assert str(call_cfg.thinking_config.thinking_level).endswith("LOW")
 
 
-    async def test_normalization_mixed_case_service_id(self):
-        """A13: pre-prefixed mixed-case Service IDs normalize to lowercase."""
-        from src.agents.entity_extractor import extract_entities
-        import json
-        
-        mock_response = MagicMock(text=json.dumps({"entities": [{"type": "Service", "id": "Service:Darwin-Brain", "properties": {"version": "2.0"}}], "relationships": []}))
-
-        with patch("src.agents.entity_extractor._get_client") as mock_get_client:
-            mock_client = MagicMock()
-            mock_client.aio.models.generate_content = AsyncMock(return_value=mock_response)
-            mock_get_client.return_value = mock_client
-
-            result = await extract_entities(
-                event_summary={"symptom": "a"},
-                service="darwin-brain",
-            )
-
-        assert len(result.entities) == 1
-        assert result.entities[0].id == "service:darwin-brain"
-        assert result.entities[0].type == "Service"
 
     async def test_timeout_returns_empty_model(self):
         """T-7: TimeoutError from LLM returns empty KnowledgeGraphEntities."""

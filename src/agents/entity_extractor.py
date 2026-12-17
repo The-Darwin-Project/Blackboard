@@ -19,9 +19,10 @@ import json
 import logging
 import os
 from typing import Any
-from ..utils.prompt_sanitize import sanitize_untrusted_line, strip_all_xml_tags
 
 from pydantic import BaseModel, Field
+
+from ..utils.prompt_sanitize import sanitize_untrusted_line, strip_all_xml_tags
 
 logger = logging.getLogger(__name__)
 
@@ -209,6 +210,10 @@ async def extract_entities(
 
         for rel in relationships:
             rel.source_event_id = eid
+            if rel.from_type.lower() == "event":
+                rel.from_id = canonical_event_id
+            if rel.to_type.lower() == "event":
+                rel.to_id = canonical_event_id
             if rel.evidence:
                 rel.evidence = sanitize_untrusted_line(strip_all_xml_tags(rel.evidence), max_len=200, redact=True)
             if rel.from_type.lower() == "service":

@@ -225,14 +225,20 @@ def _ingest_lessons(G: nx.MultiDiGraph, lessons: list, service_re: re.Pattern):
             payload.get("pattern", ""),
             payload.get("anti_pattern", ""),
             payload.get("fix_action", ""),
-            " ".join(payload.get("keywords") or [])
+            " ".join([k for k in (payload.get("keywords") if isinstance(payload.get("keywords"), list) else []) if isinstance(k, str)])
         ]))
         
         matches = service_re.finditer(text_to_search)
         for m in matches:
             anchors.add(_normalize_service(m.group(1)))
         
-        for ch in (payload.get("related_lesson_ids") or []) + (payload.get("event_references") or []) + (payload.get("keywords") or []):
+        related = payload.get("related_lesson_ids")
+        ev_refs = payload.get("event_references")
+        kws = payload.get("keywords")
+        related = related if isinstance(related, list) else []
+        ev_refs = ev_refs if isinstance(ev_refs, list) else []
+        kws = kws if isinstance(kws, list) else []
+        for ch in related + ev_refs + kws:
             if isinstance(ch, str) and ch:
                 if ch.startswith("event:"):
                     if ch in G: anchors.add(ch)
@@ -259,12 +265,9 @@ def _ingest_lessons(G: nx.MultiDiGraph, lessons: list, service_re: re.Pattern):
 
 def _cluster_communities(G: nx.MultiDiGraph) -> list:
     U = nx.Graph()
-    for u, v, d in G.edges(data=True):
+    for u, v in G.edges():
         if u != "global" and v != "global" and u != v:
             U.add_edge(u, v)
-    for n in G.nodes:
-        if n != "global" and G.degree(n) > 0 and n not in U:
-            U.add_node(n)
     connected = U
     communities = []
     if connected.number_of_nodes() > 0:
@@ -404,9 +407,10 @@ class TopologyCache:
             for k in keys_to_del:
                 del self._cache[k]
                 
-            stale_locks = [k for k, l in self._locks.items() if k not in self._cache and not l.locked()]
-            for k in stale_locks:
-                del self._locks[k]
+            if len(self._locks) > 256:
+                stale_locks = [k for k, l in self._locks.items() if k not in self._cache and not l.locked()]
+                for k in stale_locks:
+                    del self._locks[k]
 
             if cache_key not in self._locks:
                 self._locks[cache_key] = asyncio.Lock()

@@ -38,7 +38,7 @@ def test_strip_all_xml_tags_linear_performance():
 def test_kg_sanitize():
     assert "alert(1)" in _sanitize("<script>alert(1)</script>")
     # redact PII
-    assert "user@redhat.com" not in _sanitize("email user@redhat.com please")
+    assert "user@example.com" not in _sanitize("email user@example.com please")
     # defangs [!call:foo]
     assert "[!call:foo]" not in _sanitize("test [!call:foo] data")
     assert "[!call" not in _sanitize("test [!call:foo] data")

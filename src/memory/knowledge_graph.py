@@ -14,7 +14,7 @@
 # 8. [Constraint]: Two semaphores share one pool (max_size=4). _KG_SEMAPHORE
 #    (internal: upsert_entities, has_entity, query_related, _resolve_service_id)
 #    is uncapped relative to pool size. _KG_PUBLIC_SEMAPHORE (unauthenticated
-#    REST reads: list_services, get_service_detail, get_stats) is capped well
+#    REST reads: list_services, get_service_detail, get_stats, get_full_graph, get_full_graph_with_status) is capped well
 #    below pool max_size so bursty public polling can never claim every
 #    connection -- internal writes always have at least one free to acquire.
 #    Do not raise _KG_PUBLIC_SEMAPHORE's count above (pool max_size - 1), and
@@ -89,7 +89,7 @@ async def _acquire(pool: Any):
 # agent output and are persisted with no TTL. graph_recall.py sanitizes on
 # read, but that is the only current consumer of query_related -- any future
 # reader would inherit unsanitized data. Strip tag-like sequences at write
-# time too, as defense-in-depth (same _TAG_RE pattern as graph_recall.py).
+# time too, as defense-in-depth.
 
 def _sanitize(text: Any) -> str:
     """Strip tag-like sequences from a string before it is persisted."""

@@ -134,3 +134,25 @@ async def test_topology_cache_and_aexit_order():
         # C0 is not global
         c0_nodes = [n["id"] for n in topo["nodes"] if n.get("community") == "C0"]
         assert "global" not in c0_nodes
+
+
+def test_topology_global_only_orphan_regression():
+    """T-8 global-only orphan regression: les-orphan stays global, malformed keywords do not crash."""
+    from src.memory.topology_assembler import build_topology
+    
+    graph_data = {"entities": [], "relationships": []}
+    lessons = [
+        {"id": "les-orphan", "payload": {"title": "L1", "keywords": "not-a-list"}}
+    ]
+    
+    topo = build_topology(graph_data, [], [], lessons)
+    
+    nodes = topo.get("nodes", [])
+    orphan_node = next((n for n in nodes if n["id"] == "lesson:les-orphan"), None)
+    assert orphan_node is not None
+    assert orphan_node.get("community") == "global"
+    
+    communities = topo.get("communities", [])
+    assert any(c["id"] == "global" for c in communities)
+    
+    # We do NOT assert that `c.get("neurons", [])` exists because communities don't have a neurons list.
