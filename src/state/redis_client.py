@@ -53,12 +53,16 @@ class RedisClient:
         port: Optional[Union[int, str]] = None,
         password: Optional[str] = None,
         db: int = 0,
+        max_connections: Optional[int] = None,
     ):
         self.host = host or os.getenv("REDIS_HOST", "localhost")
         raw_port = port if port is not None else os.getenv("REDIS_PORT", "6379")
         self.port = sanitize_redis_port(raw_port)
         self.password = password or os.getenv("REDIS_PASSWORD", "")
         self.db = db
+        # When set, a bounded BlockingConnectionPool is used: exhaustion waits up to
+        # POOL_TIMEOUT_S then raises redis.exceptions.ConnectionError("No connection available.").
+        self.max_connections = max_connections
         self._client: Optional["Redis"] = None
     
     @property
@@ -87,12 +91,7 @@ class RedisClient:
         
         for attempt in range(1, REDIS_RETRY_ATTEMPTS + 1):
             try:
-                self._client = redis.Redis.from_url(
-                    self.url,
-                    decode_responses=True,
-                    socket_timeout=30,
-                    socket_connect_timeout=10,
-                )
+                self._client = self._build_client()
                 # Verify connection
                 await self.ping()
                 logger.info(f"Redis connection established (attempt {attempt})")
@@ -117,6 +116,17 @@ class RedisClient:
             f"Failed to connect to Redis after {REDIS_RETRY_ATTEMPTS} attempts: {last_error}"
         )
     
+    POOL_TIMEOUT_S = 30.0
+
+    def _build_client(self) -> "Redis":
+        opts = {"decode_responses": True, "socket_timeout": 30, "socket_connect_timeout": 10}
+        if self.max_connections:
+            pool = redis.BlockingConnectionPool.from_url(
+                self.url, max_connections=int(self.max_connections), timeout=self.POOL_TIMEOUT_S, **opts,
+            )
+            return redis.Redis.from_pool(pool)  # client owns the pool -> aclose() disconnects it
+        return redis.Redis.from_url(self.url, **opts)
+
     async def ping(self) -> bool:
         """
         Health check - test Redis connectivity.

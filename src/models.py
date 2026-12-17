@@ -375,6 +375,9 @@ class TurnAttachment(BaseModel):
     size_bytes: int = 0
     data_url: Optional[str] = None
     text_content: Optional[str] = None
+    # VMER-2983: cold-archive 90d binary pruning markers (data_url dropped, metadata kept)
+    binary_pruned_at: Optional[str] = None
+    binary_pruned: bool = False
 
 
 class ConversationTurn(BaseModel):
@@ -561,6 +564,10 @@ class EventDocument(BaseModel):
     token_usage: Optional[dict[str, int]] = Field(None, description="Token usage totals stamped at event close")
     red_locked_at: Optional[float] = Field(None, description="Timestamp when QE locked failing ATDD acceptance criteria")
     atdd_cycle_sec: Optional[float] = Field(None, description="ATDD cycle duration (seconds from red_locked_at to green_verified)")
+    # VMER-2983: cold-archive tiering (PG upsert guard, follow-up lineage, 90d binary pruning)
+    doc_version: int = Field(0, description="Monotonic write counter; guards PG archive upserts against stale writes")
+    followup_from: Optional[str] = Field(None, description="Parent closed event id when this event is a follow-up")
+    binary_pruned_at: Optional[str] = Field(None, description="ISO timestamp when archived binary payloads were pruned")
 
 
 # =============================================================================
