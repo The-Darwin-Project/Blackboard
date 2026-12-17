@@ -497,6 +497,93 @@ def test_first_image_tag(images, expected):
     assert ArgoCDObserver._first_image_tag(images) == expected
 
 
+@pytest.mark.asyncio
+async def test_extracts_gitops_source_from_multisource_chart_first():
+    obs = _make_observer()
+    app = _make_application(resources=[_deployment_resource(name="my-service")])
+    app["spec"].pop("source", None)
+    app["spec"]["sources"] = [
+        {
+            "repoURL": "https://github.com/org/blackboard.git",
+            "path": "helm",
+            "helm": {"valueFiles": ["values.yaml", "$values/darwin-blackboard/values.yaml"]},
+        },
+        {
+            "repoURL": "https://gitlab.example.com/org/openshift-gitops.git",
+            "targetRevision": "main",
+            "ref": "values",
+        },
+    ]
+    app["status"]["summary"] = {"images": ["quay.io/org/image:1784816083-29211b5"]}
+
+    await obs._process_application(app, suppress_callbacks=True)
+
+    obs.blackboard.update_service_discovery.assert_called_once_with(
+        name="test-namespace/my-service",
+        version="1784816083-29211b5",
+        gitops_repo_url="https://github.com/org/blackboard.git",
+        gitops_config_path="helm",
+    )
+
+
+@pytest.mark.asyncio
+async def test_extracts_gitops_source_from_multisource_values_ref_first():
+    obs = _make_observer()
+    app = _make_application(resources=[_deployment_resource(name="my-service")])
+    app["spec"].pop("source", None)
+    app["spec"]["sources"] = [
+        "non-dict-ignored",
+        None,
+        {
+            "repoURL": "https://gitlab.example.com/org/openshift-gitops.git",
+            "targetRevision": "main",
+            "ref": "values",
+        },
+        {
+            "repoURL": "https://github.com/org/blackboard.git",
+            "path": "helm",
+        },
+    ]
+    app["status"]["summary"] = {"images": ["quay.io/org/image:1784816083-29211b5"]}
+
+    await obs._process_application(app, suppress_callbacks=True)
+
+    obs.blackboard.update_service_discovery.assert_called_once_with(
+        name="test-namespace/my-service",
+        version="1784816083-29211b5",
+        gitops_repo_url="https://github.com/org/blackboard.git",
+        gitops_config_path="helm",
+    )
+
+
+@pytest.mark.asyncio
+async def test_extracts_gitops_source_from_multisource_helm_chart_without_path():
+    obs = _make_observer()
+    app = _make_application(resources=[_deployment_resource(name="my-service")])
+    app["spec"].pop("source", None)
+    app["spec"]["sources"] = [
+        {
+            "repoURL": "https://gitlab.example.com/org/openshift-gitops.git",
+            "ref": "values",
+        },
+        {
+            "repoURL": "https://charts.example.com/repo",
+            "chart": "darwin-chart",
+            "targetRevision": "1.2.3",
+        },
+    ]
+    app["status"]["summary"] = {"images": ["quay.io/org/image:v1.2.3"]}
+
+    await obs._process_application(app, suppress_callbacks=True)
+
+    obs.blackboard.update_service_discovery.assert_called_once()
+    kwargs = obs.blackboard.update_service_discovery.call_args.kwargs
+    assert kwargs["name"] == "test-namespace/my-service"
+    assert kwargs["version"] == "v1.2.3"
+    assert kwargs["gitops_repo_url"] == "https://charts.example.com/repo"
+    assert kwargs["gitops_config_path"] in (None, "")
+
+
 # =========================================================================
 # Test 9: Non-Deployment resources are ignored
 # =========================================================================

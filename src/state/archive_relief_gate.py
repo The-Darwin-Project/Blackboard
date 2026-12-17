@@ -40,3 +40,7 @@ class IntervalGate:
             return False
         self._last = now
         return True
+
+    def mark(self, now: float | None = None) -> None:
+        """Record a timestamp directly without evaluating allow()."""
+        self._last = self._clock() if now is None else now

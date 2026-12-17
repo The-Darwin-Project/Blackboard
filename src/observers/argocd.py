@@ -60,6 +60,22 @@ def _load_name_mapping() -> dict[str, str]:
         return {}
 
 
+def _extract_app_source(spec: dict[str, Any]) -> dict[str, Any]:
+    """Resolve the primary GitOps/chart source from spec.source or spec.sources[]."""
+    source = spec.get("source")
+    if isinstance(source, dict) and source:
+        return source
+    sources = spec.get("sources")
+    if isinstance(sources, list):
+        for src in sources:
+            if isinstance(src, dict) and (src.get("path") or src.get("chart")):
+                return src
+        for src in sources:
+            if isinstance(src, dict) and src.get("repoURL") and not src.get("ref"):
+                return src
+    return {}
+
+
 class ArgoCDObserver:
     """Watches ArgoCD Application CRs and fires callbacks on health/sync state changes."""
 
@@ -315,7 +331,7 @@ class ArgoCDObserver:
         spec = app.get("spec") or {}
         automated = "automated" in (spec.get("syncPolicy") or {})
 
-        source = spec.get("source") or {}
+        source = _extract_app_source(spec)
         gitops_repo_url = source.get("repoURL") or ""
         gitops_config_path = source.get("path") or ""
         images = (status.get("summary") or {}).get("images") or []

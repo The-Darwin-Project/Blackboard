@@ -18,6 +18,7 @@ async def build(redis, closers: list) -> tuple:
     from src.state import archive_rebuild as ar, archive_relief as al, archive_report_writer as aw
     from src.state import archive_repo_pg as ep, archive_reports_pg as rp
     from src.state import archive_schema_guard as sg, archive_sweeper as asw
+    from src.state.archive_worker_status import WorkerStatusReporter
     from src.state.blackboard import BlackboardState
     pool = ap.ArchiveDatabasePool(read_only=False)
     closers.append(pool.close)
@@ -39,4 +40,5 @@ async def build(redis, closers: list) -> tuple:
     rebuilder = ar.ArchiveRebuilder(redis=redis, event_repo=events, archivist=archivist)
     sweeper = asw.ArchiveBackfillSweeper(redis=redis, event_repo=events, blackboard=bb,
                                          report_repo=reports, relief=relief, rebuilder=rebuilder)
+    consumer.status_reporter = WorkerStatusReporter(redis, pool=pool, schema_guard=guard)
     return consumer, sweeper

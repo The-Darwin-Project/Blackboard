@@ -67,6 +67,71 @@ class TestHelmArchivistDeployment:
         assert proc.returncode != 0
         assert "archivist" in proc.stderr.lower()
 
+    def test_helm_worker_sweeper_liveness_max_age_default_is_720(self):
+        v = yaml.safe_load((HELM_DIR / "values.yaml").read_text())
+        assert v["archivistWorker"]["sweeperLivenessMaxAgeSeconds"] == 720
+
+    def test_helm_worker_liveness_probe_checks_dual_heartbeats_and_boot_grace(self, helm, enabled_render, tmp_path):
+        import sys
+        import os
+
+        dep = enabled_render.find("Deployment", "archivist")
+        assert dep is not None
+        cmd = HelmManifests.container(dep)["livenessProbe"]["exec"]["command"]
+        assert cmd[:2] in (["python", "-c"], ["python3", "-c"])
+        script = cmd[2]
+        for marker in ("/tmp/.archivist_healthy", "/tmp/.archivist_sweeper_healthy", "/tmp/.archivist_boot", "300", "720"):
+            assert marker in script, f"Expected {marker!r} in liveness probe script: {script}"
+
+        custom_dep = helm.render(ENABLED, "archivistWorker.sweeperLivenessMaxAgeSeconds=900").find("Deployment", "archivist")
+        assert "900" in HelmManifests.container(custom_dep)["livenessProbe"]["exec"]["command"][2]
+
+        healthy_f = tmp_path / ".archivist_healthy"
+        sweeper_f = tmp_path / ".archivist_sweeper_healthy"
+        boot_f = tmp_path / ".archivist_boot"
+        isolated = (
+            script.replace("/tmp/.archivist_sweeper_healthy", str(sweeper_f))
+            .replace("/tmp/.archivist_healthy", str(healthy_f))
+            .replace("/tmp/.archivist_boot", str(boot_f))
+        )
+
+        def _run_probe() -> int:
+            return subprocess.run([sys.executable, "-c", isolated], capture_output=True, text=True, timeout=10).returncode
+
+        import time
+        now = time.time()
+
+        # 0. Missing .archivist_healthy (OSError) -> exit 1; healthy present without boot/sweeper -> exit 1
+        assert _run_probe() == 1
+        healthy_f.write_text("1")
+        os.utime(healthy_f, (now - 10, now - 10))
+        assert _run_probe() == 1
+
+        # 1. Healthy fresh + boot fresh + sweeper absent -> pass (startup grace)
+        boot_f.write_text("1")
+        os.utime(boot_f, (now - 10, now - 10))
+        assert _run_probe() == 0
+
+        # 2. Healthy fresh + boot stale (>=720s) + sweeper absent -> fail
+        os.utime(boot_f, (now - 725, now - 725))
+        assert _run_probe() != 0
+
+        # 3. Healthy fresh + boot fresh + sweeper stale (>=720s) -> fail
+        os.utime(boot_f, (now - 10, now - 10))
+        sweeper_f.write_text("1")
+        os.utime(sweeper_f, (now - 725, now - 725))
+        assert _run_probe() != 0
+
+        # 4. Healthy stale (>=300s) + sweeper fresh -> fail
+        os.utime(healthy_f, (now - 305, now - 305))
+        os.utime(sweeper_f, (now - 10, now - 10))
+        assert _run_probe() != 0
+
+        # 5. Healthy fresh + sweeper fresh (even if boot is old) -> pass
+        os.utime(healthy_f, (now - 10, now - 10))
+        os.utime(boot_f, (now - 2000, now - 2000))
+        assert _run_probe() == 0
+
 
 class TestHelmBrainArchiveEnv:
     """Given the Brain Deployment, When rendered, Then archive tiering env is wired from values."""
@@ -129,18 +194,40 @@ class TestHelmRedisHardening:
                    if d["kind"] == "PersistentVolumeClaim" and d["metadata"]["name"].endswith("-redis-data"))
         assert "Prune=false" in str((pvc["metadata"].get("annotations") or {}).values())
 
+    def test_helm_redis_startup_probe_and_rendered_resources(self, default_render):
+        redis_c = HelmManifests.container(default_render.deployment("-redis"))
+        sp = redis_c["startupProbe"]
+        assert sp["tcpSocket"]["port"] == 6379
+        assert sp["periodSeconds"] == 10
+        assert sp["failureThreshold"] == 42
+        assert redis_c["resources"] == {
+            "requests": {"memory": "8Gi", "cpu": "100m"},
+            "limits": {"memory": "8Gi", "cpu": 6},
+        }
+        kg_c = HelmManifests.container(default_render.deployment("-kg-postgres"))
+        assert kg_c["resources"] == {
+            "requests": {"memory": "4Gi", "cpu": "250m"},
+            "limits": {"memory": "4Gi", "cpu": "2"},
+        }
+
 
 class TestHelmArchiveValues:
     """Given 7d warm + PG cold tiers, When values load, Then sizing and toggles match the rollout plan."""
 
     def test_helm_values_sizing_and_archive_toggles(self):
         v = yaml.safe_load((HELM_DIR / "values.yaml").read_text())
+        assert v["redis"]["resources"]["requests"]["memory"] == "8Gi"
+        assert v["redis"]["resources"]["requests"]["cpu"] == "100m"
         assert v["redis"]["resources"]["limits"]["memory"] == "8Gi"
+        assert str(v["redis"]["resources"]["limits"]["cpu"]) == "6"
         assert v["redis"]["persistence"]["size"] == "20Gi"
         assert v["redis"]["maxmemory"] == "" and v["redis"]["image"]["tag"] == "7-alpine"
         kg = v["knowledgeGraph"]
         assert kg["persistence"]["size"] == "20Gi"
-        assert kg["resources"]["limits"]["memory"] == "2Gi" and str(kg["resources"]["limits"]["cpu"]) == "1"
+        assert kg["resources"]["requests"]["memory"] == "4Gi"
+        assert kg["resources"]["requests"]["cpu"] == "250m"
+        assert kg["resources"]["limits"]["memory"] == "4Gi"
+        assert str(kg["resources"]["limits"]["cpu"]) == "2"
         assert v["archivistWorker"]["enabled"] is False
         assert v["archive"]["readEnabled"] is False
 

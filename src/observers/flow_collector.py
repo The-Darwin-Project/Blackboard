@@ -7,17 +7,19 @@
 # 5. [Constraint]: No Brain logic. No LLM. Pure data collection + persistence. TokenMeter / QuotaTracker via DI is permitted (counters, not LLM code).
 # 6. [Pattern]: aligner.pending_count is a sync property (in-memory counter) read unawaited — mirrors headhunter.pending_count pattern.
 # 7. [Pattern]: quota_tracker / quota_registry support either an instance or lazy getter callable so FlowCollector sees QuotaTracker / QuotaPoolRegistry once initialized.
-# 8. [Pattern]: Redis memory/archive gauges (VMER-2983) are a side-channel dict (self.redis_health), NOT FlowSnapshot
-#    fields (snapshot schema has UI parity tests); maxmemory == 0 -> ratio -1; ratio >= 0.8 logs a warning.
+# 8. [Pattern]: Redis memory/archive gauges, worker_status, and collected_at (VMER-2983) are a side-channel dict
+#    (self.redis_health), NOT FlowSnapshot fields (snapshot schema has UI parity tests); maxmemory == 0 -> ratio -1;
+#    ratio >= 0.8 logs a warning. ArchiveAlertEvaluator runs only when lazy infra_notify resolves non-None.
 """FlowCollector: periodic snapshot of system flow health, persisted to Redis."""
 from __future__ import annotations
 
 import asyncio
+import inspect
 import logging
 import os
 import re
 import time
-from typing import TYPE_CHECKING, Callable
+from typing import TYPE_CHECKING, Any, Callable
 
 if TYPE_CHECKING:
     from ..agents.agent_registry import AgentRegistry
@@ -37,6 +39,8 @@ from ..models import (
     FLOW_QUOTA_SHED_TIER2_KEY,
     FlowSnapshot,
 )
+from ..state.archive_alert_evaluator import ArchiveAlertEvaluator
+from ..state.archive_worker_status import WORKER_STATUS_KEY, parse_worker_status
 from ..state.wip_meta import count_interactive_sessions, fetch_active_events_meta, is_automated_wip_event
 
 logger = logging.getLogger(__name__)
@@ -57,6 +61,7 @@ async def collect_redis_health(redis) -> dict:
             pipe.info(section)
         for _, op, key in _ARCHIVE_GAUGE_KEYS:
             getattr(pipe, op)(key)
+        pipe.get(WORKER_STATUS_KEY)
         res = [None if isinstance(r, Exception) else r for r in await pipe.execute(raise_on_error=False)]
     info: dict = {}
     for part in res[:4]:  # per-command errors degrade to defaults (e.g. INFO disabled) instead of losing all gauges
@@ -64,6 +69,7 @@ async def collect_redis_health(redis) -> dict:
     used, maxmem = int(info.get("used_memory", 0) or 0), int(info.get("maxmemory", 0) or 0)
     ratio = round(used / maxmem, 4) if maxmem > 0 else -1.0
     health = {
+        "collected_at": time.time(),
         "used_memory": used, "maxmemory": maxmem, "memory_ratio": ratio,
         "memory_pressure": ratio >= REDIS_MEMORY_WARN_RATIO,
         "mem_fragmentation_ratio": float(info.get("mem_fragmentation_ratio", 0) or 0),
@@ -71,7 +77,9 @@ async def collect_redis_health(redis) -> dict:
         "rejected_connections": int(info.get("rejected_connections", 0) or 0),
         "rdb_last_bgsave_status": str(info.get("rdb_last_bgsave_status", "unknown")),
     }
-    health.update({name: int(v or 0) for (name, _, _), v in zip(_ARCHIVE_GAUGE_KEYS, res[4:])})
+    gauge_end = 4 + len(_ARCHIVE_GAUGE_KEYS)
+    health.update({name: int(v or 0) for (name, _, _), v in zip(_ARCHIVE_GAUGE_KEYS, res[4:gauge_end])})
+    health["worker_status"] = parse_worker_status(res[gauge_end])
     return health
 
 
@@ -110,6 +118,9 @@ class FlowCollector:
         token_meter: "TokenMeter | None" = None,
         quota_tracker: "QuotaTracker | Callable[[], QuotaTracker | None] | None" = None,
         quota_registry: "QuotaPoolRegistry | Callable[[], QuotaPoolRegistry | None] | None" = None,
+        infra_notify: "Callable[..., Any] | None" = None,
+        worker_external: bool = False,
+        alert_evaluator: "ArchiveAlertEvaluator | None" = None,
         interval: float = 60.0,
     ):
         self._scheduler = scheduler
@@ -122,6 +133,8 @@ class FlowCollector:
         self._token_meter = token_meter
         self._quota_tracker = quota_tracker
         self._quota_registry = quota_registry
+        self._infra_notify = infra_notify
+        self._alert_evaluator = alert_evaluator or ArchiveAlertEvaluator(worker_external=worker_external)
         self._interval = interval
         self._task: asyncio.Task | None = None
         self._running = False
@@ -178,6 +191,30 @@ class FlowCollector:
                 self.redis_health["memory_ratio"], self.redis_health.get("archive_queue", 0),
                 self.redis_health.get("archive_pending", 0), self.redis_health.get("archive_dead", 0),
             )
+        await self._evaluate_archive_alerts()
+
+    async def _evaluate_archive_alerts(self) -> None:
+        if self._infra_notify is None:
+            return
+        target = self._infra_notify
+        if not inspect.iscoroutinefunction(target) and callable(target):
+            try:
+                if len(inspect.signature(target).parameters) == 0:
+                    target = target()
+            except (TypeError, ValueError):
+                pass
+        if target is None:
+            return
+        alerts = self._alert_evaluator.evaluate(self.redis_health)
+        for msg in alerts:
+            try:
+                res = target(msg)
+                if inspect.isawaitable(res):
+                    await res
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.warning("FlowCollector: infra alert delivery failed (%s)", type(exc).__name__)
 
     async def _build_snapshot(self) -> FlowSnapshot:
         metrics = self._scheduler.metrics
