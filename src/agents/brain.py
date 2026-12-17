@@ -74,6 +74,11 @@
 # 31. [Pattern]: _reasoning_by_event (dict[str, str | None]) keyed by event_id. Set in _process_with_llm
 #     before _execute_function_call, consumed via .pop() in _emit_executive_pulse, cleared on error/text-only
 #     paths and _close_and_broadcast. JARVIS sees reasoning via PulseBatch.reasoning.
+# 31b. [Pattern]: _recall_pulses_by_event (per-event buffered injected=True pulses) and _recall_emitted_by_event
+#      (per-event emitted neuron IDs preventing multi-iteration heat amplification): drained strictly in
+#      _emit_executive_pulse(..., reasoning_override=None) on non-system turns, restored on on_pulse_batch exception,
+#      cleared on _process_event_inner finally (@_with_recall_cleanup, buffer only) and on
+#      _close_and_broadcast / cleanup_jarvis_event_state / _cleanup_stale_events (both maps).
 # 32. [Pattern]: _hold_watch_events + _hold_watch_park_time: zero-cost FRIDAY parking for jarvis meta-events.
 #     Scan wakes on new deferred ID (set-diff), unread system turns, or 600s TTL. Cleared in
 #     clear_hold_watch(), _close_and_broadcast(). Orphan recovery in _recover_hold_watch_orphans().
@@ -289,6 +294,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import functools
 import inspect
 import json
 import logging
@@ -1991,6 +1997,98 @@ def _select_dispatch_tier(source: str, role: str) -> str:
     return "single"
 
 
+def _recall_hits_to_pulses(hits: list[dict[str, Any]]) -> list["Pulse"]:
+    from ..memory.pulse import Pulse
+    from .graph_recall import _clean_neuron_id
+    if not hits:
+        return []
+    out = []
+    for p in hits:
+        if not isinstance(p, dict):
+            continue
+        cand = p.get("neuron_id")
+        if cand is None or not str(cand).strip():
+            cand = p.get("id")
+        if cand is None:
+            continue
+        payload = p.get("payload") if isinstance(p.get("payload"), dict) else {}
+        if "title" in payload:
+            ntype = "lesson"
+        elif "topic" in payload:
+            ntype = "knowledge"
+        else:
+            continue
+            
+        nid = _clean_neuron_id(cand, ntype)
+        if not nid:
+            continue
+            
+        try:
+            raw_score = p.get("score")
+            score = float(raw_score) if raw_score is not None else 1.0
+            if not math.isfinite(score):
+                score = 0.0
+        except (ValueError, TypeError):
+            score = 0.0
+            
+        out.append(Pulse(nid, ntype, score, injected=True))
+    return out
+
+
+def _buffer_recall_pulses(brain: Any, event_id: str, pulses: list["Pulse"]) -> None:
+    buf = getattr(brain, "_recall_pulses_by_event", None)
+    if not isinstance(buf, dict) or not event_id or not pulses:
+        return
+    emitted_map = getattr(brain, "_recall_emitted_by_event", None)
+    emitted = emitted_map.get(event_id, set()) if isinstance(emitted_map, dict) else set()
+    event_buf = buf.setdefault(event_id, {})
+    for p in pulses:
+        if p.neuron_id in emitted:
+            continue
+        if not math.isfinite(p.score):
+            p.score = 0.0
+        existing = event_buf.get(p.neuron_id)
+        if existing:
+            existing.score = max(existing.score, p.score)
+            existing.injected = bool(p.injected or existing.injected)
+        else:
+            event_buf[p.neuron_id] = p
+
+
+def _drain_recall_pulses(brain: Any, event_id: str) -> list["Pulse"]:
+    buf = getattr(brain, "_recall_pulses_by_event", None)
+    if isinstance(buf, dict):
+        return list(buf.pop(event_id, {}).values())
+    return []
+
+
+def _clear_recall_pulses(brain: Any, event_id: str) -> None:
+    buf = getattr(brain, "_recall_pulses_by_event", None)
+    if isinstance(buf, dict):
+        buf.pop(event_id, None)
+
+def _clear_recall_emitted(brain: Any, event_id: str) -> None:
+    emitted = getattr(brain, "_recall_emitted_by_event", None)
+    if isinstance(emitted, dict):
+        emitted.pop(event_id, None)
+
+def _with_recall_cleanup(func):
+
+    @functools.wraps(func)
+    async def wrapper(self, event_id: str, *args, **kwargs):
+        try:
+            return await func(self, event_id, *args, **kwargs)
+        finally:
+            _clear_recall_pulses(self, event_id)
+    return wrapper
+
+
+def _cancel_reflex_searcher(reflex_searcher: Any) -> None:
+    cancel_fn = getattr(reflex_searcher, "cancel", None)
+    if callable(cancel_fn):
+        cancel_fn()
+
+
 class Brain:
     """
     Brain orchestrator - thin shell around LLM function calling.
@@ -1998,6 +2096,8 @@ class Brain:
     ALL decision logic lives in system prompt (brain_skills/) + function declarations.
     Python code only polls, serializes, calls LLM, and executes the result.
     """
+    
+
 
     def __init__(
         self,
@@ -2070,6 +2170,8 @@ class Brain:
         self._poisoned_pods_seen: dict[str, set[str]] = {}
         # LLM reasoning (thinking) per event -- consumed by _emit_executive_pulse for JARVIS
         self._reasoning_by_event: dict[str, str | None] = {}
+        self._recall_pulses_by_event: dict[str, dict[str, Any]] = {}
+        self._recall_emitted_by_event: dict[str, set[str]] = {}
         # Bounded empty output retries per event for steering recovery (VMER-2398)
         self._empty_output_retries: dict[str, int] = {}
         # Defer-wake one-shot flag: first pulse after defer re-activation gets is_defer_wake=True
@@ -2382,6 +2484,7 @@ class Brain:
         async with self._event_locks[event_id]:
             await self._process_event_inner(event_id, prefetched_event)
 
+    @_with_recall_cleanup
     async def _process_event_inner(
         self, event_id: str, prefetched_event: Optional[EventDocument] = None,
     ) -> None:
@@ -2853,6 +2956,7 @@ class Brain:
         from .llm import BRAIN_TOOL_SCHEMAS
 
         if not self._adapter:
+            _clear_recall_pulses(self, event_id)
             logger.error(f"_process_with_llm called without adapter for {event_id}")
             return False
 
@@ -2909,35 +3013,44 @@ class Brain:
                 if existing_anchor is None else None
             )
 
-            context_flags = await self._extract_context_flags(
-                event, is_intermediate=is_intermediate, skip_kg=True,
-            )
-            # Live-worker signal for the IDLE_AGENT_WAIT gate (is_intermediate is False while a worker that already
-            # posted a non-message turn keeps running). Set here, like is_defer_wakeup, so the flag is always present.
-            context_flags["has_active_agent_task"] = self._has_active_agent_task(event_id)
-            if is_defer_wake:
-                context_flags["is_defer_wakeup"] = True
-                context_flags["consecutive_defers"] = max(context_flags.get("consecutive_defers", 0), 1)
-
-            graph_recall: str | None = None
-            if kg_edges_task is not None and graph_recall_task is not None:
-                has_edges, graph_recall = await asyncio.gather(
-                    kg_edges_task, graph_recall_task, return_exceptions=True,
+            try:
+                context_flags = await self._extract_context_flags(
+                    event, is_intermediate=is_intermediate, skip_kg=True,
                 )
-                context_flags["has_graph_edges"] = False if isinstance(has_edges, BaseException) else has_edges
-            elif kg_edges_task is not None:
-                try:
-                    context_flags["has_graph_edges"] = bool(await kg_edges_task)
-                except Exception:
-                    context_flags["has_graph_edges"] = False
-            elif graph_recall_task is not None:
-                try:
-                    graph_recall = await graph_recall_task
-                except Exception:
-                    logger.warning("Graph recall task failed for %s (fail-open)", event.id)
+                # Live-worker signal for the IDLE_AGENT_WAIT gate (is_intermediate is False while a worker that already
+                # posted a non-message turn keeps running). Set here, like is_defer_wakeup, so the flag is always present.
+                context_flags["has_active_agent_task"] = self._has_active_agent_task(event_id)
+                if is_defer_wake:
+                    context_flags["is_defer_wakeup"] = True
+                    context_flags["consecutive_defers"] = max(context_flags.get("consecutive_defers", 0), 1)
+
+                graph_recall: str | None = None
+                if kg_edges_task is not None and graph_recall_task is not None:
+                    has_edges, graph_recall = await asyncio.gather(
+                        kg_edges_task, graph_recall_task, return_exceptions=True,
+                    )
+                    context_flags["has_graph_edges"] = False if isinstance(has_edges, BaseException) else has_edges
+                elif kg_edges_task is not None:
+                    try:
+                        context_flags["has_graph_edges"] = bool(await kg_edges_task)
+                    except Exception:
+                        context_flags["has_graph_edges"] = False
+                elif graph_recall_task is not None:
+                    try:
+                        graph_recall = await graph_recall_task
+                    except Exception:
+                        logger.warning("Graph recall task failed for %s (fail-open)", event.id)
+                        graph_recall = None
+                if isinstance(graph_recall, BaseException):
                     graph_recall = None
-            if isinstance(graph_recall, BaseException):
-                graph_recall = None
+            finally:
+                for task in (kg_edges_task, graph_recall_task):
+                    if task and not task.done():
+                        task.cancel()
+                        try:
+                            await task
+                        except (asyncio.CancelledError, Exception):
+                            pass
 
             active_phases = self._match_phases(event, context_flags)
 
@@ -3080,6 +3193,7 @@ class Brain:
             recall_enabled=recall_enabled,
             active_overlay=_build_active_overlay(self, event, context_flags),
         )
+        reflex_searcher = None
 
         try:
             for attempt in range(max_retries + 1):
@@ -3329,6 +3443,7 @@ class Brain:
                             except (asyncio.TimeoutError, Exception) as cleanup_err:
                                 logger.warning(f"Stream cleanup failed for {event_id}: {cleanup_err}")
                 except Exception as e:
+                    _cancel_reflex_searcher(reflex_searcher)
                     last_error = e
                     if isinstance(e, asyncio.TimeoutError):
                         if not isinstance(e, LLMStreamTotalTimeoutError) and timeout_retries < 1 and attempt < max_retries:
@@ -3443,6 +3558,9 @@ class Brain:
                     else:
                         logger.error(f"Brain LLM streaming failed for {event_id}: {e}", exc_info=True)
                     break
+                except BaseException:
+                    _cancel_reflex_searcher(reflex_searcher)
+                    raise
         finally:
             # Clear thinking indicator ONCE after the loop exits
             await self._broadcast({"type": "brain_thinking_done", "event_id": event_id})
@@ -3450,6 +3568,8 @@ class Brain:
         # Collapse abort without a tool call: the partial output is unusable and must not be persisted or
         # replayed. Record an explicit diagnostic turn (once) instead of returning False with no error state.
         if collapse is not None and not function_call:
+            _cancel_reflex_searcher(reflex_searcher)
+            _clear_recall_pulses(self, event_id)
             self._reasoning_by_event.pop(event_id, None)
             if collapse.kind == "runaway":
                 detail = f"{collapse_source} exceeded the {runaway_max_chars}-char runaway ceiling"
@@ -3466,6 +3586,7 @@ class Brain:
 
         # If any retry loop exited with last_error, clear partial accumulators and write error turn
         if last_error:
+            _clear_recall_pulses(self, event_id)
             accumulated_text = ""
             accumulated_thoughts = ""
             function_call = None
@@ -3495,293 +3616,210 @@ class Brain:
 
         # Closed guard: event may have been force-closed during the LLM call
         if await self._is_event_closed(event_id):
+            _cancel_reflex_searcher(reflex_searcher)
+            _clear_recall_pulses(self, event_id)
             logger.info(f"Event {event_id} closed during LLM call -- discarding result")
             return False
 
-        grounding_evidence = ""
-        if last_grounding and last_grounding.get("chunks"):
-            resolved_chunks = await self._resolve_grounding_urls(last_grounding["chunks"])
-            sources = "\n".join(
-                f"- [{c['title']}]({c['uri']})"
-                for c in resolved_chunks
-                if c.get("uri")
-            )
-            queries = ", ".join(last_grounding.get("queries", []))
-            grounding_evidence = f"\n\n## Web Search Context\n\nQueries: {queries}\n\nSources:\n{sources}"
-            logger.info(f"Google Search grounding for {event_id}: {len(resolved_chunks)} sources (resolved)")
+        try:
+            grounding_evidence = ""
+            if last_grounding and last_grounding.get("chunks"):
+                resolved_chunks = await self._resolve_grounding_urls(last_grounding["chunks"])
+                sources = "\n".join(
+                    f"- [{c['title']}]({c['uri']})"
+                    for c in resolved_chunks
+                    if c.get("uri")
+                )
+                queries = ", ".join(last_grounding.get("queries", []))
+                grounding_evidence = f"\n\n## Web Search Context\n\nQueries: {queries}\n\nSources:\n{sources}"
+                logger.info(f"Google Search grounding for {event_id}: {len(resolved_chunks)} sources (resolved)")
 
-        # -- Parallel FC batch detection (v2 only) --
-        function_calls = [
-            p for p in (captured_parts or []) if p.get("functionCall")
-        ]
-        if _THOUGHT_SIG_V2 and len(function_calls) > 1:
-            batch_fcs = function_calls[:_MAX_BATCH_SIZE]
-            batch_size = len(batch_fcs)
-            active_names = {t["name"] for t in active_tools}
-            is_terminal = _batch_is_terminal_for_flush(
-                batch_fcs, event, active_names, gate_ctx=gate_ctx,
-            )
-            # Flush text before batch
-            clean_accumulated = sanitize_call_syntax(accumulated_text) or ""
-            if clean_accumulated and not response_emitted:
-                if is_terminal:
-                    response_turn = ConversationTurn(
-                        turn=(await self._next_turn_number(event_id)),
-                        actor="brain",
-                        action="response",
-                        thoughts=clean_accumulated,
-                        evidence=grounding_evidence if grounding_evidence else None,
-                        response_parts=None,
-                    )
-                    await self._append_and_broadcast(event_id, response_turn)
-                    await self._emit_executive_pulse(event_id, [("tool:brain_response", "tool")])
-                    self._last_processed[event_id] = time.time()
-                    self._response_emitted_for.add(event_id)
-                else:
-                    narration_turn = ConversationTurn(
-                        turn=(await self._next_turn_number(event_id)),
-                        actor="brain",
-                        action="thoughts",
-                        thoughts=clean_accumulated,
-                    )
-                    await self._append_and_broadcast(event_id, narration_turn)
+            # -- Parallel FC batch detection (v2 only) --
+            function_calls = [
+                p for p in (captured_parts or []) if p.get("functionCall")
+            ]
+            if _THOUGHT_SIG_V2 and len(function_calls) > 1:
+                batch_fcs = function_calls[:_MAX_BATCH_SIZE]
+                batch_size = len(batch_fcs)
+                active_names = {t["name"] for t in active_tools}
+                is_terminal = _batch_is_terminal_for_flush(
+                    batch_fcs, event, active_names, gate_ctx=gate_ctx,
+                )
+                # Flush text before batch
+                clean_accumulated = sanitize_call_syntax(accumulated_text) or ""
+                if clean_accumulated and not response_emitted:
+                    if is_terminal:
+                        response_turn = ConversationTurn(
+                            turn=(await self._next_turn_number(event_id)),
+                            actor="brain",
+                            action="response",
+                            thoughts=clean_accumulated,
+                            evidence=grounding_evidence if grounding_evidence else None,
+                            response_parts=None,
+                        )
+                        await self._append_and_broadcast(event_id, response_turn)
+                        await self._emit_executive_pulse(event_id, [("tool:brain_response", "tool")])
+                        self._last_processed[event_id] = time.time()
+                        self._response_emitted_for.add(event_id)
+                    else:
+                        narration_turn = ConversationTurn(
+                            turn=(await self._next_turn_number(event_id)),
+                            actor="brain",
+                            action="thoughts",
+                            thoughts=clean_accumulated,
+                        )
+                        await self._append_and_broadcast(event_id, narration_turn)
 
-            # H2 fix: positional truncation of captured_parts to executed FCs only
-            if len(function_calls) > _MAX_BATCH_SIZE:
-                fc_count = 0
-                filtered = []
-                for p in captured_parts:
-                    if p.get("functionCall"):
-                        if fc_count < _MAX_BATCH_SIZE:
+                # H2 fix: positional truncation of captured_parts to executed FCs only
+                if len(function_calls) > _MAX_BATCH_SIZE:
+                    fc_count = 0
+                    filtered = []
+                    for p in captured_parts:
+                        if p.get("functionCall"):
+                            if fc_count < _MAX_BATCH_SIZE:
+                                filtered.append(p)
+                            fc_count += 1
+                        else:
                             filtered.append(p)
-                        fc_count += 1
-                    else:
-                        filtered.append(p)
-                captured_parts = filtered
+                    captured_parts = filtered
 
-            logger.info(
-                "Parallel FC batch for %s: %d FCs [%s]",
-                event_id, batch_size,
-                ", ".join(fc["functionCall"]["name"] for fc in batch_fcs),
-            )
-
-            # RECALL fires once for entire batch (not per-FC)
-            if reflex_chunker and reflex_searcher:
-                final_window = reflex_chunker.flush()
-                if final_window:
-                    reflex_searcher.fire(final_window)
-
-            # An exempt FC anywhere in the batch skips the gate: blocking the batch would block it too.
-            if (
-                reflex_searcher
-                and event_id not in self._reflex_fired_for
-                and not any(fc["functionCall"]["name"] in _REFLEX_EXEMPT for fc in batch_fcs)
-            ):
-                try:
-                    lessons = await reflex_searcher.gather(timeout=0.5)
-                    if lessons:
-                        titles = [l.get("payload", {}).get("title") or l.get("payload", {}).get("topic", "") for l in lessons]
-                        self._recall_lessons[event_id] = lessons
-                        self._reflex_fired_for.add(event_id)
-                        first_fc_name = batch_fcs[0]["functionCall"]["name"]
-                        try:
-                            await self._broadcast({
-                                "type": "brain_recall_hit",
-                                "event_id": event_id,
-                                "lesson_count": len(lessons),
-                                "titles": titles,
-                                "blocked_tool": first_fc_name,
-                            })
-                        except Exception as be:
-                            logger.warning(f"RECALL broadcast failed for {event_id} (non-fatal): {be}")
-                        return True
-                except Exception as e:
-                    logger.warning(f"Memory reflex gate error for {event_id}: {e}")
-
-            self._reasoning_by_event[event_id] = accumulated_thoughts or None
-            await self._emit_thinking_pulse(event_id, accumulated_thoughts, last_thinking_pulse_len)
-            self._empty_output_retries.pop(event_id, None)
-
-            batch_halted = False
-            last_result = None
-            halt_reinvoke = False
-            for i, fc_part in enumerate(batch_fcs):
-                fc_name = fc_part["functionCall"]["name"]
-                fc_args = fc_part["functionCall"].get("args", {})
-
-                batch_ctx = _BatchContext(
-                    self._tool_ctx,
-                    batch_size=batch_size if i == 0 else None,
-                    batch_index=i if i > 0 else None,
+                logger.info(
+                    "Parallel FC batch for %s: %d FCs [%s]",
+                    event_id, batch_size,
+                    ", ".join(fc["functionCall"]["name"] for fc in batch_fcs),
                 )
 
-                # Authorization re-check for every FC in the batch, not just FC[1+].
-                # FC[0] is checked against the same `active_tools` set the single-FC
-                # path uses for its defense-in-depth re-validation (see valid_tool_names
-                # below) -- it was generated under that toolset, so no fresh Redis
-                # fetch is needed. FC[1+] gets an explicit re-fetch + re-evaluation
-                # since executing FC[0..i-1] may have changed brain_phase/event state
-                # (e.g. classify_event firing before select_agent).
-                try:
-                    if i == 0:
-                        valid_names = set(active_names)
-                        if (
-                            fc_name == "wait_for_user"
-                            and "wait_for_user" not in valid_names
-                            and event_id in self._response_emitted_for
-                        ):
-                            
-                            if _wait_for_user_admissible(gate_ctx):
-                                valid_names.add("wait_for_user")
-                    else:
-                        event = await self.blackboard.get_event(event_id)
-                        from .tool_gates import evaluate_gates, build_gate_context
-                        from ..models import EventEvidence
-                        brain_phase = _resolve_phase(event.brain_phase)
-                        ev_evidence = event.event.evidence if (event and event.event) else None
-                        evidence_overrides = (
-                            {
-                                "event_domain": ev_evidence.brain_domain or ev_evidence.domain,
-                                "domain_confidence": ev_evidence.domain_confidence,
-                                "brain_has_classified": bool(
-                                    ev_evidence.brain_domain is not None
-                                    or context_flags.get("brain_has_classified")
-                                ),
+                # RECALL fires once for entire batch (not per-FC)
+                if reflex_chunker and reflex_searcher:
+                    final_window = reflex_chunker.flush()
+                    if final_window:
+                        reflex_searcher.fire(final_window)
+
+                # An exempt FC anywhere in the batch skips the gate: blocking the batch would block it too.
+                has_exempt = any(fc["functionCall"]["name"] in _REFLEX_EXEMPT for fc in batch_fcs)
+                if has_exempt:
+                    _cancel_reflex_searcher(reflex_searcher)
+                if (
+                    reflex_searcher
+                    and event_id not in self._reflex_fired_for
+                    and not has_exempt
+                ):
+                    try:
+                        lessons = await reflex_searcher.gather(timeout=0.5)
+                        if lessons:
+                            titles = [l.get("payload", {}).get("title") or l.get("payload", {}).get("topic", "") for l in lessons]
+                            self._recall_lessons[event_id] = lessons
+                            self._reflex_fired_for.add(event_id)
+                            first_fc_name = batch_fcs[0]["functionCall"]["name"]
+                            try:
+                                await self._broadcast({
+                                    "type": "brain_recall_hit",
+                                    "event_id": event_id,
+                                    "lesson_count": len(lessons),
+                                    "titles": titles,
+                                    "blocked_tool": first_fc_name,
+                                })
+                            except Exception as be:
+                                logger.warning(f"RECALL broadcast failed for {event_id} (non-fatal): {be}")
+                            return True
+                    except Exception as e:
+                        logger.warning(f"Memory reflex gate error for {event_id}: {e}")
+
+                self._reasoning_by_event[event_id] = accumulated_thoughts or None
+                await self._emit_thinking_pulse(event_id, accumulated_thoughts, last_thinking_pulse_len)
+                self._empty_output_retries.pop(event_id, None)
+
+                batch_halted = False
+                last_result = None
+                halt_reinvoke = False
+                for i, fc_part in enumerate(batch_fcs):
+                    fc_name = fc_part["functionCall"]["name"]
+                    fc_args = fc_part["functionCall"].get("args", {})
+
+                    batch_ctx = _BatchContext(
+                        self._tool_ctx,
+                        batch_size=batch_size if i == 0 else None,
+                        batch_index=i if i > 0 else None,
+                    )
+
+                    # Authorization re-check for every FC in the batch, not just FC[1+].
+                    # FC[0] is checked against the same `active_tools` set the single-FC
+                    # path uses for its defense-in-depth re-validation (see valid_tool_names
+                    # below) -- it was generated under that toolset, so no fresh Redis
+                    # fetch is needed. FC[1+] gets an explicit re-fetch + re-evaluation
+                    # since executing FC[0..i-1] may have changed brain_phase/event state
+                    # (e.g. classify_event firing before select_agent).
+                    try:
+                        if i == 0:
+                            valid_names = set(active_names)
+                            if (
+                                fc_name == "wait_for_user"
+                                and "wait_for_user" not in valid_names
+                                and event_id in self._response_emitted_for
+                            ):
+                                
+                                if _wait_for_user_admissible(gate_ctx):
+                                    valid_names.add("wait_for_user")
+                        else:
+                            event = await self.blackboard.get_event(event_id)
+                            from .tool_gates import evaluate_gates, build_gate_context
+                            from ..models import EventEvidence
+                            brain_phase = _resolve_phase(event.brain_phase)
+                            ev_evidence = event.event.evidence if (event and event.event) else None
+                            evidence_overrides = (
+                                {
+                                    "event_domain": ev_evidence.brain_domain or ev_evidence.domain,
+                                    "domain_confidence": ev_evidence.domain_confidence,
+                                    "brain_has_classified": bool(
+                                        ev_evidence.brain_domain is not None
+                                        or context_flags.get("brain_has_classified")
+                                    ),
+                                }
+                                if isinstance(ev_evidence, EventEvidence)
+                                else {}
+                            )
+                            # FC[0] (e.g. select_agent or classify_event) may have just started a worker or
+                            # mutated domain state; refresh live-agent and domain flags so subsequent FCs
+                            # evaluate gates against fresh post-FC[0..i-1] state.
+                            batch_flags = {
+                                **context_flags,
+                                **evidence_overrides,
+                                "has_active_agent_task": self._has_active_agent_task(event_id),
                             }
-                            if isinstance(ev_evidence, EventEvidence)
-                            else {}
+                            gate_ctx = build_gate_context(
+                                event=event,
+                                brain_phase=brain_phase,
+                                context_flags=batch_flags,
+                                is_defer_wake=is_defer_wake,
+                                iteration=iteration,
+                                jarvis_already_waiting=event_id in self._waiting_for_jarvis,
+                                jarvis_wait_count=self._jarvis_wait_count.get(event_id, 0),
+                                has_pruned_or_decayed_turns=recall_enabled,
+                            )
+                            refreshed_tools = evaluate_gates(BRAIN_TOOL_SCHEMAS, gate_ctx)
+                            # Same predicate as the initial toolset: a recall at FC position > 0 must stay allowed.
+                            if recall_enabled:
+                                refreshed_tools = _ensure_recall_tool_if_needed(refreshed_tools, BRAIN_TOOL_SCHEMAS)
+                            valid_names = {t["name"] for t in refreshed_tools}
+                    except Exception as e:
+                        _cancel_reflex_searcher(reflex_searcher)
+                        logger.error(
+                            "Batch gate re-eval failed for %s at FC[%d] %s: %s",
+                            event_id, i, fc_name, e, exc_info=True,
                         )
-                        # FC[0] (e.g. select_agent or classify_event) may have just started a worker or
-                        # mutated domain state; refresh live-agent and domain flags so subsequent FCs
-                        # evaluate gates against fresh post-FC[0..i-1] state.
-                        batch_flags = {
-                            **context_flags,
-                            **evidence_overrides,
-                            "has_active_agent_task": self._has_active_agent_task(event_id),
-                        }
-                        gate_ctx = build_gate_context(
-                            event=event,
-                            brain_phase=brain_phase,
-                            context_flags=batch_flags,
-                            is_defer_wake=is_defer_wake,
-                            iteration=iteration,
-                            jarvis_already_waiting=event_id in self._waiting_for_jarvis,
-                            jarvis_wait_count=self._jarvis_wait_count.get(event_id, 0),
-                            has_pruned_or_decayed_turns=recall_enabled,
-                        )
-                        refreshed_tools = evaluate_gates(BRAIN_TOOL_SCHEMAS, gate_ctx)
-                        # Same predicate as the initial toolset: a recall at FC position > 0 must stay allowed.
-                        if recall_enabled:
-                            refreshed_tools = _ensure_recall_tool_if_needed(refreshed_tools, BRAIN_TOOL_SCHEMAS)
-                        valid_names = {t["name"] for t in refreshed_tools}
-                except Exception as e:
-                    logger.error(
-                        "Batch gate re-eval failed for %s at FC[%d] %s: %s",
-                        event_id, i, fc_name, e, exc_info=True,
-                    )
-                    error_turn = ConversationTurn(
-                        turn=0,
-                        actor="brain",
-                        action="tool_result",
-                        waitingFor=fc_name,
-                        thoughts=f"Internal error re-checking authorization before {fc_name} "
-                                 f"(batch position {i}): {str(e)[:200]}. Batch execution halted; "
-                                 "remaining queued calls in this batch were not run.",
-                        response_parts=captured_parts if i == 0 else None,
-                        batch_size=batch_size if i == 0 else None,
-                        batch_index=i if i > 0 else None,
-                    )
-                    batch_turns = [error_turn]
-                    for j in range(i + 1, batch_size):
-                        skipped_name = batch_fcs[j]["functionCall"]["name"]
-                        batch_turns.append(ConversationTurn(
+                        error_turn = ConversationTurn(
                             turn=0,
                             actor="brain",
                             action="tool_result",
-                            waitingFor=skipped_name,
-                            thoughts=f"[GATE] Skipped: batch halted after '{fc_name}' failed.",
-                            batch_index=j,
-                        ))
-                    try:
-                        persisted = await self._append_turns_and_broadcast(event_id, batch_turns, batch_ctx=batch_ctx)
-                        if not persisted:
-                            halt_reinvoke = False
-                            batch_halted = True
-                            break
-                    except Exception as e2:
-                        logger.error("Batch error persistence failed for %s: %s", event_id, e2)
-                        halt_reinvoke = False
-                        batch_halted = True
-                        break
-
-                    if i == 0 or (not await self._is_event_closed(event_id) and last_result is not False):
-                        halt_reinvoke = True
-                    batch_halted = True
-                    break
-
-                if fc_name not in valid_names:
-                    from .tool_gates import diagnose_rejection
-                    all_known = {t["name"] for t in BRAIN_TOOL_SCHEMAS}
-                    if fc_name not in all_known:
-                        rejection_reason = f"[UNKNOWN] {fc_name} is not a recognized tool."
-                    else:
-                        rejection_reason = diagnose_rejection(fc_name, gate_ctx)
-                    logger.warning(
-                        "Batch FC[%d] %s rejected by gate%s: %s",
-                        i, fc_name, "" if i == 0 else f" after FC[{i - 1}]", rejection_reason,
-                    )
-                    rej_turn = ConversationTurn(
-                        turn=0,
-                        actor="brain",
-                        action="tool_result",
-                        waitingFor=fc_name,
-                        thoughts=rejection_reason,
-                        response_parts=captured_parts if i == 0 else None,
-                        batch_size=batch_size if i == 0 else None,
-                        batch_index=i if i > 0 else None,
-                    )
-                    batch_turns = [rej_turn]
-                    for j in range(i + 1, batch_size):
-                        skipped_name = batch_fcs[j]["functionCall"]["name"]
-                        batch_turns.append(ConversationTurn(
-                            turn=0,
-                            actor="brain",
-                            action="tool_result",
-                            waitingFor=skipped_name,
-                            thoughts=f"[GATE] Skipped: batch halted after '{fc_name}' failed.",
-                            batch_index=j,
-                        ))
-                    try:
-                        persisted = await self._append_turns_and_broadcast(event_id, batch_turns, batch_ctx=batch_ctx)
-                        if not persisted:
-                            halt_reinvoke = False
-                            batch_halted = True
-                            break
-                    except Exception as e2:
-                        logger.error("Batch rejection persistence failed for %s: %s", event_id, e2)
-                        halt_reinvoke = False
-                        batch_halted = True
-                        break
-
-                    if i == 0 or (not await self._is_event_closed(event_id) and last_result is not False):
-                        halt_reinvoke = True
-                    batch_halted = True
-                    break
-
-                grounding = grounding_evidence if i == 0 else None
-                rp = captured_parts if i == 0 else None
-
-                result = await self._execute_function_call(
-                    event_id, fc_name, fc_args,
-                    response_parts=rp,
-                    grounding_evidence=grounding,
-                    _ctx_override=batch_ctx,
-                )
-                last_result = bool(result)
-
-                if not result:
-                    if i + 1 < batch_size and not await self._is_event_closed(event_id):
-                        batch_turns = []
+                            waitingFor=fc_name,
+                            thoughts=f"Internal error re-checking authorization before {fc_name} "
+                                     f"(batch position {i}): {str(e)[:200]}. Batch execution halted; "
+                                     "remaining queued calls in this batch were not run.",
+                            response_parts=captured_parts if i == 0 else None,
+                            batch_size=batch_size if i == 0 else None,
+                            batch_index=i if i > 0 else None,
+                        )
+                        batch_turns = [error_turn]
                         for j in range(i + 1, batch_size):
                             skipped_name = batch_fcs[j]["functionCall"]["name"]
                             batch_turns.append(ConversationTurn(
@@ -3789,179 +3827,279 @@ class Brain:
                                 actor="brain",
                                 action="tool_result",
                                 waitingFor=skipped_name,
-                                thoughts=f"[GATE] Skipped: batch halted after '{fc_name}' ended the cycle.",
+                                thoughts=f"[GATE] Skipped: batch halted after '{fc_name}' failed.",
                                 batch_index=j,
                             ))
-                        if batch_turns:
-                            try:
-                                await self._append_turns_and_broadcast(event_id, batch_turns, batch_ctx=None)
-                            except Exception as e2:
-                                logger.error("Batch skipped turns persistence failed for %s: %s", event_id, e2)
-                    batch_halted = True
-                    break
-                if await self._is_event_closed(event_id):
-                    batch_halted = True
-                    break
-
-            return True if halt_reinvoke else bool(last_result and not batch_halted)
-
-        # Process the final result (single-FC path)
-        if function_call:
-            if captured_parts and len(function_calls) > 1:
-                sibling_sig = next(
-                    (p.get("thought_signature") for p in captured_parts if p.get("thought_signature")),
-                    None,
-                )
-                fc_seen = False
-                filtered_single = []
-                for p in captured_parts:
-                    if p.get("functionCall"):
-                        if not fc_seen:
-                            kept = (
-                                {**p, "thought_signature": sibling_sig}
-                                if (sibling_sig and not p.get("thought_signature"))
-                                else p
-                            )
-                            filtered_single.append(kept)
-                            fc_seen = True
-                    else:
-                        filtered_single.append(p)
-                captured_parts = filtered_single
-            # Flush text response before executing tool (mixed text + function call)
-            # Suppress if a response was already emitted this cycle (RECALL gate continuation) --
-            # unless the upcoming tool is terminal (loop ends), in which case this text IS the
-            # final answer and must bypass the guard.
-            valid_tool_names = {t["name"] for t in active_tools}
-            
-            is_terminal = (
-                (
-                    function_call.name == "wait_for_user"
-                    and (
-                        "wait_for_user" in valid_tool_names
-                        or _wait_for_user_admissible(gate_ctx)
-                    )
-                )
-                or (
-                    function_call.name in _CYCLE_ENDING_TOOLS
-                    and function_call.name != "wait_for_user"
-                    and function_call.name in valid_tool_names
-                )
-                or (
-                    "set_phase" in valid_tool_names
-                    and _is_close_phase_fc(function_call.name, function_call.args, event)
-                )
-            )
-            clean_accumulated = sanitize_call_syntax(accumulated_text) or ""
-            if clean_accumulated and not response_emitted:
-                if is_terminal:
-                    response_turn = ConversationTurn(
-                        turn=(await self._next_turn_number(event_id)),
-                        actor="brain",
-                        action="response",
-                        thoughts=clean_accumulated,
-                        evidence=grounding_evidence if grounding_evidence else None,
-                        response_parts=None,
-                    )
-                    await self._append_and_broadcast(event_id, response_turn)
-                    await self._emit_executive_pulse(event_id, [("tool:brain_response", "tool")])
-                    self._last_processed[event_id] = time.time()
-                    self._response_emitted_for.add(event_id)
-                else:
-                    narration_turn = ConversationTurn(
-                        turn=(await self._next_turn_number(event_id)),
-                        actor="brain",
-                        action="thoughts",
-                        thoughts=clean_accumulated,
-                    )
-                    await self._append_and_broadcast(event_id, narration_turn)
-
-            # SILENT_PARK invalidation: if we just flushed a brain.response above,
-            # wait_for_user is now valid ONLY when it survives all other gates in
-            # GATE_REGISTRY (excluding SILENT_PARK).
-            if (
-                function_call.name == "wait_for_user"
-                and "wait_for_user" not in valid_tool_names
-                and event_id in self._response_emitted_for
-                and _wait_for_user_admissible(gate_ctx)
-            ):
-                valid_tool_names.add("wait_for_user")
-
-            if function_call.name not in valid_tool_names:
-                from .tool_gates import diagnose_rejection
-                all_known = {t["name"] for t in BRAIN_TOOL_SCHEMAS}
-                safe_name = repr(function_call.name)
-                if function_call.name not in all_known:
-                    rejection_reason = f"[UNKNOWN] {function_call.name} is not a recognized tool."
-                else:
-                    rejection_reason = diagnose_rejection(function_call.name, gate_ctx)
-                logger.warning(
-                    f"Tool rejection [{safe_name}] for {event_id}: {rejection_reason}"
-                )
-                turn = ConversationTurn(
-                    turn=0,
-                    actor="brain",
-                    action="tool_result",
-                    waitingFor=function_call.name,
-                    thoughts=rejection_reason,
-                    response_parts=captured_parts,
-                )
-                await self._append_and_broadcast(event_id, turn)
-                return True
-            logger.info(f"Brain LLM decision for {event_id}: {function_call.name}")
-
-            # Flush remaining thinking buffer for final sentence search
-            if reflex_chunker and reflex_searcher:
-                final_window = reflex_chunker.flush()
-                if final_window:
-                    reflex_searcher.fire(final_window)
-
-            # Memory reflex gate: check for lesson matches before executing tool.
-            # _REFLEX_EXEMPT tools skip the gate WITHOUT arming _reflex_fired_for, so it
-            # stays available for the next (non-exempt) tool in the cycle.
-            if (
-                reflex_searcher
-                and event_id not in self._reflex_fired_for
-                and function_call.name not in _REFLEX_EXEMPT
-            ):
-                try:
-                    lessons = await reflex_searcher.gather(timeout=0.5)
-                    if lessons:
-                        titles = [l.get("payload", {}).get("title") or l.get("payload", {}).get("topic", "") for l in lessons]
-                        self._recall_lessons[event_id] = lessons
-                        self._reflex_fired_for.add(event_id)
                         try:
-                            await self._broadcast({
-                                "type": "brain_recall_hit",
-                                "event_id": event_id,
-                                "lesson_count": len(lessons),
-                                "titles": titles,
-                                "blocked_tool": function_call.name,
-                            })
-                        except Exception as be:
-                            logger.warning(f"RECALL broadcast failed for {event_id} (non-fatal): {be}")
-                        def _score_tag(hit):
-                            p = hit.get("payload", {})
-                            kind = "L" if "title" in p else "K"
-                            return f"{round(hit.get('score', 0), 3)}:{kind}"
+                            persisted = await self._append_turns_and_broadcast(event_id, batch_turns, batch_ctx=batch_ctx)
+                            if not persisted:
+                                halt_reinvoke = False
+                                batch_halted = True
+                                break
+                        except Exception as e2:
+                            logger.error("Batch error persistence failed for %s: %s", event_id, e2)
+                            halt_reinvoke = False
+                            batch_halted = True
+                            break
 
-                        logger.info(
-                            f"Brain RECALL: gate fired for {event_id}, "
-                            f"blocked {function_call.name}, {len(lessons)} hits "
-                            f"(scores: {[_score_tag(l) for l in lessons]})"
+                        if i == 0 or (not await self._is_event_closed(event_id) and last_result is not False):
+                            halt_reinvoke = True
+                        batch_halted = True
+                        break
+
+                    if fc_name not in valid_names:
+                        _cancel_reflex_searcher(reflex_searcher)
+                        from .tool_gates import diagnose_rejection
+                        all_known = {t["name"] for t in BRAIN_TOOL_SCHEMAS}
+                        if fc_name not in all_known:
+                            rejection_reason = f"[UNKNOWN] {fc_name} is not a recognized tool."
+                        else:
+                            rejection_reason = diagnose_rejection(fc_name, gate_ctx)
+                        logger.warning(
+                            "Batch FC[%d] %s rejected by gate%s: %s",
+                            i, fc_name, "" if i == 0 else f" after FC[{i - 1}]", rejection_reason,
                         )
-                        return True  # Re-invoke LLM with RECALL block in SI
-                except Exception as e:
-                    logger.warning(f"Memory reflex gate error for {event_id}: {e}")
+                        rej_turn = ConversationTurn(
+                            turn=0,
+                            actor="brain",
+                            action="tool_result",
+                            waitingFor=fc_name,
+                            thoughts=rejection_reason,
+                            response_parts=captured_parts if i == 0 else None,
+                            batch_size=batch_size if i == 0 else None,
+                            batch_index=i if i > 0 else None,
+                        )
+                        batch_turns = [rej_turn]
+                        for j in range(i + 1, batch_size):
+                            skipped_name = batch_fcs[j]["functionCall"]["name"]
+                            batch_turns.append(ConversationTurn(
+                                turn=0,
+                                actor="brain",
+                                action="tool_result",
+                                waitingFor=skipped_name,
+                                thoughts=f"[GATE] Skipped: batch halted after '{fc_name}' failed.",
+                                batch_index=j,
+                            ))
+                        try:
+                            persisted = await self._append_turns_and_broadcast(event_id, batch_turns, batch_ctx=batch_ctx)
+                            if not persisted:
+                                halt_reinvoke = False
+                                batch_halted = True
+                                break
+                        except Exception as e2:
+                            logger.error("Batch rejection persistence failed for %s: %s", event_id, e2)
+                            halt_reinvoke = False
+                            batch_halted = True
+                            break
 
-            self._reasoning_by_event[event_id] = accumulated_thoughts or None
-            await self._emit_thinking_pulse(event_id, accumulated_thoughts, last_thinking_pulse_len)
-            self._empty_output_retries.pop(event_id, None)
-            return await self._execute_function_call(
-                event_id, function_call.name, function_call.args,
-                response_parts=captured_parts,
-                grounding_evidence=grounding_evidence or None,
-            )
+                        if i == 0 or (not await self._is_event_closed(event_id) and last_result is not False):
+                            halt_reinvoke = True
+                        batch_halted = True
+                        break
 
+                    grounding = grounding_evidence if i == 0 else None
+                    rp = captured_parts if i == 0 else None
+
+                    result = await self._execute_function_call(
+                        event_id, fc_name, fc_args,
+                        response_parts=rp,
+                        grounding_evidence=grounding,
+                        _ctx_override=batch_ctx,
+                    )
+                    last_result = bool(result)
+
+                    if not result:
+                        if i + 1 < batch_size and not await self._is_event_closed(event_id):
+                            batch_turns = []
+                            for j in range(i + 1, batch_size):
+                                skipped_name = batch_fcs[j]["functionCall"]["name"]
+                                batch_turns.append(ConversationTurn(
+                                    turn=0,
+                                    actor="brain",
+                                    action="tool_result",
+                                    waitingFor=skipped_name,
+                                    thoughts=f"[GATE] Skipped: batch halted after '{fc_name}' ended the cycle.",
+                                    batch_index=j,
+                                ))
+                            if batch_turns:
+                                try:
+                                    await self._append_turns_and_broadcast(event_id, batch_turns, batch_ctx=None)
+                                except Exception as e2:
+                                    logger.error("Batch skipped turns persistence failed for %s: %s", event_id, e2)
+                        batch_halted = True
+                        break
+                    if await self._is_event_closed(event_id):
+                        batch_halted = True
+                        break
+
+                batch_ret = True if halt_reinvoke else bool(last_result and not batch_halted)
+                if not batch_ret:
+                    _clear_recall_pulses(self, event_id)
+                return batch_ret
+
+            # Process the final result (single-FC path)
+            if function_call:
+                if captured_parts and len(function_calls) > 1:
+                    sibling_sig = next(
+                        (p.get("thought_signature") for p in captured_parts if p.get("thought_signature")),
+                        None,
+                    )
+                    fc_seen = False
+                    filtered_single = []
+                    for p in captured_parts:
+                        if p.get("functionCall"):
+                            if not fc_seen:
+                                kept = (
+                                    {**p, "thought_signature": sibling_sig}
+                                    if (sibling_sig and not p.get("thought_signature"))
+                                    else p
+                                )
+                                filtered_single.append(kept)
+                                fc_seen = True
+                        else:
+                            filtered_single.append(p)
+                    captured_parts = filtered_single
+                # Flush text response before executing tool (mixed text + function call)
+                # Suppress if a response was already emitted this cycle (RECALL gate continuation) --
+                # unless the upcoming tool is terminal (loop ends), in which case this text IS the
+                # final answer and must bypass the guard.
+                valid_tool_names = {t["name"] for t in active_tools}
+                
+                is_terminal = (
+                    (
+                        function_call.name == "wait_for_user"
+                        and (
+                            "wait_for_user" in valid_tool_names
+                            or _wait_for_user_admissible(gate_ctx)
+                        )
+                    )
+                    or (
+                        function_call.name in _CYCLE_ENDING_TOOLS
+                        and function_call.name != "wait_for_user"
+                        and function_call.name in valid_tool_names
+                    )
+                    or (
+                        "set_phase" in valid_tool_names
+                        and _is_close_phase_fc(function_call.name, function_call.args, event)
+                    )
+                )
+                clean_accumulated = sanitize_call_syntax(accumulated_text) or ""
+                if clean_accumulated and not response_emitted:
+                    if is_terminal:
+                        response_turn = ConversationTurn(
+                            turn=(await self._next_turn_number(event_id)),
+                            actor="brain",
+                            action="response",
+                            thoughts=clean_accumulated,
+                            evidence=grounding_evidence if grounding_evidence else None,
+                            response_parts=None,
+                        )
+                        await self._append_and_broadcast(event_id, response_turn)
+                        await self._emit_executive_pulse(event_id, [("tool:brain_response", "tool")])
+                        self._last_processed[event_id] = time.time()
+                        self._response_emitted_for.add(event_id)
+                    else:
+                        narration_turn = ConversationTurn(
+                            turn=(await self._next_turn_number(event_id)),
+                            actor="brain",
+                            action="thoughts",
+                            thoughts=clean_accumulated,
+                        )
+                        await self._append_and_broadcast(event_id, narration_turn)
+
+                # SILENT_PARK invalidation: if we just flushed a brain.response above,
+                # wait_for_user is now valid ONLY when it survives all other gates in
+                # GATE_REGISTRY (excluding SILENT_PARK).
+                if (
+                    function_call.name == "wait_for_user"
+                    and "wait_for_user" not in valid_tool_names
+                    and event_id in self._response_emitted_for
+                    and _wait_for_user_admissible(gate_ctx)
+                ):
+                    valid_tool_names.add("wait_for_user")
+
+                if function_call.name not in valid_tool_names:
+                    _cancel_reflex_searcher(reflex_searcher)
+                    from .tool_gates import diagnose_rejection
+                    all_known = {t["name"] for t in BRAIN_TOOL_SCHEMAS}
+                    safe_name = repr(function_call.name)
+                    if function_call.name not in all_known:
+                        rejection_reason = f"[UNKNOWN] {function_call.name} is not a recognized tool."
+                    else:
+                        rejection_reason = diagnose_rejection(function_call.name, gate_ctx)
+                    logger.warning(
+                        f"Tool rejection [{safe_name}] for {event_id}: {rejection_reason}"
+                    )
+                    turn = ConversationTurn(
+                        turn=0,
+                        actor="brain",
+                        action="tool_result",
+                        waitingFor=function_call.name,
+                        thoughts=rejection_reason,
+                        response_parts=captured_parts,
+                    )
+                    await self._append_and_broadcast(event_id, turn)
+                    return True
+                logger.info(f"Brain LLM decision for {event_id}: {function_call.name}")
+
+                # Flush remaining thinking buffer for final sentence search
+                if reflex_chunker and reflex_searcher:
+                    final_window = reflex_chunker.flush()
+                    if final_window:
+                        reflex_searcher.fire(final_window)
+
+                # Memory reflex gate: check for lesson matches before executing tool.
+                # _REFLEX_EXEMPT tools skip the gate WITHOUT arming _reflex_fired_for, so it
+                # stays available for the next (non-exempt) tool in the cycle.
+                is_exempt = function_call.name in _REFLEX_EXEMPT
+                if is_exempt:
+                    _cancel_reflex_searcher(reflex_searcher)
+                if (
+                    reflex_searcher
+                    and event_id not in self._reflex_fired_for
+                    and not is_exempt
+                ):
+                    try:
+                        lessons = await reflex_searcher.gather(timeout=0.5)
+                        if lessons:
+                            titles = [l.get("payload", {}).get("title") or l.get("payload", {}).get("topic", "") for l in lessons]
+                            self._recall_lessons[event_id] = lessons
+                            self._reflex_fired_for.add(event_id)
+                            try:
+                                await self._broadcast({
+                                    "type": "brain_recall_hit",
+                                    "event_id": event_id,
+                                    "lesson_count": len(lessons),
+                                    "titles": titles,
+                                    "blocked_tool": function_call.name,
+                                })
+                            except Exception as be:
+                                logger.warning(f"RECALL broadcast failed for {event_id} (non-fatal): {be}")
+                            def _score_tag(hit):
+                                p = hit.get("payload", {})
+                                kind = "L" if "title" in p else "K"
+                                return f"{round(hit.get('score', 0), 3)}:{kind}"
+
+                            logger.info(
+                                f"Brain RECALL: gate fired for {event_id}, "
+                                f"blocked {function_call.name}, {len(lessons)} hits "
+                                f"(scores: {[_score_tag(l) for l in lessons]})"
+                            )
+                            return True  # Re-invoke LLM with RECALL block in SI
+                    except Exception as e:
+                        logger.warning(f"Memory reflex gate error for {event_id}: {e}")
+
+                self._reasoning_by_event[event_id] = accumulated_thoughts or None
+                await self._emit_thinking_pulse(event_id, accumulated_thoughts, last_thinking_pulse_len)
+                self._empty_output_retries.pop(event_id, None)
+                return await self._execute_function_call(
+                    event_id, function_call.name, function_call.args,
+                    response_parts=captured_parts,
+                    grounding_evidence=grounding_evidence or None,
+                )
+
+        finally:
+            _cancel_reflex_searcher(reflex_searcher)
         if accumulated_thoughts:
             thoughts_turn = ConversationTurn(
                 turn=(await self._next_turn_number(event_id)),
@@ -3999,6 +4137,7 @@ class Brain:
                 # never auto-close regardless of duration (see @ai-rules #50).
                 self._waiting_for_user[event_id] = time.time()
             self._reasoning_by_event.pop(event_id, None)
+            _clear_recall_pulses(self, event_id)
             return False
 
         if accumulated_text:
@@ -4010,6 +4149,7 @@ class Brain:
         if accumulated_thoughts and not accumulated_text:
             # Thoughts-only turn, nothing was stripped: ordinary terminal turn (pre-VMER-2398
             # behavior). Steering only targets output that scrubbed to empty or never arrived.
+            _clear_recall_pulses(self, event_id)
             return False
 
         retries = self._empty_output_retries.get(event_id, 0)
@@ -4045,6 +4185,7 @@ class Brain:
             return True
 
         logger.warning(f"Brain LLM returned empty response for {event_id} after {retries} retries; stopping loop")
+        _clear_recall_pulses(self, event_id)
         if getattr(event, "source", None) in ("slack", "chat"):
             # User park breaks the loop; the user's next message starts a fresh budget.
             self._empty_output_retries.pop(event_id, None)
@@ -4732,6 +4873,8 @@ class Brain:
         lessons = self._recall_lessons.get(event.id)
         if not lessons:
             return None
+        
+        _buffer_recall_pulses(self, event.id, _recall_hits_to_pulses(lessons))
 
         lines = ["## RECALL", "Relevant patterns and facts from memory:"]
         for lesson in lessons:
@@ -4930,7 +5073,7 @@ class Brain:
         if not service or service.lower() in ("general", "system"):
             return None
 
-        archivist = self.agents.get("_archivist_memory")
+        archivist = (getattr(self, "agents", None) or {}).get("_archivist_memory")
         kg_store = archivist.kg_store if archivist is not None else None
         if not kg_store:
             return None
@@ -4940,13 +5083,55 @@ class Brain:
             evidence = event.event.evidence if event.event else None
             domain = (evidence.brain_domain or evidence.domain) if isinstance(evidence, EventEvidence) else ""
 
-            from .graph_recall import get_graph_context
-            return await get_graph_context(
+            from .graph_recall import _GRAPH_RECALL_TIMEOUT, _clean_neuron_id, get_graph_context
+            recalled: list[tuple[str, str]] = []
+            context = await get_graph_context(
                 kg_store,
                 service=service,
                 event_source=event.source,
                 domain=domain,
+                recalled_out=recalled,
             )
+            if context is not None and recalled:
+                from ..memory.pulse import Pulse
+                
+                final_pulses = []
+                tenancy = is_tenancy_enforced()
+                
+                visible_cands = {}
+                if tenancy:
+                    ref_eids = {nid.removeprefix("event:") if ntype == "event" else nid.removeprefix("fix:").split(":", 1)[0] for nid, ntype in recalled if ntype in ("event", "fix")}
+                    if ref_eids:
+                        ref_eids_list = list(ref_eids)
+                        bb = getattr(self, "blackboard", None)
+                        try:
+                            cands = await asyncio.wait_for(
+                                asyncio.gather(*(_safe_bb_call(bb, "get_event", rid) for rid in ref_eids_list), return_exceptions=True),
+                                timeout=_GRAPH_RECALL_TIMEOUT,
+                            )
+                        except asyncio.TimeoutError:
+                            cands = [None] * len(ref_eids_list)
+                            
+                        for rid, cand in zip(ref_eids_list, cands):
+                            if isinstance(cand, BaseException) or cand is None:
+                                visible_cands[rid] = False
+                            elif not is_cross_event_visible(event, cand, iam_enabled=True):
+                                visible_cands[rid] = False
+                            else:
+                                visible_cands[rid] = True
+
+                for nid, ntype in recalled:
+                    if tenancy and ntype in ("event", "fix"):
+                        ref_eid = nid.removeprefix("event:") if ntype == "event" else nid.removeprefix("fix:").split(":", 1)[0]
+                        if not visible_cands.get(ref_eid, False):
+                            continue
+                    
+                    cleaned = _clean_neuron_id(nid, ntype)
+                    if cleaned:
+                        final_pulses.append(Pulse(cleaned, ntype, 1.0, injected=True))
+
+                _buffer_recall_pulses(self, event.id, final_pulses)
+            return context
         except Exception as e:
             logger.warning("Graph recall failed for %s (non-fatal): %s", event.id, e)
             return None
@@ -5011,7 +5196,7 @@ class Brain:
             logger.debug(f"Post-agent recall: no action language in assessment for {event.id}, skipping memory search")
             return qe_gate or None
 
-        archivist = self.agents.get("_archivist_memory")
+        archivist = (getattr(self, "agents", None) or {}).get("_archivist_memory")
         if not archivist or not hasattr(archivist, "search_lessons"):
             logger.debug(f"Post-agent recall: no archivist for {event.id}")
             return qe_gate or None
@@ -5039,6 +5224,8 @@ class Brain:
         if not hits:
             logger.debug(f"Post-agent recall: no memory matches for {event.id}")
             return qe_gate or None
+        
+        _buffer_recall_pulses(self, event.id, _recall_hits_to_pulses(hits))
 
         lines = [
             "## POST-AGENT RECALL",
@@ -5519,6 +5706,7 @@ class Brain:
         """
         if not self.pulse_port:
             return
+        drained = None
         try:
             from ..memory.pulse import Pulse, PulseBatch
             pulses = []
@@ -5530,6 +5718,14 @@ class Brain:
                     score = 1.0
                 pulses.append(Pulse(nid, ntype, score, injected=score >= 0.5))
             ev = await self.blackboard.get_event(event_id)
+            if reasoning_override is None and any(p.neuron_type != "system" for p in pulses):
+                drained = _drain_recall_pulses(self, event_id)
+                seen_nids = {p.neuron_id for p in pulses}
+                for dp in drained:
+                    if dp.neuron_id not in seen_nids:
+                        pulses.append(dp)
+                        seen_nids.add(dp.neuron_id)
+
             if reasoning_override is not None:
                 reasoning = reasoning_override
             else:
@@ -5547,8 +5743,14 @@ class Brain:
                 batch.is_defer_wake = True
                 self._defer_wake_events.discard(event_id)
             await self.pulse_port.on_pulse_batch(batch)
+            if drained:
+                emitted_map = getattr(self, "_recall_emitted_by_event", None)
+                if isinstance(emitted_map, dict):
+                    emitted_map.setdefault(event_id, set()).update(dp.neuron_id for dp in drained)
         except Exception as e:
             logger.debug(f"Executive pulse emission failed (non-fatal): {e}")
+            if drained:
+                _buffer_recall_pulses(self, event_id, drained)
 
     async def _get_jira_reporter(self, issue_key: str, jira_url: str, jira_email: str, jira_token: str) -> str:
         """Fetch the reporter accountId for a Jira issue. Returns empty string on failure."""
@@ -7115,6 +7317,8 @@ class Brain:
 
     def cleanup_jarvis_event_state(self, event_id: str) -> None:
         """Release all in-memory JARVIS wait/stabilization state and cached anchor for a closing or stale event."""
+        _clear_recall_pulses(self, event_id)
+        _clear_recall_emitted(self, event_id)
         self._clear_brain_poison_state(event_id)
         self._clear_jarvis_wait(event_id)
         self._jarvis_wait_count.pop(event_id, None)

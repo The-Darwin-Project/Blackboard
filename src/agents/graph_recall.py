@@ -22,11 +22,24 @@ import logging
 import os
 import re
 from typing import TYPE_CHECKING, Any
+from ..utils.prompt_sanitize import sanitize_untrusted_line, strip_all_xml_tags
 
 if TYPE_CHECKING:
     from ..memory.knowledge_graph import KnowledgeGraphStore
 
 logger = logging.getLogger(__name__)
+
+
+def _clean_neuron_id(raw_val: Any, prefix: str) -> str:
+    if raw_val is None:
+        return ""
+    pre = sanitize_untrusted_line(str(raw_val), max_len=640, redact=False)
+    cleaned = sanitize_untrusted_line(strip_all_xml_tags(pre), max_len=160, redact=True).strip()
+    cleaned = re.sub(r"\s+", "_", cleaned)
+    if not cleaned:
+        return ""
+    nid = cleaned if cleaned.startswith(f"{prefix}:") else f"{prefix}:{cleaned}"
+    return nid[:160]
 
 _GRAPH_RECALL_TIMEOUT = float(os.getenv("GRAPH_RECALL_TIMEOUT", "3"))
 _MAX_RESULT_CHARS = int(os.getenv("GRAPH_RECALL_MAX_CHARS", "8000"))
@@ -55,6 +68,7 @@ async def get_graph_context(
     service: str,
     event_source: str = "",
     domain: str = "",
+    recalled_out: list[tuple[str, str]] | None = None,
 ) -> str | None:
     """Query the knowledge graph for service-related context.
 
@@ -75,6 +89,13 @@ async def get_graph_context(
             kg_store.query_related(entity_type, entity_id),
             timeout=_GRAPH_RECALL_TIMEOUT,
         )
+        if len(related) < _MIN_USEFUL_ENTITIES:
+            logger.debug(
+                "Graph recall: insufficient entities (%d) for service=%s, falling back",
+                len(related), service,
+            )
+            return None
+        return _format_graph_context(related, service, recalled_out=recalled_out, focal_entity_id=entity_id)
     except asyncio.TimeoutError:
         logger.warning(
             "Graph recall timed out after %ss for service=%s",
@@ -85,25 +106,40 @@ async def get_graph_context(
         logger.warning("Graph recall query failed (non-fatal): %s", e)
         return None
 
-    if len(related) < _MIN_USEFUL_ENTITIES:
-        logger.debug(
-            "Graph recall: insufficient entities (%d) for service=%s, falling back",
-            len(related), service,
-        )
-        return None
-
-    return _format_graph_context(related, service)
-
 
 def _format_graph_context(
     related: list[dict[str, Any]],
     service: str,
+    *,
+    recalled_out: list[tuple[str, str]] | None = None,
+    focal_entity_id: str | None = None,
 ) -> str | None:
     """Format graph query results as a prior_knowledge fence block."""
+    focal_nid = _clean_neuron_id(focal_entity_id if focal_entity_id is not None else f"service:{service}", "service") or _clean_neuron_id(service, "service")
+    
     lines: list[str] = [
         f"## Knowledge Graph: {_sanitize(service)}",
         "",
     ]
+    char_len = sum(len(l) + 1 for l in lines) - 1
+
+    seen_out = set()
+    if recalled_out is not None and focal_nid:
+        recalled_out.append((focal_nid, "service"))
+        seen_out.add((focal_nid, "service"))
+
+    def _append_entity_lines(parts: list[str], raw_val: Any, prefix: str) -> None:
+        nonlocal char_len
+        start_offset = char_len + 1
+        for part in parts:
+            lines.append(part)
+            char_len += len(part) + 1
+        if recalled_out is not None and parts and start_offset + len(parts[0]) <= _MAX_RESULT_CHARS:
+            nid = _clean_neuron_id(raw_val, prefix)
+            if nid and (nid, prefix) not in seen_out:
+                recalled_out.append((nid, prefix))
+                seen_out.add((nid, prefix))
+
 
     events: list[dict] = []
     fixes: list[dict] = []
@@ -119,10 +155,13 @@ def _format_graph_context(
             services.append(entity)
 
     if events:
-        lines.append(f"### Past Events ({len(events)})")
+        head = f"### Past Events ({len(events)})"
+        lines.append(head)
+        char_len += len(head) + 1
         for ev in events:
             props = _parse_props(ev.get("properties"))
-            eid = _sanitize(ev.get("entity_id", ""))
+            eid_raw = ev.get("entity_id", "")
+            eid = _sanitize(eid_raw)
             summary = _sanitize(props.get("summary", ""))
             domain_val = _sanitize(props.get("domain", ""))
             outcome = _sanitize(props.get("outcome", ""))
@@ -136,14 +175,20 @@ def _format_graph_context(
                 parts.append(f"  Domain: {domain_val}")
             if outcome:
                 parts.append(f"  Outcome: {outcome}")
-            lines.extend(parts)
+            
+            _append_entity_lines(parts, eid_raw, "event")
+            
         lines.append("")
+        char_len += 1
 
     if fixes:
-        lines.append(f"### Applied Fixes ({len(fixes)})")
+        head = f"### Applied Fixes ({len(fixes)})"
+        lines.append(head)
+        char_len += len(head) + 1
         for fix in fixes:
             props = _parse_props(fix.get("properties"))
-            fid = _sanitize(fix.get("entity_id", ""))
+            fid_raw = fix.get("entity_id", "")
+            fid = _sanitize(fid_raw)
             desc = _sanitize(props.get("description", ""))
             fix_type = _sanitize(props.get("fix_type", ""))
             effective = _sanitize(props.get("effective"))
@@ -157,14 +202,20 @@ def _format_graph_context(
                 parts.append(f"  Description: {desc}")
             if effective:
                 parts.append(f"  Effective: {effective}")
-            lines.extend(parts)
+            
+            _append_entity_lines(parts, fid_raw, "fix")
+            
         lines.append("")
+        char_len += 1
 
     if services:
-        lines.append(f"### Related Services ({len(services)})")
+        head = f"### Related Services ({len(services)})"
+        lines.append(head)
+        char_len += len(head) + 1
         for svc in services:
             props = _parse_props(svc.get("properties"))
-            sid = _sanitize(svc.get("entity_id", ""))
+            sid_raw = svc.get("entity_id", "")
+            sid = _sanitize(sid_raw)
             name = _sanitize(props.get("name", sid))
             ns = _sanitize(props.get("namespace", ""))
             rel = _sanitize(svc.get("rel_type", ""))
@@ -173,8 +224,11 @@ def _format_graph_context(
                 parts[0] += f" ({rel})"
             if ns:
                 parts.append(f"  Namespace: {ns}")
-            lines.extend(parts)
+            
+            _append_entity_lines(parts, sid_raw, "service")
+            
         lines.append("")
+        char_len += 1
 
     body = "\n".join(lines)
 
