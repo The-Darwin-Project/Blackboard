@@ -86,7 +86,7 @@ interface EventChatPanelProps {
 }
 
 export default function EventChatPanel({ eventId, onClose }: EventChatPanelProps) {
-  const { connected, send, openContentTile } = useOpsControl();
+  const { connected, send, openContentTile, selectEvent } = useOpsControl();
   const { data: eventDoc, isLoading: docLoading, isError: docError } = useEventDocument(eventId);
   const { data: activeEvents } = useActiveEvents();
   const { hasPlan, steps: planSteps } = usePlanState(eventDoc?.conversation || []);
@@ -136,6 +136,7 @@ export default function EventChatPanel({ eventId, onClose }: EventChatPanelProps
   }
 
   const doc = isMockEvent ? MOCK_EVENT_DOC : eventDoc!;
+  const prunedAt = isMockEvent ? undefined : eventDoc?.binary_pruned_at;
 
   return (
     <div ref={panelRef} className="flex-shrink-0 h-full bg-bg-secondary border-r border-border flex relative pr-1.5" style={{ width }}>
@@ -163,6 +164,11 @@ export default function EventChatPanel({ eventId, onClose }: EventChatPanelProps
                 deferStartedAt={listEvt?.defer_started_at}
                 conversation={doc.conversation as ConversationTurn[]}
               />
+            )}
+            {prunedAt && (
+              <div className="mt-1 text-[11px] text-text-muted" title={prunedAt}>
+                Archived attachments (images/PDFs) were pruned on {new Date(prunedAt).toLocaleDateString()}.
+              </div>
             )}
           </div>
         </div>
@@ -238,7 +244,7 @@ export default function EventChatPanel({ eventId, onClose }: EventChatPanelProps
 
         {/* ChatInput pinned bottom */}
         <div className="flex-shrink-0 border-t border-border">
-          <ChatInput eventId={eventId} wsSend={connected ? send as (msg: object) => void : undefined} />
+          <ChatInput eventId={eventId} onEventCreated={selectEvent} wsSend={connected ? send as (msg: object) => void : undefined} />
         </div>
       </div>
 

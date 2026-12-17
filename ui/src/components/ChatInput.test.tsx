@@ -536,3 +536,37 @@ describe('ApprovalWriteInBox oversize paste guard (T-4)', () => {
     readAsDataURLSpy.mockRestore();
   });
 });
+
+// VMER-2983 step-5 (T-5): a WS `event_created{followup_from}` frame for the event this ChatInput is
+// bound to must hand the new follow-up id to onEventCreated (-> navigate()); frames for other events
+// must not hijack navigation.
+describe('ChatInput closed-session follow-up navigation (T-5)', () => {
+  type WsMsg = Parameters<NonNullable<typeof latestWsHandler>>[0];
+  const ChatInputWithNav = ChatInput as unknown as (
+    props: ComponentProps<typeof ChatInput> & { onEventCreated?: (eventId: string) => void },
+  ) => ReturnType<typeof ChatInput>;
+
+  it('calls onEventCreated with the follow-up id when the WS announces a follow-up of this event', () => {
+    const onEventCreated = vi.fn();
+    render(<ChatInputWithNav eventId="evt-old" wsSend={vi.fn()} onEventCreated={onEventCreated} />);
+    expect(latestWsHandler).toBeTruthy();
+
+    act(() => {
+      latestWsHandler!({ type: 'event_created', event_id: 'evt-new', followup_from: 'evt-old' } as WsMsg);
+    });
+
+    expect(onEventCreated).toHaveBeenCalledTimes(1);
+    expect(onEventCreated).toHaveBeenCalledWith('evt-new');
+  });
+
+  it('ignores follow-up announcements for a different parent event (guard)', () => {
+    const onEventCreated = vi.fn();
+    render(<ChatInputWithNav eventId="evt-old" wsSend={vi.fn()} onEventCreated={onEventCreated} />);
+
+    act(() => {
+      latestWsHandler!({ type: 'event_created', event_id: 'evt-x', followup_from: 'evt-someone-else' } as WsMsg);
+    });
+
+    expect(onEventCreated).not.toHaveBeenCalled();
+  });
+});

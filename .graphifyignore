@@ -89,3 +89,7 @@ gemini-sidecar/agents/**
 
 # Non-code prompt skills (excluded from graphify corpus)
 src/agents/brain_skills/**
+src/agents/headhunter_skills/*.md
+
+# Cursor IDE prompt rules (markdown-only, unused by --code-only)
+.cursor/rules/**

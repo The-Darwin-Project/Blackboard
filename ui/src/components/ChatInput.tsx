@@ -8,6 +8,8 @@
 //    saves current message and attachments to the old event's draft and restores the new event's draft.
 // 5. [Pattern]: Step 9 resilience -- captures lastSubmissionRef on send, listens to WS error envelopes
 //    via useWSMessage, restores draft non-clobbering on error, and renders dismissible alert banner.
+// 6. [Pattern]: VMER-2983 -- WS event_created{followup_from === eventId} (reply to a CLOSED event) and REST
+//    followup_created both hand the new follow-up id to onEventCreated (caller navigates).
 /**
  * Event-aware chat input with multi-file attachment, smart paste, and resilient error feedback.
  * Handles both "reply to event" (WS) and "create new event" (REST) modes.
@@ -25,6 +27,7 @@ interface ChatInputProps {
   eventId?: string | null;
   wsSend?: (msg: object) => void;
   hideReplyBadge?: boolean;
+  onEventCreated?: (eventId: string) => void;
 }
 
 interface Draft {
@@ -43,12 +46,12 @@ const MIN_INPUT_HEIGHT = 80;
 const MAX_INPUT_HEIGHT = 400;
 const DEFAULT_INPUT_HEIGHT = 120;
 
-function ChatInput({ eventId, wsSend, hideReplyBadge }: ChatInputProps) {
+function ChatInput({ eventId, wsSend, hideReplyBadge, onEventCreated }: ChatInputProps) {
   const { data: eventDoc } = useEventDocument(eventId ?? null);
   const isWaitingApproval = Boolean(eventId) && eventDoc?.status === 'waiting_approval';
   const [message, setMessage] = useState('');
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
-  const { sendMessage, isPending } = useChat(wsSend);
+  const { sendMessage, isPending } = useChat(wsSend, onEventCreated);
   const {
     attachments, setAttachments, error: attachmentError, setError: setAttachmentError,
     isDragging, addFiles, removeAttachment, clearAttachments, handlePaste, dragHandlers,
@@ -82,6 +85,10 @@ function ChatInput({ eventId, wsSend, hideReplyBadge }: ChatInputProps) {
 
   // Listen for WS error envelopes (Step 9)
   useWSMessage(useCallback((msg) => {
+    if (msg.type === 'event_created' && eventId && msg.followup_from === eventId && typeof msg.event_id === 'string') {
+      onEventCreated?.(msg.event_id);
+      return;
+    }
     if (msg.type !== 'error') return;
     if (msg.event_id && msg.event_id !== eventId) return;
 
@@ -95,7 +102,7 @@ function ChatInput({ eventId, wsSend, hideReplyBadge }: ChatInputProps) {
       setMessage((cur) => cur.trim() ? cur : lastSub.text);
       setAttachments((cur) => cur.length > 0 ? cur : lastSub.attachments);
     }
-  }, [eventId, setAttachments]));
+  }, [eventId, setAttachments, onEventCreated]));
 
   const { size: formHeight, isResizing, startResize, panelRef: formRef } = useResizablePanel<HTMLFormElement>({
     direction: 'vertical', min: MIN_INPUT_HEIGHT, max: MAX_INPUT_HEIGHT, defaultSize: DEFAULT_INPUT_HEIGHT,
