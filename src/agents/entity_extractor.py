@@ -22,6 +22,22 @@ from typing import Any
 
 from pydantic import BaseModel, Field
 
+from ..utils.prompt_sanitize import sanitize_untrusted_line, strip_all_xml_tags
+
+_CANONICAL_ENTITY_TYPES = {"service": "Service", "event": "Event", "fix": "Fix", "error": "Error", "issue": "Issue"}
+
+def _canonicalize_fix_id(raw_id: str, eid: str) -> str:
+    remainder = raw_id[4:] if raw_id.lower().startswith("fix:") else raw_id
+    if remainder.startswith(f"{eid}:"):
+        suffix = remainder[len(eid) + 1:]
+    elif ":" in remainder:
+        suffix = remainder.rsplit(":", 1)[-1]
+    else:
+        suffix = remainder
+    if not suffix:
+        suffix = "unknown"
+    return f"fix:{eid}:{suffix}"
+
 logger = logging.getLogger(__name__)
 
 KG_EXTRACTOR_MODEL = os.getenv("LLM_MODEL_KG_EXTRACTOR", "gemini-4-hydrogen")
@@ -40,6 +56,8 @@ class Relationship(BaseModel):
     rel_type: str
     to_type: str
     to_id: str
+    evidence: str = ""
+    source_event_id: str = ""
 
 
 class KnowledgeGraphEntities(BaseModel):
@@ -84,6 +102,7 @@ _RESPONSE_SCHEMA = {
                     "rel_type": {"type": "STRING"},
                     "to_type": {"type": "STRING"},
                     "to_id": {"type": "STRING"},
+                    "evidence": {"type": "STRING"},
                 },
                 "required": ["from_type", "from_id", "rel_type", "to_type", "to_id"],
             },
@@ -101,7 +120,10 @@ _EXTRACTION_PROMPT = (
     "Relationship types:\n"
     "- AFFECTED: Event -> Service\n"
     "- APPLIED_TO: Fix -> Service\n"
-    "- RESOLVED_BY: Event -> Fix\n\n"
+    "- RESOLVED_BY: Event -> Fix\n"
+    "- DEPENDS_ON: Service -> Service\n"
+    "- CALLS: Service -> Service\n\n"
+    "For relationships, you may provide an `evidence` string (<= 200 chars) explaining the link.\n"
     "Be precise with service names -- use the exact canonical name.\n"
     "If no service is identifiable, omit the Service entity."
 )
@@ -195,8 +217,35 @@ async def extract_entities(
 
         canonical_event_id = f"event:{eid}"
         for entity in entities:
-            if entity.type.lower() == "event":
+            etype = entity.type.lower()
+            if etype == "event":
                 entity.id = canonical_event_id
+            elif etype == "service":
+                entity.id = "service:" + entity.id[8:].lower() if entity.id.lower().startswith("service:") else "service:" + entity.id.lower()
+            elif etype == "fix":
+                entity.id = _canonicalize_fix_id(entity.id, eid)
+
+        for rel in relationships:
+            rel.source_event_id = eid
+            if rel.evidence:
+                rel.evidence = sanitize_untrusted_line(strip_all_xml_tags(rel.evidence), max_len=200, redact=True)
+                
+            rel.from_type = _CANONICAL_ENTITY_TYPES.get(rel.from_type.lower(), rel.from_type)
+            rel.to_type = _CANONICAL_ENTITY_TYPES.get(rel.to_type.lower(), rel.to_type)
+            
+            if rel.from_type == "Event":
+                rel.from_id = canonical_event_id
+            elif rel.from_type == "Service":
+                rel.from_id = "service:" + rel.from_id[8:].lower() if rel.from_id.lower().startswith("service:") else "service:" + rel.from_id.lower()
+            elif rel.from_type == "Fix":
+                rel.from_id = _canonicalize_fix_id(rel.from_id, eid)
+                
+            if rel.to_type == "Event":
+                rel.to_id = canonical_event_id
+            elif rel.to_type == "Service":
+                rel.to_id = "service:" + rel.to_id[8:].lower() if rel.to_id.lower().startswith("service:") else "service:" + rel.to_id.lower()
+            elif rel.to_type == "Fix":
+                rel.to_id = _canonicalize_fix_id(rel.to_id, eid)
 
         return KnowledgeGraphEntities(entities=entities, relationships=relationships)
 
