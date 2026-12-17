@@ -394,6 +394,10 @@ export interface EventDocument {
   team_id?: string | null;
   workspace_id?: string | null;
   approval_requested_sha?: string | null;
+  closed_at?: number | null;
+  doc_version?: number | null;
+  followup_from?: string | null;
+  binary_pruned_at?: string | null;
 }
 
 export interface LlmTelemetryPoolStats {
@@ -453,6 +457,7 @@ export interface ChatEventRequest {
 export interface ChatEventResponse {
   event_id: string;
   status: string;
+  followup_from?: string | null;
 }
 
 // =============================================================================

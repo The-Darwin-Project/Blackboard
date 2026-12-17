@@ -40,6 +40,11 @@ graph TD
         TimeKeeper["TimeKeeper - Scheduled Tasks"]
     end
 
+    subgraph archive [Closed-Event Archive Tier]
+        ArchivistWorker["darwin-archivist - Archive Worker Deployment"]
+        PG["PostgreSQL 16 - darwin_events + knowledge_graph + darwin_iam"]
+    end
+
     subgraph ui [Clients]
         Dashboard["React Dashboard"]
         SlackApp["Slack /darwin"]
@@ -51,6 +56,10 @@ graph TD
     Redis <-->|staging| Nightwatcher
     Brain -->|archive| Archivist
     Archivist <-->|vectors| Qdrant
+    Redis -->|"archive queue (BLMOVE)"| ArchivistWorker
+    ArchivistWorker -->|"closed_events + closed_reports"| PG
+    ArchivistWorker -->|"deep memory vectors"| Qdrant
+    Brain -.->|"cold read (read-only)"| PG
 
     Brain -->|WebSocket| Architect
     Brain -->|WebSocket| SysAdmin
@@ -80,6 +89,96 @@ All agents communicate via **shared event documents** in Redis. Agents NEVER com
 **Event lifecycle:** `new` → `active` → `waiting_approval` → `resolved` → `closed`
 
 **Event sources:** Aligner (anomaly), Chat (user request), Slack (DM/slash command), Headhunter (GitLab todo, GitHub PR), Headhunter Jira (Jira mission), TimeKeeper (scheduled task), Kargo (promotion failure)
+
+## Closed-Event Archival Tier (Warm Redis → Cold PostgreSQL)
+
+Closed events leave Redis for a permanent PostgreSQL archive so Redis can run under a bounded `maxmemory` with `noeviction`. The tier is gated by two Helm flags, both default `false`: `archivistWorker.enabled` (Brain env `ARCHIVIST_WORKER_EXTERNAL`) and `archive.readEnabled` (`ARCHIVE_READ_ENABLED`). With both off, Brain behaves as before. For rollout, rollback, and runbooks, see [deployment.md](deployment.md#closed-event-archive-darwin-archivist).
+
+**Naming:** `darwin_events` refers to two different stores. The **PostgreSQL database** `darwin_events` (`archive.database`) holds `closed_events` and `closed_reports`. The **Qdrant collection** `darwin_events` holds deep-memory vectors. They share only the name.
+
+### Components
+
+| Component | Location | Role |
+| --- | --- | --- |
+| `darwin-archivist` | `helm/templates/archivist-deployment.yaml`, `src/archivist_worker.py` | Singleton `Recreate` Deployment (`replicas: 1`, never scale out) running `python src/archivist_worker.py` on the Brain image, with label `app: darwin-archivist` so it never joins the Brain Service. It has no HTTP port; liveness is the mtime of `/tmp/.archivist_healthy` (`archivistWorker.livenessMaxAgeSeconds`, default 300s). |
+| Archive queue consumer | `src/state/archive_consumer.py`, `archive_lua.py`, `archive_errors.py` | Drains `darwin:archive:queue`, upserts to PostgreSQL, then sets the Redis TTL. |
+| Sweeper and relief | `src/state/archive_sweeper.py`, `archive_relief.py`, `archive_rebuild.py` | Backfills legacy keys that have no TTL. Also handles pressure relief, binary pruning, deep-memory retries, and rebuilds. |
+| Repository and pool | `src/state/archive_pool.py`, `archive_repo*.py`, `archive_reports_pg.py` | asyncpg pool. The worker connects read-write. Brain connects read-only with a circuit breaker. |
+| Schema | Created by the worker only (`ensure_schema`, under `pg_advisory_xact_lock`) | Brain is read-only. Until the worker has run once, Brain reads hit `42P01` and map to `UNAVAILABLE`. |
+
+### Write Path (Brain → Redis → Worker → PostgreSQL)
+
+1. `_write_event_in_pipe` writes the event with a plain `SET`, which clears any TTL, and increments `doc_version`. When an event becomes `CLOSED` and the worker is external, one Lua script atomically does `ZADD NX darwin:archive:pending` and `LPUSH darwin:archive:queue`. Repeated closes coalesce into one entry.
+2. The worker `BLMOVE`s each id into `darwin:archive:inflight`. The claim script `ZREM`s it from `pending` *before* the `GET`, so a re-close that lands mid-flight re-enqueues the id.
+3. The worker computes `sha1` over the raw `GET` bytes. It then sanitizes the payload (strips NUL characters and lone surrogates) and upserts `closed_events` (strict `doc_version` ordering) and `closed_reports`. The report writer checks three sources in order: if PostgreSQL already has the report, it is done; otherwise it copies the legacy Redis report verbatim; otherwise it regenerates the report.
+4. Deep-memory indexing runs next (`Archivist.archive_event` returns `bool`). A `False` result schedules `darwin:archive:deep_retry` after 300s and never blocks the TTL step.
+5. A compare-and-set (CAS) Lua script then acts on the 4 keys (event, report, source list, attempts). If the sha1 still matches, it sets `EXPIRE` to 7 days on the event and its report. If the event changed, the script only removes the id from the list, and the newer write re-enqueues it.
+
+All archive scripts carry `#!lua flags=allow-oom`. At startup the worker checks for Redis ≥ 7.0 and runs a self-test `EVAL`. Failure handling:
+- Transient errors (Redis `ConnectionError`/`TimeoutError`, PostgreSQL outage) and OOM errors do not consume attempts.
+- Any other error counts as one attempt. After 5 attempts the id is quarantined to `darwin:archive:dead` (ZSET).
+- On OOM, the worker processes the list tail in place (`LINDEX -1`). Failures that cannot be written to Redis are held in bounded in-memory buffers until Redis recovers.
+
+### Sweeper, Relief, and Rebuild
+
+Every `ARCHIVE_SWEEP_INTERVAL_S` (default 300s), the sweeper does one bounded pass:
+- **Backfill:** keyset-scans `darwin:event:closed` for closed events with no TTL that are neither pending nor dead. If PostgreSQL already has the same `doc_version` and the report, it sets the TTL directly. Otherwise it enqueues the id, up to 500 per tick.
+- **Index trim:** removes index entries older than 7 days that are verified in PostgreSQL.
+- **Binary prune:** strips binaries older than 90 days with `FOR UPDATE SKIP LOCKED` and stamps `binary_pruned_at`. The UI shows this stamp.
+- **Relief:** when `used_memory/maxmemory ≥ 0.80`, it unlinks keys down to 0.70, oldest closed first, in batches of 200. It unlinks only an event and report that already have a TTL and are not pending, which means they are already in PostgreSQL. If nothing qualifies, it logs an ERROR "escalate: pressure is from non-closed keys". Relief is a no-op while `maxmemory` is unset.
+
+`POST /queue/admin/rebuild-deep-memory` (platform admin) does not run the rebuild in Brain when the worker is external. It sets `darwin:archive:rebuild` and returns `{"status":"queued","delegated_to":"darwin-archivist"}`. The worker then streams `closed_events` with 2–4 paced streams (`ARCHIVE_REBUILD_STREAMS`, `ARCHIVE_REBUILD_PACE_S`). Brain's startup backfill is likewise delegated to the worker.
+
+### Read Path (Hot → Cold)
+
+- `get_event` (signature unchanged) reads Redis first. On a miss it falls back to PostgreSQL and returns one of 3 states: `FOUND`, `ABSENT`, or `UNAVAILABLE`. Only definite `ABSENT` misses are cached (4,096 ids for 30s). Timeouts, `42P01`, and `3D000` return `UNAVAILABLE` and are never cached. Hot loops (Brain, WS, journal) use `get_event_hot` (Redis only) and `get_tenant_stamps` (batch).
+- Brain pool settings: `max_size=3`, acquire timeout 1.0s, command timeout 2.0s, `statement_timeout=2000`, `default_transaction_read_only=on`. A breaker moves `closed → open` (15s) `→ half_open` and allows a single probe while half-open.
+- `GET /queue/closed/list` merges the PostgreSQL `summary_json` projection with recent closes from Redis. If PostgreSQL fails, it falls back to a 24h Redis scan. `GET /reports/{event_id}` falls back to `closed_reports`.
+- `GET /health/archive` needs no auth and does no I/O. It returns `read_enabled`, `worker_external`, `breaker_state` (`closed`/`open`/`half_open`/`disabled`), and `last_error`.
+- `POST /queue/{id}/plan-step` returns `409` on a closed event.
+
+### Follow-Ups on Archived Events
+
+`src/iam/authz_chat_scope.py` sets the tenant stamp:
+- `resolve_chat_stamp`: a new chat or WS event requested as `global` becomes `private`.
+- `resolve_followup_stamp`: the caller must be able to mutate the parent's tenant (`can_mutate_tenant_item`). A non-admin following up on a `global` parent gets `403`. Follow-ups on `private` and `team` parents keep the parent's workspace. Follow-ups on `global` or legacy unowned parents become `private:{caller}`.
+
+`src/utils/followup_context.py` is the single context builder for REST, WS, and Slack. `sanitize_untrusted_block` strips XML fences, redacts PII, defangs `[!call:`, and caps each block at 500 and the total at 4000 characters. The result is seeded as an `actor=brain`/`action=context` turn before the user turn.
+
+### Retention
+
+| Data | Store | Retention |
+| --- | --- | --- |
+| Closed event and report | Redis | Best-effort warm cache, 7d TTL after a verified archive. Relief may evict it earlier. |
+| Closed event, `summary_json`, report Markdown | PostgreSQL `darwin_events` | Permanent |
+| Embedded binaries (images) | PostgreSQL `document_json` | Pruned after 90d (`binary_pruned_at`) |
+| `darwin:events` index | Redis | 30d / 10k entries |
+
+**Report availability gap:** while the worker is external, Brain does not persist the report at close. The worker writes it on its first pass, so `GET /reports/{id}` can return `404` briefly after a close.
+
+### Observability
+
+`FlowCollector.collect_redis_health` reads `INFO` (memory, stats, clients, persistence) and the archive key cardinalities (queue, inflight, pending, dead, deep_retry) into in-process gauges. These include `memory_ratio` (`-1` when unbounded), `mem_fragmentation_ratio`, `blocked_clients`, `rejected_connections`, and `rdb_last_bgsave_status`. A WARNING is logged at ratio ≥ 0.8. The gauges are **not** exposed over HTTP; the planned `/flow/redis` endpoint was dropped.
+
+The worker's LLM calls use a separate per-process quota tracker (`archivistWorker.tpmLimit` → `LLM_TPM_LIMIT`). That usage is **not** included in Brain's `GET /telemetry/llm`.
+
+### Security Boundary
+
+- **NetworkPolicies:** `networkpolicy-redis.yaml` (6379) and `networkpolicy-postgres.yaml` (5432) admit `darwin.selectorLabels` (Brain) plus `darwin.archivistSelectorLabels`. `networkpolicy-qdrant.yaml` (`darwin.qdrantSelectorLabels`, `qdrant.{port,grpcPort}`) admits only Brain and archivist pods.
+- **Qdrant has no authentication.** Its only trust boundary is the in-cluster network, enforced by that NetworkPolicy.
+- **Redis lockdown:** `--rename-command FLUSHALL/FLUSHDB/DEBUG ""`.
+- **SEC-SHARED-DB-SECRET (accepted degradation):** Brain and the worker share one Redis Secret and one PostgreSQL Secret. Compensating controls:
+  - the NetworkPolicies above
+  - Redis command lockdown
+  - read-only Brain PostgreSQL sessions
+  - `darwin.tenancyEnv`, which withholds `TRUSTED_PROXY_SECRET` from the worker (`automountServiceAccountToken: false`)
+  - AST guards for read-only SQL and imports
+- **Report Markdown rendering:** archived reports are stored verbatim (only NUL and surrogate scrubbing) and rendered through the same UI Markdown component as hot reports (`@uiw/react-markdown-preview`). Archiving adds no new rendering path and does not change XSS posture.
+
+### Known Gaps
+
+- The Slack App Home closed-event list does not read from the cold archive. Only the dashboard and REST surfaces do.
+- The sweeper's `(score` keyset cursor can defer equal-score entries by one tick.
 
 ## Reversed WebSocket Architecture
 

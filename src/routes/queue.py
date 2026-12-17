@@ -30,6 +30,9 @@
 #     same partial close_event() failure mode; fixing only one set leaves the other unguarded.
 #     Brain also runs a periodic sweep of both sets (see Brain._sweep_waiting_approval_zombies),
 #     this is a belt-and-suspenders read guard (#240).
+# 17. [Pattern]: POST /{event_id}/plan-step returns 409 on CLOSED events (no append/stamp). GET /closed/list
+#     projects PG summary_json rows (ARCHIVE_READ_ENABLED + repo) merged with hot closes; any cold failure
+#     falls back to the Redis 24h scan.
 """
 Conversation Queue API - Event document management.
 
@@ -77,7 +80,7 @@ from ..iam.authz_identity import has_stateless_approver, require_onboarded_mutat
 from ..iam.authz_onboarding import assert_onboarded, classify_onboarding, is_onboarding_enforced
 from ..iam.authz_privilege import require_platform_admin_if_enabled
 from ..iam.authz_tenancy import can_mutate_tenant_item, infer_tenant_stamp, is_private_casual_general
-from ..iam.authz_tenant_deps import require_tenant_read
+from ..iam.authz_tenant_deps import extract_requested_scope, require_tenant_read
 from ..iam.d8_task_token import task_token_allows_private_event
 from ..iam.models import PrincipalContext, normalize_email
 from ..iam.runtime import get_task_token_port, is_iam_enabled, is_tenancy_enforced
@@ -87,6 +90,10 @@ from .tenant_http_helpers import (
     is_tenant_iam_active, resolve_active_queue_caller, resolve_d8_caller,
 )
 from ..models import ConversationTurn, EventDocument, EventEvidence, EventStatus, JenkinsPendingItem, PendingAnomaly, PendingApproval
+from ..state.archive_breaker import bulk_read_scope
+from ..state.archive_cold_tier import lookup_event
+from ..state.archive_models import ColdLookupStatus
+from ..state.archive_tenant_filter import build_tenant_filter
 from ..state.blackboard import BlackboardState
 from ..agents.headhunter_models import HeadhunterOperationError, redact_error_text
 from ..utils.attachments import strip_binary_turn_payloads
@@ -309,7 +316,7 @@ class PlanStepRequest(BaseModel):
     status: str = Field(..., description="in_progress, completed, blocked, red_locked, or green_verified")
     notes: str = Field("", description="What was done or why blocked")
     role: str = Field("", description="Agent role (auto-set by sidecar proxy)")
-    event_id: str = Field("", description="Event ID (auto-set by sidecar proxy)")
+    event_id: str = Field("", max_length=64, description="Event ID (auto-set by sidecar proxy)")
     test_evidence: dict | None = Field(default=None, description="Test runner execution output, exit code, and failure assertion")
 
 
@@ -340,6 +347,8 @@ async def update_plan_step(
     try: brain = await get_brain()
     except RuntimeError: brain = None
     event = assert_d8_item_access(request, caller, await blackboard.get_event(event_id), mutate=True, not_found_detail=f"Event {event_id} not found")
+    if event.status == EventStatus.CLOSED:
+        raise HTTPException(status_code=409, detail=f"Event {event_id} is closed")
 
     task_payload = {"step_id": req.step_id, "status": req.status}
     if req.test_evidence is not None:
@@ -368,6 +377,14 @@ async def update_plan_step(
     return {"ok": True, "turn": turn.turn}
 
 
+async def _lookup_or_503(blackboard: Any, event_id: str) -> EventDocument | None:
+    """M1: cold-archive UNAVAILABLE -> 503 (never a misleading 404 during a PG outage)."""
+    result = await lookup_event(blackboard, event_id)
+    if result.status == ColdLookupStatus.UNAVAILABLE:
+        raise HTTPException(status_code=503, detail="archive_unavailable")
+    return result.event
+
+
 @router.get("/{event_id}", response_model=EventDocument)
 async def get_event_document(
     event_id: str,
@@ -375,7 +392,7 @@ async def get_event_document(
     caller: PrincipalContext = Depends(require_tenant_read),
 ):
     """Get full event document with conversation timeline."""
-    event = await blackboard.get_event(event_id)
+    event = await _lookup_or_503(blackboard, event_id)
     assert_can_view_item_or_404(caller, event, not_found_detail=f"Event {event_id} not found")
     if not event.token_usage:
         try:
@@ -855,26 +872,34 @@ async def close_event_by_user(
     # Clean up Slack thread mapping if event had Slack context
     if event.slack_channel_id and event.slack_thread_ts:
         await blackboard.delete_slack_mapping(event.slack_channel_id, event.slack_thread_ts)
-    # Persist report snapshot (non-fatal)
-    try:
-        await blackboard.persist_report(event_id)
-    except Exception as e:
-        logger.warning(f"Report persistence failed for {event_id} (non-fatal): {e}")
+    # Persist report snapshot (non-fatal); darwin-archivist owns report + deep archive when external
+    archive_external = _archive_external(blackboard)
+    if not archive_external:
+        try:
+            await blackboard.persist_report(event_id)
+        except Exception as e:
+            logger.warning(f"Report persistence failed for {event_id} (non-fatal): {e}")
     # Write to ops journal so Brain has temporal context for this closure (skip private events)
     if not (is_tenancy_enforced() and infer_tenant_stamp(event).workspace_scope == "private"):
         await blackboard.append_journal(event.service, f"[{event_id}] User force-closed: {body.reason}")
     # Archive to deep memory (fire-and-forget, same path as Brain._close_and_broadcast)
-    try:
-        brain = await get_brain()
-        archivist = brain.agents.get("_archivist_memory")
-        if archivist and hasattr(archivist, "archive_event"):
-            closed_event = await blackboard.get_event(event_id)
-            if closed_event:
-                asyncio.create_task(archivist.archive_event(closed_event))
-    except Exception as e:
-        logger.warning(f"Deep memory archive failed for {event_id} (non-fatal): {e}")
+    if not archive_external:
+        try:
+            brain = await get_brain()
+            archivist = brain.agents.get("_archivist_memory")
+            if archivist and hasattr(archivist, "archive_event"):
+                closed_event = await blackboard.get_event(event_id)
+                if closed_event:
+                    asyncio.create_task(archivist.archive_event(closed_event))
+        except Exception as e:
+            logger.warning(f"Deep memory archive failed for {event_id} (non-fatal): {e}")
     logger.info(f"User force-closed event {event_id}: {body.reason}")
     return {"status": "closed", "event_id": event_id}
+
+
+def _archive_external(blackboard: Any) -> bool:
+    """True when darwin-archivist owns report/archive writes (strict `is True`: mocks never flip it)."""
+    return getattr(blackboard, "_archivist_worker_external", False) is True
 
 
 class EnforceCasualRequest(BaseModel):
@@ -936,7 +961,7 @@ async def get_event_report(
     caller: PrincipalContext = Depends(require_tenant_read),
 ):
     """Get full event report as Markdown with service metadata and architecture."""
-    event = await blackboard.get_event(event_id)
+    event = await _lookup_or_503(blackboard, event_id)
     assert_can_view_item_or_404(caller, event, not_found_detail="Event not found")
 
     service_meta = await blackboard.get_service(event.service)
@@ -965,9 +990,28 @@ async def list_closed_events(
 ):
     """Get recently closed events."""
     scan_window = min(max(limit * 10, 200), 500) if is_tenant_iam_active() else limit
-    closed_ids = await blackboard.get_recently_closed_event_ids(limit=scan_window, since_seconds=86400)
-    fetched = [ev for eid in closed_ids if (ev := await blackboard.get_event(eid)) is not None]
-    return [_serialize_summary_row(ev, include_token_total=True) for ev in filter_items_for_request(request, caller, fetched)[:limit]]
+    scope, team_id = extract_requested_scope(request)
+    tenant = build_tenant_filter(caller, enforced=is_tenant_iam_active(), scope=scope, team_id=team_id)
+    rows = await _closed_rows(blackboard, scan_window, tenant=tenant)
+    return filter_items_for_request(request, caller, rows)[:limit]  # authoritative (defense in depth)
+
+
+async def _closed_rows(blackboard: Any, scan_window: int, *, tenant: Any = None) -> list[dict]:
+    """PG summary projection (cold reads on) merged with not-yet-archived hot closes; else hot 24h scan.
+    tenant: M2 SQL prefilter superset so private/team callers never get short pages."""
+    hot_ids = await blackboard.get_recently_closed_event_ids(limit=scan_window, since_seconds=86400)
+    if isinstance(blackboard, BlackboardState) and blackboard._cold_events_enabled():
+        try:
+            repo = blackboard._event_archive_repo
+            with bulk_read_scope():  # NEW-2: list 57014 must not trip the point-lookup breaker
+                rows = await repo.list_closed_summaries(limit=scan_window, tenant=tenant)
+            seen = {r.get("id") for r in rows}
+            hot = [{**_serialize_summary_row(ev, include_token_total=True), "closed_at": ev.closed_at}
+                   for eid in hot_ids if eid not in seen and (ev := await blackboard.get_event_hot(eid)) is not None]
+            return sorted(hot + rows, key=lambda r: float(r.get("closed_at") or 0), reverse=True)
+        except Exception as exc:
+            logger.warning("closed/list summary projection failed (%s); hot fallback", type(exc).__name__)
+    return [_serialize_summary_row(ev, include_token_total=True) for eid in hot_ids if (ev := await blackboard.get_event(eid)) is not None]
 
 
 @router.post("/admin/rebuild-deep-memory")
@@ -980,7 +1024,16 @@ async def rebuild_deep_memory(
     Idempotent: Archivist uses deterministic uuid5 point IDs so
     re-running upserts over existing vectors without duplication.
     Rate-limited to ~2 calls/sec to respect Gemini Flash API quotas.
+    When darwin-archivist owns archival (VMER-2983), only sets the Redis rebuild
+    flag; the worker runs a bounded PG-keyset rebuild and clears it.
     """
+    if _archive_external(blackboard):
+        try:
+            await blackboard.redis.set(BlackboardState.ARCHIVE_REBUILD_FLAG, str(time.time()))
+        except RedisError as exc:
+            logger.warning("rebuild flag set failed (%s)", type(exc).__name__)
+            raise HTTPException(status_code=503, detail="Blackboard state temporarily unavailable")
+        return {"status": "queued", "delegated_to": "darwin-archivist"}
     try:
         archivist = await get_archivist()
     except RuntimeError:
@@ -1024,7 +1077,7 @@ async def rebuild_deep_memory(
 
 
 class CorrectMemoryRequest(BaseModel):
-    event_id: str
+    event_id: str = Field(max_length=64)
     corrected_root_cause: str = Field(max_length=5000)
     corrected_fix_action: str = Field(max_length=5000)
     correction_note: str = Field(default="", max_length=2000)

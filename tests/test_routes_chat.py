@@ -693,3 +693,118 @@ class TestChatRouteAttachments:
             assert res == 0
             broadcast.assert_not_awaited()
             mock_conn.ws.send_json.assert_not_awaited()
+
+
+# =============================================================================
+# VMER-2983 step-5 (T-5, T-6): closed-session follow-ups -- ownership-preserving,
+# global-clamped, sanitized, unified `followup_from` (plan D-5).
+# Layer 2/3 helpers live in tests/archive_dsl.py; SUT modules import lazily (RED == missing).
+# =============================================================================
+from tests.archive_dsl import assert_no_injection, make_closed_parent, principal, sut  # noqa: E402
+
+
+def _seeded_text(create_kwargs: dict) -> str:
+    return "\n".join((t.thoughts or "") + (t.result or "") for t in create_kwargs.get("initial_turns") or [])
+
+
+class TestT5ClosedFollowupRestChat:
+    """Layer 1: Given a closed investigation, When the user replies via REST /chat/, Then a linked follow-up is created."""
+
+    @pytest.mark.asyncio
+    async def test_t5_reply_to_closed_event_creates_followup_with_followup_from(self):
+        parent = make_closed_parent("evt-closed01")
+        mock_bb = AsyncMock()
+        mock_bb.get_event = AsyncMock(return_value=parent)
+        mock_bb.create_event = AsyncMock(return_value="evt-follow01")
+        mock_bb.append_turn = AsyncMock(return_value=1)
+        mock_brain = MagicMock(resume_if_parked=AsyncMock(return_value=False))
+
+        resp = await _post_chat({"message": "still broken?", "event_id": "evt-closed01"}, mock_bb, mock_brain)
+
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data["status"] == "followup_created"
+        assert data["event_id"] == "evt-follow01"
+        assert data.get("followup_from") == "evt-closed01"
+        mock_bb.append_turn.assert_not_called()
+        mock_bb.create_event.assert_awaited_once()
+        kwargs = mock_bb.create_event.await_args.kwargs
+        assert kwargs.get("followup_from") == "evt-closed01"
+        assert kwargs.get("source") == "chat"
+        seeded = _seeded_text(kwargs)
+        assert "still broken?" in seeded
+        assert_no_injection(seeded)
+
+    @pytest.mark.asyncio
+    async def test_t6_reply_to_other_owners_closed_event_is_rejected_without_followup(self):
+        """Invariant guard: ownership gate runs BEFORE any follow-up is seeded."""
+        parent = make_closed_parent("evt-closed02", owner="owner@example.com", scope="private")
+        mock_bb = AsyncMock()
+        mock_bb.get_event = AsyncMock(return_value=parent)
+        mock_bb.create_event = AsyncMock(return_value="evt-follow02")
+        mock_bb.append_turn = AsyncMock(return_value=1)
+
+        resp = await _post_chat({"message": "hijack", "event_id": "evt-closed02"}, mock_bb)
+
+        assert resp.status_code == 403
+        mock_bb.create_event.assert_not_called()
+        mock_bb.append_turn.assert_not_called()
+
+
+class TestT5FollowupStampResolution:
+    """Layer 1: D-5 resolve_followup_stamp preserves private/team owner visibility, clamps global."""
+
+    def test_t5_private_parent_owner_keeps_private_stamp(self):
+        scope = sut("src.iam.authz_chat_scope")
+        parent = make_closed_parent("evt-s1", owner="owner@example.com", scope="private")
+        stamp = scope.resolve_followup_stamp(principal("owner@example.com"), parent)
+        assert (stamp.workspace_scope, stamp.workspace_id, stamp.team_id) == ("private", "private:owner@example.com", None)
+        assert stamp.created_by_email == "owner@example.com"
+
+    def test_t5_team_parent_member_keeps_team_stamp(self):
+        scope = sut("src.iam.authz_chat_scope")
+        parent = make_closed_parent("evt-s2", owner="lead@example.com", scope="team", team_id="alpha")
+        stamp = scope.resolve_followup_stamp(principal("mem@example.com", teams=(("alpha", "member"),)), parent)
+        assert (stamp.workspace_scope, stamp.workspace_id, stamp.team_id) == ("team", "team:alpha", "alpha")
+        assert stamp.created_by_email == "mem@example.com"
+
+    def test_t5_global_parent_admin_is_clamped_to_private_admin(self):
+        scope = sut("src.iam.authz_chat_scope")
+        parent = make_closed_parent("evt-s3", scope="global", source="aligner")
+        stamp = scope.resolve_followup_stamp(principal("pa@example.com", admin=True), parent)
+        assert (stamp.workspace_scope, stamp.workspace_id) == ("private", "private:pa@example.com")
+        assert stamp.created_by_email == "pa@example.com"
+
+    def test_t5_global_parent_non_admin_is_forbidden(self):
+        scope = sut("src.iam.authz_chat_scope")
+        from src.iam.models import IAMForbiddenError
+        parent = make_closed_parent("evt-s4", scope="global", source="aligner")
+        with pytest.raises(IAMForbiddenError):
+            scope.resolve_followup_stamp(principal("dev@example.com"), parent)
+
+    def test_t6_other_owners_private_parent_is_forbidden(self):
+        scope = sut("src.iam.authz_chat_scope")
+        from src.iam.models import IAMForbiddenError
+        parent = make_closed_parent("evt-s5", owner="owner@example.com", scope="private")
+        with pytest.raises(IAMForbiddenError):
+            scope.resolve_followup_stamp(principal("intruder@example.com"), parent)
+
+    def test_t5_resolve_chat_stamp_clamps_admin_global_to_private(self):
+        scope = sut("src.iam.authz_chat_scope")
+        stamp = scope.resolve_chat_stamp(principal("pa@example.com", admin=True), "global", None)
+        assert (stamp.workspace_scope, stamp.workspace_id) == ("private", "private:pa@example.com")
+        team = scope.resolve_chat_stamp(principal("mem@example.com", teams=(("alpha", "member"),)), "team", "alpha")
+        assert team.workspace_id == "team:alpha"
+
+
+class TestT5FollowupContextSanitization:
+    """Layer 1: parent evidence/turns seeded into follow-ups pass sanitize_untrusted_block + redact_pii."""
+
+    def test_t5_build_followup_context_neutralizes_fences_call_tags_and_pii(self):
+        ctx_mod = sut("src.utils.followup_context")
+        out = ctx_mod.build_followup_context(make_closed_parent("evt-ctx01"))
+        text = out if isinstance(out, str) else "\n".join(
+            (getattr(t, "thoughts", "") or "") + (getattr(t, "result", "") or "") for t in out
+        )
+        assert "evt-ctx01" in text and "rollout" in text
+        assert_no_injection(text)

@@ -218,6 +218,15 @@ spec:
             - name: KG_POSTGRES_URL
               value: {{ .Values.knowledgeGraph.url | default (printf "postgresql://darwin:$(KG_POSTGRES_PASSWORD)@%s-kg-postgres:5432/%s" .Release.Name .Values.knowledgeGraph.database) | quote }}
             {{- end }}
+            # Closed-event archive tiering (VMER-2983): EXTERNAL=true moves archive/report ownership to darwin-archivist
+            - name: ARCHIVIST_WORKER_EXTERNAL
+              value: {{ (.Values.archivistWorker | default dict).enabled | default false | quote }}
+            # Worker implies reads (review H1): archivist evicts closed events from Redis -> PG read path required.
+            {{- $readOn := eq (toString (.Values.archive | default dict).readEnabled) "true" }}
+            {{- $workerOn := eq (toString (.Values.archivistWorker | default dict).enabled) "true" }}
+            - name: ARCHIVE_READ_ENABLED
+              value: {{ or $readOn $workerOn | toString | quote }}
+            {{- include "darwin.archivePgEnv" . | nindent 12 }}
             # IAM PostgreSQL 16 & Feature Gates
             - name: IAM_ENABLED
               value: {{ .Values.iam.enabled | default false | quote }}

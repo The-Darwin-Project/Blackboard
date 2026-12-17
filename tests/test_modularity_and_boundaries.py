@@ -136,6 +136,24 @@ LINE_BUDGET_FILES = [
     "gemini-sidecar/spawn-env.js",
 ]
 
+# VMER-2983: closed-event PG archival modules (step-6 / T-9) -- each <= 100L + @ai-rules header.
+ARCHIVE_BUDGET_MODULES = [
+    *(f"src/state/archive_{name}.py" for name in (
+        "sanitize", "models", "pool", "schema", "repo_pg", "reports_pg", "repo_memory",
+        "lua", "errors", "report_writer", "relief", "rebuild", "consumer", "sweeper",
+        "backoff", "breaker", "claim", "cold_tier", "content", "deep_retry", "item",
+        "memory_base", "outage", "pool_config", "raw_sha1", "relief_gate", "repo_sql",
+        "reports_memory", "schema_guard", "selftest", "sweep_fetch", "sweep_scan",
+        "sweep_trim", "tenant_filter", "tenant_sql",
+    )),
+    "src/archivist_worker.py",
+    "src/archivist_wiring.py",
+    "src/channels/slack_followup.py",
+    "src/iam/authz_chat_scope.py",
+    "src/utils/followup_context.py",
+]
+LINE_BUDGET_FILES = [*LINE_BUDGET_FILES, *ARCHIVE_BUDGET_MODULES]
+
 
 def _imported_modules(py_path: Path, *, top_level_only: bool = False) -> set[str]:
     """Extract imported module paths from a Python file using AST."""
@@ -183,9 +201,10 @@ class TestModularityAndHeaders:
             f"{rel_path} missing relative path header comment"
         )
 
-    def test_line_budget_registry_has_112_unique_entries(self):
-        assert len(LINE_BUDGET_FILES) == 112
-        assert len(set(LINE_BUDGET_FILES)) == 112
+    def test_line_budget_registry_entries_are_unique(self):
+        assert len(ARCHIVE_BUDGET_MODULES) == 40
+        assert len(LINE_BUDGET_FILES) == 112 + len(ARCHIVE_BUDGET_MODULES)
+        assert len(set(LINE_BUDGET_FILES)) == len(LINE_BUDGET_FILES)
 
     def test_pod_poison_has_no_agents_or_relative_imports(self):
         py_file = REPO_ROOT / "src" / "agents" / "pod_poison.py"
@@ -413,3 +432,64 @@ class TestHexagonalBoundaries:
             ing_bad, ing_ok = _ht("--set", "route.enabled=false", "--set", "ingress.enabled=true"), _ht("-s", "templates/networkpolicy-brain.yaml", "--set", "route.enabled=false", "--set", "ingress.enabled=true", "--set", "networkPolicy.brain.ingressNamespaceLabels.app=ingress-nginx")
             assert ing_bad.returncode != 0 and "ingressNamespaceLabels" in ing_bad.stderr and ing_ok.returncode == 0 and "ingress-nginx" in ing_ok.stdout and "policy-group: ingress" not in ing_ok.stdout and "namespaceSelector: {}" not in " ".join(ing_ok.stdout.split())
             bad = _ht("--set", "route.tls.termination=passthrough"); assert bad.returncode != 0 and "passthrough" in bad.stderr
+
+
+class TestArchiveBoundaries:
+    """VMER-2983 T-9: cold-archive hexagonal boundaries (pure domain modules, Brain-free worker, RO pool settings)."""
+
+    _ARCHIVE_INFRA = ("asyncpg", "redis", "fastapi", "src.agents")
+
+    @staticmethod
+    def _assert_no_imports(rel_path: str, forbidden: tuple[str, ...]) -> None:
+        py_file = REPO_ROOT / rel_path
+        assert py_file.exists(), f"Missing {rel_path}"
+        for raw in _imported_modules(py_file):
+            resolved = _resolve_relative_import(py_file, raw)
+            for bad in forbidden:
+                assert resolved != bad and not resolved.startswith(f"{bad}."), (
+                    f"Boundary violation in {rel_path}: imports {resolved!r} ({raw!r})"
+                )
+
+    @pytest.mark.parametrize("rel_path", [
+        "src/state/archive_sanitize.py", "src/state/archive_models.py", "src/utils/followup_context.py",
+    ])
+    def test_archive_pure_modules_have_no_infra_imports(self, rel_path: str):
+        self._assert_no_imports(rel_path, self._ARCHIVE_INFRA)
+
+    def test_state_ports_declare_archive_protocols_without_infra_imports(self):
+        self._assert_no_imports("src/state/ports.py", ("asyncpg", "fastapi", "src.agents"))
+        source = (REPO_ROOT / "src" / "state" / "ports.py").read_text()
+        assert "class EventArchiveRepository" in source and "class ReportArchiveRepository" in source
+
+    def test_authz_chat_scope_is_domain_only(self):
+        self._assert_no_imports("src/iam/authz_chat_scope.py", (
+            "src.dependencies", "src.adapters", "src.channels", "src.routes", *self._ARCHIVE_INFRA,
+        ))
+
+    def test_blackboard_never_imports_asyncpg_directly(self):
+        self._assert_no_imports("src/state/blackboard.py", ("asyncpg",))
+
+    def test_archive_pool_uses_native_acquire_timeout_and_read_only_session(self):
+        pool_file = REPO_ROOT / "src" / "state" / "archive_pool.py"
+        assert pool_file.exists(), "Missing src/state/archive_pool.py"
+        source = pool_file.read_text()
+        tree = ast.parse(source, filename=str(pool_file))
+        native = False
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Call):
+                func_src = ast.unparse(node.func)
+                native = native or (func_src.endswith(".acquire") and any(kw.arg == "timeout" for kw in node.keywords))
+                if func_src in ("wait_for", "asyncio.wait_for") and node.args:
+                    assert "acquire" not in ast.unparse(node.args[0]), "wait_for wraps acquire() in archive_pool.py"
+        assert native, "archive_pool.py must call acquire(timeout=...) natively"
+        assert "default_transaction_read_only" in source and "statement_timeout" in source
+
+    def test_archive_pure_modules_cold_import_without_agents_or_asyncpg(self):
+        mods = ["src.state.archive_sanitize", "src.state.archive_models", "src.utils.followup_context",
+                "src.iam.authz_chat_scope"]
+        code = ("import importlib, sys\n"
+                f"for m in {mods!r}: importlib.import_module(m)\n"
+                "bad = [m for m in sys.modules if m.startswith(('src.agents', 'asyncpg'))]\n"
+                "assert not bad, bad\n")
+        proc = subprocess.run([sys.executable, "-c", code], cwd=str(REPO_ROOT), capture_output=True, text=True, timeout=60)
+        assert proc.returncode == 0, proc.stderr[-1500:]

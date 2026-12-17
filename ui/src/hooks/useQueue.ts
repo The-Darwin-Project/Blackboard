@@ -68,7 +68,8 @@ export function useEventDocument(eventId: string | null) {
     queryKey: scopedKey(['eventDocument', eventId], queryScopeKey),
     queryFn: () => getEventDocument(eventId!),
     enabled: !!eventId,
-    refetchInterval: 5_000,
+    // Closed sessions are immutable (VMER-2983): stop the 5s safety-net poll once status is closed.
+    refetchInterval: (query) => (query.state.data?.status === 'closed' ? false : 5_000),
     refetchOnWindowFocus: true,
     retry: (failureCount, error) => {
       if (error && 'status' in error && (error as { status?: number }).status === 404) return false;

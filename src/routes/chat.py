@@ -13,6 +13,11 @@
 #    outer except-Exception-500 would make a REST-fallback client retry and
 #    append a second duplicate turn (no idempotency key exists here).
 # 3. [Pattern]: Structured [Audit] logs emitted at call site, not inside auth.py.
+# 4. [Pattern]: Replies to a CLOSED event never append (D-5): after the same mutate gate, a linked
+#    follow-up is created (followup_from, sanitized seed context via utils.followup_context, stamp via
+#    iam.authz_chat_scope.resolve_followup_stamp -- non-admin follow-up of a global parent -> 403).
+# 5. [Gotcha]: event_id lookup is tri-state (state.archive_cold_tier.lookup_event): cold-archive
+#    UNAVAILABLE -> 503 archive_unavailable and NO new event (never orphan a reply during an outage).
 """
 Chat endpoint - creates events for Brain processing.
 
@@ -35,11 +40,14 @@ from ..agents.event_namer import spawn_event_namer_task
 from ..dependencies import get_blackboard, get_brain
 from ..iam.authz_identity import has_stateless_admin, resolve_principal_from_user
 from ..iam.authz_onboarding import assert_onboarded, is_onboarding_enforced
-from ..iam.authz_tenancy import can_mutate_tenant_item, resolve_interactive_scope
+from ..iam.authz_chat_scope import resolve_chat_stamp, resolve_followup_stamp
+from ..iam.authz_tenancy import can_mutate_tenant_item
 from ..iam.authz_tenant_deps import extract_requested_scope
 from ..iam.models import IAMForbiddenError
 from ..iam.runtime import is_iam_enabled
-from ..models import ConversationTurn, EventEvidence, TurnAttachment
+from ..models import ConversationTurn, EventEvidence, EventStatus, TurnAttachment
+from ..state.archive_cold_tier import lookup_event
+from ..state.archive_models import ColdLookupStatus
 from ..state.blackboard import BlackboardState
 from ..utils.attachment_limits import enforce_event_attachment_budget
 from ..utils.attachments import (
@@ -47,6 +55,7 @@ from ..utils.attachments import (
     synthesize_attachment_seed_text,
     validate_turn_attachments,
 )
+from ..utils.followup_context import build_followup_turns
 from ..utils.prompt_sanitize import fallback_title
 
 logger = logging.getLogger(__name__)
@@ -59,7 +68,8 @@ class ChatEventRequest(BaseModel):
     message: str = Field("", description="User message or request")
     service: str = Field("general", description="Target service (or 'general')")
     event_id: str | None = Field(
-        None, description="If set, append to this event instead of creating a new one"
+        None, max_length=64,
+        description="If set, append to this event instead of creating a new one",
     )
     image: str | None = Field(None, description="Optional legacy base64 image data URI")
     attachments: list[TurnAttachment] | None = Field(
@@ -71,6 +81,44 @@ class ChatEventResponse(BaseModel):
     """Response with event ID for tracking."""
     event_id: str
     status: str = "created"
+    followup_from: str | None = None
+
+
+async def _create_followup(blackboard, parent, request: ChatEventRequest, user, iam_active: bool, atts, image) -> ChatEventResponse:
+    """Seed a linked follow-up of a CLOSED parent (caller already passed the mutate gate)."""
+    stamp = None
+    if iam_active:
+        try: stamp = resolve_followup_stamp(user, parent)
+        except IAMForbiddenError as exc:
+            logger.warning("[Audit] Denied chat follow-up: event_id=%s caller_email=%s", parent.id, getattr(user, "email", None))
+            raise HTTPException(status_code=403, detail="Not authorized to follow up on this event") from exc
+    text = request.message if request.message.strip() else (synthesize_attachment_seed_text(atts) or "Attached: image")
+    user_turn = ConversationTurn(
+        turn=2, actor="user", action="message", thoughts=request.message,
+        image=image, attachments=atts or None, user_name=prompt_display_name(user),
+    )
+    tenant_kw = {"workspace_scope": stamp.workspace_scope, "team_id": stamp.team_id, "workspace_id": stamp.workspace_id} if stamp is not None else {}
+    new_id = await blackboard.create_event(
+        source="chat",
+        service=parent.service,
+        reason=f"Follow-up on {parent.id}: {text[:200]}",
+        evidence=EventEvidence(
+            display_text=f"Follow-up on [{parent.id}]: {text}", source_type="chat",
+            triggered_by=prompt_display_name(user) or "dashboard", domain="disorder", severity="info",
+        ),
+        created_by_email=(stamp.created_by_email if stamp is not None else None) or user.email,
+        initial_turns=build_followup_turns(parent, user_turn),
+        followup_from=parent.id,
+        title=fallback_title(text),
+        title_source="fallback",
+        **tenant_kw,
+    )
+    try:
+        spawn_event_namer_task(blackboard, await get_brain(), new_id, text, "chat")
+    except Exception as e:
+        logger.warning("Failed to spawn event namer task for %s: %s", new_id, e)
+    logger.info("[Audit] Chat follow-up created: event_id=%s followup_from=%s caller_email=%s", new_id, parent.id, user.email)
+    return ChatEventResponse(event_id=new_id, status="followup_created", followup_from=parent.id)
 
 
 @router.post("/", response_model=ChatEventResponse)
@@ -105,7 +153,11 @@ async def create_chat_event(
             raise HTTPException(status_code=422, detail="Message or attachment required")
 
         if request.event_id:
-            existing = await blackboard.get_event(request.event_id)
+            lookup = await lookup_event(blackboard, request.event_id)
+            if lookup.status == ColdLookupStatus.UNAVAILABLE:
+                logger.warning("Chat event_id %r: archive unavailable; refusing", request.event_id)
+                raise HTTPException(status_code=503, detail="archive_unavailable")
+            existing = lookup.event
             if existing:
                 if iam_active:
                     if not user.email:
@@ -123,6 +175,8 @@ async def create_chat_event(
                         logger.warning("[Audit] Denied chat append: event_id=%s caller_email=%s owner_email=%s", request.event_id, user.email, existing.created_by_email)
                         raise HTTPException(status_code=403, detail="Not authorized to post to this event")
                     if auth_enabled and not user.email: raise HTTPException(status_code=401, detail="Authentication required")
+                if existing.status == EventStatus.CLOSED:
+                    return await _create_followup(blackboard, existing, request, user, iam_active, scrubbed_atts, first_image)
 
                 try:
                     enforce_event_attachment_budget(existing.conversation, scrubbed_atts, legacy_image=first_image)
@@ -171,12 +225,8 @@ async def create_chat_event(
             if getattr(user, "iam_degraded", False): raise HTTPException(status_code=503, detail="iam_unavailable")
             if is_onboarding_enforced(): assert_onboarded(user)
             req_scope, req_team = extract_requested_scope(http_request)
-            if req_scope == "global":
-                req_scope = "private"
-            try: stamp = resolve_interactive_scope(user, requested_scope=req_scope, requested_team=req_team)
+            try: stamp = resolve_chat_stamp(user, req_scope, req_team)
             except IAMForbiddenError as exc: raise HTTPException(status_code=403, detail=str(exc)) from exc
-            if stamp.workspace_scope == "global":
-                stamp = resolve_interactive_scope(user, requested_scope="private")
 
         display_label = (
             user.label.split("@")[0]

@@ -208,12 +208,18 @@ class VectorStore:
         self,
         collection: str,
         point_ids: list[str],
+        with_payload: bool = True,
+        with_vector: bool = False,
     ) -> list[dict[str, Any]]:
-        """Retrieve specific points by ID. Returns list of {id, payload}."""
+        """Retrieve specific points by ID. Returns list of {id, payload}.
+
+        Pass with_payload=False / with_vector=False for cheap existence probes
+        (e.g. uuid5 dedup checks) so Qdrant skips payload/vector materialization.
+        """
         client = await self._get_client()
         resp = await client.post(
             f"/collections/{collection}/points",
-            json={"ids": point_ids, "with_payload": True},
+            json={"ids": point_ids, "with_payload": with_payload, "with_vector": with_vector},
         )
         resp.raise_for_status()
         results = resp.json().get("result", [])

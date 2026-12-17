@@ -7,6 +7,8 @@
 # 5. [Constraint]: No Brain logic. No LLM. Pure data collection + persistence. TokenMeter / QuotaTracker via DI is permitted (counters, not LLM code).
 # 6. [Pattern]: aligner.pending_count is a sync property (in-memory counter) read unawaited — mirrors headhunter.pending_count pattern.
 # 7. [Pattern]: quota_tracker / quota_registry support either an instance or lazy getter callable so FlowCollector sees QuotaTracker / QuotaPoolRegistry once initialized.
+# 8. [Pattern]: Redis memory/archive gauges (VMER-2983) are a side-channel dict (self.redis_health), NOT FlowSnapshot
+#    fields (snapshot schema has UI parity tests); maxmemory == 0 -> ratio -1; ratio >= 0.8 logs a warning.
 """FlowCollector: periodic snapshot of system flow health, persisted to Redis."""
 from __future__ import annotations
 
@@ -40,6 +42,37 @@ from ..state.wip_meta import count_interactive_sessions, fetch_active_events_met
 logger = logging.getLogger(__name__)
 _TEAM_KEY_RE = re.compile(r"[^a-z0-9-]+")
 _MAX_WIP_TEAMS = 256
+REDIS_MEMORY_WARN_RATIO = 0.8
+_ARCHIVE_GAUGE_KEYS = (("archive_queue", "llen", "darwin:archive:queue"),
+                       ("archive_inflight", "llen", "darwin:archive:inflight"),
+                       ("archive_pending", "zcard", "darwin:archive:pending"),
+                       ("archive_dead", "zcard", "darwin:archive:dead"),
+                       ("archive_deep_retry", "zcard", "darwin:archive:deep_retry"))
+
+
+async def collect_redis_health(redis) -> dict:
+    """One non-transactional pipeline: INFO memory/stats/clients/persistence + archive LLEN/ZCARD gauges."""
+    async with redis.pipeline(transaction=False) as pipe:
+        for section in ("memory", "stats", "clients", "persistence"):
+            pipe.info(section)
+        for _, op, key in _ARCHIVE_GAUGE_KEYS:
+            getattr(pipe, op)(key)
+        res = [None if isinstance(r, Exception) else r for r in await pipe.execute(raise_on_error=False)]
+    info: dict = {}
+    for part in res[:4]:  # per-command errors degrade to defaults (e.g. INFO disabled) instead of losing all gauges
+        info.update(part or {})
+    used, maxmem = int(info.get("used_memory", 0) or 0), int(info.get("maxmemory", 0) or 0)
+    ratio = round(used / maxmem, 4) if maxmem > 0 else -1.0
+    health = {
+        "used_memory": used, "maxmemory": maxmem, "memory_ratio": ratio,
+        "memory_pressure": ratio >= REDIS_MEMORY_WARN_RATIO,
+        "mem_fragmentation_ratio": float(info.get("mem_fragmentation_ratio", 0) or 0),
+        "blocked_clients": int(info.get("blocked_clients", 0) or 0),
+        "rejected_connections": int(info.get("rejected_connections", 0) or 0),
+        "rdb_last_bgsave_status": str(info.get("rdb_last_bgsave_status", "unknown")),
+    }
+    health.update({name: int(v or 0) for (name, _, _), v in zip(_ARCHIVE_GAUGE_KEYS, res[4:])})
+    return health
 
 
 def _norm_wip_team(raw: str | None, *, workspace_scope: str | None = None, source: str = "") -> str:
@@ -95,6 +128,7 @@ class FlowCollector:
         self._prev_reconcile_count = 0
         self._prev_error_count = 0
         self._prev_quota_throttles = 0
+        self.redis_health: dict = {}
 
     async def start(self) -> None:
         if self._task is not None:
@@ -122,8 +156,28 @@ class FlowCollector:
             except asyncio.CancelledError:
                 raise
             except Exception as e:
-                logger.warning("FlowCollector: snapshot failed, skipping: %s", e)
+                # OutOfMemoryError (noeviction) lands here too: log-only fallback, history ZADD skipped this tick.
+                logger.warning("FlowCollector: snapshot failed, skipping (%s): %s", type(e).__name__, e)
+            await self._collect_redis_health()
             await asyncio.sleep(self._interval)
+
+    async def _collect_redis_health(self) -> None:
+        redis = getattr(self._blackboard, "redis", None)
+        if redis is None:
+            return
+        try:
+            self.redis_health = await collect_redis_health(redis)
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            logger.debug("FlowCollector: redis health gauges unavailable (%s)", type(e).__name__)
+            return
+        if self.redis_health.get("memory_pressure"):
+            logger.warning(
+                "Redis memory pressure: ratio=%.3f archive_queue=%d pending=%d dead=%d",
+                self.redis_health["memory_ratio"], self.redis_health.get("archive_queue", 0),
+                self.redis_health.get("archive_pending", 0), self.redis_health.get("archive_dead", 0),
+            )
 
     async def _build_snapshot(self) -> FlowSnapshot:
         metrics = self._scheduler.metrics

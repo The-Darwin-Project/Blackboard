@@ -3089,3 +3089,54 @@ class TestSidecarBinaryStrippingAndHelmLimits:
         annotations = values["ingress"]["annotations"]
         assert annotations.get("nginx.ingress.kubernetes.io/proxy-body-size") == "10m"
 
+
+
+# =============================================================================
+# VMER-2983 step-5 (T-6): closed investigations reject sidecar / cross-event mutations.
+# =============================================================================
+from tests.archive_dsl import make_closed_parent  # noqa: E402
+
+
+class TestT6ClosedSessionMutationGuard:
+    """Layer 1: Given a closed investigation, When a sidecar/brain tool tries to mutate it, Then it is rejected."""
+
+    @pytest.mark.asyncio
+    async def test_t6_plan_step_on_closed_event_returns_409_without_append(self):
+        mock_bb = AsyncMock()
+        mock_bb.get_event = AsyncMock(return_value=make_closed_parent("evt-planclosed"))
+        mock_bb.append_turn = AsyncMock(return_value=1)
+        mock_bb.stamp_event = AsyncMock(return_value=True)
+        mock_brain = MagicMock()
+        mock_brain.next_turn_number = AsyncMock(return_value=4)
+        mock_brain.append_and_broadcast = AsyncMock(return_value=4)
+
+        resp = await _post_with_mocked_deps(
+            "/queue/evt-planclosed/plan-step", mock_bb, mock_brain,
+            json_body={"step_id": "1", "status": "red_locked", "role": "developer"},
+        )
+
+        assert resp.status_code == 409
+        mock_brain.append_and_broadcast.assert_not_awaited()
+        mock_bb.append_turn.assert_not_awaited()
+        mock_bb.stamp_event.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_t6_post_sticky_note_to_closed_event_is_rejected(self):
+        from src.agents.handlers_cross_event import handle_post_sticky_note
+        bb = MagicMock()
+        bb.get_event = AsyncMock(return_value=make_closed_parent("evt-stickyclosed"))
+        bb.update_event_sticky_notes = AsyncMock()
+        appended: list = []
+        ctx = MagicMock()
+        ctx.get_blackboard = MagicMock(return_value=bb)
+        ctx.next_turn_number = AsyncMock(return_value=7)
+        ctx.append_and_broadcast = AsyncMock(side_effect=lambda eid, turn: appended.append(turn))
+
+        with patch("src.agents.handlers_cross_event.is_tenancy_enforced", return_value=False):
+            handled = await handle_post_sticky_note(
+                ctx, "evt-caller01", {"event_id": "evt-stickyclosed", "content": "fyi"}, None,
+            )
+
+        assert handled is True
+        bb.update_event_sticky_notes.assert_not_awaited()
+        assert appended and "closed" in (appended[-1].thoughts or "").lower()

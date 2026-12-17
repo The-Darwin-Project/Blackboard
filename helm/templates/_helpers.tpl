@@ -48,6 +48,83 @@ app.kubernetes.io/component: qdrant
 {{- end }}
 
 {{/*
+Qdrant pod selector labels (subset of the qdrant-deployment.yaml pod template labels).
+NOTE: darwin.qdrantLabels carries app.kubernetes.io/name which the pod template does NOT
+render, so it must never be used as a selector. Used on: NetworkPolicy.spec.podSelector.
+*/}}
+{{- define "darwin.qdrantSelectorLabels" -}}
+app: darwin-qdrant
+app.kubernetes.io/instance: {{ .Release.Name }}
+{{- end }}
+
+{{/*
+darwin-archivist worker metadata labels (VMER-2983).
+app label MUST differ from darwin.selectorLabels so the worker never joins Brain Service endpoints.
+*/}}
+{{- define "darwin.archivistLabels" -}}
+app: darwin-archivist
+app.kubernetes.io/name: darwin-archivist
+app.kubernetes.io/instance: {{ .Release.Name }}
+app.kubernetes.io/component: archivist-worker
+{{- end }}
+
+{{/*
+darwin-archivist pod selector labels.
+Used on: Deployment.spec.selector, NetworkPolicy.spec.ingress.from.podSelector (redis/postgres/qdrant).
+*/}}
+{{- define "darwin.archivistSelectorLabels" -}}
+app: darwin-archivist
+app.kubernetes.io/instance: {{ .Release.Name }}
+{{- end }}
+
+{{/*
+D8 tenancy env for non-Brain workers (darwin-archivist). DEX_ENABLED is decoupled from route.host
+(boolean only, no issuer URL). TRUSTED_PROXY_SECRET is deliberately withheld; only the enabled flag is exposed.
+Usage: {{ include "darwin.tenancyEnv" . | nindent 12 }}
+*/}}
+{{- define "darwin.tenancyEnv" -}}
+{{- $iam := .Values.iam | default dict -}}
+{{- $ttMode := (($iam.taskTokenMode | default "audit") | toString | trim | lower) -}}
+{{- if not (has $ttMode (list "off" "audit" "enforce")) -}}
+{{- fail (printf "iam.taskTokenMode must be one of off, audit, enforce (got %q)" $ttMode) -}}
+{{- end -}}
+- name: IAM_ENABLED
+  value: {{ $iam.enabled | default false | quote }}
+- name: IAM_ENFORCE_ONBOARDING
+  value: {{ $iam.enforceOnboarding | default false | quote }}
+- name: DARWIN_TASK_TOKEN_MODE
+  value: {{ $ttMode | quote }}
+- name: DEX_ENABLED
+  value: {{ (.Values.dex | default dict).enabled | default false | quote }}
+- name: TRUSTED_PROXY_ENABLED
+  value: {{ ne ((.Values.trustedProxy | default dict).existingSecret | default "") "" | quote }}
+{{- end }}
+
+{{/*
+Cold-archive PostgreSQL env (darwin_events DB on the shared PG16) for Brain (read-only fallback) and darwin-archivist.
+Rendered only when an in-chart or external PostgreSQL is configured.
+Usage: {{ include "darwin.archivePgEnv" . | nindent 12 }}
+*/}}
+{{- define "darwin.archivePgEnv" -}}
+{{- $pg := .Values.postgres | default dict -}}
+{{- if or $pg.enabled (.Values.knowledgeGraph | default dict).enabled $pg.host -}}
+- name: ARCHIVE_PG_HOST
+  value: {{ $pg.host | default (printf "%s-kg-postgres" .Release.Name) | quote }}
+- name: ARCHIVE_PG_PORT
+  value: "5432"
+- name: ARCHIVE_PG_DB
+  value: {{ (.Values.archive | default dict).database | default "darwin_events" | quote }}
+- name: ARCHIVE_PG_USER
+  value: "darwin"
+- name: ARCHIVE_PG_PASSWORD
+  valueFrom:
+    secretKeyRef:
+      name: {{ include "darwin.postgresSecretName" . }}
+      key: password
+{{- end -}}
+{{- end }}
+
+{{/*
 Dex component labels.
 */}}
 {{- define "darwin.dexLabels" -}}
