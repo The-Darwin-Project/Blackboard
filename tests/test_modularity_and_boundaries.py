@@ -144,7 +144,7 @@ ARCHIVE_BUDGET_MODULES = [
         "backoff", "breaker", "claim", "cold_tier", "content", "deep_retry", "item",
         "memory_base", "outage", "pool_config", "raw_sha1", "relief_gate", "repo_sql",
         "reports_memory", "schema_guard", "selftest", "sweep_fetch", "sweep_scan",
-        "sweep_trim", "tenant_filter", "tenant_sql",
+        "sweep_trim", "tenant_filter", "tenant_sql", "worker_status", "alert_evaluator",
     )),
     "src/archivist_worker.py",
     "src/archivist_wiring.py",
@@ -202,7 +202,7 @@ class TestModularityAndHeaders:
         )
 
     def test_line_budget_registry_entries_are_unique(self):
-        assert len(ARCHIVE_BUDGET_MODULES) == 40
+        assert len(ARCHIVE_BUDGET_MODULES) == 42
         assert len(LINE_BUDGET_FILES) == 112 + len(ARCHIVE_BUDGET_MODULES)
         assert len(set(LINE_BUDGET_FILES)) == len(LINE_BUDGET_FILES)
 
@@ -246,7 +246,7 @@ class TestHexagonalBoundaries:
 
     def test_flow_collector_has_no_brain_or_llm_sdk_imports(self):
         py_file = REPO_ROOT / "src" / "observers" / "flow_collector.py"
-        forbidden = ("src.agents.brain", "google", "anthropic")
+        forbidden = ("src.agents.brain", "google", "anthropic", "src.dependencies", "src.channels")
         for raw in _imported_modules(py_file):
             resolved = _resolve_relative_import(py_file, raw)
             for bad in forbidden:
@@ -493,3 +493,10 @@ class TestArchiveBoundaries:
                 "assert not bad, bad\n")
         proc = subprocess.run([sys.executable, "-c", code], cwd=str(REPO_ROOT), capture_output=True, text=True, timeout=60)
         assert proc.returncode == 0, proc.stderr[-1500:]
+
+    @pytest.mark.parametrize("rel_path", [
+        "src/state/archive_worker_status.py",
+        "src/state/archive_alert_evaluator.py",
+    ])
+    def test_vmer3027_archive_observability_modules_stay_hexagonal(self, rel_path: str):
+        self._assert_no_imports(rel_path, ("src.agents", "src.dependencies", "src.channels"))

@@ -93,3 +93,10 @@ src/agents/headhunter_skills/*.md
 
 # Cursor IDE prompt rules (markdown-only, unused by --code-only)
 .cursor/rules/**
+
+# Non-architectural docs & UI test helpers (VMER-3027)
+AGENTS.md
+docs/agents.md
+docs/architecture.md
+ui/src/testUtils/**
+ui/src/testSetup.ts

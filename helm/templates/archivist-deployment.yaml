@@ -104,7 +104,20 @@ spec:
               command:
                 - python
                 - -c
-                - "import os,sys,time; sys.exit(0 if time.time() - os.path.getmtime('/tmp/.archivist_healthy') < {{ $aw.livenessMaxAgeSeconds | default 300 }} else 1)"
+                - |-
+                  import os, sys, time
+                  now = time.time()
+                  try:
+                      c_ok = now - os.path.getmtime('/tmp/.archivist_healthy') < {{ $aw.livenessMaxAgeSeconds | default 300 }}
+                      sp = '/tmp/.archivist_sweeper_healthy'
+                      s_ok = (
+                          now - os.path.getmtime(sp) < {{ $aw.sweeperLivenessMaxAgeSeconds | default 720 }}
+                          if os.path.exists(sp)
+                          else now - os.path.getmtime('/tmp/.archivist_boot') < {{ $aw.sweeperLivenessMaxAgeSeconds | default 720 }}
+                      )
+                  except OSError:
+                      sys.exit(1)
+                  sys.exit(0 if c_ok and s_ok else 1)
             initialDelaySeconds: 60
             periodSeconds: 30
             failureThreshold: 5

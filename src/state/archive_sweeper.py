@@ -13,14 +13,13 @@
 from __future__ import annotations
 
 import hashlib
-import json
 import logging
 import time
 from typing import Any
 
 from src.state.archive_lua import CAS_TTL_SCRIPT
 from src.state.archive_raw_sha1 import stored_raw_sha1s, warm_copy_confirmed
-from src.state.archive_sweep_fetch import cheap_candidates, fetch_docs
+from src.state.archive_sweep_fetch import cheap_candidates, fetch_docs, safe_doc_version
 from src.state.archive_sweep_scan import ZsetKeysetCursor
 from src.state.archive_sweep_trim import trim_index
 from src.state.blackboard import BlackboardState as BB
@@ -73,7 +72,8 @@ class ArchiveBackfillSweeper:
         shas = await stored_raw_sha1s(self.repo, pg)  # D-2: exact raw match, not version alone
         for eid, raw in docs.items():
             sha = hashlib.sha1(raw.encode("utf-8")).hexdigest()
-            if pg.get(eid) is not None and pg[eid] == (json.loads(raw).get("doc_version") or 0) \
+            doc_ver = safe_doc_version(raw)
+            if doc_ver is not None and pg.get(eid) is not None and pg[eid] == doc_ver \
                     and (self.report_repo is None or await self.report_repo.has_report(eid)) \
                     and await warm_copy_confirmed(self.repo, raw, sha, shas.get(eid)):
                 keys = [f"{BB.EVENT_PREFIX}{eid}", f"{BB.REPORT_PREFIX}{eid}",

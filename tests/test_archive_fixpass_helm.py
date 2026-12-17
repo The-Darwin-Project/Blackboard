@@ -52,6 +52,13 @@ class TestHelmRedisAof:
             assert marker in cmd[2], marker
         assert "$(" not in cmd[2] and "$$" not in cmd[2] and " -a " not in cmd[2]
 
+    def test_helm_redis_persistent_command_has_parity_and_auth_cleanup(self, helm):
+        cmd = HelmManifests.container(helm.render().deployment("-redis"))["command"]
+        script = cmd[2]
+        for marker in (".aof_migrated_ok", "DBSIZE", "unset REDISCLI_AUTH"):
+            assert marker in script, marker
+        assert "$(" not in script and "$$" not in script and " -a " not in script
+
     def test_helm_redis_ephemeral_render_has_no_aof(self, helm):
         dep = helm.render("redis.persistence.enabled=false").deployment("-redis")
         args = [str(a) for a in HelmManifests.container(dep)["args"]]

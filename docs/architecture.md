@@ -131,10 +131,10 @@ Every `ARCHIVE_SWEEP_INTERVAL_S` (default 300s), the sweeper does one bounded pa
 
 ### Read Path (Hot → Cold)
 
-- `get_event` (signature unchanged) reads Redis first. On a miss it falls back to PostgreSQL and returns one of 3 states: `FOUND`, `ABSENT`, or `UNAVAILABLE`. Only definite `ABSENT` misses are cached (4,096 ids for 30s). Timeouts, `42P01`, and `3D000` return `UNAVAILABLE` and are never cached. Hot loops (Brain, WS, journal) use `get_event_hot` (Redis only) and `get_tenant_stamps` (batch).
+- `get_event_lookup` reads Redis first, falls back to PostgreSQL on a miss, and returns one of 3 states (`ColdLookupStatus`): `FOUND`, `ABSENT`, or `UNAVAILABLE`. Only definite `ABSENT` misses are cached (4,096 ids for 30s); timeouts, `42P01`, and `3D000` return `UNAVAILABLE` and are never cached. `get_event` (signature unchanged) calls `get_event_lookup` and collapses `UNAVAILABLE` (and `ABSENT`) to `None`, while follow-up creators call `get_event_lookup` (`archive_cold_tier.lookup_event`) and refuse on `UNAVAILABLE`. `get_event_hot` (Redis only) is used by `/queue/closed/list` (`routes/queue.py:1010`) and cold-tier maintenance (`archive_cold_tier`), while Brain, WS, and journal read paths call `get_event` (and `get_tenant_stamps` for batch tenant stamps).
 - Brain pool settings: `max_size=3`, acquire timeout 1.0s, command timeout 2.0s, `statement_timeout=2000`, `default_transaction_read_only=on`. A breaker moves `closed → open` (15s) `→ half_open` and allows a single probe while half-open.
 - `GET /queue/closed/list` merges the PostgreSQL `summary_json` projection with recent closes from Redis. If PostgreSQL fails, it falls back to a 24h Redis scan. `GET /reports/{event_id}` falls back to `closed_reports`.
-- `GET /health/archive` needs no auth and does no I/O. It returns `read_enabled`, `worker_external`, `breaker_state` (`closed`/`open`/`half_open`/`disabled`), and `last_error`.
+- `GET /health/archive` needs no auth and does no I/O. It returns cached pool state (`read_enabled`, `worker_external`, `breaker_state` (`closed`/`open`/`half_open`/`disabled`), sanitized class-only `last_error`), `collected_at` (last successful `FlowCollector` Redis health poll timestamp or `null`), cached `worker` status, and `gauges` (`archive_queue`, `archive_inflight`, `archive_pending`, `archive_dead`, `archive_deep_retry`).
 - `POST /queue/{id}/plan-step` returns `409` on a closed event.
 
 ### Follow-Ups on Archived Events
@@ -158,7 +158,7 @@ Every `ARCHIVE_SWEEP_INTERVAL_S` (default 300s), the sweeper does one bounded pa
 
 ### Observability
 
-`FlowCollector.collect_redis_health` reads `INFO` (memory, stats, clients, persistence) and the archive key cardinalities (queue, inflight, pending, dead, deep_retry) into in-process gauges. These include `memory_ratio` (`-1` when unbounded), `mem_fragmentation_ratio`, `blocked_clients`, `rejected_connections`, and `rdb_last_bgsave_status`. A WARNING is logged at ratio ≥ 0.8. The gauges are **not** exposed over HTTP; the planned `/flow/redis` endpoint was dropped.
+`FlowCollector.collect_redis_health` reads `INFO` (memory, stats, clients, persistence), the 5 archive key cardinalities (`archive_queue`, `archive_inflight`, `archive_pending`, `archive_dead`, `archive_deep_retry`), and cached worker status (`darwin:archive:worker_status`) into `self.redis_health` (keeping the `FlowSnapshot` UI schema separate). These include `memory_ratio` (`-1` when unbounded), `mem_fragmentation_ratio`, `blocked_clients`, `rejected_connections`, and `rdb_last_bgsave_status`. A WARNING is logged at ratio ≥ 0.8. `GET /health/archive` exposes the cached `worker` status and 5 `gauges` over HTTP with zero live I/O (the planned `/flow/redis` endpoint was dropped).
 
 The worker's LLM calls use a separate per-process quota tracker (`archivistWorker.tpmLimit` → `LLM_TPM_LIMIT`). That usage is **not** included in Brain's `GET /telemetry/llm`.
 

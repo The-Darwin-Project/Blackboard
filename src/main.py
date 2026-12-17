@@ -29,7 +29,7 @@ from pathlib import Path
 from fastapi import Depends, FastAPI, Request, WebSocket
 from fastapi.staticfiles import StaticFiles
 
-from .dependencies import set_agents, set_archivist, set_blackboard, set_brain, set_argocd_observer, set_kargo_observer, set_kg_store, set_pulse_tracker, set_registry_and_bridge
+from .dependencies import set_agents, set_archivist, set_blackboard, set_brain, set_argocd_observer, set_infra_notify, set_kargo_observer, set_kg_store, set_pulse_tracker, set_registry_and_bridge
 from .models import HealthResponse
 from .routes import (
     chat_router,
@@ -370,6 +370,7 @@ async def lifespan(app: FastAPI):
             brain.register_channel(slack.broadcast_handler)
             await slack.start()
             app.state.slack = slack
+            set_infra_notify(slack.post_infra_alert)
             if is_iam_enabled() and is_auth_enabled():
                 from .channels.slack_iam_notifier import SlackIamNotifier
                 set_iam_notifier(SlackIamNotifier(slack, redis))
@@ -593,6 +594,7 @@ async def lifespan(app: FastAPI):
     if (notifier := get_iam_notifier()) is not None and hasattr(notifier, "close"):
         await notifier.close()
     set_iam_notifier(None)
+    set_infra_notify(None)
     set_task_token_port(None)
     app.state.task_token_port = None
 
@@ -709,15 +711,37 @@ async def health_check() -> HealthResponse:
 
 @app.get("/health/archive", tags=["health"])
 async def archive_health_check() -> dict:
-    """Cold-archive status from cached pool attributes only (zero I/O; never probes PG)."""
-    from .dependencies import archive_read_enabled, archivist_worker_external, get_archive_pool
+    """Cold-archive status from cached pool/FlowCollector attributes only (zero I/O; never probes PG)."""
+    from .dependencies import archive_read_enabled, archivist_worker_external, get_archive_pool, get_flow_collector
+    from .state.archive_worker_status import sanitize_error_name
 
     pool = get_archive_pool()
+    fc = get_flow_collector()
+    rh = (getattr(fc, "redis_health", None) or {}) if fc is not None else {}
+    gauges = {
+        key: int(rh.get(key, 0) or 0)
+        for key in ("archive_queue", "archive_inflight", "archive_pending", "archive_dead", "archive_deep_retry")
+    }
+    raw_worker = rh.get("worker_status")
+    worker = None
+    if isinstance(raw_worker, dict):
+        worker = {
+            k: raw_worker.get(k)
+            for k in (
+                "updated_at", "consumer_ts", "sweeper_ts", "breaker_state",
+                "last_error", "schema_wedged", "schema_attempts",
+            )
+        }
+        worker["last_error"] = sanitize_error_name(worker.get("last_error"))
+    raw_ts = rh.get("collected_at")
     return {
         "read_enabled": archive_read_enabled(),
         "worker_external": archivist_worker_external(),
         "breaker_state": pool.breaker_state if pool is not None else "disabled",
-        "last_error": pool.last_error if pool is not None else None,
+        "last_error": sanitize_error_name(pool.last_error) if pool is not None else None,
+        "collected_at": raw_ts if isinstance(raw_ts, (int, float)) and not isinstance(raw_ts, bool) else None,
+        "gauges": gauges,
+        "worker": worker,
     }
 
 

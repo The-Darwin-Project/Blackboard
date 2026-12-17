@@ -6,11 +6,28 @@
 # 3. [Constraint]: No Brain/agents imports; Redis client injected (decode_responses=True).
 from __future__ import annotations
 
+import json
 from typing import Any, AsyncIterator
 
 from src.state.archive_sweep_scan import Row
 
 GET_BYTES_BUDGET = 8 * 1024 * 1024  # summed STRLEN per GET pipeline (one oversized doc still fits)
+
+
+def safe_doc_version(raw: str) -> int | None:
+    """Parse Redis event JSON for sweeper CAS TTL: missing/None->0, corrupt/non-dict/bool/<0->None."""
+    try:
+        doc = json.loads(raw)
+    except (ValueError, TypeError, RecursionError):
+        return None
+    if not isinstance(doc, dict):
+        return None
+    ver = doc.get("doc_version")
+    if ver is None:
+        return 0
+    if isinstance(ver, bool) or not isinstance(ver, int) or ver < 0:
+        return None
+    return ver
 
 
 async def cheap_candidates(redis: Any, rows: list[Row], prefix: str, pending: str,

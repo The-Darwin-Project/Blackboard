@@ -10,10 +10,9 @@ alwaysApply: true
 * **Rule:** Agents NEVER communicate directly.
 * **Implementation:** Agents communicate via shared event documents in Redis. The Conversation Queue (`darwin:queue`, `darwin:event:{id}`) replaces the old per-agent task queues.
 * **Rule:** Agents **NEVER** communicate directly with each other.
-* **Storage:** State is held exclusively in Redis (shared event documents at `darwin:event:{id}` and conversation queue `darwin:queue`). Brain processes do not retain in-memory state across restarts; agent CLI session affinity is stored durably in Redis via `AgentSessionStore` (`darwin:agent_session:{event_id}:{agent}`, 24h TTL) bound to `(event_id, team_id, workspace_scope)`.
+* **Storage:** Active event documents (`darwin:event:{id}`), conversation queue (`darwin:queue`), and agent CLI session affinity (`AgentSessionStore` at `darwin:agent_session:{event_id}:{agent}`, 24h TTL bound to `(event_id, team_id, workspace_scope)`) are stored in **Redis** (Brain processes do not retain in-memory state across restarts). Durable closed-event archives, IAM/tenancy, and service graphs are stored in **PostgreSQL** (`darwin_events`, `darwin_iam`, `knowledge_graph`), while deep-memory/lesson/knowledge embeddings are stored in **Qdrant**.
 * **Turns:** Conversation is an append-only log of turns in the event document.
 
-## 2. Separation of Concerns (The "Air Gap")
 ## 2. Separation of Concerns & Agent Boundaries
 
 * **Rule:** Enforcement via behavioral agent rules, skills, and `FORBIDDEN_PATTERNS` — not CLI permission modes:
@@ -35,7 +34,6 @@ alwaysApply: true
 * **Headhunter**: Polls VCS platforms (GitLab/GitHub/Jira), extracts context, and stages events. Brain decides all dispatch.
 * **Dispatcher**: Plumbs ephemeral agent provisioning via Tekton. Brain decides WHAT to dispatch; Dispatcher decides mechanism.
 
-## 3. The Conversation Queue Protocol
 ## 3. Conversation Queue & Event Lifecycle
 
 * **Event Creation:** Events are created by Aligner (anomaly), Chat (user request), Headhunter (GitLab todo), Headhunter Jira (Jira mission), TimeKeeper (scheduled), Slack (DM/slash command), or Kargo (promotion failure)
@@ -43,13 +41,10 @@ alwaysApply: true
 * **Domain-Specific Pipeline:** After classification, tool availability adapts to domain: COMPLEX blocks premature closure, CHAOTIC restricts to act-first. Brain can reclassify mid-event.
 * **Conversation:** Conversation is an append-only log of turns in the event document. Classification produces a `brain.triage` turn.
 * **Plans:** Plans are Markdown turns, not JSON
-* **Event Lifecycle:** `new` -> `active` -> `waiting_approval` -> `resolved` -> `closed`
-* **Lifecycle:** `new` → `active` → `waiting_approval` → `resolved` → `closed`.
-* **Classification Gate:** Brain must call `classify_event` before dispatching any agent. Events start in `DISORDER` domain. See `05-event-evidence-contract.mdc`.
-* **Hexagonal Architecture:** All external system interactions (GitLab, GitHub, Jira, K8s, Redis) MUST go through explicit Ports (Protocols) and Adapters.
+* **Event Lifecycle:** `new` → `active` → `waiting_approval` → `resolved` → `closed`.
+* **Hexagonal Architecture:** All external system interactions (GitLab, GitHub, Jira, K8s, Redis, PostgreSQL, Qdrant) MUST go through explicit Ports (Protocols) and Adapters.
 
 ## 4. Passive Discovery (K8s Native)
-## 4. Execution Planes
 
 * **Pattern:** Brain discovers services via K8s annotations on Deployments:
 
@@ -76,11 +71,9 @@ alwaysApply: true
 
 ## 6. Execution Planes
 
-* **Local plane**: 4 sidecars in the Brain pod. Handle user/aligner events. Always available.
-* **Ephemeral plane**: Tekton TaskRun agents. Handle headhunter + trigger-source events. Per-event lifecycle. Capacity controlled by global WIP cap (`MAX_ACTIVE_EVENTS`).
-* **Queue discipline**: Ephemeral events NEVER spill to local plane. They stay NEW until global cap allows admission. Chat/slack/jarvis bypass the cap.
 * **Local Plane:** Persistent sidecars (legacy/dev; Brain deployment renders no sidecar containers in production).
-* **Ephemeral Plane:** Event-scoped Tekton TaskRun pods (`roster="single"` or 4-role `roster="squad"`) handling Headhunter, automated triggers, and interactive squads, governed by global WIP cap (`MAX_ACTIVE_EVENTS`). Ephemeral events never spill to local plane.
+* **Ephemeral Plane:** Event-scoped Tekton TaskRun pods (`roster="single"` or 4-role `roster="squad"`) handling Headhunter, automated triggers, and interactive squads, governed by global WIP cap (`MAX_ACTIVE_EVENTS`).
+* **Queue Discipline:** Ephemeral events NEVER spill to the local plane; they stay `NEW` until global WIP capacity allows admission (chat/slack/jarvis bypass the cap).
 * **Execution-Plane Isolation (`VMER-2507`):**
   * **Auth & Bootstrap:** Single-use `DARWIN_REG_NONCE` (`GETDEL` 600s) authenticates `/agent/ws` registration; `register_ack` issues multi-use `reconnect_token` (`3015s`) for `1006` drops; `dispatch_to_agent` and `wake_ack` mint Redis-opaque `X-Darwin-Task-Token` credentials (`3015s` TTL, revoked on result/cancel/close). Sidecar `spawn-env.js` strips `DARWIN_TASK_TOKEN`/`DARWIN_REG_NONCE`/`DARWIN_RECONNECT_TOKEN` from child CLI env (preserving `DARWIN_RUN_TOKEN`).
   * **Rollout Mode (`DARWIN_TASK_TOKEN_MODE`):** `off | audit | enforce` (Helm default `audit`). Missing tokens pass + increment `darwin_task_token_missing_total` (`GET /api/iam/health`) in `audit`; present-but-invalid, cross-event, and external-spoofed tokens are rejected in both `audit` and `enforce`. Flip `enforce` in `openshift-gitops` after missing counter stays `0` for 24h.
