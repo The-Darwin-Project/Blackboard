@@ -1,9 +1,15 @@
 # BlackBoard/helm/templates/pvc.yaml
+# @ai-rules:
+# 1. [Constraint]: Redis warm-tier PVC carries Argo CD Prune=false (VMER-2983) so a values/render change never deletes data.
+# 2. [Gotcha]: Size bumps (8Gi->20Gi) rely on allowVolumeExpansion=true on ocs-storagecluster-ceph-{rbd,fs};
+#    verify with `oc get pvc,sc -n darwin` before apply. PVCs can grow but never shrink.
 {{- if and .Values.redis.enabled .Values.redis.persistence.enabled }}
 apiVersion: v1
 kind: PersistentVolumeClaim
 metadata:
   name: {{ .Release.Name }}-redis-data
+  annotations:
+    argocd.argoproj.io/sync-options: Prune=false
   labels:
     {{- include "darwin.labels" . | nindent 4 }}
     app.kubernetes.io/component: redis

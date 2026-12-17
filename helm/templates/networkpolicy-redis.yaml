@@ -1,7 +1,7 @@
 # BlackBoard/helm/templates/networkpolicy-redis.yaml
 # @ai-rules:
-# 1. [Constraint]: Restrict Redis ingress strictly to Brain and Reconciler pods.
-# 2. [Pattern]: Ingress from podSelector matching darwin.selectorLabels.
+# 1. [Constraint]: Restrict Redis ingress strictly to Brain pod (incl. in-pod reconciler) and darwin-archivist worker pods.
+# 2. [Pattern]: Ingress from podSelectors matching darwin.selectorLabels + darwin.archivistSelectorLabels (VMER-2983).
 # 3. [Gotcha]: Pod selector must match darwin.redisSelectorLabels.
 {{- if .Values.redis.enabled }}
 apiVersion: networking.k8s.io/v1
@@ -23,6 +23,9 @@ spec:
         - podSelector:
             matchLabels:
               {{- include "darwin.selectorLabels" . | nindent 14 }}
+        - podSelector:
+            matchLabels:
+              {{- include "darwin.archivistSelectorLabels" . | nindent 14 }}
       ports:
         - protocol: TCP
           port: {{ .Values.redis.port | default 6379 }}

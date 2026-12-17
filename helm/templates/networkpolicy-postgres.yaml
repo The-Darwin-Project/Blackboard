@@ -1,7 +1,7 @@
 # BlackBoard/helm/templates/networkpolicy-postgres.yaml
 # @ai-rules:
-# 1. [Constraint]: Keep <= 100 lines; restrict PostgreSQL 5432/TCP ingress strictly to Brain pods.
-# 2. [Pattern]: Ingress from podSelector matching darwin.selectorLabels; target app: darwin-kg-postgres.
+# 1. [Constraint]: Keep <= 100 lines; restrict PostgreSQL 5432/TCP ingress strictly to Brain + darwin-archivist pods.
+# 2. [Pattern]: Ingress from podSelectors matching darwin.selectorLabels + darwin.archivistSelectorLabels; target app: darwin-kg-postgres.
 {{- if or .Values.postgres.enabled .Values.knowledgeGraph.enabled }}
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
@@ -23,6 +23,9 @@ spec:
         - podSelector:
             matchLabels:
               {{- include "darwin.selectorLabels" . | nindent 14 }}
+        - podSelector:
+            matchLabels:
+              {{- include "darwin.archivistSelectorLabels" . | nindent 14 }}
       ports:
         - protocol: TCP
           port: 5432

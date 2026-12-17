@@ -26,15 +26,20 @@ redis:
     tag: "7-alpine"
   password: "" # Override via secret or ArgoCD app parameters
   persistence:
-    enabled: true # Enables RDB snapshots to PVC -- survives pod restarts
+    enabled: true # AOF (everysec) + hourly RDB on PVC; first AOF start migrates dump.rdb (docs/deployment.md)
     storageClassName: "" # Override via ArgoCD app parameters
-    size: 8Gi
+    size: 20Gi # VMER-2983: 7d warm tier + RDB headroom (Ceph allowVolumeExpansion=true; grow-only)
+  # VMER-2983 two-stage rollout: Step 1/4a keep "" (no cap) while darwin-archivist drains legacy no-TTL keys;
+  # Step 4b sets "4608mb" (renders --maxmemory-policy noeviction) once INFO memory <= 70%. Rollback: "".
+  # Keep maxmemory <= ~55-60% of resources.limits.memory (4608mb = 56% of 8Gi): AOF rewrite / BGSAVE fork
+  # copy-on-write needs the headroom or the pod OOMKills (5120mb = 62.5% is over the guidance).
+  maxmemory: ""
   resources:
     requests:
       memory: 256Mi
       cpu: 100m
     limits:
-      memory: 6Gi
+      memory: 8Gi
       cpu: 6
 # =============================================================================
 # Qdrant Vector DB (Deep Memory) -- standalone Deployment + Service
@@ -94,14 +99,14 @@ knowledgeGraph:
     tag: "latest"
   persistence:
     storageClassName: "" # Override via ArgoCD
-    size: 8Gi
+    size: 20Gi # VMER-2983: hosts darwin_events cold archive + knowledge_graph + darwin_iam (grow-only)
   resources:
     requests:
       memory: 256Mi
       cpu: 100m
     limits:
-      memory: 1Gi
-      cpu: 500m
+      memory: 2Gi
+      cpu: "1"
   database: knowledge_graph
   secretName: "" # External Secret name containing 'password' key. If empty, defaults to {release}-kg-postgres.
   # Connection URL built from these (or override with knowledgeGraph.url)
@@ -331,6 +336,30 @@ archivist:
   lessonRecallMaxExperience: 1 # Max experience-channel lessons in final recall set
   knowledgeDedupThreshold: 0.85 # Cosine similarity above which knowledge facts are flagged as near-duplicates (logged, not merged)
   knowledgeDedupLimit: 5 # Number of nearest-neighbor candidates to check for knowledge dedup
+# =============================================================================
+# darwin-archivist Worker (VMER-2983) -- dedicated closed-event archival Deployment
+# =============================================================================
+# Step 4a: enabled=true (Brain gets ARCHIVIST_WORKER_EXTERNAL=true). Rollback: enabled=false AND redis.maxmemory="".
+archivistWorker:
+  enabled: false
+  tpmLimit: "" # Optional worker-only LLM_TPM_LIMIT override (empty = inherit gcp.tpmLimit from ConfigMap)
+  livenessMaxAgeSeconds: 300 # Progress watchdog: max age of /tmp/.archivist_healthy before liveness fails
+  resources:
+    requests:
+      memory: 256Mi
+      cpu: 100m
+    limits:
+      memory: 1Gi
+      cpu: "1"
+# =============================================================================
+# Closed-Event Cold Archive (PostgreSQL darwin_events DB -- NOT the Qdrant darwin_events collection)
+# =============================================================================
+archive:
+  database: darwin_events # PG database ensured by helm/files/10-ensure-databases.sh (ARCHIVE_PG_DB)
+  # Brain cold-read fallback (ARCHIVE_READ_ENABLED). archivistWorker.enabled=true IMPLIES reads (Brain env is
+  # readEnabled OR worker). ROLLBACK: after the worker has run, turning it off MUST set readEnabled=true
+  # explicitly, or events already evicted from Redis to PG become unreachable.
+  readEnabled: false
 # =============================================================================
 # Brain Scheduling (ReconcileScheduler)
 # =============================================================================

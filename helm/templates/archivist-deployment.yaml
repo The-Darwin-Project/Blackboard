@@ -1,0 +1,148 @@
+# BlackBoard/helm/templates/archivist-deployment.yaml
+# @ai-rules:
+# 1. [Constraint]: Gated darwin-archivist worker (VMER-2983). Rendered ONLY when archivistWorker.enabled; singleton Recreate
+#    (one consumer of darwin:archive:* queues -- never scale >1). Requires in-chart or external PostgreSQL (fail guard).
+# 2. [Pattern]: Brain image + `python src/archivist_worker.py`; app: darwin-archivist via darwin.archivistSelectorLabels
+#    (admitted by networkpolicy-{redis,postgres,qdrant}.yaml). D8 env via darwin.tenancyEnv (no TRUSTED_PROXY_SECRET).
+# 3. [Gotcha]: KG_POSTGRES_PASSWORD MUST precede KG_POSTGRES_URL ($(VAR) expansion only sees earlier env entries).
+#    Liveness = progress watchdog mtime of /tmp/.archivist_healthy (touched by the worker loop), not an HTTP port.
+{{- $aw := .Values.archivistWorker | default dict }}
+{{- if $aw.enabled }}
+{{- $pg := .Values.postgres | default dict }}
+{{- $ca := and .Values.trustedCaBundle .Values.trustedCaBundle.enabled }}
+{{- $vols := or $ca .Values.gcp.existingSecret }}
+{{- if not (or $pg.enabled (.Values.knowledgeGraph | default dict).enabled $pg.host) }}
+{{- fail "archivistWorker.enabled=true requires postgres.enabled=true, knowledgeGraph.enabled=true, or an explicit postgres.host (darwin-archivist writes the darwin_events cold archive)" }}
+{{- end }}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ .Release.Name }}-archivist
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "darwin.archivistLabels" . | nindent 4 }}
+spec:
+  replicas: 1
+  revisionHistoryLimit: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      {{- include "darwin.archivistSelectorLabels" . | nindent 6 }}
+  template:
+    metadata:
+      annotations:
+        checksum/config: {{ include (print $.Template.BasePath "/configmap.yaml") . | sha256sum }}
+      labels:
+        {{- include "darwin.archivistLabels" . | nindent 8 }}
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        {{- toYaml .Values.podSecurityContext | nindent 8 }}
+      containers:
+        - name: archivist
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          command: ["python", "src/archivist_worker.py"]
+          envFrom:
+            - configMapRef:
+                name: {{ .Release.Name }}-config
+          env:
+            - name: REDIS_HOST
+              value: "{{ .Values.redis.host | default (printf "%s-redis" .Release.Name) }}"
+            - name: REDIS_PORT
+              value: "{{ .Values.redis.port | default 6379 }}"
+            - name: REDIS_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Release.Name }}-redis
+                  key: password
+            - name: CLOUD_ML_REGION
+              value: "{{ .Values.gcp.location }}"
+            {{- if .Values.qdrant.enabled }}
+            - name: QDRANT_URL
+              value: "http://{{ .Release.Name }}-qdrant:{{ .Values.qdrant.port }}"
+            {{- end }}
+            {{- if .Values.knowledgeGraph.enabled }}
+            - name: KG_POSTGRES_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "darwin.postgresSecretName" . }}
+                  key: password
+            - name: KG_POSTGRES_URL
+              value: {{ .Values.knowledgeGraph.url | default (printf "postgresql://darwin:$(KG_POSTGRES_PASSWORD)@%s-kg-postgres:5432/%s" .Release.Name .Values.knowledgeGraph.database) | quote }}
+            {{- end }}
+            {{- include "darwin.archivePgEnv" . | nindent 12 }}
+            {{- include "darwin.tenancyEnv" . | nindent 12 }}
+            - name: ARCHIVIST_WORKER_EXTERNAL
+              value: "true"
+            - name: ARCHIVE_READ_ENABLED # worker implies reads (H1; mirrors Brain readEnabled OR worker)
+              value: "true"
+            - name: ARCHIVIST_HEALTH_FILE
+              value: "/tmp/.archivist_healthy"
+            {{- with $aw.tpmLimit }}
+            # Worker-scoped TPM override (separate quota from Brain /telemetry/llm)
+            - name: LLM_TPM_LIMIT
+              value: {{ . | toString | quote }}
+            {{- end }}
+            - name: DEBUG
+              value: "{{ .Values.app.debug }}"
+            {{- if .Values.gcp.existingSecret }}
+            - name: GOOGLE_APPLICATION_CREDENTIALS
+              value: "/var/secrets/google/service-account.json"
+            {{- end }}
+            {{- if and .Values.trustedCaBundle .Values.trustedCaBundle.enabled }}
+            - name: SSL_CERT_FILE
+              value: "/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem"
+            - name: REQUESTS_CA_BUNDLE
+              value: "/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem"
+            {{- end }}
+          resources:
+            {{- toYaml ($aw.resources | default dict) | nindent 12 }}
+          livenessProbe:
+            exec:
+              command:
+                - python
+                - -c
+                - "import os,sys,time; sys.exit(0 if time.time() - os.path.getmtime('/tmp/.archivist_healthy') < {{ $aw.livenessMaxAgeSeconds | default 300 }} else 1)"
+            initialDelaySeconds: 60
+            periodSeconds: 30
+            failureThreshold: 5
+          securityContext:
+            {{- toYaml .Values.securityContext | nindent 12 }}
+          {{- if $vols }}
+          volumeMounts:
+            {{- if $ca }}
+            - name: trusted-ca-bundle
+              mountPath: /etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem
+              subPath: ca-bundle.crt
+              readOnly: true
+            {{- end }}
+            {{- if .Values.gcp.existingSecret }}
+            - name: gcp-sa-key
+              mountPath: /var/secrets/google
+              readOnly: true
+            {{- end }}
+          {{- end }}
+      {{- if $vols }}
+      volumes:
+        {{- if $ca }}
+        - name: trusted-ca-bundle
+          configMap:
+            name: {{ .Values.trustedCaBundle.configMapName | default "config-trusted-cabundle" }}
+        {{- end }}
+        {{- if .Values.gcp.existingSecret }}
+        - name: gcp-sa-key
+          secret:
+            secretName: {{ .Values.gcp.existingSecret }}
+        {{- end }}
+      {{- end }}
+      {{- with .Values.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+{{- end }}

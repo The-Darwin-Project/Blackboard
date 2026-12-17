@@ -37,6 +37,8 @@ spec:
               value: {{ .Values.knowledgeGraph.database }}
             - name: IAM_PG_DB
               value: {{ .Values.postgres.iamDatabase | default "darwin_iam" | quote }}
+            - name: ARCHIVE_PG_DB
+              value: {{ (.Values.archive | default dict).database | default "darwin_events" | quote }}
             - name: POSTGRESQL_USER
               value: darwin
             - name: POSTGRESQL_PASSWORD
