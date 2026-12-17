@@ -3,7 +3,7 @@
 # 1. [Constraint]: Must match deployment.yaml selector labels exactly.
 # 2. [Pattern]: minAvailable: 1 on a single-replica stateful pod blocks voluntary eviction entirely.
 # 3. [Gotcha]: Descheduler respects PDBs. Without this, LowNodeUtilization evicts darwin pods.
-# 4. [Pattern]: One PDB per deployment (brain, qdrant, dex). Blanket namespace coverage.
+# 4. [Pattern]: One PDB per deployment (brain, qdrant, dex, redis, kg-postgres). Blanket namespace coverage.
 apiVersion: policy/v1
 kind: PodDisruptionBudget
 metadata:
@@ -43,8 +43,8 @@ spec:
   selector:
     matchLabels:
       app: darwin-dex
----
 {{- if .Values.redis.enabled }}
+---
 apiVersion: policy/v1
 kind: PodDisruptionBudget
 metadata:
@@ -56,4 +56,20 @@ spec:
   selector:
     matchLabels:
       {{- include "darwin.redisSelectorLabels" . | nindent 6 }}
+{{- end }}
+{{- if or .Values.postgres.enabled .Values.knowledgeGraph.enabled }}
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {{ .Release.Name }}-kg-postgres
+  labels:
+    {{- include "darwin.labels" . | nindent 4 }}
+    app.kubernetes.io/component: kg-postgres
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels:
+      app: darwin-kg-postgres
+      app.kubernetes.io/instance: {{ .Release.Name }}
 {{- end }}

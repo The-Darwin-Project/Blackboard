@@ -260,6 +260,25 @@ class TestHelmPostgresDecouplingAndSecrets:
         assert "DEX_LOGIN_DISCLAIMER" not in empty_env
         assert "DARWIN_ONBOARDING_HMAC_SECRET" not in empty_env
 
+    def test_kg_postgres_pdb_renders_and_matches_selector(self):
+        """Given default or postgres.enabled=true vs both disabled, kg-postgres PDB renders iff enabled and matches Deployment selector."""
+        driver = HelmProtocolDriver()
+        for overrides in [(), ("knowledgeGraph.enabled=false", "postgres.enabled=true"), ("redis.enabled=false",)]:
+            dsl = HelmDSL(driver.render(*overrides))
+            pdb = dsl.find("PodDisruptionBudget", "darwin-brain-kg-postgres")
+            assert pdb is not None, f"Expected kg-postgres PDB for overrides={overrides}"
+            assert pdb["apiVersion"] == "policy/v1"
+            assert pdb["spec"]["minAvailable"] == 1
+            pg_dep = dsl.find("Deployment", "darwin-brain-kg-postgres")
+            assert pg_dep is not None
+            match_labels = pdb["spec"]["selector"]["matchLabels"]
+            assert match_labels == pg_dep["spec"]["selector"]["matchLabels"]
+            pod_labels = pg_dep["spec"]["template"]["metadata"]["labels"]
+            assert all(pod_labels.get(k) == v for k, v in match_labels.items())
+
+        disabled_docs = driver.render("knowledgeGraph.enabled=false", "postgres.enabled=false", "iam.enabled=false")
+        assert HelmDSL(disabled_docs).find("PodDisruptionBudget", "darwin-brain-kg-postgres") is None
+
 
 class TestInitScriptAndCompose:
     """Layer 1: T-3 — 10-ensure-databases.sh safe under bash -eu source and Compose :ro,z mount."""
