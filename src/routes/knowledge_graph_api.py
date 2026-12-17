@@ -15,18 +15,13 @@ for the Cortex UI's Knowledge Ring integration.
 from __future__ import annotations
 
 import logging
-
-from fastapi import APIRouter, Depends, HTTPException
-
-
-from .tenant_http_helpers import is_tenant_iam_active
-from fastapi import Request
-
-from ..auth import is_auth_enabled, require_authenticated_if_enabled
-
 from typing import Optional
-from fastapi import Query
+
+from fastapi import APIRouter, Depends, HTTPException, Query
+
+from ..auth import require_authenticated_if_enabled
 from ..dependencies import get_kg_store
+from .tenant_http_helpers import is_tenant_iam_active, _is_break_glass
 
 logger = logging.getLogger(__name__)
 
@@ -100,18 +95,25 @@ async def get_knowledge_graph(
         
     is_iam = is_tenant_iam_active()
     is_admin = getattr(_user, "is_platform_admin", False) is True
-    break_glass = getattr(_user, "break_glass_eligible", False) is True
+    is_privileged = is_admin or _is_break_glass(_user)
     iam_degraded = getattr(_user, "iam_degraded", False) is True
     
-    if is_iam and iam_degraded and not (is_admin or break_glass):
-        return {"entities": [], "relationships": [], "days": days}
+    if is_iam and iam_degraded and not is_privileged:
+        return {"entities": [], "relationships": [], "days": days, "kg_degraded": False}
         
     try:
-        graph = await store.get_full_graph(days=days, include_events=include_events, entity_types=[entity_type] if entity_type else None)
+        import inspect
+        from ..memory.knowledge_graph import KnowledgeGraphStore
+        if hasattr(store, "get_full_graph_with_status") and (isinstance(store, KnowledgeGraphStore) or inspect.iscoroutinefunction(getattr(type(store), "get_full_graph_with_status", None))):
+            graph, pg_degraded = await store.get_full_graph_with_status(days=days, include_events=include_events, entity_types=[entity_type] if entity_type else None)
+            kg_degraded = pg_degraded
+        else:
+            graph = await store.get_full_graph(days=days, include_events=include_events, entity_types=[entity_type] if entity_type else None)
+            kg_degraded = getattr(store, "_last_graph_degraded", False) is True
     except ValueError as e:
         raise HTTPException(422, str(e))
         
-    if is_iam and not (is_admin or break_glass):
+    if is_iam and not is_privileged:
         graph = scrub_kg_graph_for_tenant(graph, allow_events=False)
         
-    return {**graph, "days": days}
+    return {**graph, "days": days, "kg_degraded": kg_degraded}

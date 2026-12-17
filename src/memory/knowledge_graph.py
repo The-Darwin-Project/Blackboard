@@ -2,7 +2,7 @@
 # @ai-rules:
 # 1. [Constraint]: Uses asyncpg for Postgres. Adjacency table model (kg_entities + kg_relationships).
 # 2. [Pattern]: Lazy init via _ensure_initialized(). Creates tables on first use (idempotent DDL).
-# 3. [Pattern]: All public methods fail-open (try/except, log warning, return empty). Never raises.
+# 3. [Pattern]: All public methods fail-open (try/except, log warning, return empty). Never raises. (Note: get_full_graph validates entity_types via ValueError before failing open on DB/runtime errors).
 # 4. [Constraint]: Node identity via INSERT ON CONFLICT UPDATE on natural keys.
 # 5. [Pattern]: Parameterized queries only. Never string-interpolate user data into SQL.
 # 6. [Pattern]: Service entity resolution (_resolve_service_id) — fuzzy ILIKE match on bare name,
@@ -60,7 +60,7 @@ _KG_SEMAPHORE = asyncio.Semaphore(8)
 # archival). Capped at 2 -- strictly below the pool's max_size of 4 -- so
 # public reads can never hold more than half the pool, guaranteeing internal
 # callers always have a connection to acquire.
-_KG_PUBLIC_SEMAPHORE = asyncio.Semaphore(1)
+_KG_PUBLIC_SEMAPHORE = asyncio.Semaphore(2)
 
 KG_ACQUIRE_TIMEOUT_SECONDS = float(os.getenv("KG_ACQUIRE_TIMEOUT_SECONDS", "5"))
 KG_QUERY_TIMEOUT_SECONDS = float(os.getenv("KG_QUERY_TIMEOUT_SECONDS", "5"))
@@ -96,6 +96,7 @@ def _sanitize(text: Any) -> str:
     if not isinstance(text, str):
         text = "" if text is None else str(text)
     
+    text = text.replace("\x00", "")
     text = strip_all_xml_tags(text)
     text = redact_pii(text)
     return _CALL_TAG_RE.sub("[call:", text)
@@ -210,7 +211,7 @@ class KnowledgeGraphStore:
                         summary_raw = props.get("summary", "")
                     summary = _sanitize(summary_raw)
                     
-                    props = {k: _sanitize(v) for k, v in props.items()}
+                    props = {_sanitize(k): _sanitize(v) for k, v in props.items() if _sanitize(k)}
 
                     if not _VALID_ENTITY_TYPE_RE.match(etype):
                         logger.warning("Skipping entity with invalid type: %s", repr(etype))
@@ -306,15 +307,15 @@ class KnowledgeGraphStore:
                     FROM kg_relationships r
                     JOIN kg_entities e ON (e.entity_type = r.to_entity_type AND e.entity_id = r.to_entity_id)
                     WHERE r.from_entity_type = $1 AND r.from_entity_id = $2
-                        AND e.last_seen > NOW() - make_interval(days => $1)
+                        AND e.last_seen > NOW() - make_interval(days => $3)
                     UNION
                     SELECT e.entity_type, e.entity_id, e.properties, r.rel_type
                     FROM kg_relationships r
                     JOIN kg_entities e ON (e.entity_type = r.from_entity_type AND e.entity_id = r.from_entity_id)
                     WHERE r.to_entity_type = $1 AND r.to_entity_id = $2
-                        AND e.last_seen > NOW() - make_interval(days => $1)
+                        AND e.last_seen > NOW() - make_interval(days => $3)
                     """,
-                    entity_type, resolved_id,
+                    entity_type, resolved_id, days,
                 ))
                 return [dict(row) for row in rows]
         except Exception as e:
@@ -345,20 +346,16 @@ class KnowledgeGraphStore:
             entity_id,
         ))
         if row:
-            # We skip rel_count check if fetchval is mock, or just try to get it
-            try:
-                rel_count = await _with_timeout(conn.fetchval(
-                    """
-                    SELECT count(*) FROM kg_relationships
-                    WHERE (from_entity_type = 'Service' AND from_entity_id = $1)
-                       OR (to_entity_type = 'Service' AND to_entity_id = $1)
-                    """,
-                    entity_id,
-                ))
-                if rel_count and rel_count >= 2:
-                    return entity_id
-            except TypeError:
-                pass
+            rel_count = await _with_timeout(conn.fetchval(
+                """
+                SELECT count(*) FROM kg_relationships
+                WHERE (from_entity_type = 'Service' AND from_entity_id = $1)
+                   OR (to_entity_type = 'Service' AND to_entity_id = $1)
+                """,
+                entity_id,
+            ))
+            if rel_count and rel_count >= 2:
+                return entity_id
 
         candidate = await _with_timeout(conn.fetchrow(
             """
@@ -376,8 +373,8 @@ class KnowledgeGraphStore:
             """,
             f"%{bare}%",
         ))
-        if candidate:
-            resolved = candidate.get("entity_id", candidate.get("id"))
+        if candidate and (candidate.get("rel_count") or 0) > 0:
+            resolved = candidate["entity_id"]
             if resolved and resolved != entity_id:
                 logger.debug(
                     "Service resolution: %s -> %s",
@@ -509,14 +506,14 @@ class KnowledgeGraphStore:
             logger.warning("Knowledge graph health check failed: %s", e)
             return False
 
-    async def get_full_graph(
+    async def get_full_graph_with_status(
         self,
         days: int = 30,
         include_events: bool = True,
         entity_types: list[str] | None = None,
         limit_entities: int = 2000,
         limit_relationships: int = 5000,
-    ) -> dict[str, Any]:
+    ) -> tuple[dict[str, Any], bool]:
         if entity_types:
             for et in entity_types:
                 if not _VALID_ENTITY_TYPE_RE.match(et):
@@ -525,11 +522,8 @@ class KnowledgeGraphStore:
                     
         try:
             if not await self._ensure_initialized():
-                self._last_graph_degraded = True
-                return {"entities": [], "relationships": []}
+                return {"entities": [], "relationships": []}, True
                 
-            self._last_graph_degraded = False
-
             async with _KG_PUBLIC_SEMAPHORE, _acquire(self._pool) as conn:
                 entity_query = """
                     SELECT entity_type, entity_id, properties, summary, last_seen
@@ -543,7 +537,8 @@ class KnowledgeGraphStore:
                     # use ANY($2)
                     entity_query += " AND entity_type = ANY($2::text[])"
                     args_e.append(entity_types)
-                entity_query += f" ORDER BY last_seen DESC LIMIT {limit_entities}"
+                args_e.append(limit_entities)
+                entity_query += f" ORDER BY last_seen DESC LIMIT ${len(args_e)}"
 
                 rows_e = await _with_timeout(conn.fetch(entity_query, *args_e))
 
@@ -559,7 +554,8 @@ class KnowledgeGraphStore:
                     rel_query += " AND from_entity_type = ANY($2::text[]) AND to_entity_type = ANY($2::text[])"
                     if len(args_r) == 1:
                         args_r.append(entity_types)
-                rel_query += f" ORDER BY last_seen DESC LIMIT {limit_relationships}"
+                args_r.append(limit_relationships)
+                rel_query += f" ORDER BY last_seen DESC LIMIT ${len(args_r)}"
 
                 rows_r = await _with_timeout(conn.fetch(rel_query, *args_r))
 
@@ -586,8 +582,25 @@ class KnowledgeGraphStore:
                     d["last_seen"] = d["last_seen"].isoformat() if hasattr(d["last_seen"], "isoformat") else str(d["last_seen"])
                     rels.append(d)
 
-            return {"entities": entities, "relationships": rels}
+            return {"entities": entities, "relationships": rels}, False
         except Exception as e:
-            self._last_graph_degraded = True
             logger.warning("Knowledge graph get_full_graph failed (non-fatal): %s", e)
-            return {"entities": [], "relationships": []}
+            return {"entities": [], "relationships": []}, True
+
+    async def get_full_graph(
+        self,
+        days: int = 30,
+        include_events: bool = True,
+        entity_types: list[str] | None = None,
+        limit_entities: int = 2000,
+        limit_relationships: int = 5000,
+    ) -> dict[str, Any]:
+        graph_dict, degraded = await self.get_full_graph_with_status(
+            days=days,
+            include_events=include_events,
+            entity_types=entity_types,
+            limit_entities=limit_entities,
+            limit_relationships=limit_relationships
+        )
+        self._last_graph_degraded = degraded
+        return graph_dict

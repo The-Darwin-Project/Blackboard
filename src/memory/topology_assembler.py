@@ -1,8 +1,8 @@
 # BlackBoard/src/memory/topology_assembler.py
 # @ai-rules:
 # 1. [Constraint]: Strict hexagonal architecture. NO imports from src.agents.*!
+from __future__ import annotations
 import asyncio
-import copy
 import json
 import logging
 import re
@@ -61,10 +61,9 @@ def scrub_kg_graph_for_tenant(
         new_ent = dict(ent)
         new_ent["summary"] = ""
         props = new_ent.get("properties", {})
+        _SAFE_ENTITY_PROP_KEYS = frozenset({"name", "version", "type", "tier", "component", "kind"})
         if isinstance(props, dict):
-            new_props = dict(props)
-            for k in ["summary", "description", "symptom", "root_cause", "fix_action"]:
-                new_props.pop(k, None)
+            new_props = {k: v for k, v in props.items() if isinstance(k, str) and k.lower() in _SAFE_ENTITY_PROP_KEYS}
             new_ent["properties"] = new_props
         out_ents.append(new_ent)
         
@@ -100,6 +99,7 @@ def scrub_kg_graph_for_tenant(
             new_sids = []
             
         new_rel["source_event_ids"] = new_sids
+        new_rel["weight"] = float(len(new_sids)) if (allow_events and new_sids) else 1.0
         
         if not allow_events or not seid or seid not in visible_event_ids or any(e not in visible_event_ids for e in orig_sids):
             new_rel["evidence"] = ""
@@ -109,7 +109,7 @@ def scrub_kg_graph_for_tenant(
         
     return {"entities": out_ents, "relationships": out_rels}
 
-def _ingest_kg(G: nx.Graph, graph_data: dict[str, Any]):
+def _ingest_kg(G: nx.MultiDiGraph, graph_data: dict[str, Any]):
     entities = graph_data.get("entities", [])[:2000]
     for ent in entities:
         eid = str(ent.get("entity_id") or ent.get("id", ""))
@@ -138,9 +138,11 @@ def _ingest_kg(G: nx.Graph, graph_data: dict[str, Any]):
         if from_id and to_id:
             if from_id not in G: G.add_node(from_id, type=from_type, props={}, store_origin="postgres")
             if to_id not in G: G.add_node(to_id, type=to_type, props={}, store_origin="postgres")
-            G.add_edge(from_id, to_id, type=rel.get("rel_type"), weight=rel.get("weight", 1.0), evidence=rel.get("evidence", ""), source_event_id=rel.get("source_event_id", ""), store_origin="postgres")
+            rel_type = rel.get("rel_type")
+            if not any(d.get("rel_type") == rel_type for d in (G.get_edge_data(from_id, to_id) or {}).values()):
+                G.add_edge(from_id, to_id, rel_type=rel_type, weight=rel.get("weight", 1.0), evidence=rel.get("evidence", ""), source_event_id=rel.get("source_event_id", ""), store_origin="postgres")
 
-def _ingest_memories(G: nx.Graph, memories: list, include_events: bool):
+def _ingest_memories(G: nx.MultiDiGraph, memories: list, include_events: bool):
     for mem in memories[:600]:
         payload = _get_payload(mem)
         evt_id = payload.get("event_id")
@@ -157,9 +159,10 @@ def _ingest_memories(G: nx.Graph, memories: list, include_events: bool):
                 norm_svc = _normalize_service(svc)
                 if norm_svc not in G:
                     G.add_node(norm_svc, type="Service", props={}, store_origin="qdrant")
-                G.add_edge(canonical, norm_svc, type="AFFECTED", store_origin="qdrant")
+                if not any(d.get("rel_type") == "AFFECTED" for d in (G.get_edge_data(canonical, norm_svc) or {}).values()):
+                    G.add_edge(canonical, norm_svc, rel_type="AFFECTED", store_origin="qdrant")
 
-def _ingest_knowledge(G: nx.Graph, knowledge: list, service_re: re.Pattern):
+def _ingest_knowledge(G: nx.MultiDiGraph, knowledge: list, service_re: re.Pattern):
     for k in knowledge[:600]:
         payload = _get_payload(k)
         if payload.get("scope") == "relationship":
@@ -179,35 +182,37 @@ def _ingest_knowledge(G: nx.Graph, knowledge: list, service_re: re.Pattern):
                 tgt_norm = _normalize_service(svcs[1])
                 if src_norm not in G: G.add_node(src_norm, type="Service", props={}, store_origin="qdrant")
                 if tgt_norm not in G: G.add_node(tgt_norm, type="Service", props={}, store_origin="qdrant")
-                G.add_edge(src_norm, tgt_norm, type="KNOWLEDGE_REL", store_origin="qdrant")
+                if not any(d.get("rel_type") == "KNOWLEDGE_REL" for d in (G.get_edge_data(src_norm, tgt_norm) or {}).values()):
+                    G.add_edge(src_norm, tgt_norm, rel_type="KNOWLEDGE_REL", store_origin="qdrant")
             else:
                 if "global" not in G: G.add_node("global", type="Service", props={}, store_origin="qdrant")
                 nid = f"knowledge:{k.get('id', '')}"
                 G.add_node(nid, type="Knowledge", props=payload, store_origin="qdrant")
-                G.add_edge(nid, "global", type="KNOWLEDGE_REL", store_origin="qdrant")
+                if not any(d.get("rel_type") == "KNOWLEDGE_REL" for d in (G.get_edge_data(nid, "global") or {}).values()):
+                    G.add_edge(nid, "global", rel_type="KNOWLEDGE_REL", store_origin="qdrant")
 
-def _bridge_co_occurrence(G: nx.Graph):
+def _bridge_co_occurrence(G: nx.MultiDiGraph):
     for node in list(G.nodes):
         if G.nodes[node].get("type") == "Event":
             svcs = set()
-            for nbr in G.neighbors(node):
+            for nbr in set(G.predecessors(node)) | set(G.successors(node)):
                 if G.nodes[nbr].get("type") == "Service" and nbr != "global":
                     svcs.add(nbr)
                 elif G.nodes[nbr].get("type") == "Fix":
-                    for fnbr in G.neighbors(nbr):
+                    for fnbr in set(G.predecessors(nbr)) | set(G.successors(nbr)):
                         if G.nodes[fnbr].get("type") == "Service" and fnbr != "global":
                             svcs.add(fnbr)
                 elif G.nodes[nbr].get("type") == "Event":
-                    for enbr in G.neighbors(nbr):
+                    for enbr in set(G.predecessors(nbr)) | set(G.successors(nbr)):
                         if G.nodes[enbr].get("type") == "Service" and enbr != "global":
                             svcs.add(enbr)
             svcs = list(svcs)
             for i in range(len(svcs)):
                 for j in range(i+1, len(svcs)):
-                    if not G.has_edge(svcs[i], svcs[j]):
-                        G.add_edge(svcs[i], svcs[j], type="CO_OCCURRENCE", store_origin="inferred")
+                    if not any(d.get("rel_type") == "CO_OCCURRENCE" for d in (G.get_edge_data(svcs[i], svcs[j]) or {}).values()):
+                        G.add_edge(svcs[i], svcs[j], rel_type="CO_OCCURRENCE", store_origin="inferred")
 
-def _ingest_lessons(G: nx.Graph, lessons: list, service_re: re.Pattern):
+def _ingest_lessons(G: nx.MultiDiGraph, lessons: list, service_re: re.Pattern):
     for les in lessons[:600]:
         payload = _get_payload(les)
         les_id = f"lesson:{les.get('id')}"
@@ -235,11 +240,11 @@ def _ingest_lessons(G: nx.Graph, lessons: list, service_re: re.Pattern):
                     anchors.add(f"event:{ch}")
                 elif ch.startswith("lesson:"):
                     if ch in G:
-                        for nbr in G.neighbors(ch):
+                        for nbr in set(G.predecessors(ch)) | set(G.successors(ch)):
                             if G.nodes[nbr].get("type") == "Service" and nbr != "global":
                                 anchors.add(nbr)
                 elif f"lesson:{ch}" in G:
-                    for nbr in G.neighbors(f"lesson:{ch}"):
+                    for nbr in set(G.predecessors(f"lesson:{ch}")) | set(G.successors(f"lesson:{ch}")):
                         if G.nodes[nbr].get("type") == "Service" and nbr != "global":
                             anchors.add(nbr)
 
@@ -249,10 +254,18 @@ def _ingest_lessons(G: nx.Graph, lessons: list, service_re: re.Pattern):
         for anc in anchors:
             if anc not in G:
                 G.add_node(anc, type="Service", props={}, store_origin="inferred")
-            G.add_edge(les_id, anc, type="LESSON_REF", store_origin="qdrant")
+            if not any(d.get("rel_type") == "LESSON_REF" for d in (G.get_edge_data(les_id, anc) or {}).values()):
+                G.add_edge(les_id, anc, rel_type="LESSON_REF", store_origin="qdrant")
 
-def _cluster_communities(G: nx.Graph) -> list:
-    connected = G.subgraph([n for n, d in G.degree() if d > 0 and n != "global"]).copy()
+def _cluster_communities(G: nx.MultiDiGraph) -> list:
+    U = nx.Graph()
+    for u, v, d in G.edges(data=True):
+        if u != "global" and v != "global" and u != v:
+            U.add_edge(u, v)
+    for n in G.nodes:
+        if n != "global" and G.degree(n) > 0 and n not in U:
+            U.add_node(n)
+    connected = U
     communities = []
     if connected.number_of_nodes() > 0:
         communities = nx.algorithms.community.louvain_communities(connected, seed=42)
@@ -273,7 +286,7 @@ def _cluster_communities(G: nx.Graph) -> list:
             
     return com_list
 
-def _serialize_topology(G: nx.Graph, heat: dict, kg_degraded: bool, days: int, com_list: list) -> dict[str, Any]:
+def _serialize_topology(G: nx.MultiDiGraph, heat: dict, kg_degraded: bool, days: int, com_list: list) -> dict[str, Any]:
     nodes_out = []
     for n in G.nodes:
         d = dict(G.nodes[n])
@@ -290,7 +303,7 @@ def _serialize_topology(G: nx.Graph, heat: dict, kg_degraded: bool, days: int, c
         d_copy = dict(d)
         rel_type = d_copy.pop("type", None) or d_copy.get("rel_type") or "RELATED_TO"
         edges_out.append({
-            "id": f"{u}--{v}", 
+            "id": f"{u}--{rel_type}--{v}", 
             "source": u, 
             "target": v, 
             "rel_type": rel_type,
@@ -334,7 +347,7 @@ def build_topology(
     include_events: bool = True
 ) -> dict[str, Any]:
     heat = heat or {}
-    G = nx.Graph()
+    G = nx.MultiDiGraph()
     
     _ingest_kg(G, graph_data)
     _ingest_memories(G, memories, include_events)
@@ -364,10 +377,11 @@ class TopologyCache:
         self._locks = {}
         self._cache = OrderedDict()
         self._maxsize = 128
+        self._build_sem = asyncio.Semaphore(4)
         
     async def get_or_build(
         self,
-        cache_key: typing.Any,
+        cache_key: Any,
         kg_store=None,
         archivist=None,
         *,
@@ -389,6 +403,10 @@ class TopologyCache:
             keys_to_del = [k for k, v in self._cache.items() if now - v["ts"] >= 30]
             for k in keys_to_del:
                 del self._cache[k]
+                
+            stale_locks = [k for k, l in self._locks.items() if k not in self._cache and not l.locked()]
+            for k in stale_locks:
+                del self._locks[k]
 
             if cache_key not in self._locks:
                 self._locks[cache_key] = asyncio.Lock()
@@ -402,42 +420,43 @@ class TopologyCache:
                     cached["data"]["stats"]["cache_hit"] = True
                     return cached["data"]
                     
-            if loader:
-                data = await loader()
-            else:
-                if kg_data is None:
-                    if kg_store:
-                        try:
-                            kg_data = await kg_store.get_full_graph(days=days, include_events=include_events)
-                            if kg_degraded is None: kg_degraded = False
-                        except Exception as e:
-                            logger.warning("KG fetch error: %s", e)
+            async with self._build_sem:
+                if loader:
+                    data = await loader()
+                else:
+                    if kg_data is None:
+                        if kg_store:
+                            try:
+                                kg_data = await kg_store.get_full_graph(days=days, include_events=include_events)
+                                if kg_degraded is None: kg_degraded = False
+                            except Exception as e:
+                                logger.warning("KG fetch error: %s", e)
+                                kg_data = {"entities": [], "relationships": []}
+                                if kg_degraded is None: kg_degraded = True
+                        else:
                             kg_data = {"entities": [], "relationships": []}
                             if kg_degraded is None: kg_degraded = True
-                    else:
-                        kg_data = {"entities": [], "relationships": []}
-                        if kg_degraded is None: kg_degraded = True
                         
-                if memories is None and archivist:
-                    memories = await archivist.list_memories(limit=600)
-                if knowledge is None and archivist:
-                    knowledge = await archivist.list_knowledge(limit=600) if hasattr(archivist, "list_knowledge") else []
-                if lessons is None and archivist:
-                    lessons = await archivist.list_lessons(limit=600)
+                    if memories is None and archivist:
+                        memories = await archivist.list_memories(limit=600)
+                    if knowledge is None and archivist:
+                        knowledge = await archivist.list_knowledge(limit=600) if hasattr(archivist, "list_knowledge") else []
+                    if lessons is None and archivist:
+                        lessons = await archivist.list_lessons(limit=600)
                     
-                await asyncio.sleep(0)
+                    await asyncio.sleep(0)
                 
-                data = await asyncio.to_thread(
-                    build_topology,
-                    kg_data,
-                    memories or [],
-                    knowledge or [],
-                    lessons or [],
-                    heat=heat,
-                    kg_degraded=bool(kg_degraded),
-                    days=days,
-                    include_events=include_events
-                )
+                    data = await asyncio.to_thread(
+                        build_topology,
+                        kg_data,
+                        memories or [],
+                        knowledge or [],
+                        lessons or [],
+                        heat=heat,
+                        kg_degraded=bool(kg_degraded),
+                        days=days,
+                        include_events=include_events
+                    )
                 
             if not data.get("kg_degraded") or cache_degraded:
                 self._cache[cache_key] = {"ts": time.time(), "data": data}
@@ -445,4 +464,9 @@ class TopologyCache:
                     self._cache.popitem(last=False)
                     
             data["stats"]["cache_hit"] = False
-            return data
+        
+        async with self._registry_lock:
+            if cache_key in self._locks and cache_key not in self._cache and not self._locks[cache_key].locked():
+                del self._locks[cache_key]
+                
+        return data

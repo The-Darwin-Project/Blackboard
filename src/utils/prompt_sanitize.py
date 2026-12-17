@@ -101,7 +101,7 @@ CONTROL_TOKEN_RE = re.compile(CONTROL_TOKEN_PATTERN, re.IGNORECASE)
 
 
 _FENCE_MAX_PASSES = 8
-_ALL_XML_TAG_RE = re.compile(r"<[^<>]*>?")
+_ALL_XML_TAG_RE = re.compile(r"<[/!?A-Za-z][^<>]*>?")
 
 def strip_all_xml_tags(text: str) -> str:
     """Strip all XML-like tags until convergence."""
@@ -112,7 +112,9 @@ def strip_all_xml_tags(text: str) -> str:
         if cleaned == text:
             return cleaned
         text = cleaned
-    return text.replace("<", "")
+    if _ALL_XML_TAG_RE.search(text):
+        return text.replace("<", "")
+    return text
 
 
 _FENCE_RE = re.compile(

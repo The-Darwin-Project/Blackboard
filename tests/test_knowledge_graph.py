@@ -213,7 +213,8 @@ class TestFullGraph:
         store = KnowledgeGraphStore.__new__(KnowledgeGraphStore)
         
         mock_conn = AsyncMock()
-        mock_conn.fetchrow.return_value = {"id": "service:foo"}
+        mock_conn.fetchrow.side_effect = [None, {"entity_id": "service:foo", "rel_count": 3}]
+        mock_conn.fetchval.return_value = 3
         
         res = await store._resolve_service_id(mock_conn, "f%o_o\\bar")
         assert res == "service:foo"

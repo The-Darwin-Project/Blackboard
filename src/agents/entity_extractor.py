@@ -204,19 +204,17 @@ async def extract_entities(
         for entity in entities:
             if entity.type.lower() == "event":
                 entity.id = canonical_event_id
-            elif entity.type.lower() == "service" and not entity.id.lower().startswith("service:"):
-                entity.id = "service:" + entity.id.lower()
+            elif entity.type.lower() == "service":
+                entity.id = "service:" + entity.id[8:].lower() if entity.id.lower().startswith("service:") else "service:" + entity.id.lower()
 
         for rel in relationships:
             rel.source_event_id = eid
             if rel.evidence:
                 rel.evidence = sanitize_untrusted_line(strip_all_xml_tags(rel.evidence), max_len=200, redact=True)
-            if rel.from_type.lower() == "service" and not rel.from_id.lower().startswith("service:"):
-                rel.from_id = "service:" + rel.from_id.lower()
-            if rel.to_type.lower() == "service" and not rel.to_id.lower().startswith("service:"):
-                rel.to_id = "service:" + rel.to_id.lower()
-            if rel.rel_type in ("DEPENDS_ON", "CALLS"):
-                pass # Already handled normalization for endpoints above if they are Services
+            if rel.from_type.lower() == "service":
+                rel.from_id = "service:" + rel.from_id[8:].lower() if rel.from_id.lower().startswith("service:") else "service:" + rel.from_id.lower()
+            if rel.to_type.lower() == "service":
+                rel.to_id = "service:" + rel.to_id[8:].lower() if rel.to_id.lower().startswith("service:") else "service:" + rel.to_id.lower()
 
         return KnowledgeGraphEntities(entities=entities, relationships=relationships)
 

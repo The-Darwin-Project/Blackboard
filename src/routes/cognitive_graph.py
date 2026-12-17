@@ -33,7 +33,7 @@ from ..iam.authz_privilege import require_platform_admin_if_enabled
 from ..iam.authz_tenant_deps import require_tenant_read, extract_requested_scope
 from ..memory.topology_assembler import TopologyCache, build_topology
 from ..iam.models import PrincipalContext
-from .tenant_http_helpers import assert_can_view_item_or_403, filter_items_for_request, is_tenant_iam_active
+from .tenant_http_helpers import assert_can_view_item_or_403, filter_items_for_request, is_tenant_iam_active, _is_break_glass, authorized_team_slugs
 
 logger = logging.getLogger(__name__)
 
@@ -163,11 +163,15 @@ async def get_cognitive_graph_topology(
     is_admin = getattr(_user, "is_platform_admin", False) is True
     break_glass = getattr(_user, "break_glass_eligible", False) is True
     iam_degraded = getattr(_user, "iam_degraded", False) is True
+    is_privileged = is_admin or _is_break_glass(_user)
 
     if is_iam:
         scope, team_id = extract_requested_scope(request)
+        scope = scope if scope in ("private", "team", "global") else ""
+        auth_slugs = authorized_team_slugs(_user)
+        safe_team_id = team_id if (auth_slugs is None or team_id in auth_slugs) else ""
         team_slugs = tuple(sorted(getattr(m, "team_slug", str(m)) for m in (getattr(_user, "team_memberships", ()) or ())))
-        tenant_key = (getattr(_user, "email", "") or "", scope or "", team_id or "", team_slugs, is_admin, iam_degraded, break_glass)
+        tenant_key = (getattr(_user, "email", "") or "", scope, safe_team_id, team_slugs, is_admin, iam_degraded, break_glass)
     else:
         tenant_key = "public"
 
@@ -187,22 +191,36 @@ async def get_cognitive_graph_topology(
         memories = await archivist.list_memories(limit=600)
         knowledge = await archivist.list_knowledge(limit=600) if hasattr(archivist, "list_knowledge") else []
 
-        if is_iam:
-            if iam_degraded and not (is_admin or break_glass):
+        if is_iam and not is_privileged:
+            if iam_degraded:
                 memories = []
+                lessons = []
+                knowledge = []
             else:
                 memories = [p for p in memories if filter_items_for_request(request, _user, [p.get("payload") or {}])]
+                lessons = [
+                    p for p in lessons
+                    if not (p.get("payload") or {}).get("source_team_id")
+                    or (auth_slugs is None or (p.get("payload") or {}).get("source_team_id") in auth_slugs)
+                ]
 
         kg_degraded = False
         kg_graph = None
 
-        if auth_enabled and has_email and not (is_iam and iam_degraded and not (is_admin or break_glass)):
+        if auth_enabled and has_email and not (is_iam and iam_degraded and not is_privileged):
             try:
                 store = await get_kg_store()
+                import inspect
+                from ..memory.knowledge_graph import KnowledgeGraphStore
                 if store:
-                    kg_graph = await store.get_full_graph(days=days, include_events=include_events)
-                    if getattr(store, "_last_graph_degraded", False) is True:
-                        kg_degraded = True
+                    if hasattr(store, "get_full_graph_with_status") and (isinstance(store, KnowledgeGraphStore) or inspect.iscoroutinefunction(getattr(type(store), "get_full_graph_with_status", None))):
+                        kg_graph, pg_degraded = await store.get_full_graph_with_status(days=days, include_events=include_events)
+                        if pg_degraded:
+                            kg_degraded = True
+                    else:
+                        kg_graph = await store.get_full_graph(days=days, include_events=include_events)
+                        if getattr(store, "_last_graph_degraded", False) is True:
+                            kg_degraded = True
                 else:
                     kg_degraded = True
             except Exception:
@@ -210,7 +228,7 @@ async def get_cognitive_graph_topology(
         else:
             kg_degraded = True
 
-        if kg_graph and is_iam and not (is_admin or break_glass):
+        if kg_graph and is_iam and not is_privileged:
             visible_event_ids = set()
             for mem in memories:
                 p = mem.get("payload", {})
