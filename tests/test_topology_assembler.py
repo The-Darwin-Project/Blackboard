@@ -20,60 +20,56 @@ def test_topology_assembler_imports_no_agents():
 @pytest.mark.asyncio
 async def test_topology_cache_and_aexit_order():
     from src.memory.topology_assembler import TopologyCache
+    from src.memory.knowledge_graph import KnowledgeGraphStore
     
     cache = TopologyCache()
-    mock_store = AsyncMock()
-    mock_pool = MagicMock()
+    store = KnowledgeGraphStore.__new__(KnowledgeGraphStore)
+    store._url = "postgresql://test:5432/kg"
+    store._pool = MagicMock()
+    store._initialized = True
+    
+    mock_conn = AsyncMock()
+    from datetime import datetime
+    mock_conn.fetch.return_value = [
+        {"id": "service:a", "type": "Service", "properties": "{}", "last_seen": datetime(2023, 1, 1)},
+        {"id": "service:b", "type": "Service", "properties": "{}", "last_seen": datetime(2023, 1, 1)},
+        {"from_id": "service:a", "to_id": "service:b", "rel_type": "DEPENDS_ON", "source_event_ids": "[]", "weight": 1, "last_seen": datetime(2023, 1, 1), "direction": "outbound"}
+    ]
     mock_cm = AsyncMock()
-    mock_cm.__aexit__ = AsyncMock()
-    mock_pool.acquire.return_value = mock_cm
-    mock_store._pool = mock_pool
-    mock_store.get_full_graph.return_value = {"entities": [], "relationships": []}
+    mock_cm.__aenter__ = AsyncMock(return_value=mock_conn)
+    store._pool.acquire.return_value = mock_cm
 
     call_order = []
 
     original_aexit = mock_cm.__aexit__
     async def side_effect_aexit(*args, **kwargs):
         call_order.append("aexit")
-        return await original_aexit(*args, **kwargs)
+        if original_aexit:
+            pass # We don't have a real one since it's an AsyncMock
+        return False
     mock_cm.__aexit__.side_effect = side_effect_aexit
 
-    with patch("networkx.algorithms.community.louvain_communities", side_effect=lambda g, seed: call_order.append("louvain") or [{}]), \
-         patch("src.memory.knowledge_graph._acquire", return_value=mock_cm):
-         # wait, _acquire isn't directly here, let's just mock what topology calls.
-         pass
-    
-    # We can mock this more simply according to test requirements:
     with patch("networkx.algorithms.community.louvain_communities") as mock_louvain:
         def side_effect_louvain(*args, **kwargs):
             call_order.append("louvain")
-            return [{"node1"}]
+            return [{"service:a"}]
         mock_louvain.side_effect = side_effect_louvain
         
-        async def mock_get_full_graph(*args, **kwargs):
-            call_order.append("aexit")  # simulate aexit returning
-            return {
-                "entities": [
-                    {"id": "service:a", "type": "Service"},
-                    {"id": "service:b", "type": "Service"}
-                ],
-                "relationships": [
-                    {"from_id": "service:a", "to_id": "service:b", "rel_type": "DEPENDS_ON"}
-                ]
-            }
-        
-        mock_store.get_full_graph.side_effect = mock_get_full_graph
         mock_archivist = AsyncMock()
         mock_archivist.list_lessons.return_value = []
+        mock_archivist.get_memory.return_value = None
         
-        res1 = await cache.get_or_build("t1", mock_store, mock_archivist)
-        res2 = await cache.get_or_build("t1", mock_store, mock_archivist)
-        res3 = await cache.get_or_build("t2", mock_store, mock_archivist)
+        res1 = await cache.get_or_build("t1", store, mock_archivist)
+        res2 = await cache.get_or_build("t1", store, mock_archivist)
+        res3 = await cache.get_or_build("t2", store, mock_archivist)
         
         assert call_order == ["aexit", "louvain", "aexit", "louvain"]
-        assert mock_store.get_full_graph.call_count == 2 # t1 and t2
-        assert res1 is res2 # cached
-        assert res1 is not res3 # diff tenant
+        
+        assert res1["stats"]["cache_hit"] is False
+        assert res2["stats"]["cache_hit"] is True
+        assert res1["nodes"] == res2["nodes"]
+        assert res1 is not res2
+
         
         # Test 8 Logic
         from src.memory.topology_assembler import build_topology
@@ -135,6 +131,58 @@ async def test_topology_cache_and_aexit_order():
         c0_nodes = [n["id"] for n in topo["nodes"] if n.get("community") == "C0"]
         assert "global" not in c0_nodes
 
+
+@pytest.mark.asyncio
+async def test_topology_assembler_scrubbing_and_direction():
+    from src.memory.topology_assembler import scrub_kg_graph_for_tenant, build_topology
+    
+    graph_data = {
+        "entities": [
+            {"id": "service:A", "type": "Service", "properties": "not-a-dict"},
+            {"id": "service:B", "type": "Service", "properties": ["list"]}
+        ],
+        "relationships": []
+    }
+    
+    scrubbed = scrub_kg_graph_for_tenant(graph_data)
+    for ent in scrubbed["entities"]:
+        assert ent["properties"] == {}
+        
+    memories = [
+        123,
+        ["list"]
+    ]
+    knowledge = [
+        123,
+        ["invalid"]
+    ]
+    lessons = [
+        123,
+        ["invalid"]
+    ]
+    
+    # Should not crash
+    topo = build_topology(scrubbed, memories, knowledge, lessons)
+    assert topo is not None
+    
+    # Check deterministic CO_OCCURRENCE
+    # Event to multiple Services generates CO_OCCURRENCE between the Services.
+    g_data = {
+        "entities": [
+            {"id": "event:E", "type": "Event"},
+            {"id": "service:a", "type": "Service"},
+            {"id": "service:b", "type": "Service"}
+        ],
+        "relationships": [
+            {"from_id": "event:E", "to_id": "service:a", "rel_type": "AFFECTED"},
+            {"from_id": "event:E", "to_id": "service:b", "rel_type": "AFFECTED"}
+        ]
+    }
+    topo2 = build_topology(g_data, [], [], [])
+    edges = [(e["source"], e["target"]) for e in topo2["edges"] if e.get("rel_type") == "CO_OCCURRENCE"]
+    assert len(edges) == 1
+    # lexicographical sorting: a < b, so source should be service:a
+    assert edges[0] == ("service:a", "service:b")
 
 def test_topology_global_only_orphan_regression():
     """T-8 global-only orphan regression: les-orphan stays global, malformed keywords do not crash."""

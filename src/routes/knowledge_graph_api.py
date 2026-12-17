@@ -102,14 +102,7 @@ async def get_knowledge_graph(
         return {"entities": [], "relationships": [], "days": days, "kg_degraded": False}
         
     try:
-        import inspect
-        from ..memory.knowledge_graph import KnowledgeGraphStore
-        if hasattr(store, "get_full_graph_with_status") and (isinstance(store, KnowledgeGraphStore) or inspect.iscoroutinefunction(getattr(type(store), "get_full_graph_with_status", None))):
-            graph, pg_degraded = await store.get_full_graph_with_status(days=days, include_events=include_events, entity_types=[entity_type] if entity_type else None)
-            kg_degraded = pg_degraded
-        else:
-            graph = await store.get_full_graph(days=days, include_events=include_events, entity_types=[entity_type] if entity_type else None)
-            kg_degraded = getattr(store, "_last_graph_degraded", False) is True
+        graph, kg_degraded = await store.get_full_graph_with_status(days=days, include_events=include_events, entity_types=[entity_type] if entity_type else None)
     except ValueError as e:
         raise HTTPException(422, str(e))
         

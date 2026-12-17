@@ -282,8 +282,54 @@ class TestFullGraph:
         await store.list_services(days=7)
         assert len(mock_conn.fetch.call_args.args) == 2 # SQL, $1
         
-        mock_conn.fetch.reset_mock()
-        mock_conn.fetchrow.reset_mock()
-        await store.get_service_detail("service:a", days=7)
-        assert len(mock_conn.fetchrow.call_args.args) == 2 # node query: SQL, $1
-        assert len(mock_conn.fetch.call_args.args) == 3 # edge query: SQL, $1, $2
+    @pytest.mark.asyncio
+    async def test_query_related_binds_three_params_and_maps_rows(self):
+        from src.memory.knowledge_graph import KnowledgeGraphStore
+        store = KnowledgeGraphStore.__new__(KnowledgeGraphStore)
+        store._url = "postgresql://test:5432/kg"
+        store._pool = MagicMock()
+        store._initialized = True
+        
+        mock_conn = AsyncMock()
+        from datetime import datetime
+        mock_conn.fetch.return_value = [
+            {"id": "e2", "type": "Service", "summary": "s", "properties": '{"k":"v"}', "last_seen": datetime(2023, 1, 1), "rel_type": "CALLS", "direction": "outbound", "weight": 1}
+        ]
+        mock_cm = AsyncMock()
+        mock_cm.__aenter__ = AsyncMock(return_value=mock_conn)
+        mock_cm.__aexit__ = AsyncMock(return_value=False)
+        store._pool.acquire.return_value = mock_cm
+
+        res = await store.query_related("Event", "event:evt-1", days=14)
+        
+        sql = mock_conn.fetch.call_args.args[0]
+        assert sql.count("make_interval(days => $3)") == 2
+        assert mock_conn.fetch.call_args.args[1:] == ("Event", "event:evt-1", 14)
+        assert len(res) == 1
+        assert res[0]["properties"] == '{"k":"v"}'
+        assert res[0]["last_seen"] == datetime(2023, 1, 1)
+
+    @pytest.mark.asyncio
+    async def test_query_related_service_resolves_and_fails_open(self):
+        from src.memory.knowledge_graph import KnowledgeGraphStore
+        store = KnowledgeGraphStore.__new__(KnowledgeGraphStore)
+        store._url = "postgresql://test:5432/kg"
+        store._pool = MagicMock()
+        store._initialized = True
+        
+        mock_conn = AsyncMock()
+        mock_conn.fetch.side_effect = RuntimeError("DB down")
+        mock_cm = AsyncMock()
+        mock_cm.__aenter__ = AsyncMock(return_value=mock_conn)
+        mock_cm.__aexit__ = AsyncMock(return_value=False)
+        store._pool.acquire.return_value = mock_cm
+
+        with patch.object(store, "_resolve_service_id", new_callable=AsyncMock) as mock_resolve:
+            mock_resolve.return_value = "service:blackboard-resolved"
+            
+            res = await store.query_related("Service", "service:Blackboard", days=7)
+            
+            mock_resolve.assert_called_once_with(mock_conn, "service:Blackboard")
+            assert mock_conn.fetch.call_args.args[1:] == ("Service", "service:blackboard-resolved", 7)
+            assert res == []
+

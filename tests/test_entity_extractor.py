@@ -32,6 +32,7 @@ import pytest
 
 @pytest.mark.asyncio
 class TestExtractEntities:
+    """Unit tests for src.agents.entity_extractor.extract_entities."""
 
     async def test_normalization_and_evidence_cap_via_public_api(self):
         from src.agents.entity_extractor import extract_entities
@@ -83,7 +84,47 @@ class TestExtractEntities:
         schema = call_kwargs["config"].response_schema
         assert "evidence" in str(schema)
 
-    """Unit tests for src.agents.entity_extractor.extract_entities."""
+    async def test_canonicalizes_relationship_types_and_fix_ids(self):
+        from src.agents.entity_extractor import extract_entities
+        import json
+        
+        mock_response = MagicMock()
+        mock_response.text = json.dumps({
+            "entities": [
+                {"type": "fix", "id": "fix:evt-other:gitops", "properties": {}},
+            ],
+            "relationships": [
+                {
+                    "from_type": "service",
+                    "from_id": "Service:API",
+                    "rel_type": "RESOLVED_BY",
+                    "to_type": "fix",
+                    "to_id": "evt-wrong:Config",
+                    "evidence": "fixed it"
+                }
+            ],
+        })
+
+        with patch("src.agents.entity_extractor._get_client") as mock_get_client:
+            mock_client = MagicMock()
+            mock_client.aio.models.generate_content = AsyncMock(return_value=mock_response)
+            mock_get_client.return_value = mock_client
+
+            result = await extract_entities(
+                event_summary={"symptom": "a"},
+                service="darwin-brain",
+                event_id="evt-123"
+            )
+
+        assert len(result.entities) == 1
+        assert result.entities[0].id == "fix:evt-123:gitops"
+        
+        assert len(result.relationships) == 1
+        rel = result.relationships[0]
+        assert rel.from_type == "Service"
+        assert rel.from_id == "service:api"
+        assert rel.to_type == "Fix"
+        assert rel.to_id == "fix:evt-123:Config"
 
     async def test_normalization_mixed_case_service_id(self):
         """A13: pre-prefixed mixed-case Service IDs normalize to lowercase."""

@@ -100,6 +100,28 @@ class TestAcquire:
         body_without_docstring = ast.get_source_segment(source, func_def.body[-1])
         assert "wait_for" not in body_without_docstring
 
+    async def test_acquire_public_slot_times_out_and_fails_open(self):
+        from src.memory.knowledge_graph import KnowledgeGraphStore, _KG_PUBLIC_SEMAPHORE
+        store = KnowledgeGraphStore.__new__(KnowledgeGraphStore)
+        store._url = "postgresql://test:5432/kg"
+        store._pool = MagicMock()
+        store._initialized = True
+        
+        # Exhaust the semaphore (capacity 2)
+        await _KG_PUBLIC_SEMAPHORE.acquire()
+        await _KG_PUBLIC_SEMAPHORE.acquire()
+        
+        try:
+            from unittest.mock import patch
+            with patch("src.memory.knowledge_graph.KG_ACQUIRE_TIMEOUT_SECONDS", 0.01):
+                res, degraded = await store.get_full_graph_with_status()
+                
+            assert res == {"entities": [], "relationships": []}
+            assert degraded is True
+        finally:
+            _KG_PUBLIC_SEMAPHORE.release()
+            _KG_PUBLIC_SEMAPHORE.release()
+
     async def test_get_full_graph_acquires_via_semaphore(self):
         from src.memory.knowledge_graph import KnowledgeGraphStore, _KG_PUBLIC_SEMAPHORE
         store = KnowledgeGraphStore.__new__(KnowledgeGraphStore)

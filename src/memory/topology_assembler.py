@@ -65,6 +65,8 @@ def scrub_kg_graph_for_tenant(
         if isinstance(props, dict):
             new_props = {k: v for k, v in props.items() if isinstance(k, str) and k.lower() in _SAFE_ENTITY_PROP_KEYS}
             new_ent["properties"] = new_props
+        else:
+            new_ent["properties"] = {}
         out_ents.append(new_ent)
         
     out_rels = []
@@ -144,6 +146,7 @@ def _ingest_kg(G: nx.MultiDiGraph, graph_data: dict[str, Any]):
 
 def _ingest_memories(G: nx.MultiDiGraph, memories: list, include_events: bool):
     for mem in memories[:600]:
+        if not isinstance(mem, dict): continue
         payload = _get_payload(mem)
         evt_id = payload.get("event_id")
         mem_id = mem.get("id")
@@ -155,7 +158,7 @@ def _ingest_memories(G: nx.MultiDiGraph, memories: list, include_events: bool):
             else:
                 G.nodes[canonical]["qdrant_alias"] = alias
             svc = payload.get("service")
-            if svc:
+            if isinstance(svc, str) and svc:
                 norm_svc = _normalize_service(svc)
                 if norm_svc not in G:
                     G.add_node(norm_svc, type="Service", props={}, store_origin="qdrant")
@@ -164,18 +167,19 @@ def _ingest_memories(G: nx.MultiDiGraph, memories: list, include_events: bool):
 
 def _ingest_knowledge(G: nx.MultiDiGraph, knowledge: list, service_re: re.Pattern):
     for k in knowledge[:600]:
+        if not isinstance(k, dict): continue
         payload = _get_payload(k)
         if payload.get("scope") == "relationship":
             src = payload.get("source")
             tgt = payload.get("target")
             svcs = []
-            if src and tgt:
+            if isinstance(src, str) and isinstance(tgt, str) and src and tgt:
                 svcs = [src, tgt]
             else:
-                text = " ".join(filter(None, [payload.get("topic", ""), payload.get("fact", ""), payload.get("service", "")]))
+                text = " ".join([x for x in [payload.get("topic", ""), payload.get("fact", ""), payload.get("service", "")] if isinstance(x, str) and x])
                 matches = set(m.group(1).lower() for m in service_re.finditer(text))
                 if len(matches) >= 2:
-                    svcs = list(matches)[:2]
+                    svcs = sorted(matches)[:2]
             
             if len(svcs) >= 2:
                 src_norm = _normalize_service(svcs[0])
@@ -206,7 +210,7 @@ def _bridge_co_occurrence(G: nx.MultiDiGraph):
                     for enbr in set(G.predecessors(nbr)) | set(G.successors(nbr)):
                         if G.nodes[enbr].get("type") == "Service" and enbr != "global":
                             svcs.add(enbr)
-            svcs = list(svcs)
+            svcs = sorted(svcs)
             for i in range(len(svcs)):
                 for j in range(i+1, len(svcs)):
                     if not any(d.get("rel_type") == "CO_OCCURRENCE" for d in (G.get_edge_data(svcs[i], svcs[j]) or {}).values()):
@@ -214,19 +218,20 @@ def _bridge_co_occurrence(G: nx.MultiDiGraph):
 
 def _ingest_lessons(G: nx.MultiDiGraph, lessons: list, service_re: re.Pattern):
     for les in lessons[:600]:
+        if not isinstance(les, dict): continue
         payload = _get_payload(les)
         les_id = f"lesson:{les.get('id')}"
         if les_id not in G:
             G.add_node(les_id, type="Lesson", props=payload, store_origin="qdrant")
         
         anchors = set()
-        text_to_search = " ".join(filter(None, [
+        text_to_search = " ".join([x for x in [
             payload.get("title", ""),
             payload.get("pattern", ""),
             payload.get("anti_pattern", ""),
             payload.get("fix_action", ""),
             " ".join([k for k in (payload.get("keywords") if isinstance(payload.get("keywords"), list) else []) if isinstance(k, str)])
-        ]))
+        ] if isinstance(x, str) and x])
         
         matches = service_re.finditer(text_to_search)
         for m in matches:
@@ -408,7 +413,7 @@ class TopologyCache:
                 del self._cache[k]
                 
             if len(self._locks) > 256:
-                stale_locks = [k for k, l in self._locks.items() if k not in self._cache and not l.locked()]
+                stale_locks = [k for k, l in self._locks.items() if k not in self._cache and not l.locked() and not getattr(l, "_waiters", None)]
                 for k in stale_locks:
                     del self._locks[k]
 
@@ -421,8 +426,7 @@ class TopologyCache:
             if cached and time.time() - cached["ts"] < 30:
                 self._cache.move_to_end(cache_key)
                 if not getattr(cached["data"], "get", lambda x: False)("kg_degraded") or cache_degraded:
-                    cached["data"]["stats"]["cache_hit"] = True
-                    return cached["data"]
+                    return {**cached["data"], "stats": {**cached["data"].get("stats", {}), "cache_hit": True}}
                     
             async with self._build_sem:
                 if loader:
@@ -431,8 +435,8 @@ class TopologyCache:
                     if kg_data is None:
                         if kg_store:
                             try:
-                                kg_data = await kg_store.get_full_graph(days=days, include_events=include_events)
-                                if kg_degraded is None: kg_degraded = False
+                                kg_data, fetched_degraded = await kg_store.get_full_graph_with_status(days=days, include_events=include_events)
+                                if kg_degraded is None: kg_degraded = fetched_degraded
                             except Exception as e:
                                 logger.warning("KG fetch error: %s", e)
                                 kg_data = {"entities": [], "relationships": []}
@@ -467,10 +471,4 @@ class TopologyCache:
                 if len(self._cache) > self._maxsize:
                     self._cache.popitem(last=False)
                     
-            data["stats"]["cache_hit"] = False
-        
-        async with self._registry_lock:
-            if cache_key in self._locks and cache_key not in self._cache and not self._locks[cache_key].locked():
-                del self._locks[cache_key]
-                
-        return data
+            return {**data, "stats": {**data.get("stats", {}), "cache_hit": False}}

@@ -23,10 +23,10 @@ class TestCognitiveGraphRoutes:
         mock_archivist.list_knowledge = AsyncMock(return_value=[])
 
         mock_store = AsyncMock()
-        mock_store.get_full_graph = AsyncMock(return_value={
+        mock_store.get_full_graph_with_status = AsyncMock(return_value=({
             "entities": [{"id": "event:evt-1", "type": "Event", "properties": {"summary": "s"}}, {"id": "service:A", "type": "Service", "properties": {"summary": "s"}}], 
             "relationships": [{"from_id": "event:evt-1", "to_id": "service:A", "rel_type": "AFFECTED", "evidence": "ev", "source_event_id": "evt-1", "source_event_ids": ["evt-1"]}]
-        })
+        }, False))
 
         with patch("src.routes.cognitive_graph.is_auth_enabled", return_value=False), \
              patch("src.routes.cognitive_graph.get_kg_store", new=AsyncMock(return_value=mock_store)) as mock_get_store, \
@@ -47,7 +47,7 @@ class TestCognitiveGraphRoutes:
         _topo_cache._cache.clear()
         
         mock_store = AsyncMock()
-        mock_store.get_full_graph = AsyncMock(return_value={
+        mock_store.get_full_graph_with_status = AsyncMock(return_value=({
             "entities": [
                 {"id": "event:evt-1", "type": "Event", "properties": {"summary": "s", "description": "d"}},
                 {"id": "event:evt-2", "type": "Event", "properties": {"summary": "s2", "description": "d2"}},
@@ -57,7 +57,7 @@ class TestCognitiveGraphRoutes:
                 {"from_id": "event:evt-1", "to_id": "service:A", "rel_type": "AFFECTED", "evidence": "ev", "source_event_id": "evt-1", "source_event_ids": ["evt-1"]},
                 {"from_id": "event:evt-2", "to_id": "service:A", "rel_type": "AFFECTED", "evidence": "ev2", "source_event_id": "evt-2"}
             ]
-        })
+        }, False))
 
         mock_archivist = AsyncMock()
         mock_archivist.list_lessons = AsyncMock(return_value=[
@@ -116,7 +116,7 @@ class TestCognitiveGraphRoutes:
                 # 3. Non-admin other team (caching isolation)
                 _topo_cache._cache.clear()
                 app.dependency_overrides[require_authenticated_if_enabled] = lambda: MockUser(is_admin=False, team_memberships=[type("M", (), {"team_slug": "team2", "role": "member"})()])
-                res = client.get("/api/cognitive-graph/topology", headers={"X-Days": "7"})
+                res = client.get("/api/cognitive-graph/topology", )
                 assert res.status_code == 200
                 data2 = res.json()
                 nodes2 = data2.get("nodes", [])
@@ -125,7 +125,7 @@ class TestCognitiveGraphRoutes:
                 
                 cache_keys = list(_topo_cache._cache.keys())
                 assert cache_keys[0][2] == 30 # days
-                assert mock_store.get_full_graph.call_count == 3
+                assert mock_store.get_full_graph_with_status.call_count == 3
                 
                 # 4. iam_degraded non-admin -> kg_degraded True
                 _topo_cache._cache.clear()
@@ -163,10 +163,10 @@ class TestCognitiveGraphRoutes:
         app.include_router(kg_router)
         
         mock_store = AsyncMock()
-        mock_store.get_full_graph = AsyncMock(return_value={
+        mock_store.get_full_graph_with_status = AsyncMock(return_value=({
             "entities": [{"id": "event:evt-1", "type": "Event", "properties": {"summary": "s", "description": "d"}}, {"id": "service:A", "type": "Service", "properties": {"summary": "s", "description": "d"}}], 
             "relationships": [{"from_id": "event:evt-1", "to_id": "service:A", "rel_type": "AFFECTED", "evidence": "ev", "source_event_id": "evt-1", "source_event_ids": ["evt-1"]}]
-        })
+        }, False))
 
         with patch("src.routes.knowledge_graph_api.get_kg_store", new=AsyncMock(return_value=mock_store)), \
              patch("src.routes.knowledge_graph_api.is_tenant_iam_active", return_value=True), \
@@ -188,7 +188,7 @@ class TestCognitiveGraphRoutes:
                 # 2. Specific args
                 res = client.get("/api/knowledge-graph/graph?days=14&include_events=false&entity_type=Service")
                 assert res.status_code == 200
-                mock_store.get_full_graph.assert_called_with(days=14, include_events=False, entity_types=["Service"])
+                mock_store.get_full_graph_with_status.assert_called_with(days=14, include_events=False, entity_types=["Service"])
                 
                 # 3. Bad entity_type returns 422
                 res = client.get("/api/knowledge-graph/graph?entity_type=bad-type")
@@ -199,7 +199,6 @@ class TestCognitiveGraphRoutes:
                 res = client.get("/api/knowledge-graph/graph?days=30")
                 assert res.status_code == 200
                 data_non_admin = res.json()
-                print("DATA NON ADMIN:", data_non_admin)
                 assert not any(n["id"] == "event:evt-1" for n in data_non_admin.get("entities", []))
                 assert not any(e.get("evidence") == "ev" for e in data_non_admin.get("relationships", []))
                 for n in data_non_admin.get("entities", []):

@@ -171,7 +171,7 @@ async def get_cognitive_graph_topology(
         auth_slugs = authorized_team_slugs(_user)
         safe_team_id = team_id if (auth_slugs is None or team_id in auth_slugs) else ""
         team_slugs = tuple(sorted(getattr(m, "team_slug", str(m)) for m in (getattr(_user, "team_memberships", ()) or ())))
-        tenant_key = (getattr(_user, "email", "") or "", scope, safe_team_id, team_slugs, is_admin, iam_degraded, break_glass)
+        tenant_key = ((getattr(_user, "email", "") or "").strip().lower(), scope, safe_team_id, team_slugs, is_admin, iam_degraded, break_glass)
     else:
         tenant_key = "public"
 
@@ -210,17 +210,10 @@ async def get_cognitive_graph_topology(
         if auth_enabled and has_email and not (is_iam and iam_degraded and not is_privileged):
             try:
                 store = await get_kg_store()
-                import inspect
-                from ..memory.knowledge_graph import KnowledgeGraphStore
                 if store:
-                    if hasattr(store, "get_full_graph_with_status") and (isinstance(store, KnowledgeGraphStore) or inspect.iscoroutinefunction(getattr(type(store), "get_full_graph_with_status", None))):
-                        kg_graph, pg_degraded = await store.get_full_graph_with_status(days=days, include_events=include_events)
-                        if pg_degraded:
-                            kg_degraded = True
-                    else:
-                        kg_graph = await store.get_full_graph(days=days, include_events=include_events)
-                        if getattr(store, "_last_graph_degraded", False) is True:
-                            kg_degraded = True
+                    kg_graph, pg_degraded = await store.get_full_graph_with_status(days=days, include_events=include_events)
+                    if pg_degraded:
+                        kg_degraded = True
                 else:
                     kg_degraded = True
             except Exception:

@@ -15,9 +15,9 @@
 # 5. [Pattern]: sanitize_title/fallback_title are the single title pipeline (PATCH validator, LLM namer,
 #    chat/slack fallbacks): line breaks -> space FIRST, then strip invisibles, then collapse \s+, cap LAST.
 # 6. [Security]: strip_xml_fences is the SINGLE prompt-fence sanitizer (context_parts, prompt, brain,
-#    headhunter, handlers_cross_event), alongside strip_all_xml_tags for defense-in-depth non-prompt XML stripping.
-#    It removes the full tag union and LOOPS until unchanged so nested
-#    split tags ("</func</functionResponse>tionResponse>") cannot reassemble a fence. Callers that also
+#    headhunter, handlers_cross_event). It removes the full tag union and LOOPS until unchanged so nested
+#    split tags ("</func</functionResponse>tionResponse>") cannot reassemble a fence. strip_all_xml_tags
+#    is provided for defense-in-depth non-prompt XML stripping. Callers that also
 #    redact PII MUST strip first, redact second, defang "[!call:" (case/whitespace-insensitive) third,
 #    truncate LAST (a fence spliced inside a secret would otherwise defeat redaction and rejoin after strip).
 # 7. [Security]: CONTROL_TOKEN_NAMES/CONTROL_TOKEN_PATTERN are the SINGLE definition of model control tokens
@@ -101,8 +101,9 @@ CONTROL_TOKEN_PATTERN = r"<\/?(?:" + "|".join(CONTROL_TOKEN_NAMES) + r")\s*>"
 CONTROL_TOKEN_RE = re.compile(CONTROL_TOKEN_PATTERN, re.IGNORECASE)
 
 
+# Nested-split depth beyond this is adversarial; bounding the passes keeps the sanitizer O(passes * n).
 _FENCE_MAX_PASSES = 8
-_ALL_XML_TAG_RE = re.compile(r"<[/!?A-Za-z][^<>]*>?")
+_ALL_XML_TAG_RE = re.compile(r"<[/!?A-Za-z][^<>]{0,512}>?")
 
 def strip_all_xml_tags(text: str) -> str:
     """Strip all XML-like tags until convergence."""
@@ -118,7 +119,6 @@ def strip_all_xml_tags(text: str) -> str:
     return text
 
 
-# Nested-split depth beyond this is adversarial; bounding the passes keeps the sanitizer O(passes * n).
 _FENCE_RE = re.compile(
     "|".join(
         [_EVIDENCE_OPEN, _BRAIN_FENCE_PATTERN, _HEADHUNTER_FENCE_PATTERN, CONTROL_TOKEN_PATTERN]

@@ -70,6 +70,14 @@ async def _with_timeout(coro: Any) -> Any:
     """Bound an asyncpg query so a hung/slow Postgres never hangs a caller forever."""
     return await asyncio.wait_for(coro, timeout=KG_QUERY_TIMEOUT_SECONDS)
 
+@asynccontextmanager
+async def _acquire_public_slot():
+    await asyncio.wait_for(_KG_PUBLIC_SEMAPHORE.acquire(), timeout=KG_ACQUIRE_TIMEOUT_SECONDS)
+    try:
+        yield
+    finally:
+        _KG_PUBLIC_SEMAPHORE.release()
+
 
 @asynccontextmanager
 async def _acquire(pool: Any):
@@ -152,7 +160,6 @@ class KnowledgeGraphStore:
         self._pool = None
         self._initialized = False
         self._init_lock: Any = None
-        self._last_graph_degraded: bool = False
 
     async def _ensure_initialized(self) -> bool:
         if self._initialized:
@@ -412,7 +419,7 @@ class KnowledgeGraphStore:
         try:
             if not await self._ensure_initialized():
                 return []
-            async with _KG_PUBLIC_SEMAPHORE, _acquire(self._pool) as conn:
+            async with _acquire_public_slot(), _acquire(self._pool) as conn:
                 rows = await _with_timeout(conn.fetch("""
                     SELECT e.entity_id, e.properties, e.last_seen,
                            count(r.id) as relationship_count
@@ -435,7 +442,7 @@ class KnowledgeGraphStore:
         try:
             if not await self._ensure_initialized():
                 return None
-            async with _KG_PUBLIC_SEMAPHORE, _acquire(self._pool) as conn:
+            async with _acquire_public_slot(), _acquire(self._pool) as conn:
                 entity_row = await _with_timeout(conn.fetchrow(
                     "SELECT entity_id, properties, last_seen FROM kg_entities "
                     "WHERE entity_type = 'Service' AND entity_id = $1",
@@ -474,7 +481,7 @@ class KnowledgeGraphStore:
         try:
             if not await self._ensure_initialized():
                 return {"entities": {}, "relationships": {}, "last_updated": None}
-            async with _KG_PUBLIC_SEMAPHORE, _acquire(self._pool) as conn:
+            async with _acquire_public_slot(), _acquire(self._pool) as conn:
                 entity_rows = await _with_timeout(conn.fetch(
                     "SELECT entity_type, count(*) as cnt FROM kg_entities GROUP BY entity_type"
                 ))
@@ -524,7 +531,7 @@ class KnowledgeGraphStore:
             if not await self._ensure_initialized():
                 return {"entities": [], "relationships": []}, True
                 
-            async with _KG_PUBLIC_SEMAPHORE, _acquire(self._pool) as conn:
+            async with _acquire_public_slot(), _acquire(self._pool) as conn:
                 entity_query = """
                     SELECT entity_type, entity_id, properties, summary, last_seen
                     FROM kg_entities
@@ -602,5 +609,4 @@ class KnowledgeGraphStore:
             limit_entities=limit_entities,
             limit_relationships=limit_relationships
         )
-        self._last_graph_degraded = degraded
         return graph_dict
