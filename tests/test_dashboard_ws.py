@@ -750,3 +750,58 @@ class TestDashboardWsAttachments:
         frames = _WsAttachmentDriver.sent_frames(ws)
         assert frames[-1].get("type") == "error"
         assert frames[-1].get("kind") == "error"
+
+
+# =============================================================================
+# VMER-2983 step-5 (T-5, T-6): WS user_message on a CLOSED event spawns a linked
+# follow-up (`event_created{followup_from}`) instead of appending to the closed doc.
+# =============================================================================
+from tests.archive_dsl import assert_no_injection, make_closed_parent  # noqa: E402
+
+
+def _closed_ws_adapter(parent):
+    bb = MagicMock()
+    bb.get_event = AsyncMock(return_value=parent)
+    bb.create_event = AsyncMock(return_value="evt-wsfollow1")
+    bb.append_turn = AsyncMock(return_value=2)
+    brain = MagicMock(clear_waiting=MagicMock(), resume_if_parked=AsyncMock(return_value=False),
+                      enqueue_for_processing=MagicMock())
+    return DashboardWSAdapter(brain=brain, blackboard=bb, auth_enabled=False), bb
+
+
+class TestT5ClosedFollowupWs:
+    """Layer 1: Given a closed investigation, When the user replies over WS, Then a follow-up is created and announced."""
+
+    @pytest.mark.asyncio
+    async def test_t5_ws_user_message_on_closed_event_creates_followup_and_announces_it(self):
+        adapter, bb = _closed_ws_adapter(make_closed_parent("evt-wsclosed1"))
+        ws = AsyncMock()
+        user = auth.UserContext(user_id="u1", display_name="dev@example.com", email="dev@example.com")
+
+        await adapter._handle_user_message(ws, {"event_id": "evt-wsclosed1", "message": "any update?"}, user)
+
+        bb.append_turn.assert_not_awaited()
+        bb.create_event.assert_awaited_once()
+        kwargs = bb.create_event.await_args.kwargs
+        assert kwargs.get("followup_from") == "evt-wsclosed1"
+        seeded = "\n".join((t.thoughts or "") + (t.result or "") for t in kwargs.get("initial_turns") or [])
+        assert "any update?" in seeded
+        assert_no_injection(seeded)
+        frames = [c.args[0] for c in ws.send_json.await_args_list if c.args]
+        created = [f for f in frames if f.get("type") == "event_created"]
+        assert created and created[-1]["event_id"] == "evt-wsfollow1"
+        assert created[-1].get("followup_from") == "evt-wsclosed1"
+
+    @pytest.mark.asyncio
+    async def test_t6_ws_reply_to_other_owners_closed_event_is_rejected_without_followup(self):
+        """Invariant guard: ownership gate precedes follow-up seeding on WS too."""
+        adapter, bb = _closed_ws_adapter(make_closed_parent("evt-wsclosed2", owner="owner@example.com", scope="private"))
+        ws = AsyncMock()
+        user = auth.UserContext(user_id="u2", display_name="x@example.com", email="x@example.com")
+
+        await adapter._handle_user_message(ws, {"event_id": "evt-wsclosed2", "message": "hijack"}, user)
+
+        bb.create_event.assert_not_awaited()
+        bb.append_turn.assert_not_awaited()
+        frames = [c.args[0] for c in ws.send_json.await_args_list if c.args]
+        assert frames and frames[-1].get("kind") == "auth_rejected"

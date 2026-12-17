@@ -12,6 +12,7 @@
 # 7. [Pattern]: The recall result is stored ONCE (in `thoughts`; Brain replay reads `evidence or thoughts`),
 #    Brain exempts waitingFor="recall_pruned_turns" turns from evidence decay (no recall/decay ping-pong),
 #    and handle_recall_pruned_turns skips prior waitingFor="recall_pruned_turns" turns (no recursive nesting).
+# 8. [Pattern]: post_sticky_note rejects CLOSED targets AFTER the tenancy gate (no status leak across scopes).
 """Cross-event inspection and sticky note tool handlers."""
 from __future__ import annotations
 
@@ -23,7 +24,7 @@ from datetime import datetime, timezone
 from typing import TYPE_CHECKING
 
 from ..iam.runtime import is_tenancy_enforced
-from ..models import ConversationTurn, _resolve_phase
+from ..models import ConversationTurn, EventStatus, _resolve_phase
 from ..utils.pii_redaction import redact_pii
 from ..utils.prompt_sanitize import _CALL_TAG_RE, strip_xml_fences
 from .tenant_tail import can_cross_event_mutate, is_cross_event_visible
@@ -140,6 +141,9 @@ async def handle_post_sticky_note(
         if not can_cross_event_mutate(caller_event, target_event):
             await ctx.append_and_broadcast(event_id, ConversationTurn(turn=(await ctx.next_turn_number(event_id)), actor="brain", action="tool_result", waitingFor="post_sticky_note", thoughts=f"Access denied: event {target_id} is outside the current workspace scope.", response_parts=response_parts))
             return True
+    if target_event.status == EventStatus.CLOSED:
+        await ctx.append_and_broadcast(event_id, ConversationTurn(turn=(await ctx.next_turn_number(event_id)), actor="brain", action="tool_result", waitingFor="post_sticky_note", thoughts=f"Event {target_id} is closed -- sticky notes cannot be posted to closed sessions.", response_parts=response_parts))
+        return True
     notes = list(getattr(target_event, "sticky_notes", None) or [])
     notes.append({
         "timestamp": datetime.now(timezone.utc).isoformat(),

@@ -36,6 +36,8 @@
 # 12. [Pattern]: _ensure_dm_context lazy hydration: if _dm_context missing at broadcast time,
 #    queries blackboard for DM channel events (source=slack, channel starts with "D").
 #    Protects against Brain BRPOP race consuming event before on_dm_message dict assignment.
+# 13. [Gotcha]: Thread-mapped lookups are tri-state (NEW-3, lookup_event). UNAVAILABLE -> in-thread
+#    notice and return; never treat as a miss (no orphan create, no thread remap).
 """SlackChannel adapter -- bidirectional Slack integration via Socket Mode."""
 from __future__ import annotations
 
@@ -65,6 +67,9 @@ from ..iam.authz_tenancy import LEGACY_UNOWNED_OWNER, canonical_workspace_id
 from ..iam.binding_resolver import get_all_team_slack_channels
 from ..iam.models import IAMForbiddenError
 from ..iam.runtime import is_tenancy_enforced
+from ..state.archive_cold_tier import lookup_event
+from ..state.archive_models import ColdLookupStatus
+from ..utils.followup_context import build_followup_turns
 from ..utils.prompt_sanitize import fallback_title
 from ..models import ConversationTurn, EventEvidence
 
@@ -111,6 +116,9 @@ _USER_VISIBLE_TOOL_RESULTS = frozenset({
 })
 
 _SLACK_API_TIMEOUT = 5.0
+_ARCHIVE_UNAVAILABLE_TEXT = (
+    ":hourglass: The event archive is temporarily unavailable; please try again shortly."
+)
 
 # Tool-driven progress phrases shown in DM threads while FRIDAY works.
 # Maintenance: add new phrases here as tools are added; unknown tools fall back
@@ -352,44 +360,6 @@ class SlackChannel:
             user_ctx=user_ctx,
         )
 
-    @staticmethod
-    def _build_prior_context(event_doc: Any) -> str:
-        """Extract evidence + last agent/close turn from a closed event for follow-up seeding."""
-        from datetime import datetime, timezone
-        closed_at = getattr(event_doc, "closed_at", None)
-        if closed_at:
-            closed_dt = datetime.fromtimestamp(closed_at, tz=timezone.utc)
-            age = datetime.now(timezone.utc) - closed_dt
-            age_str = f"{int(age.total_seconds() // 3600)}h {int((age.total_seconds() % 3600) // 60)}m ago"
-        else:
-            age_str = "unknown time ago"
-        turns = len(event_doc.conversation)
-        parts = [
-            f"This is a follow-up to event [{event_doc.id}] which closed {age_str} "
-            f"({turns} turns, service: {event_doc.service}). "
-            f"The closed event's context is attached below. "
-            f"Use it as your starting point -- review what was done and continue from there || What is the next step?",
-            "",
-        ]
-        evidence = getattr(getattr(event_doc, "event", None), "evidence", None)
-        if evidence:
-            display = getattr(evidence, "display_text", str(evidence))
-            parts.append(f"Original evidence: {display[:500]}")
-        close_reason = None
-        last_action = None
-        for t in reversed(event_doc.conversation):
-            if t.action == "close" and not close_reason:
-                close_reason = t.thoughts or t.result or ""
-            elif t.actor != "user" and t.action in ("execute", "plan", "investigate") and not last_action:
-                last_action = f"{t.actor}.{t.action}: {(t.result or t.thoughts or '')[:500]}"
-            if close_reason and last_action:
-                break
-        if close_reason:
-            parts.append(f"Close reason: {close_reason[:500]}")
-        if last_action:
-            parts.append(f"Last agent action: {last_action}")
-        return "\n".join(parts)
-
     async def _post_followup_denied(self, client: Any, channel: str, user: str, thread_ts: str, *, is_im: bool = False) -> None:
         msg = ":lock: You are not authorized to follow up on this event."
         try:
@@ -397,6 +367,26 @@ class SlackChannel:
             else: await asyncio.wait_for(client.chat_postEphemeral(channel=channel, user=user, thread_ts=thread_ts, text=msg), timeout=_SLACK_API_TIMEOUT)
         except Exception:
             pass
+
+    async def _lookup_thread_event(
+        self, client: Any, event_id: str, channel: str, thread_ts: str,
+    ) -> tuple[Any, bool]:
+        """Tri-state read of a thread-mapped event (NEW-3). Returns (doc_or_None, available).
+
+        available=False means the cold archive is UNAVAILABLE: the user is told in-thread and the
+        caller MUST stop (never treat it as a miss and create/remap a new event).
+        """
+        lookup = await lookup_event(self._blackboard, event_id)
+        if lookup.status != ColdLookupStatus.UNAVAILABLE:
+            return lookup.event, True
+        logger.warning("Slack thread lookup: archive unavailable for %s; not creating", event_id)
+        try:
+            await asyncio.wait_for(client.chat_postMessage(
+                channel=channel, thread_ts=thread_ts, text=_ARCHIVE_UNAVAILABLE_TEXT,
+            ), timeout=_SLACK_API_TIMEOUT)
+        except Exception as exc:
+            logger.debug("archive-unavailable notice failed for %s: %s", event_id, exc)
+        return None, False
 
     async def _create_followup_event(
         self, event_doc: Any, original_id: str, text: str,
@@ -406,13 +396,8 @@ class SlackChannel:
 
         Returns the new event ID. Caller handles UI-specific actions (set_title, react).
         """
-        prior_context = self._build_prior_context(event_doc)
         # Seeded WITH the event (create_event persists them before LPUSH) so the Brain
         # never pops a blank event (evt-996e33ec). create_event renumbers them 1..N.
-        ctx_turn = ConversationTurn(
-            turn=1, actor="brain", action="context",
-            thoughts=prior_context, source="system",
-        )
         user_turn = ConversationTurn(
             turn=2, actor="user", action="message",
             thoughts=text, source="slack",
@@ -443,7 +428,8 @@ class SlackChannel:
             slack_thread_ts=thread_ts,
             slack_user_id=user_id,
             created_by_email=created_by_email,
-            initial_turns=[ctx_turn, user_turn],
+            initial_turns=build_followup_turns(event_doc, user_turn),
+            followup_from=original_id,
             title=fallback,
             title_source="fallback",
             **tenant_kw,
@@ -836,7 +822,11 @@ class SlackChannel:
         """Ingest an @Darwin app_mention (new quiet event, active reply, or closed follow-up)."""
         existing_event_id = await self._blackboard.get_event_by_slack_thread(channel, thread_ts)
         if existing_event_id:
-            event_doc = await self._blackboard.get_event(existing_event_id)
+            event_doc, available = await self._lookup_thread_event(
+                client, existing_event_id, channel, thread_ts,
+            )
+            if not available:
+                return
             if event_doc and is_tenancy_enforced() and not await can_slack_user_mutate_event(self, user_id, event_doc, min_team_role="member", client=client):
                 try: await asyncio.wait_for(client.chat_postEphemeral(channel=channel, user=user_id, thread_ts=thread_ts, text=":lock: You are not authorized to reply to this event."), timeout=_SLACK_API_TIMEOUT)
                 except Exception: pass
@@ -942,7 +932,9 @@ class SlackChannel:
 
         if not event_id:
             return
-        event_doc = await self._blackboard.get_event(event_id)
+        event_doc, _available = await self._lookup_thread_event(
+            client, event_id, channel, thread_ts,
+        )
         if not event_doc:
             return
         if is_tenancy_enforced() and not await can_slack_user_mutate_event(self, user, event_doc, min_team_role="member", client=client):
