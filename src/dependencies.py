@@ -164,6 +164,36 @@ async def get_kg_store() -> Optional["KnowledgeGraphStore"]:
     return _kg_store
 
 
+# Closed-event archive tiering (VMER-2983). Flags are read per call (pods restart on env change anyway,
+# but per-call reads keep tests/monkeypatching honest).
+def _env_flag(name: str) -> bool:
+    return os.getenv(name, "").strip().lower() == "true"
+
+
+def archivist_worker_external() -> bool:
+    """True when darwin-archivist owns persist_report + archive_event + backfill (Brain/routes skip them)."""
+    return _env_flag("ARCHIVIST_WORKER_EXTERNAL")
+
+
+def archive_read_enabled() -> bool:
+    """True when Brain may fall back to the read-only PG archive for closed-event reads."""
+    return _env_flag("ARCHIVE_READ_ENABLED")
+
+
+# Read-only ArchiveDatabasePool (set by main.py lifespan when ARCHIVE_READ_ENABLED=true).
+_archive_pool = None
+
+
+def set_archive_pool(pool) -> None:
+    global _archive_pool
+    _archive_pool = pool
+
+
+def get_archive_pool():
+    """Return the RO archive pool or None. Callers must only read cached attrs (breaker_state, last_error)."""
+    return _archive_pool
+
+
 # Registry + Bridge (set by main.py lifespan, read by brain.py dispatch)
 from .agents.agent_registry import AgentRegistry
 from .agents.task_bridge import TaskBridge

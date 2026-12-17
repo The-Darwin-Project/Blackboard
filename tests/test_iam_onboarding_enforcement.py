@@ -22,7 +22,7 @@ from src.models import EventDocument, EventEvidence, EventInput, EventStatus
 pytestmark = pytest.mark.filterwarnings("error::RuntimeWarning")
 
 EXEMPT_ROUTES: frozenset[tuple[str, str]] = frozenset({
-    ("GET", "/health"), ("GET", "/info"), ("GET", "/config"), ("GET", "/skills/version"), ("GET", "/dex/{path:path}"), ("POST", "/dex/{path:path}"), ("OPTIONS", "/dex/{path:path}"),
+    ("GET", "/health"), ("GET", "/health/archive"), ("GET", "/info"), ("GET", "/config"), ("GET", "/skills/version"), ("GET", "/dex/{path:path}"), ("POST", "/dex/{path:path}"), ("OPTIONS", "/dex/{path:path}"),
     ("WS", "/ws"), ("GET", "/{path:path}"), ("GET", "/docs"), ("GET", "/docs/oauth2-redirect"), ("GET", "/openapi.json"), ("GET", "/redoc"), ("GET", "/reports"), ("GET", "/reports/"),
     ("GET", "/events/{event_id}/document"), ("POST", "/events/{event_id}/tamper"), ("GET", "/queue/{event_id}/turns"), ("GET", "/queue/{event_id}/approval"),
     ("POST", "/queue/{event_id}/plan-step"), ("GET", "/queue/active"), ("GET", "/queue/active/sidecar"), ("GET", "/api/journal/"), ("GET", "/api/journal/{service_name}"),

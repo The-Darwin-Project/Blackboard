@@ -125,9 +125,29 @@ async def lifespan(app: FastAPI):
             "Redis state store is required for Darwin Blackboard operation."
         ) from e
     
+    # Closed-event archive tiering (VMER-2983): RO PG pool is lazy-connect (zero I/O here);
+    # ARCHIVIST_WORKER_EXTERNAL moves report/archive/backfill ownership to darwin-archivist.
+    from .dependencies import archive_read_enabled, archivist_worker_external, set_archive_pool
+    worker_external = archivist_worker_external()
+    archive_pool = event_archive_repo = report_archive_repo = None
+    if archive_read_enabled():
+        from .state.archive_pool import ArchiveDatabasePool
+        from .state.archive_repo_pg import PgEventArchiveRepository
+        from .state.archive_reports_pg import PgReportArchiveRepository
+        archive_pool = ArchiveDatabasePool(read_only=True)
+        event_archive_repo = PgEventArchiveRepository(archive_pool)
+        report_archive_repo = PgReportArchiveRepository(archive_pool)
+        set_archive_pool(archive_pool)
+        logger.info("Archive cold-read enabled (RO PG pool, lazy connect)")
+
     # Initialize Blackboard state
     if redis:
-        blackboard = BlackboardState(redis)
+        blackboard = BlackboardState(
+            redis,
+            archivist_worker_external=worker_external,
+            event_archive_repo=event_archive_repo,
+            report_archive_repo=report_archive_repo,
+        )
         set_blackboard(blackboard)
         logger.info("Blackboard state initialized")
         
@@ -534,12 +554,16 @@ async def lifespan(app: FastAPI):
             logger.info("JenkinsObserver disabled (JENKINS_OBSERVER_ENABLED=false)")
     
         # === BACKFILL MISSED ARCHIVES (non-blocking, fire-and-forget) ===
+        # Skipped when darwin-archivist owns archival (its sweeper/rebuilder converge instead).
         async def _backfill_on_startup():
             await asyncio.sleep(10)
             await archivist.backfill_archives(blackboard)
             await archivist.backfill_knowledge_graph(blackboard)
 
-        asyncio.create_task(_backfill_on_startup())
+        if worker_external:
+            logger.info("Archive backfill delegated to darwin-archivist (ARCHIVIST_WORKER_EXTERNAL=true)")
+        else:
+            asyncio.create_task(_backfill_on_startup())
 
     logger.info("Darwin Blackboard ready")
     
@@ -638,6 +662,12 @@ async def lifespan(app: FastAPI):
             await kg_store.close()
         except Exception as e:
             logger.warning("Failed to close KnowledgeGraphStore: %s", e)
+    if archive_pool is not None:
+        try:
+            await archive_pool.close()
+        except Exception as e:
+            logger.warning("Failed to close archive PG pool: %s", e)
+        set_archive_pool(None)
 
     await close_redis()
     logger.info("Redis connection closed")
@@ -675,6 +705,20 @@ async def health_check() -> HealthResponse:
         )
     
     return HealthResponse(status="brain_online")
+
+
+@app.get("/health/archive", tags=["health"])
+async def archive_health_check() -> dict:
+    """Cold-archive status from cached pool attributes only (zero I/O; never probes PG)."""
+    from .dependencies import archive_read_enabled, archivist_worker_external, get_archive_pool
+
+    pool = get_archive_pool()
+    return {
+        "read_enabled": archive_read_enabled(),
+        "worker_external": archivist_worker_external(),
+        "breaker_state": pool.breaker_state if pool is not None else "disabled",
+        "last_error": pool.last_error if pool is not None else None,
+    }
 
 
 # =============================================================================

@@ -7560,6 +7560,13 @@ class Brain:
             self._orphan_last_attempt.pop(event_id, None)
             logger.error(f"Orphan {event_id} closed after 3 failed re-queue attempts")
 
+    def _archive_external(self) -> bool:
+        """True when darwin-archivist owns persist_report + archive_event (VMER-2983).
+
+        Strict `is True` so MagicMock blackboards in tests never flip ownership by accident.
+        """
+        return getattr(self.blackboard, "_archivist_worker_external", False) is True
+
     async def _close_and_broadcast(self, event_id: str, summary: str, close_reason: str = "resolved") -> None:
         """Close an event and broadcast the closure to UI."""
         event = await self.blackboard.get_event(event_id)
@@ -7607,11 +7614,12 @@ class Brain:
                             await self._broadcast({"type": "turn_updated", "event_id": event_id, "turn": t.model_dump()})
             except Exception as e:
                 logger.error(f"Failed to broadcast swept turns in _close_and_broadcast: {e}")
-        # Persist report snapshot (non-fatal)
-        try:
-            await self.blackboard.persist_report(event_id)
-        except Exception as e:
-            logger.warning(f"Report persistence failed for {event_id} (non-fatal): {e}")
+        # Persist report snapshot (non-fatal); darwin-archivist owns it when ARCHIVIST_WORKER_EXTERNAL=true
+        if not self._archive_external():
+            try:
+                await self.blackboard.persist_report(event_id)
+            except Exception as e:
+                logger.warning(f"Report persistence failed for {event_id} (non-fatal): {e}")
         # Append to service ops journal (temporal memory; skip private events)
         if event:
             turns = len(event.conversation)
@@ -7623,7 +7631,7 @@ class Brain:
             # Archive to deep memory (fire-and-forget, non-blocking).
             # Re-fetch post-close: the pre-close `event` snapshot lacks the final
             # closing turns (summary, close_reason) that Archivist needs to see.
-            archivist = self.agents.get("_archivist_memory")
+            archivist = None if self._archive_external() else self.agents.get("_archivist_memory")
             if archivist and hasattr(archivist, "archive_event"):
                 closed_event = await self.blackboard.get_event(event_id)
                 if closed_event:
@@ -8242,11 +8250,12 @@ class Brain:
                                 logger.warning("Stale cleanup token revoke failed for %s (%s)", eid, type(exc).__name__)
                         if getattr(self, "_ephemeral_provisioner", None):
                             await self._ephemeral_provisioner.clear_event_tracking(eid)
-                        # Persist report snapshot (non-fatal)
-                        try:
-                            await self.blackboard.persist_report(eid)
-                        except Exception as e:
-                            logger.warning(f"Report persistence failed for {eid} (non-fatal): {e}")
+                        # Persist report snapshot (non-fatal); skipped when darwin-archivist owns it
+                        if not self._archive_external():
+                            try:
+                                await self.blackboard.persist_report(eid)
+                            except Exception as e:
+                                logger.warning(f"Report persistence failed for {eid} (non-fatal): {e}")
                         # Write to ops journal so Brain has temporal context for stale closures
                         if not (is_tenancy_enforced() and infer_tenant_stamp(event).workspace_scope == "private"):
                             try:
@@ -8273,7 +8282,7 @@ class Brain:
                                 except Exception as e:
                                     logger.warning(f"Headhunter stale-close feedback failed (non-fatal): {e}")
                         # Archive to deep memory (same as _close_and_broadcast path)
-                        archivist = self.agents.get("_archivist_memory")
+                        archivist = None if self._archive_external() else self.agents.get("_archivist_memory")
                         if archivist and hasattr(archivist, "archive_event"):
                             asyncio.create_task(archivist.archive_event(event))
                         stale_count += 1
