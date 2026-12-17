@@ -8,8 +8,8 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useWSMessage, useWSReconnect } from '../contexts/WebSocketContext';
 import { useWorkspaceScope } from '../contexts/WorkspaceScopeContext';
 import { scopedKey } from '../utils/workspaceScope';
-import { getCognitiveGraph, getCortexActivity, getKGServiceDetail, getKGServices, getKGStats, getRecentPulses } from '../api/client';
-import type { KGServiceDetail, KGServiceEntity, KGStats } from '../api/types';
+import { getCognitiveGraph, getCortexActivity, getKGServiceDetail, getKGServices, getKGStats, getRecentPulses, getCognitiveTopology, fetchApi } from '../api/client';
+import type { KGServiceDetail, KGServiceEntity, KGStats, CognitiveTopologyResponse } from '../api/types';
 import type {
   CognitiveGraphResponse, PulseBatch, CortexThinkingMessage,
   CortexShadowMessage, CortexStatusMessage, CortexHeartbeatMessage,
@@ -22,6 +22,17 @@ export function useCortexGraph() {
     queryFn: getCognitiveGraph,
     staleTime: 30_000,
     refetchInterval: 30_000,
+  });
+}
+
+export function useCognitiveTopology(options?: { days?: number; includeEvents?: boolean; enabled?: boolean }) {
+  const { queryScopeKey } = useWorkspaceScope();
+  return useQuery<CognitiveTopologyResponse>({
+    queryKey: scopedKey(['cognitive-topology', options?.days, options?.includeEvents], queryScopeKey),
+    queryFn: ({ signal }) => getCognitiveTopology({ days: options?.days, includeEvents: options?.includeEvents, signal }),
+    staleTime: 30_000,
+    refetchInterval: 30_000,
+    enabled: options?.enabled ?? true,
   });
 }
 
@@ -159,26 +170,38 @@ export function usePulseGlow() {
 
 export function useCortexStatus() {
   const [status, setStatus] = useState<CortexStatusMessage | null>(null);
+  const wsReceivedRef = useRef(false);
 
   useEffect(() => {
-    fetch('/api/cortex/status')
-      .then(r => r.json())
-      .then((data: { status?: string; model?: string; shadow?: boolean }) => {
-        if (data.status && data.status !== 'disabled') {
-          setStatus({
-            type: 'cortex_status',
-            status: data.status as 'watching' | 'disconnected',
-            model: data.model ?? '',
-            shadow: data.shadow ?? false,
-            timestamp: Date.now() / 1000,
+    const controller = new AbortController();
+    let active = true;
+
+    fetchApi<{ status?: string | null; model?: string | null; shadow?: boolean | null }>('/api/cortex/status', { signal: controller.signal })
+      .then((data) => {
+        if (active && data.status && data.status !== 'disabled') {
+          setStatus(prev => {
+            if (wsReceivedRef.current) return prev;
+            return {
+              type: 'cortex_status',
+              status: data.status as 'watching' | 'disconnected',
+              model: data.model ?? '',
+              shadow: data.shadow ?? false,
+              timestamp: Date.now() / 1000,
+            };
           });
         }
       })
       .catch(() => {});
+
+    return () => {
+      active = false;
+      controller.abort();
+    };
   }, []);
 
   useWSMessage(useCallback((msg) => {
     if (msg.type === 'cortex_status') {
+      wsReceivedRef.current = true;
       setStatus(msg as unknown as CortexStatusMessage);
     }
   }, []));

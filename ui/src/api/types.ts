@@ -1132,6 +1132,56 @@ export interface KGStats {
   last_updated: string | null;
 }
 
+export interface TopologyNode {
+  id: string;
+  type: string;
+  label: string;
+  properties: Record<string, unknown>;
+  heat: number;
+  degree: number;
+  community: string;
+  community_id: string;
+  qdrant_alias?: string;
+  store_origin?: string;
+}
+
+export interface TopologyEdge {
+  id: string;
+  source: string;
+  target: string;
+  rel_type: string;
+  weight: number;
+  evidence: string;
+  source_event_id: string;
+  store_origin: string;
+}
+
+export interface TopologyCommunity {
+  id: string;
+  label: string;
+  node_count: number;
+  services: string[];
+  is_global: boolean;
+}
+
+export interface TopologyStats {
+  node_count: number;
+  edge_count: number;
+  community_count: number;
+  kg_degraded: boolean;
+  cache_hit: boolean;
+}
+
+export interface CognitiveTopologyResponse {
+  nodes: TopologyNode[];
+  edges: TopologyEdge[];
+  communities: TopologyCommunity[];
+  stats: TopologyStats;
+  kg_degraded: boolean;
+  days: number;
+  generated_at: number;
+}
+
 export function getAgentFromEventType(eventType: EventType): Agent {
   switch (eventType) {
     // Aligner events (observation)

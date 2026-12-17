@@ -9,7 +9,7 @@ import type { EventSource } from '../../api/types';
 
 export interface Pulse {
   neuron_id: string;
-  neuron_type: 'lesson' | 'memory' | 'knowledge' | 'tool' | 'phase' | 'agent' | 'domain' | 'skill' | 'service' | 'thinking' | 'system';
+  neuron_type: 'lesson' | 'memory' | 'knowledge' | 'tool' | 'phase' | 'agent' | 'domain' | 'skill' | 'service' | 'thinking' | 'system' | 'event' | 'fix';
   score: number;
   injected: boolean;
 }
@@ -29,7 +29,7 @@ export interface PulseBatch {
 
 export interface Neuron {
   id: string;
-  type: 'lesson' | 'memory' | 'knowledge' | 'tool' | 'phase' | 'agent' | 'domain' | 'skill' | 'service' | 'thinking' | 'system';
+  type: 'lesson' | 'memory' | 'knowledge' | 'tool' | 'phase' | 'agent' | 'domain' | 'skill' | 'service' | 'thinking' | 'system' | 'event' | 'fix';
   heat: number;
   payload: Record<string, unknown>;
 }
@@ -37,6 +37,7 @@ export interface Neuron {
 export interface CognitiveGraphResponse {
   neurons: Neuron[];
   total: number;
+  executive_heat?: Record<string, number>;
 }
 
 export interface CortexThinkingMessage {

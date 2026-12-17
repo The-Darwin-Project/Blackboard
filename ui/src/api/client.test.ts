@@ -5,13 +5,14 @@ import {
   approveEvent,
   createChatEvent,
   getReports,
+  getCognitiveTopology,
   headhunterItemAction,
   setOnUnauthorized,
   setScopeHeaderGetter,
   setTokenGetter,
   submitApprovalDecision,
 } from './client';
-import type { ReportMeta, ReportSearchResponse } from './types';
+import type { ReportMeta, ReportSearchResponse, CognitiveTopologyResponse } from './types';
 
 describe('api/client fetchApi & approveEvent / submitApprovalDecision (H9, T-18)', () => {
   afterEach(() => {
@@ -399,5 +400,68 @@ describe('api/client createChatEvent scope header override', () => {
         }),
       }),
     );
+  });
+});
+
+describe('api/client getCognitiveTopology (T-15a)', () => {
+  afterEach(() => {
+    setTokenGetter(() => null);
+    vi.restoreAllMocks();
+  });
+
+  const mockTopology: CognitiveTopologyResponse = {
+    nodes: [], edges: [], communities: [],
+    stats: { node_count: 0, edge_count: 0, community_count: 0, kg_degraded: false, cache_hit: false },
+    kg_degraded: false, days: 30, generated_at: 123
+  };
+
+  it('T-15a.1: default getCognitiveTopology calls /api/cognitive-graph/topology without query params', async () => {
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(
+      new Response(JSON.stringify(mockTopology), { status: 200, headers: { 'Content-Type': 'application/json' } })
+    );
+    
+    await getCognitiveTopology();
+    expect(fetchSpy).toHaveBeenCalledWith('/api/cognitive-graph/topology', expect.objectContaining({
+      headers: expect.objectContaining({ 'Content-Type': 'application/json' })
+    }));
+  });
+
+  it('T-15a.2: getCognitiveTopology appends days and include_events query params', async () => {
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(
+      new Response(JSON.stringify(mockTopology), { status: 200, headers: { 'Content-Type': 'application/json' } })
+    );
+    
+    await getCognitiveTopology({ days: 90, includeEvents: false });
+    expect(fetchSpy).toHaveBeenCalledWith('/api/cognitive-graph/topology?days=90&include_events=false', expect.objectContaining({
+      headers: expect.objectContaining({ 'Content-Type': 'application/json' })
+    }));
+  });
+
+  it('T-15a.3: propagates Authorization header and AbortSignal', async () => {
+    setTokenGetter(() => 'secret-jwt');
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(
+      new Response(JSON.stringify(mockTopology), { status: 200, headers: { 'Content-Type': 'application/json' } })
+    );
+    const controller = new AbortController();
+    await getCognitiveTopology({ signal: controller.signal });
+    expect(fetchSpy).toHaveBeenCalledWith('/api/cognitive-graph/topology', expect.objectContaining({
+      headers: expect.objectContaining({ Authorization: 'Bearer secret-jwt', 'Content-Type': 'application/json' }),
+      signal: controller.signal
+    }));
+  });
+
+  it('T-15a.4: throws ApiError on error', async () => {
+    vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(
+      new Response(JSON.stringify({ detail: 'Not Found' }), { status: 404, headers: { 'Content-Type': 'application/json' } })
+    );
+    
+    let caught: unknown;
+    try {
+      await getCognitiveTopology();
+    } catch (e) {
+      caught = e;
+    }
+    expect(caught).toBeInstanceOf(ApiError);
+    expect((caught as ApiError).status).toBe(404);
   });
 });
