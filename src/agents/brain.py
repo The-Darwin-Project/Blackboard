@@ -358,7 +358,6 @@ from ..utils.prompt_sanitize import (
     sanitize_prompt_text,
     sanitize_untrusted_block,
     sanitize_untrusted_line,
-    strip_all_xml_tags,
     strip_xml_fences,
     sanitize_kargo_id,
 )
@@ -1999,7 +1998,6 @@ def _select_dispatch_tier(source: str, role: str) -> str:
 
 
 def _recall_hits_to_pulses(hits: list[dict[str, Any]]) -> list["Pulse"]:
-    import math
     from ..memory.pulse import Pulse
     from .graph_recall import _clean_neuron_id
     if not hits:
@@ -2038,7 +2036,6 @@ def _recall_hits_to_pulses(hits: list[dict[str, Any]]) -> list["Pulse"]:
 
 
 def _buffer_recall_pulses(brain: Any, event_id: str, pulses: list["Pulse"]) -> None:
-    import math
     buf = getattr(brain, "_recall_pulses_by_event", None)
     if not isinstance(buf, dict) or not event_id or not pulses:
         return
@@ -7778,8 +7775,6 @@ class Brain:
         """Close an event and broadcast the closure to UI."""
         event = await self.blackboard.get_event(event_id)
         if not event or event.status.value == "closed":
-            _clear_recall_pulses(self, event_id)
-            _clear_recall_emitted(self, event_id)
             self.cleanup_jarvis_event_state(event_id)
             if getattr(self, "_ephemeral_provisioner", None):
                 await self._ephemeral_provisioner.clear_event_tracking(event_id)
@@ -7859,8 +7854,6 @@ class Brain:
         self._waiting_for_user.pop(event_id, None)
         self._idle_timeout.cancel(event_id)
         self._waiting_for_agent.pop(event_id, None)
-        _clear_recall_pulses(self, event_id)
-        _clear_recall_emitted(self, event_id)
         self.cleanup_jarvis_event_state(event_id)
         self._last_processed.pop(event_id, None)
         self._orphan_requeue_count.pop(event_id, None)
@@ -8434,8 +8427,6 @@ class Brain:
                             logger.info(f"Exempting wait_for_user park from stale cleanup: {eid}")
                             continue
                         self.cleanup_jarvis_event_state(eid)
-                        _clear_recall_pulses(self, eid)
-                        _clear_recall_emitted(self, eid)
                         self._recall_lessons.pop(eid, None)
                         stale_summary = (
                             f"Stale: closed on Brain restart. Previous instance was processing this event. "

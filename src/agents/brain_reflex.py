@@ -175,7 +175,12 @@ class ReflexSearcher:
                 logger.warning(f"Reflex task result error: {e}")
                 continue
                 
+            if not isinstance(results, list):
+                continue
+                
             for hit in results:
+                if not isinstance(hit, dict):
+                    continue
                 try:
                     score = float(hit.get("score", 0))
                 except (TypeError, ValueError):
@@ -186,7 +191,7 @@ class ReflexSearcher:
                     continue
                 if hit.get("stale"):
                     continue
-                payload = hit.get("payload", {})
+                payload = hit.get("payload") if isinstance(hit.get("payload"), dict) else {}
                 key = payload.get("title") or f"{payload.get('topic', '')}:{payload.get('scope', '')}"
                 if not key or key == ":" or key in self._seen_keys:
                     continue

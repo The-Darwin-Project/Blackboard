@@ -244,12 +244,17 @@ class TestEndToEndRecallDrain:
 
     @pytest.mark.asyncio
     async def test_executive_pulse_restore_on_error(self):
-        from src.agents.brain import Brain
+        from src.agents.brain import Brain, _buffer_recall_pulses
         from src.memory.pulse import Pulse
     
         brain = Brain.__new__(Brain)
         brain.pulse_port = MagicMock()
-        brain.pulse_port.on_pulse_batch = AsyncMock(side_effect=RuntimeError("boom"))
+        
+        async def mock_error(*args, **kwargs):
+            brain._recall_pulses_by_event.setdefault("evt-1", {})["lesson:1"] = Pulse("lesson:1", "lesson", 0.2, False)
+            raise RuntimeError("boom")
+            
+        brain.pulse_port.on_pulse_batch = AsyncMock(side_effect=mock_error)
         brain.blackboard = MagicMock()
         brain.blackboard.get_event = AsyncMock(return_value=None)
         brain._defer_wake_events = set()
@@ -265,14 +270,15 @@ class TestEndToEndRecallDrain:
         assert "evt-1" in brain._recall_pulses_by_event
         assert "lesson:1" in brain._recall_pulses_by_event["evt-1"]
         assert brain._recall_pulses_by_event["evt-1"]["lesson:1"].score == 0.4
+        assert brain._recall_pulses_by_event["evt-1"]["lesson:1"].injected is True
         assert "evt-1" not in brain._recall_emitted_by_event
 
         # newly buffered item merges and keeps max
-        brain._recall_pulses_by_event["evt-1"]["lesson:1"] = Pulse("lesson:1", "lesson", 0.9, True)
+        _buffer_recall_pulses(brain, "evt-1", [Pulse("lesson:1", "lesson", 0.9, True), Pulse("knowledge:2", "knowledge", 0.8, True)])
+        assert brain._recall_pulses_by_event["evt-1"]["lesson:1"].score == 0.9
 
         # Next successful call
         brain.pulse_port.on_pulse_batch.side_effect = None
-        brain._recall_pulses_by_event["evt-1"]["knowledge:2"] = Pulse("knowledge:2", "knowledge", 0.8, True)
         
         await brain._emit_executive_pulse("evt-1", [("tool:t1", "tool")])
 
@@ -281,6 +287,11 @@ class TestEndToEndRecallDrain:
         assert "evt-1" in brain._recall_emitted_by_event
         assert "lesson:1" in brain._recall_emitted_by_event["evt-1"]
         assert "knowledge:2" in brain._recall_emitted_by_event["evt-1"]
+        
+        batch = brain.pulse_port.on_pulse_batch.await_args.args[0]
+        pulse_tuples = [(p.neuron_id, p.score, p.injected) for p in batch.pulses]
+        assert ("lesson:1", 0.9, True) in pulse_tuples
+        assert ("knowledge:2", 0.8, True) in pulse_tuples
 
     @pytest.mark.asyncio
     async def test_multi_iteration_heat_deamplification(self):
