@@ -74,6 +74,11 @@
 # 31. [Pattern]: _reasoning_by_event (dict[str, str | None]) keyed by event_id. Set in _process_with_llm
 #     before _execute_function_call, consumed via .pop() in _emit_executive_pulse, cleared on error/text-only
 #     paths and _close_and_broadcast. JARVIS sees reasoning via PulseBatch.reasoning.
+# 31b. [Pattern]: _recall_pulses_by_event (per-event buffered injected=True pulses) and _recall_emitted_by_event
+#      (per-event emitted neuron IDs preventing multi-iteration heat amplification): drained strictly in
+#      _emit_executive_pulse(..., reasoning_override=None) on non-system turns, restored on on_pulse_batch exception,
+#      cleared on _process_event_inner finally (@_with_recall_cleanup, buffer only) and on
+#      _close_and_broadcast / cleanup_jarvis_event_state / _cleanup_stale_events (both maps).
 # 32. [Pattern]: _hold_watch_events + _hold_watch_park_time: zero-cost FRIDAY parking for jarvis meta-events.
 #     Scan wakes on new deferred ID (set-diff), unread system turns, or 600s TTL. Cleared in
 #     clear_hold_watch(), _close_and_broadcast(). Orphan recovery in _recover_hold_watch_orphans().
@@ -1996,7 +2001,7 @@ def _select_dispatch_tier(source: str, role: str) -> str:
 def _recall_hits_to_pulses(hits: list[dict[str, Any]]) -> list["Pulse"]:
     import math
     from ..memory.pulse import Pulse
-    from ..utils.prompt_sanitize import sanitize_untrusted_line, strip_all_xml_tags
+    from .graph_recall import _clean_neuron_id
     if not hits:
         return []
     out = []
@@ -2016,12 +2021,9 @@ def _recall_hits_to_pulses(hits: list[dict[str, Any]]) -> list["Pulse"]:
         else:
             continue
             
-        cleaned = sanitize_untrusted_line(strip_all_xml_tags(str(cand)), max_len=160, redact=True).strip()
-        cleaned = re.sub(r"\s+", "_", cleaned)
-        if not cleaned:
+        nid = _clean_neuron_id(cand, ntype)
+        if not nid:
             continue
-        nid = cleaned if cleaned.startswith(f"{ntype}:") else f"{ntype}:{cleaned}"
-        nid = nid[:160]
             
         try:
             raw_score = p.get("score")
@@ -2040,8 +2042,12 @@ def _buffer_recall_pulses(brain: Any, event_id: str, pulses: list["Pulse"]) -> N
     buf = getattr(brain, "_recall_pulses_by_event", None)
     if not isinstance(buf, dict) or not event_id or not pulses:
         return
+    emitted_map = getattr(brain, "_recall_emitted_by_event", None)
+    emitted = emitted_map.get(event_id, set()) if isinstance(emitted_map, dict) else set()
     event_buf = buf.setdefault(event_id, {})
     for p in pulses:
+        if p.neuron_id in emitted:
+            continue
         if not math.isfinite(p.score):
             p.score = 0.0
         existing = event_buf.get(p.neuron_id)
@@ -2063,6 +2069,11 @@ def _clear_recall_pulses(brain: Any, event_id: str) -> None:
     buf = getattr(brain, "_recall_pulses_by_event", None)
     if isinstance(buf, dict):
         buf.pop(event_id, None)
+
+def _clear_recall_emitted(brain: Any, event_id: str) -> None:
+    emitted = getattr(brain, "_recall_emitted_by_event", None)
+    if isinstance(emitted, dict):
+        emitted.pop(event_id, None)
 
 def _with_recall_cleanup(func):
 
@@ -2163,6 +2174,7 @@ class Brain:
         # LLM reasoning (thinking) per event -- consumed by _emit_executive_pulse for JARVIS
         self._reasoning_by_event: dict[str, str | None] = {}
         self._recall_pulses_by_event: dict[str, dict[str, Any]] = {}
+        self._recall_emitted_by_event: dict[str, set[str]] = {}
         # Bounded empty output retries per event for steering recovery (VMER-2398)
         self._empty_output_retries: dict[str, int] = {}
         # Defer-wake one-shot flag: first pulse after defer re-activation gets is_defer_wake=True
@@ -3004,35 +3016,44 @@ class Brain:
                 if existing_anchor is None else None
             )
 
-            context_flags = await self._extract_context_flags(
-                event, is_intermediate=is_intermediate, skip_kg=True,
-            )
-            # Live-worker signal for the IDLE_AGENT_WAIT gate (is_intermediate is False while a worker that already
-            # posted a non-message turn keeps running). Set here, like is_defer_wakeup, so the flag is always present.
-            context_flags["has_active_agent_task"] = self._has_active_agent_task(event_id)
-            if is_defer_wake:
-                context_flags["is_defer_wakeup"] = True
-                context_flags["consecutive_defers"] = max(context_flags.get("consecutive_defers", 0), 1)
-
-            graph_recall: str | None = None
-            if kg_edges_task is not None and graph_recall_task is not None:
-                has_edges, graph_recall = await asyncio.gather(
-                    kg_edges_task, graph_recall_task, return_exceptions=True,
+            try:
+                context_flags = await self._extract_context_flags(
+                    event, is_intermediate=is_intermediate, skip_kg=True,
                 )
-                context_flags["has_graph_edges"] = False if isinstance(has_edges, BaseException) else has_edges
-            elif kg_edges_task is not None:
-                try:
-                    context_flags["has_graph_edges"] = bool(await kg_edges_task)
-                except Exception:
-                    context_flags["has_graph_edges"] = False
-            elif graph_recall_task is not None:
-                try:
-                    graph_recall = await graph_recall_task
-                except Exception:
-                    logger.warning("Graph recall task failed for %s (fail-open)", event.id)
+                # Live-worker signal for the IDLE_AGENT_WAIT gate (is_intermediate is False while a worker that already
+                # posted a non-message turn keeps running). Set here, like is_defer_wakeup, so the flag is always present.
+                context_flags["has_active_agent_task"] = self._has_active_agent_task(event_id)
+                if is_defer_wake:
+                    context_flags["is_defer_wakeup"] = True
+                    context_flags["consecutive_defers"] = max(context_flags.get("consecutive_defers", 0), 1)
+
+                graph_recall: str | None = None
+                if kg_edges_task is not None and graph_recall_task is not None:
+                    has_edges, graph_recall = await asyncio.gather(
+                        kg_edges_task, graph_recall_task, return_exceptions=True,
+                    )
+                    context_flags["has_graph_edges"] = False if isinstance(has_edges, BaseException) else has_edges
+                elif kg_edges_task is not None:
+                    try:
+                        context_flags["has_graph_edges"] = bool(await kg_edges_task)
+                    except Exception:
+                        context_flags["has_graph_edges"] = False
+                elif graph_recall_task is not None:
+                    try:
+                        graph_recall = await graph_recall_task
+                    except Exception:
+                        logger.warning("Graph recall task failed for %s (fail-open)", event.id)
+                        graph_recall = None
+                if isinstance(graph_recall, BaseException):
                     graph_recall = None
-            if isinstance(graph_recall, BaseException):
-                graph_recall = None
+            finally:
+                for task in (kg_edges_task, graph_recall_task):
+                    if task and not task.done():
+                        task.cancel()
+                        try:
+                            await task
+                        except (asyncio.CancelledError, Exception):
+                            pass
 
             active_phases = self._match_phases(event, context_flags)
 
@@ -5065,7 +5086,7 @@ class Brain:
             evidence = event.event.evidence if event.event else None
             domain = (evidence.brain_domain or evidence.domain) if isinstance(evidence, EventEvidence) else ""
 
-            from .graph_recall import get_graph_context
+            from .graph_recall import _GRAPH_RECALL_TIMEOUT, _clean_neuron_id, get_graph_context
             recalled: list[tuple[str, str]] = []
             context = await get_graph_context(
                 kg_store,
@@ -5079,14 +5100,36 @@ class Brain:
                 
                 final_pulses = []
                 tenancy = is_tenancy_enforced()
+                
+                visible_cands = {}
+                if tenancy:
+                    ref_eids = {nid.removeprefix("event:") if ntype == "event" else nid.removeprefix("fix:").split(":", 1)[0] for nid, ntype in recalled if ntype in ("event", "fix")}
+                    if ref_eids:
+                        ref_eids_list = list(ref_eids)
+                        bb = getattr(self, "blackboard", None)
+                        try:
+                            cands = await asyncio.wait_for(
+                                asyncio.gather(*(_safe_bb_call(bb, "get_event", rid) for rid in ref_eids_list), return_exceptions=True),
+                                timeout=_GRAPH_RECALL_TIMEOUT,
+                            )
+                        except asyncio.TimeoutError:
+                            cands = [None] * len(ref_eids_list)
+                            
+                        for rid, cand in zip(ref_eids_list, cands):
+                            if isinstance(cand, BaseException) or cand is None:
+                                visible_cands[rid] = False
+                            elif not is_cross_event_visible(event, cand, iam_enabled=True):
+                                visible_cands[rid] = False
+                            else:
+                                visible_cands[rid] = True
+
                 for nid, ntype in recalled:
                     if tenancy and ntype in ("event", "fix"):
                         ref_eid = nid.removeprefix("event:") if ntype == "event" else nid.removeprefix("fix:").split(":", 1)[0]
-                        cand = await _safe_bb_call(getattr(self, "blackboard", None), "get_event", ref_eid)
-                        if cand is None or not is_cross_event_visible(event, cand):
+                        if not visible_cands.get(ref_eid, False):
                             continue
                     
-                    cleaned = re.sub(r"\s+", "_", sanitize_untrusted_line(strip_all_xml_tags(nid), max_len=160, redact=True).strip())[:160]
+                    cleaned = _clean_neuron_id(nid, ntype)
                     if cleaned:
                         final_pulses.append(Pulse(cleaned, ntype, 1.0, injected=True))
 
@@ -5703,6 +5746,10 @@ class Brain:
                 batch.is_defer_wake = True
                 self._defer_wake_events.discard(event_id)
             await self.pulse_port.on_pulse_batch(batch)
+            if drained:
+                emitted_map = getattr(self, "_recall_emitted_by_event", None)
+                if isinstance(emitted_map, dict):
+                    emitted_map.setdefault(event_id, set()).update(dp.neuron_id for dp in drained)
         except Exception as e:
             logger.debug(f"Executive pulse emission failed (non-fatal): {e}")
             if drained:
@@ -7274,6 +7321,7 @@ class Brain:
     def cleanup_jarvis_event_state(self, event_id: str) -> None:
         """Release all in-memory JARVIS wait/stabilization state and cached anchor for a closing or stale event."""
         _clear_recall_pulses(self, event_id)
+        _clear_recall_emitted(self, event_id)
         self._clear_brain_poison_state(event_id)
         self._clear_jarvis_wait(event_id)
         self._jarvis_wait_count.pop(event_id, None)
@@ -7731,6 +7779,7 @@ class Brain:
         event = await self.blackboard.get_event(event_id)
         if not event or event.status.value == "closed":
             _clear_recall_pulses(self, event_id)
+            _clear_recall_emitted(self, event_id)
             self.cleanup_jarvis_event_state(event_id)
             if getattr(self, "_ephemeral_provisioner", None):
                 await self._ephemeral_provisioner.clear_event_tracking(event_id)
@@ -7811,6 +7860,7 @@ class Brain:
         self._idle_timeout.cancel(event_id)
         self._waiting_for_agent.pop(event_id, None)
         _clear_recall_pulses(self, event_id)
+        _clear_recall_emitted(self, event_id)
         self.cleanup_jarvis_event_state(event_id)
         self._last_processed.pop(event_id, None)
         self._orphan_requeue_count.pop(event_id, None)
@@ -8385,6 +8435,7 @@ class Brain:
                             continue
                         self.cleanup_jarvis_event_state(eid)
                         _clear_recall_pulses(self, eid)
+                        _clear_recall_emitted(self, eid)
                         self._recall_lessons.pop(eid, None)
                         stale_summary = (
                             f"Stale: closed on Brain restart. Previous instance was processing this event. "

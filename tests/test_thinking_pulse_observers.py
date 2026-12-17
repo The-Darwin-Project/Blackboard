@@ -241,3 +241,170 @@ class TestEndToEndRecallDrain:
         assert "lesson:1 (0.36, INJECTED)" in text
         assert "knowledge:2 (0.80, INJECTED)" in text
         assert "tool:classify_event (1.00, INJECTED)" in text
+
+    @pytest.mark.asyncio
+    async def test_executive_pulse_restore_on_error(self):
+        from src.agents.brain import Brain
+        from src.memory.pulse import Pulse
+    
+        brain = Brain.__new__(Brain)
+        brain.pulse_port = MagicMock()
+        brain.pulse_port.on_pulse_batch = AsyncMock(side_effect=RuntimeError("boom"))
+        brain.blackboard = MagicMock()
+        brain.blackboard.get_event = AsyncMock(return_value=None)
+        brain._defer_wake_events = set()
+        brain._reasoning_by_event = {}
+        brain._recall_emitted_by_event = {}
+    
+        p = Pulse("lesson:1", "lesson", 0.4, True)
+        brain._recall_pulses_by_event = {"evt-1": {"lesson:1": p}}
+    
+        await brain._emit_executive_pulse("evt-1", [("tool:t1", "tool")])
+        
+        # Buffer must be restored
+        assert "evt-1" in brain._recall_pulses_by_event
+        assert "lesson:1" in brain._recall_pulses_by_event["evt-1"]
+        assert brain._recall_pulses_by_event["evt-1"]["lesson:1"].score == 0.4
+        assert "evt-1" not in brain._recall_emitted_by_event
+
+        # newly buffered item merges and keeps max
+        brain._recall_pulses_by_event["evt-1"]["lesson:1"] = Pulse("lesson:1", "lesson", 0.9, True)
+
+        # Next successful call
+        brain.pulse_port.on_pulse_batch.side_effect = None
+        brain._recall_pulses_by_event["evt-1"]["knowledge:2"] = Pulse("knowledge:2", "knowledge", 0.8, True)
+        
+        await brain._emit_executive_pulse("evt-1", [("tool:t1", "tool")])
+
+        # Drained and emitted
+        assert "evt-1" not in brain._recall_pulses_by_event
+        assert "evt-1" in brain._recall_emitted_by_event
+        assert "lesson:1" in brain._recall_emitted_by_event["evt-1"]
+        assert "knowledge:2" in brain._recall_emitted_by_event["evt-1"]
+
+    @pytest.mark.asyncio
+    async def test_multi_iteration_heat_deamplification(self):
+        from src.agents.brain import Brain
+        from src.memory.pulse import Pulse
+    
+        brain = Brain.__new__(Brain)
+        brain.pulse_port = MagicMock()
+        brain.pulse_port.on_pulse_batch = AsyncMock()
+        brain.blackboard = MagicMock()
+        brain.blackboard.get_event = AsyncMock(return_value=None)
+        brain._defer_wake_events = set()
+        brain._reasoning_by_event = {}
+        brain._recall_pulses_by_event = {}
+        brain._recall_emitted_by_event = {}
+        brain._recall_lessons = {}
+    
+        # Turn K
+        brain._recall_pulses_by_event["evt-1"] = {"lesson:1": Pulse("lesson:1", "lesson", 0.9, True)}
+        await brain._emit_executive_pulse("evt-1", [("tool:t1", "tool")])
+    
+        assert "evt-1" not in brain._recall_pulses_by_event
+        assert "lesson:1" in brain._recall_emitted_by_event.get("evt-1", set())
+
+        # Turn K+1 format block
+        from types import SimpleNamespace
+        event = SimpleNamespace(id="evt-1")
+        brain._recall_lessons["evt-1"] = [{"id": "1", "score": 0.9, "payload": {"title": "L1"}}]
+        brain._format_recall_block(event)
+
+        # Should not be re-buffered
+        assert "evt-1" not in brain._recall_pulses_by_event or "lesson:1" not in brain._recall_pulses_by_event.get("evt-1", {})
+
+        # cleanup
+        brain._jarvis_wait_count = {}
+        brain._jarvis_recovery_rounds = {}
+        brain._waiting_for_jarvis = {}
+        brain._jarvis_wait_tasks = {}
+        brain._frozen_anchors = {}
+        brain._poison_recycle_count = {}
+        brain._poison_recycle_until = {}
+        brain._poisoned_pods_seen = {}
+        brain._empty_output_retries = {}
+        brain._stabilization_waits = {}
+        brain._active_tasks = {}
+        brain._reflex_fired_for = set()
+        
+        brain.cleanup_jarvis_event_state("evt-1")
+        assert "evt-1" not in brain._recall_emitted_by_event
+
+        # _close_and_broadcast test as well
+        brain._recall_emitted_by_event["evt-1"] = {"lesson:1"}
+        brain._journal_cache = {}
+        brain._waiting_for_user = {}
+        brain.blackboard.close_event = AsyncMock()
+        brain.blackboard.broadcast_status = AsyncMock()
+        brain.blackboard.append_journal = AsyncMock()
+        brain.blackboard.record_event = AsyncMock()
+        brain._ephemeral_provisioner = None
+        brain._state_watcher = None
+        brain.agents = {}
+        brain._cycle_id_for_event = {}
+        brain._session_timeout_tasks = {}
+        brain._hold_watch_events = {}
+        brain._hold_watch_park_time = {}
+        brain._routing_depth = {}
+        brain._idle_timeout = MagicMock()
+        brain._idle_timeout.cancel = MagicMock()
+        brain._waiting_for_agent = {}
+        brain._last_processed = {}
+        brain._orphan_requeue_count = {}
+        brain._orphan_last_attempt = {}
+        brain._last_error_retry = {}
+        brain._escalated_error_events = set()
+        brain._thinking_bypass_time = {}
+        brain._thinking_bypass_count = {}
+        brain._escalated_thinking_events = set()
+        brain._response_emitted_for = set()
+        brain._event_locks = {}
+        brain._active_agent_for_event = {}
+        brain._get_session_store = MagicMock(return_value=AsyncMock())
+        brain._agent_error_streak = {}
+        brain._incident_created = set()
+        brain._enriched_turns = set()
+        brain._broadcast_targets = []
+        event.status = SimpleNamespace(value="active")
+        event.conversation = []
+        event.service = "focal"
+        event.source = "chat"
+        brain.blackboard.get_event = AsyncMock(return_value=event)
+        
+        await brain._close_and_broadcast("evt-1", "summary")
+        assert "evt-1" not in brain._recall_emitted_by_event
+
+    @pytest.mark.asyncio
+    async def test_thinking_pulse_does_not_drain(self):
+        from src.agents.brain import Brain
+        from src.memory.pulse import Pulse
+        from unittest.mock import MagicMock, AsyncMock
+        brain = Brain.__new__(Brain)
+        brain.pulse_port = MagicMock()
+        brain.pulse_port.on_pulse_batch = AsyncMock()
+        brain.blackboard = MagicMock()
+        brain.blackboard.get_event = AsyncMock(return_value=None)
+        brain._defer_wake_events = set()
+        brain._reasoning_by_event = {}
+        brain._recall_emitted_by_event = {}
+        brain._recall_pulses_by_event = {"evt-1": {"service:s": Pulse("service:s", "service", 1.0, True)}}
+        await brain._emit_thinking_pulse("evt-1", "some thinking text", 0)
+        assert "service:s" in brain._recall_pulses_by_event["evt-1"]
+
+    @pytest.mark.asyncio
+    async def test_system_pulse_does_not_drain(self):
+        from src.agents.brain import Brain
+        from src.memory.pulse import Pulse
+        from unittest.mock import MagicMock, AsyncMock
+        brain = Brain.__new__(Brain)
+        brain.pulse_port = MagicMock()
+        brain.pulse_port.on_pulse_batch = AsyncMock()
+        brain.blackboard = MagicMock()
+        brain.blackboard.get_event = AsyncMock(return_value=None)
+        brain._defer_wake_events = set()
+        brain._reasoning_by_event = {}
+        brain._recall_emitted_by_event = {}
+        brain._recall_pulses_by_event = {"evt-1": {"service:s": Pulse("service:s", "service", 1.0, True)}}
+        await brain._emit_executive_pulse("evt-1", [("dispatcher:paused", "system")])
+        assert "service:s" in brain._recall_pulses_by_event["evt-1"]

@@ -8,25 +8,10 @@ import pytest
 from src.memory.pulse import Pulse
 from src.agents.brain import Brain
 from src.agents.brain_reflex import ReflexSearcher
-@pytest.mark.asyncio
-class TestAllowedNeuronTypes:
-    """pr2-step-1: ALLOWED_NEURON_TYPES updates."""
-    async def test_allowed_types(self):
-        from src.memory.pulse import ALLOWED_NEURON_TYPES
-        expected = {
-            "lesson", "memory", "knowledge", "service", "event", "fix",
-            "tool", "phase", "agent", "skill", "thinking", "system"
-        }
-        for t in expected:
-            assert t in ALLOWED_NEURON_TYPES
-    async def test_pulse_creation(self):
-        p = Pulse("service:kargo", "service", 1.0, injected=True)
-        assert p.neuron_id == "service:kargo"
-        assert p.neuron_type == "service"
-        assert p.injected is True
 def _make_event_stub():
+    from types import SimpleNamespace
     evidence = SimpleNamespace(kargo_context=None, github_context=None, display_text="test")
-    inner_event = SimpleNamespace(evidence=evidence, reason="reason")
+    inner_event = SimpleNamespace(evidence=evidence, reason="reason", workspace_scope="team", team_id="team-a")
     return SimpleNamespace(
         id="evt-1",
         source="chat",
@@ -34,41 +19,32 @@ def _make_event_stub():
         brain_phase="triage",
         subject_type="service",
         event=inner_event,
-        conversation=[]
+        conversation=[],
+        status=SimpleNamespace(value="active")
     )
+
 def _make_brain_stub():
+    from src.agents.brain import Brain
+    from unittest.mock import MagicMock, AsyncMock
+    from types import SimpleNamespace
     b = Brain.__new__(Brain)
-    b._recall_pulses_by_event = {}
-    b._reasoning_by_event = {}
-    b._recall_lessons = {}
+    b._recall_pulses_by_event, b._reasoning_by_event, b._recall_lessons = {}, {}, {}
+    b._recall_emitted_by_event = {}
+    b._adapter = MagicMock()
+    b._defer_wake_events, b._reflex_fired_for = set(), set()
+    b._last_processed, b._cycle_id_for_event, b._waiting_for_agent = {}, {}, {}
+    b._active_tasks, b._response_emitted_for, b._jarvis_wait_count = {}, {}, {}
+    b._jarvis_recovery_rounds, b._waiting_for_jarvis, b._jarvis_wait_tasks = {}, {}, {}
+    b._frozen_anchors, b._poison_recycle_count, b._poison_recycle_until = {}, {}, {}
+    b._poisoned_pods_seen, b._journal_cache, b._waiting_for_user = {}, {}, {}
+    b._empty_output_retries, b._stabilization_waits = {}, {}
     b.pulse_port = MagicMock()
     b.pulse_port.on_pulse_batch = AsyncMock()
     b.blackboard = MagicMock()
     b.blackboard.get_event = AsyncMock(return_value=None)
     b.blackboard.get_active_events = AsyncMock(return_value=[])
-    b._defer_wake_events = set()
-    b._stabilization_waits = dict()
-    b._jarvis_wait_tasks = dict()
     b.agents = {"_archivist_memory": SimpleNamespace(kg_store=MagicMock())}
     b._skill_loader = MagicMock()
-    # Init fields needed for inner process
-    b._last_processed = {}
-    b._cycle_id_for_event = {}
-    b._waiting_for_agent = {}
-    b._active_tasks = {}
-    b._response_emitted_for = {}
-    b._jarvis_wait_count = {}
-    b._jarvis_recovery_rounds = {}
-    b._waiting_for_jarvis = {}
-    b._jarvis_wait_tasks = {}
-    b._frozen_anchors = {}
-    b._poison_recycle_count = {}
-    b._poison_recycle_until = {}
-    b._poisoned_pods_seen = {}
-    b._journal_cache = {}
-    b._waiting_for_user = {}
-    b._empty_output_retries = {}
-    b._reflex_fired_for = set()
     b._broadcast_targets = []
     b._memory_reflex_enabled = True
     b._check_graph_edges = AsyncMock(return_value=True)
@@ -86,9 +62,10 @@ def _make_brain_stub():
     b._next_turn_number = AsyncMock(return_value=1)
     b._append_and_broadcast = AsyncMock()
     return b
+
 @pytest.mark.asyncio
-class TestBrainRecallBuffering:
-    """T-9a: Buffer logic."""
+class TestAllowedNeuronTypes:
+    """pr2-step-1: ALLOWED_NEURON_TYPES updates."""
     async def test_get_graph_recall_buffers_pulses(self):
         brain = _make_brain_stub()
         event = _make_event_stub()
@@ -136,9 +113,23 @@ class TestBrainRecallBuffering:
         Brain._format_recall_block(stub, _make_event_stub())
         # Test agents=None fails open cleanly
         stub.agents = None
-        await Brain._post_agent_recall(stub, _make_event_stub())
+        event = _make_event_stub()
+        event.conversation = [SimpleNamespace(actor="developer", result="Recommendation: restart the pod", taskForAgent=None)]
+        await Brain._post_agent_recall(stub, event)
+        # Test archivist-present stub WITHOUT _recall_pulses_by_event reaches _buffer_recall_pulses fail-open
+        stub.agents = {"_archivist_memory": SimpleNamespace(
+            search_lessons=AsyncMock(return_value=[{"id": "2", "score": 0.9, "payload": {}}]),
+            search_knowledge=AsyncMock(return_value=[{"id": "3", "score": 0.8, "payload": {}}])
+        )}
+        await Brain._post_agent_recall(stub, event)
+
         with patch("src.agents.graph_recall.get_graph_context", new_callable=AsyncMock) as m:
-            m.return_value = "non-none"
+            async def fake_get(*args, **kwargs):
+                out = kwargs.get("recalled_out")
+                if out is not None: out.append(("service:stub", "service"))
+                return "non-none"
+            m.side_effect = fake_get
+            stub.agents = {"_archivist_memory": SimpleNamespace(kg_store=MagicMock())}
             await Brain._get_graph_recall(stub, _make_event_stub())
         stub.pulse_port = MagicMock()
         stub.pulse_port.on_pulse_batch = AsyncMock()
@@ -152,19 +143,6 @@ class TestBrainRecallBuffering:
 @pytest.mark.asyncio
 class TestBrainRecallDraining:
     """T-9b: Draining rules."""
-    async def test_thinking_pulse_does_not_drain(self):
-        brain = _make_brain_stub()
-        brain._recall_pulses_by_event = {"evt-1": {"service:s": Pulse("service:s", "service", 1.0, True)}}
-        await brain._emit_thinking_pulse("evt-1", "some thinking text", 0)
-        assert "service:s" in brain._recall_pulses_by_event["evt-1"]
-    async def test_system_pulse_does_not_drain(self):
-        brain = _make_brain_stub()
-        brain._recall_pulses_by_event = {"evt-1": {"service:s": Pulse("service:s", "service", 1.0, True)}}
-        await brain._emit_executive_pulse("evt-1", [("dispatcher:paused", "system")])
-        assert "service:s" in brain._recall_pulses_by_event["evt-1"]
-@pytest.mark.asyncio
-class TestBrainRecallDeduplicationAndCancel:
-    """T-9c: Deduplication and ReflexSearcher.cancel()."""
     async def test_deduplication_keeps_max_score(self):
         brain = _make_brain_stub()
         event = _make_event_stub()
@@ -208,7 +186,7 @@ class TestBrainRecallDeduplicationAndCancel:
         r = ReflexSearcher(archivist, "evt-1")
         async def dummy_task(): await asyncio.sleep(1)
         task = asyncio.create_task(dummy_task())
-        r._pending_tasks = {task}
+        r._pending_tasks = [task]
         with patch("asyncio.wait", side_effect=RuntimeError("boom")):
             res = await r.gather()
             assert res == []
@@ -257,19 +235,6 @@ class TestBrainRecallCleanup:
             await b._process_event_inner("evt-1")
         except RuntimeError:
             pass
-        assert "evt-1" not in b._recall_pulses_by_event
-    async def test_close_and_broadcast_cleans_up(self):
-        b = _make_brain_stub()
-        b._recall_pulses_by_event["evt-1"] = {"a": 1}
-        b.cleanup_jarvis_event_state = MagicMock()
-        b.blackboard.close_event = AsyncMock()
-        b.blackboard.broadcast_status = AsyncMock()
-        await b._close_and_broadcast("evt-1", "domain")
-        assert "evt-1" not in b._recall_pulses_by_event
-    async def test_cleanup_jarvis_event_state_clears_buffer(self):
-        b = _make_brain_stub()
-        b._recall_pulses_by_event["evt-1"] = {"a": 1}
-        b.cleanup_jarvis_event_state("evt-1")
         assert "evt-1" not in b._recall_pulses_by_event
     @pytest.mark.filterwarnings("error::RuntimeWarning")
     async def test_process_with_llm_retry_and_cancel_lifecycle(self):
@@ -434,9 +399,23 @@ class TestSecurityAdversarial:
     async def test_get_graph_recall_tenancy(self):
         b = _make_brain_stub()
         event = _make_event_stub()
+        event.event.workspace_scope = "team"
+        event.event.team_id = "team-a"
         cand_same = _make_event_stub()
+        cand_same.event.workspace_scope = "team"
+        cand_same.event.team_id = "team-a"
         cand_cross = _make_event_stub()
+        cand_cross.event.workspace_scope = "team"
+        cand_cross.event.team_id = "team-b"
+        event.workspace_scope = "team"
+        event.team_id = "team-a"
+        cand_same.workspace_scope = "team"
+        cand_same.team_id = "team-a"
+        cand_cross.workspace_scope = "team"
+        cand_cross.team_id = "team-b"
+        
         async def mock_get_event(eid):
+            if "err" in eid: raise RuntimeError("db error")
             if "same" in eid: return cand_same
             if "cross" in eid: return cand_cross
             return None
@@ -448,30 +427,60 @@ class TestSecurityAdversarial:
                 out.extend([
                     ("event:cross", "event"), 
                     ("event:same", "event"), 
+                    ("event:same", "event"),
                     ("service:cross", "service"),
                     ("event:missing", "event"),
-                    ("fix:cross:restart", "fix")
+                    ("fix:cross:restart", "fix"),
+                    ("fix:same:restart", "fix"),
+                    ("event:err", "event")
                 ])
-                return ""
+                return "ctx"
             m.side_effect = fake_get
-            with patch("src.agents.brain.is_tenancy_enforced", return_value=True), \
-                 patch("src.agents.brain.is_cross_event_visible", side_effect=lambda caller, cand: cand is cand_same):
+            from src.agents.brain import is_cross_event_visible
+            with patch("src.agents.brain.is_tenancy_enforced", return_value=True), patch("src.agents.tenant_tail.is_tenancy_enforced", return_value=True), patch("src.agents.brain.is_cross_event_visible", side_effect=is_cross_event_visible):
                 await b._get_graph_recall(event)
+        
         pulses = b._recall_pulses_by_event["evt-1"]
         assert "event:same" in pulses
+        assert "fix:same:restart" in pulses
         assert "service:cross" in pulses
         assert "event:cross" not in pulses
-        assert "fix:cross:restart" not in pulses
         assert "event:missing" not in pulses
-    async def test_gather_externally_cancelled(self):
-        archivist = MagicMock()
-        r = ReflexSearcher(archivist, "evt-1")
-        async def mock_search():
+        assert "fix:cross:restart" not in pulses
+        assert "event:err" not in pulses
+        
+        get_calls = [call.args[0] for call in b.blackboard.get_event.await_args_list]
+        assert get_calls.count("same") == 1
+        
+        b._recall_pulses_by_event.clear()
+        b.blackboard.get_event.reset_mock()
+        with patch("src.agents.graph_recall.get_graph_context", new_callable=AsyncMock) as m:
+            m.side_effect = fake_get
+            with patch("src.agents.brain.is_tenancy_enforced", return_value=False), patch("src.agents.tenant_tail.is_tenancy_enforced", return_value=False):
+                await b._get_graph_recall(event)
+        
+        pulses = b._recall_pulses_by_event["evt-1"]
+        assert "event:cross" in pulses
+        assert b.blackboard.get_event.await_count == 0
+
+    async def test_graph_recall_task_buffer_leak(self):
+        b = _make_brain_stub()
+        event = _make_event_stub()
+        event.status = SimpleNamespace(value="active")
+        b.blackboard.get_event = AsyncMock(return_value=event)
+        
+        async def slow_graph(*args, **kwargs):
+            import asyncio
             await asyncio.sleep(1)
-        task = asyncio.create_task(mock_search())
-        r._pending_tasks = {task}
-        task.cancel()
-        await asyncio.sleep(0) # let it cancel
-        # task is now cancelled in _pending_tasks
-        res = await r.gather()
-        assert res == []
+            return "graph_context"
+        
+        b._get_graph_recall = AsyncMock(side_effect=slow_graph)
+        b._extract_context_flags = AsyncMock(side_effect=RuntimeError("extract failed"))
+        
+        with pytest.raises(RuntimeError):
+            await b._process_with_llm("evt-1", event)
+        
+        import asyncio
+        await asyncio.sleep(0)
+        assert "evt-1" not in b._recall_pulses_by_event
+

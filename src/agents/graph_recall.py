@@ -33,7 +33,8 @@ logger = logging.getLogger(__name__)
 def _clean_neuron_id(raw_val: Any, prefix: str) -> str:
     if raw_val is None:
         return ""
-    cleaned = sanitize_untrusted_line(strip_all_xml_tags(str(raw_val)), max_len=160, redact=True).strip()
+    pre = sanitize_untrusted_line(str(raw_val), max_len=640, redact=False)
+    cleaned = sanitize_untrusted_line(strip_all_xml_tags(pre), max_len=160, redact=True).strip()
     cleaned = re.sub(r"\s+", "_", cleaned)
     if not cleaned:
         return ""
