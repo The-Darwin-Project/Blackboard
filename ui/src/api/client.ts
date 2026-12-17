@@ -852,9 +852,21 @@ export async function getCurrentShift(): Promise<ShiftCurrentStatus> {
 // -- Cortex (Cognitive Recall Graph) -----------------------------------------
 
 import type { CognitiveGraphResponse, PulseBatch } from '../components/cortex/types';
+import type { CognitiveTopologyResponse } from './types';
 
 export async function getCognitiveGraph(): Promise<CognitiveGraphResponse> {
   return fetchApi<CognitiveGraphResponse>('/api/cognitive-graph');
+}
+
+export async function getCognitiveTopology(params?: { days?: number; includeEvents?: boolean; signal?: AbortSignal }): Promise<CognitiveTopologyResponse> {
+  const qs = new URLSearchParams();
+  if (params?.days !== undefined) qs.set('days', String(params.days));
+  if (params?.includeEvents !== undefined) qs.set('include_events', String(params.includeEvents));
+  const qsStr = qs.toString();
+  return fetchApi<CognitiveTopologyResponse>(
+    qsStr ? `/api/cognitive-graph/topology?${qsStr}` : '/api/cognitive-graph/topology',
+    params?.signal ? { signal: params.signal } : {}
+  );
 }
 
 export async function getRecentPulses(sinceSeconds: number): Promise<PulseBatch[]> {

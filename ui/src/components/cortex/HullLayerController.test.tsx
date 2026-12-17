@@ -1,0 +1,245 @@
+import { render } from '@testing-library/react';
+import { describe, expect, it, vi, afterEach } from 'vitest';
+
+vi.hoisted(() => {
+  if (typeof globalThis.WebGL2RenderingContext === 'undefined') {
+    Object.defineProperty(globalThis, 'WebGL2RenderingContext', { value: class {} });
+  }
+  if (typeof globalThis.WebGLRenderingContext === 'undefined') {
+    Object.defineProperty(globalThis, 'WebGLRenderingContext', { value: class {} });
+  }
+});
+
+import { HullLayerController } from './HullLayerController';
+import { NodeDiamondProgram } from './NodeDiamondProgram';
+import { createLensAnimator } from './lensAnimator';
+import React, { StrictMode } from 'react';
+
+vi.mock('@react-sigma/core', () => ({
+  useSigma: vi.fn()
+}));
+
+vi.mock('sigma/utils', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('sigma/utils')>();
+  return {
+    ...actual,
+    animateNodes: vi.fn(() => vi.fn()), // returns cancel callback
+  };
+});
+
+import { useSigma } from '@react-sigma/core';
+import { animateNodes } from 'sigma/utils';
+import type Sigma from 'sigma';
+import type { NodeDisplayData } from 'sigma/types';
+import type Graph from 'graphology-types';
+
+describe('HullLayerController (T-12)', () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  describe('T-12a: HullLayerController rendering and lifecycle', () => {
+    it('double-mounts in StrictMode cleanly and binds Sigma events on a real mutable canvases object', () => {
+      const ctx = {
+        save: vi.fn(),
+        restore: vi.fn(),
+        setTransform: vi.fn(),
+        clearRect: vi.fn(),
+        beginPath: vi.fn(),
+        moveTo: vi.fn(),
+        lineTo: vi.fn(),
+        closePath: vi.fn(),
+        fill: vi.fn(),
+        stroke: vi.fn(),
+        fillText: vi.fn(),
+        canvas: { width: 100, height: 100 }
+      };
+
+      const sharedCanvases: Record<string, unknown> = {};
+
+      const createCanvasContext = vi.fn((id: string) => {
+        sharedCanvases[id] = { width: 100, height: 100, getContext: vi.fn(() => ctx) };
+      });
+      const killLayer = vi.fn((id: string) => {
+        delete sharedCanvases[id];
+      });
+
+      const getCanvases = vi.fn(() => sharedCanvases);
+      const getContainer = vi.fn().mockReturnValue({ offsetWidth: 100, offsetHeight: 100 });
+      const resize = vi.fn();
+      const graphToViewport = vi.fn().mockReturnValue({ x: 50, y: 50 });
+      const on = vi.fn();
+      const off = vi.fn();
+      const scheduleRender = vi.fn();
+      const createWebGLContext = vi.fn();
+
+      const sigmaMock = {
+        createCanvasContext,
+        getCanvases,
+        getContainer,
+        resize,
+        graphToViewport,
+        on,
+        off,
+        killLayer,
+        scheduleRender,
+        createWebGLContext
+      };
+      
+      vi.mocked(useSigma).mockReturnValue(sigmaMock as unknown as ReturnType<typeof useSigma>);
+
+      const hulls = [
+        { id: 'C0', label: 'C0', polygon: [{ x: 0, y: 0 }, { x: 10, y: 0 }, { x: 0, y: 10 }], centroid: { x: 3, y: 3 }, color: '#3b82f6' }
+      ];
+
+      const { unmount, rerender } = render(
+        <StrictMode>
+          <HullLayerController hulls={hulls} visible={true} />
+        </StrictMode>
+      );
+
+      // In StrictMode: mount -> unmount -> mount.
+      // So createCanvasContext is called, then killLayer, then createCanvasContext again.
+      expect(createCanvasContext).toHaveBeenCalledWith('hulls', { beforeLayer: 'edges' });
+      expect(createWebGLContext).not.toHaveBeenCalled();
+      expect(resize).toHaveBeenCalledWith(true);
+      expect(on).toHaveBeenCalledWith('afterRender', expect.any(Function));
+      
+      const afterRenderCb = [...on.mock.calls].reverse().find(c => c[0] === 'afterRender')![1];
+      
+      afterRenderCb();
+      expect(ctx.save).toHaveBeenCalled();
+      expect(ctx.setTransform).toHaveBeenCalledWith(1, 0, 0, 1, 0, 0);
+      expect(ctx.clearRect).toHaveBeenCalledWith(0, 0, 100, 100);
+      expect(graphToViewport).toHaveBeenCalled();
+      expect(ctx.fill).toHaveBeenCalled();
+      expect(ctx.stroke).toHaveBeenCalled();
+      expect(ctx.fillText).toHaveBeenCalledWith('C0', 50, 50);
+      expect(ctx.restore).toHaveBeenCalled();
+
+      // Trigger prop change
+      rerender(
+        <StrictMode>
+          <HullLayerController hulls={hulls} visible={false} />
+        </StrictMode>
+      );
+      expect(scheduleRender).toHaveBeenCalled();
+
+      unmount();
+      expect(off).toHaveBeenCalledWith('afterRender', expect.any(Function));
+      expect(killLayer).toHaveBeenCalledWith('hulls');
+    });
+
+    it('pre-existing hulls layer: unmount MUST NOT call killLayer', () => {
+      const createCanvasContext = vi.fn();
+      const getCanvases = vi.fn().mockReturnValue({ hulls: {} }); // pre-existing 'hulls'
+      const getContainer = vi.fn().mockReturnValue({ offsetWidth: 100, offsetHeight: 100 });
+      const resize = vi.fn();
+      const on = vi.fn();
+      const off = vi.fn();
+      const killLayer = vi.fn();
+      const scheduleRender = vi.fn();
+
+      vi.mocked(useSigma).mockReturnValue({
+        createCanvasContext, getCanvases, getContainer, resize, graphToViewport: vi.fn(),
+        on, off, killLayer, scheduleRender, createWebGLContext: vi.fn()
+      } as unknown as ReturnType<typeof useSigma>);
+
+      const { unmount } = render(<HullLayerController hulls={[]} visible={true} />);
+      expect(createCanvasContext).not.toHaveBeenCalled();
+
+      unmount();
+      expect(killLayer).not.toHaveBeenCalled();
+    });
+
+    it('skips resize(true) on 0x0 container', () => {
+      const getContainer = vi.fn().mockReturnValue({ offsetWidth: 0, offsetHeight: 0 });
+      const resize = vi.fn();
+      vi.mocked(useSigma).mockReturnValue({
+        createCanvasContext: vi.fn(),
+        getCanvases: vi.fn().mockReturnValue({}),
+        getContainer,
+        resize,
+        on: vi.fn(),
+        off: vi.fn(),
+        killLayer: vi.fn(),
+        scheduleRender: vi.fn()
+      } as unknown as ReturnType<typeof useSigma>);
+      render(<HullLayerController hulls={[]} visible={true} />);
+      expect(resize).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('T-12b: NodeDiamondProgram and lensAnimator', () => {
+    it('NodeDiamondProgram getDefinition and processVisibleItem without error swallowing', () => {
+      const glMock = {
+        VERTEX_SHADER: 35633, FRAGMENT_SHADER: 35632, ARRAY_BUFFER: 34962, STATIC_DRAW: 35044,
+        FLOAT: 5126, UNSIGNED_BYTE: 5121, TRIANGLES: 4,
+        createShader: vi.fn(() => ({})), shaderSource: vi.fn(), compileShader: vi.fn(),
+        getShaderParameter: vi.fn(() => true), createProgram: vi.fn(() => ({})),
+        attachShader: vi.fn(), linkProgram: vi.fn(), getProgramParameter: vi.fn(() => true),
+        createBuffer: vi.fn(() => ({})), bindBuffer: vi.fn(), bufferData: vi.fn(),
+        getAttribLocation: vi.fn(() => 0), getUniformLocation: vi.fn(() => ({})),
+        enableVertexAttribArray: vi.fn(), vertexAttribPointer: vi.fn(), useProgram: vi.fn(),
+        deleteProgram: vi.fn(), deleteShader: vi.fn(), deleteBuffer: vi.fn()
+      } as unknown as WebGLRenderingContext;
+
+      const renderer = { getSettings: () => ({}) } as unknown as Sigma;
+      const p = new NodeDiamondProgram(glMock, null as unknown as WebGLBuffer, renderer);
+      
+      const def = (p as unknown as { getDefinition: () => { VERTICES: number, CONSTANT_DATA: number[] | number[][] } }).getDefinition();
+      expect(def.VERTICES).toBe(6);
+      
+      const pAny = p as unknown as { VERTEX_SHADER_SOURCE: string };
+      expect(pAny.VERTEX_SHADER_SOURCE).toContain('PICKING_MODE');
+      expect(pAny.VERTEX_SHADER_SOURCE).toContain('vec4 a_id');
+
+      // Check exact CONSTANT_DATA shape depending on implementation (nested or flattened)
+      const cdata = def.CONSTANT_DATA;
+      if (Array.isArray(cdata[0])) {
+        expect(cdata).toEqual([[0], [Math.PI / 2], [-Math.PI / 2], [Math.PI / 2], [Math.PI], [-Math.PI / 2]]);
+      } else {
+        expect(cdata).toEqual([0, Math.PI / 2, -Math.PI / 2, Math.PI / 2, Math.PI, -Math.PI / 2]);
+      }
+      
+      const array = new Float32Array(20);
+      const ctx = { array };
+      NodeDiamondProgram.prototype.processVisibleItem.call(
+        ctx, 0, 0, { x: 12, y: 34, size: 5, color: '#ff0000' } as unknown as NodeDisplayData
+      );
+      
+      expect(array[0]).toBe(12);
+      expect(array[1]).toBe(34);
+      expect(array[2]).toBe(5);
+    });
+
+    it('createLensAnimator calls animateNodes with done wrapper, clamps duration 0 to 1, and does not mutate targets', () => {
+      const cancelPrev = vi.fn();
+      vi.mocked(animateNodes).mockReturnValue(cancelPrev as unknown as ReturnType<typeof animateNodes>);
+
+      const graphMock = { hasNode: (id: string) => id !== 'n_missing' } as unknown as Graph;
+      const originalTargets = { n1: { x: 1, y: 1 }, n_missing: { x: 2, y: 2 } };
+      const targets = { ...originalTargets };
+      
+      const animator = createLensAnimator();
+      
+      animator.animate(graphMock, targets, { duration: 0 });
+      expect(animateNodes).toHaveBeenCalledWith(
+        graphMock,
+        { n1: { x: 1, y: 1 } },
+        expect.objectContaining({ duration: 1 }), // clamped
+        expect.any(Function)
+      );
+      
+      expect(targets).toEqual(originalTargets);
+      
+      const doneCb = vi.mocked(animateNodes).mock.calls[0][3] as () => void;
+      
+      // Simulate natural completion
+      doneCb();
+      
+      animator.cancel();
+      expect(cancelPrev).not.toHaveBeenCalled(); // cancelCallback was cleared by doneCb
+    });
+  });
+});

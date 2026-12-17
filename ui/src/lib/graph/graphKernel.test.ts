@@ -1,0 +1,286 @@
+import { describe, expect, it, vi, afterEach } from 'vitest';
+import { computeFermatLayout } from './fermatLayout';
+import { computeCommunityHulls, convexHullAndrew, expandPolygonFromCentroid } from './communityHulls';
+import { tarjanSCC } from './tarjanScc';
+import { buildCausalDagLevels, selectColdStartDagNodes } from './causalDag';
+import { assignParallelEdgeCurves } from './edgeCurves';
+import { dimHexColor } from './colorDim';
+
+// Using actual type locations instead of dummy types
+import type { Pulse, Neuron, CognitiveGraphResponse } from '../../components/cortex/types';
+import type { CognitiveTopologyResponse } from '../../api/types';
+import type { GraphKernelEdge, Point2D } from './types';
+
+function pointInPolygon(point: Point2D, vs: Point2D[]) {
+  const x = point.x, y = point.y;
+  let inside = false;
+  for (let i = 0, j = vs.length - 1; i < vs.length; j = i++) {
+    const xi = vs[i].x, yi = vs[i].y;
+    const xj = vs[j].x, yj = vs[j].y;
+    const intersect = ((yi > y) != (yj > y))
+        && (x < (xj - xi) * (y - yi) / (yj - yi) + xi);
+    if (intersect) inside = !inside;
+  }
+  return inside;
+}
+
+describe('graphKernel (T-11)', () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  describe('fermatLayout', () => {
+    it('is deterministic without Math.random', () => {
+      const spy = vi.spyOn(Math, 'random');
+      const nodes = [{ id: '1', degree: 1, community: 'C0' }, { id: '2', degree: 1, community: 'C0' }];
+      const layout1 = computeFermatLayout(nodes, { mode: 'nebulae' });
+      const layout2 = computeFermatLayout(nodes, { mode: 'nebulae' });
+      expect(spy).not.toHaveBeenCalled();
+      expect(layout1).toEqual(layout2);
+    });
+
+    it('orbit mode 560 <= Math.hypot(x,y) <= 720 and multi-community hulls do NOT enclose (0,0)', () => {
+      const nodes = [
+        { id: '1', degree: 1, community: 'C0' }, { id: '2', degree: 1, community: 'C0' }, { id: '3', degree: 1, community: 'C0' },
+        { id: '4', degree: 1, community: 'C1' }, { id: '5', degree: 1, community: 'C1' }, { id: '6', degree: 1, community: 'C1' },
+        { id: '7', degree: 1, community: 'C2' }, { id: '8', degree: 1, community: 'C2' }, { id: '9', degree: 1, community: 'C2' }
+      ];
+      const layout = computeFermatLayout(nodes, { mode: 'orbit' });
+      
+      expect(layout.has('1')).toBe(true);
+      
+      for (const pt of layout.values()) {
+        const d = Math.hypot(pt.x, pt.y);
+        expect(d).toBeGreaterThanOrEqual(560);
+        expect(d).toBeLessThanOrEqual(720);
+      }
+      
+      const groups = [
+        { id: 'C0', label: 'C0', points: [layout.get('1')!, layout.get('2')!, layout.get('3')!] },
+        { id: 'C1', label: 'C1', points: [layout.get('4')!, layout.get('5')!, layout.get('6')!] },
+        { id: 'C2', label: 'C2', points: [layout.get('7')!, layout.get('8')!, layout.get('9')!] }
+      ];
+      const hulls = computeCommunityHulls(groups, 1.0);
+      
+      for (const hull of hulls) {
+        expect(pointInPolygon({ x: 0, y: 0 }, hull.polygon)).toBe(false);
+      }
+    });
+
+    it('small-wedge >= 130 nodes stays inside angular wedge (<= 0.85 * Math.PI)', () => {
+      const nodes = [{ id: 't1', degree: 1, community: 'C1' }];
+      for (let i = 0; i < 130; i++) {
+        nodes.push({ id: `c0_${i}`, degree: 1, community: 'C0' });
+      }
+      const layout = computeFermatLayout(nodes, { mode: 'orbit' });
+      
+      let minAngle = Infinity;
+      let maxAngle = -Infinity;
+      for (let i = 0; i < 130; i++) {
+        const pt = layout.get(`c0_${i}`)!;
+        let a = Math.atan2(pt.y, pt.x);
+        if (a < 0) a += 2 * Math.PI;
+        if (a < minAngle) minAngle = a;
+        if (a > maxAngle) maxAngle = a;
+      }
+      
+      let spread = maxAngle - minAngle;
+      if (spread > Math.PI) spread = 2 * Math.PI - spread; // wrapped
+      expect(spread).toBeLessThanOrEqual(0.85 * Math.PI);
+    });
+
+    it('nebulae mode with 13 communities keeps global centroid distinct from C10/C11', () => {
+      const nodes = [];
+      for (let c = 0; c <= 11; c++) {
+        nodes.push({ id: `c${c}_1`, degree: 1, community: `C${c}` });
+      }
+      nodes.push({ id: 'g1', degree: 1, community: 'global' });
+      const layout = computeFermatLayout(nodes, { mode: 'nebulae' });
+      
+      const gPt = layout.get('g1')!;
+      const c10Pt = layout.get('c10_1')!;
+      const c11Pt = layout.get('c11_1')!;
+      
+      expect(Math.hypot(gPt.x - c10Pt.x, gPt.y - c10Pt.y)).toBeGreaterThan(50);
+      expect(Math.hypot(gPt.x - c11Pt.x, gPt.y - c11Pt.y)).toBeGreaterThan(50);
+    });
+
+    it('handles 0-node and 1-node inputs', () => {
+      expect(computeFermatLayout([], { mode: 'orbit' }).size).toBe(0);
+      const single = computeFermatLayout([{ id: '1', degree: 0, community: 'C0' }], { mode: 'orbit' });
+      expect(single.get('1')).toBeDefined();
+    });
+  });
+
+  describe('communityHulls', () => {
+    it('convexHullAndrew filters NaN points and expandPolygonFromCentroid expands 1.15x', () => {
+      const pts = [{ x: NaN, y: 0 }, { x: 0, y: 0 }, { x: 10, y: 0 }, { x: 0, y: 10 }];
+      const hull = convexHullAndrew(pts);
+      expect(hull.length).toBeGreaterThan(0);
+      for (const pt of hull) {
+        expect(Number.isFinite(pt.x)).toBe(true);
+        expect(Number.isFinite(pt.y)).toBe(true);
+      }
+      const expanded = expandPolygonFromCentroid([{ x: 0, y: 0 }, { x: 10, y: 0 }, { x: 0, y: 10 }], 1.15);
+      expect(expanded.length).toBe(3);
+      expect(expanded[0].x).toBeLessThan(0);
+    });
+
+    it('computeCommunityHulls drops < 3 point communities and collinear points', () => {
+      const groups = [
+        { id: 'C1', label: 'C1', points: [{x:0,y:0}, {x:1,y:1}] }, // < 3
+        { id: 'C2', label: 'C2', points: [{x:0,y:0}, {x:10,y:0}, {x:20,y:20}, {x:30,y:20}, {x:20,y:30}] },
+        { id: 'Collinear', label: 'Collinear', points: [{ x: 0, y: 0 }, { x: 5, y: 5 }, { x: 10, y: 10 }] }
+      ];
+      
+      const hulls = computeCommunityHulls(groups, 1.15);
+      expect(hulls.find(h => h.id === 'C1')).toBeUndefined();
+      expect(hulls.find(h => h.id === 'Collinear')).toBeUndefined();
+      expect(hulls.find(h => h.id === 'C2')).toBeDefined();
+    });
+  });
+
+  describe('tarjanSCC and causalDag', () => {
+    it('tarjanSCC resolves components', () => {
+      const map = new Map<string, string[]>([
+        ['A', ['B']],
+        ['B', ['A', 'C']],
+        ['C', []]
+      ]);
+      const sccs = tarjanSCC(['A', 'B', 'C'], map);
+      expect(sccs.some(scc => scc.includes('A') && scc.includes('B'))).toBe(true);
+      expect(sccs.some(scc => scc.includes('C') && scc.length === 1)).toBe(true);
+      expect(sccs.length).toBeGreaterThan(0);
+    });
+
+    it('buildCausalDagLevels resolves cycle and checks LR / UD directions', () => {
+      const nodes = [
+        { id: 'A', degree: 1, community: 'C0' },
+        { id: 'B', degree: 2, community: 'C0' },
+        { id: 'C', degree: 1, community: 'C0' },
+        { id: 'GlobalNode', degree: 0, community: 'global' }
+      ];
+      const edges = [
+        { id: 'e1', source: 'A', target: 'B' },
+        { id: 'e2', source: 'B', target: 'C' },
+        { id: 'e3', source: 'C', target: 'B' } // cycle
+      ];
+
+      const resLR = buildCausalDagLevels(nodes, edges, { direction: 'LR' });
+      expect(resLR.ranks.get('A')).toBe(0);
+      expect(resLR.ranks.get('B')).toBe(1);
+      expect(resLR.ranks.get('C')).toBe(1);
+      
+      const nA = resLR.nodes.find(n => n.id === 'A')!;
+      const nB = resLR.nodes.find(n => n.id === 'B')!;
+      expect(nB.x).toBeGreaterThan(nA.x);
+
+      const resUD = buildCausalDagLevels(nodes, edges, { direction: 'UD' });
+      const nA_UD = resUD.nodes.find(n => n.id === 'A')!;
+      const nB_UD = resUD.nodes.find(n => n.id === 'B')!;
+      expect(nB_UD.y).toBeGreaterThan(nA_UD.y);
+    });
+    
+    it('buildCausalDagLevels with coldStart: true excludes global isolates', () => {
+      const nodes = [
+        { id: '1', degree: 0, community: 'C0' },
+        { id: '2', degree: 0, community: 'C0' },
+        { id: 'g1', degree: 0, community: 'global' }
+      ];
+      const res = buildCausalDagLevels(nodes, [], { coldStart: true });
+      expect(res.nodes.find(n => n.id === '1')).toBeDefined();
+      expect(res.nodes.find(n => n.id === '2')).toBeDefined();
+      expect(res.nodes.find(n => n.id === 'g1')).toBeUndefined();
+    });
+
+    it('selectColdStartDagNodes keeps C0 or largest non-global community, excludes global isolates', () => {
+      const nodes = [
+        { id: '1', degree: 0, community: 'C0' },
+        { id: '2', degree: 0, community: 'global' }
+      ];
+      const edges: GraphKernelEdge[] = [];
+      const selected = selectColdStartDagNodes(nodes, edges);
+      expect(selected.map(n => n.id)).toEqual(['1']);
+      
+      const allGlobal = [
+        { id: 'g1', degree: 0, community: 'global' }, 
+        { id: 'g2', degree: 0, community: 'global' }
+      ];
+      expect(selectColdStartDagNodes(allGlobal, [])).toEqual([]);
+    });
+  });
+
+  describe('edgeCurves', () => {
+    it('assignParallelEdgeCurves assigns opposite curvatures to same direction and respects max curvature', () => {
+      const edges = [
+        { id: 'e1', source: 'A', target: 'B' },
+        { id: 'e2', source: 'A', target: 'B' },
+        { id: 'e3', source: 'A', target: 'B' },
+        { id: 'e4', source: 'A', target: 'B' },
+        { id: 'e5', source: 'A', target: 'B' },
+        { id: 'e6', source: 'A', target: 'B' }
+      ];
+      const result = assignParallelEdgeCurves(edges);
+      
+      const e1Res = result.find(e => e.edgeId === 'e1')!;
+      const e2Res = result.find(e => e.edgeId === 'e2')!;
+      
+      expect(e1Res.curvature! * e2Res.curvature!).toBeLessThan(0); // opposite signs
+      expect(e1Res.curvature).not.toEqual(e2Res.curvature);
+      
+      for (const res of result) {
+        expect(Math.abs(res.curvature!)).toBeLessThanOrEqual(0.75);
+      }
+    });
+
+    it('assignParallelEdgeCurves handles self loops', () => {
+      const edges = [
+        { id: 'loop', source: 'A', target: 'A' },
+        { id: 'loop2', source: 'A', target: 'A' }
+      ];
+      const result = assignParallelEdgeCurves(edges);
+      expect(result[0].type).toBe('line');
+      expect(result[0].direction).toBe('straight');
+      expect(result[0].curvature).toBe(0);
+      expect(result[1].type).toBe('line');
+      expect(result[1].direction).toBe('straight');
+      expect(result[1].curvature).toBe(0);
+    });
+  });
+
+  describe('colorDim', () => {
+    it('dimHexColor interpolates toward #080d17', () => {
+      const orig = '#ffffff';
+      const orig2 = '#fff';
+      const orig3 = '#ffffffff';
+      const dimmed = dimHexColor(orig, 0.5);
+      expect(dimmed).not.toBe(orig);
+      expect(dimmed).not.toBe('#080d17');
+      expect(dimHexColor(orig2, 0.5)).toBeDefined();
+      expect(dimHexColor(orig3, 0.5)).toBeDefined();
+      expect(dimHexColor('invalid', 0.5)).toBe('#080d17');
+      expect(dimHexColor('#12zzzz', 0.5)).toBe('#080d17');
+    });
+  });
+
+  describe('Type checking', () => {
+    it('verifies type contracts', () => {
+      const pulse1: Pulse = { neuron_id: 'event:1', neuron_type: 'event', score: 1, injected: true };
+      const n2: Neuron = { id: 'fix:1', type: 'fix', heat: 1, payload: {} };
+      const cgr: CognitiveGraphResponse = { neurons: [], total: 0, executive_heat: { 'tool:select_agent': 2 } };
+      
+      const ctr: CognitiveTopologyResponse = {
+        nodes: [{ id: 'service:kargo', type: 'Service', label: 'kargo', properties: {}, heat: 0, degree: 0, community: 'C0', community_id: '0', store_origin: 'pg' }],
+        edges: [{ id: 'a--DEPENDS_ON--b', source: 'a', target: 'b', rel_type: 'DEPENDS_ON', weight: 1, evidence: 'e', source_event_id: 'evt-1', store_origin: 'pg' }],
+        communities: [{ id: 'C0', label: 'C0', node_count: 1, services: ['service:kargo'], is_global: false }],
+        stats: { node_count: 1, edge_count: 0, community_count: 1, kg_degraded: false, cache_hit: false },
+        kg_degraded: false, days: 30, generated_at: 123
+      };
+      
+      expect(pulse1.neuron_type).toBe('event');
+      expect(n2.type).toBe('fix');
+      expect(cgr.executive_heat).toBeDefined();
+      expect(ctr.stats.node_count).toBeDefined();
+    });
+  });
+});

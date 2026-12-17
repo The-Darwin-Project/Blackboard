@@ -100,3 +100,9 @@ docs/agents.md
 docs/architecture.md
 ui/src/testUtils/**
 ui/src/testSetup.ts
+
+# UI dev-only mock fixtures & dev harness (VMER-2725 PR 3)
+ui/src/components/ops/MockConversationFeed.tsx
+ui/src/components/ops/mockData.ts
+ui/src/components/cortex/mockCortexData.ts
+ui/src/components/cortex/CortexDevPage.tsx
