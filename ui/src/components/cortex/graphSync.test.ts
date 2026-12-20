@@ -381,5 +381,30 @@ describe('graphMerge & graphSync pure invariants (T-13c)', () => {
       expect(Math.hypot(activePt.x, activePt.y)).toBeCloseTo(RING.events, 3);
       expect(Math.hypot(merged.targetPositions['service:kargo'].x, merged.targetPositions['service:kargo'].y)).toBeLessThan(RING.events);
     });
+
+    it('caps rendered community hulls to MAX_ORBIT_DISCS (12) when an older backend returns >12 communities', () => {
+      const nodes = Array.from({ length: 15 }, (_, i) => [0, 1, 2].map((j) => ({
+        id: `service:svc-${i}-${j}`,
+        type: 'Service' as const,
+        label: `svc-${i}-${j}`,
+        properties: {},
+        heat: 0,
+        degree: 1,
+        community: `C${i}`,
+        community_id: String(i),
+        store_origin: 'pg' as const,
+      }))).flat();
+      const merged = buildMergedGraphData({
+        neurons: [],
+        topology: makeTopology(nodes),
+        view: 'orbit',
+        includeEvents: false,
+      });
+      const graph = new MultiGraph();
+      const ws = makeWorkingSet();
+      const { hulls } = syncGraphInPlace(graph, merged, ws);
+      expect(hulls.length).toBe(12);
+      expect(hulls.some((h) => h.id === 'C12' || h.id === 'C13' || h.id === 'C14')).toBe(false);
+    });
   });
 });

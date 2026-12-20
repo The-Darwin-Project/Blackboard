@@ -99,7 +99,16 @@ const CortexToolbar: FC<CortexToolbarProps> = ({
   lookupError = null,
 }) => {
   const [lookupOpen, setLookupOpen] = useState(false);
-  const showLookup = lookupOpen || Boolean(lookupError);
+  const [hiddenError, setHiddenError] = useState<string | null>(null);
+  const showLookup = lookupOpen || (Boolean(lookupError) && lookupError !== hiddenError);
+  const toggleLookup = () => {
+    if (showLookup) {
+      setLookupOpen(false);
+      if (lookupError) setHiddenError(lookupError);
+    } else {
+      setLookupOpen(true);
+    }
+  };
   const clusterPills = communities.filter(c => !c.is_global).slice(0, 12);
   const hasGlobalEntry = communities.some(c => c.is_global || c.id === 'global');
 
@@ -242,7 +251,7 @@ const CortexToolbar: FC<CortexToolbarProps> = ({
             <button
               type="button"
               aria-expanded={showLookup}
-              onClick={() => setLookupOpen(prev => !prev)}
+              onClick={toggleLookup}
               className={`inline-flex items-center gap-1 ${pillCls(showLookup)}`}
               title="Look up an off-ring node by ID"
             >
@@ -267,7 +276,10 @@ const CortexToolbar: FC<CortexToolbarProps> = ({
                   onChange={e => onLookupIdChange?.(e.target.value)}
                   onKeyDown={e => {
                     if (e.key === 'Enter') onLookupSubmit();
-                    if (e.key === 'Escape') setLookupOpen(false);
+                    if (e.key === 'Escape') {
+                      setLookupOpen(false);
+                      if (lookupError) setHiddenError(lookupError);
+                    }
                   }}
                   placeholder="Lookup off-ring by ID..."
                   aria-label="Lookup off-ring neuron ID"

@@ -6,7 +6,7 @@
 // 4. [Constraint]: DAG mode pre-filters via selectColdStartDagNodes (focused) or degree>0 (all), never coldStart:true.
 import { NEURON_COLORS, AGENT_NEURON_COLORS, DOMAIN_NEURON_COLORS, SKILL_TAG_COLORS } from '../../constants/colors';
 import { getExecutiveNeurons, getStructuralEdges, eventColor, PHASE_SKILL_FOLDERS } from './cortex-constants';
-import { computeFermatLayout } from '../../lib/graph/fermatLayout';
+import { computeFermatLayout, ORBIT_EVEN_TIER_R, ORBIT_ODD_TIER_R } from '../../lib/graph/fermatLayout';
 import { buildCausalDagLevels, selectColdStartDagNodes } from '../../lib/graph/causalDag';
 import { assignParallelEdgeCurves } from '../../lib/graph/edgeCurves';
 import { dimHexColor, STAGE_BG_HEX } from '../../lib/graph/colorDim';
@@ -15,7 +15,7 @@ import type { DagDirection, GraphKernelEdge, GraphKernelNode } from '../../lib/g
 import type { Neuron } from './types';
 
 export type CortexView = 'orbit' | 'nebulae' | 'dag';
-export const RING = { executive: 280, skills: 460, knowledge: { min: 560, max: 800 }, events: 1140 } as const;
+export const RING = { executive: 280, skills: 460, knowledge: { min: ORBIT_EVEN_TIER_R, max: ORBIT_ODD_TIER_R }, events: 1140 } as const;
 const SERVICE_BORDER_COLOR = '#93c5fd';
 const EXEC_TYPES = new Set(['tool', 'phase', 'agent', 'domain', 'thinking']);
 
@@ -143,7 +143,7 @@ export function buildMergedGraphData(input: MergeGraphInput): MergedGraphData {
     allowedIds = new Set(dag.nodes.map((n) => n.id));
     for (const dn of dag.nodes) posMap.set(dn.id, { x: dn.x, y: dn.y });
   } else {
-    posMap = computeFermatLayout(kNodes, view === 'orbit' ? { mode: 'orbit', innerRadius: RING.knowledge.min, outerRadius: RING.knowledge.max } : { mode: 'nebulae' });
+    posMap = computeFermatLayout(kNodes, { mode: view });
   }
 
   const nodes: MergedNode[] = [];

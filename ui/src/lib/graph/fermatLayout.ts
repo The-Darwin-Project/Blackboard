@@ -8,9 +8,9 @@
 import type { GraphKernelNode, FermatLayoutOptions, Point2D } from './types';
 
 const GOLDEN_ANGLE = Math.PI * (3 - Math.sqrt(5));
-const MAX_ORBIT_DISCS = 12;
-const ORBIT_EVEN_TIER_R = 670;
-const ORBIT_ODD_TIER_R = 860;
+export const MAX_ORBIT_DISCS = 12;
+export const ORBIT_EVEN_TIER_R = 670;
+export const ORBIT_ODD_TIER_R = 860;
 const MAX_ORBIT_DISC_R = 115;
 const DUST_BELT_INNER_R = 980;
 const DUST_BELT_OUTER_R = 1040;

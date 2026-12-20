@@ -66,13 +66,20 @@ function extractNeuronSearchText(n: Neuron): string {
     .toLowerCase();
 }
 
+function isEventFocus(id: string | null): boolean {
+  return Boolean(id && (id.startsWith('event:') || id.startsWith('memory:')));
+}
+
 const CortexPage: FC = () => {
   const [searchParams, setSearchParams] = useSearchParams();
   const view = parseViewParam(searchParams.get('view'));
   const rawFocusParam = searchParams.get('focus');
-  const [includeEvents, setIncludeEvents] = useState(() =>
-    Boolean(rawFocusParam && (rawFocusParam.startsWith('event:') || rawFocusParam.startsWith('memory:'))),
-  );
+  const [includeEvents, setIncludeEvents] = useState(() => isEventFocus(rawFocusParam));
+  const [lastFocusParam, setLastFocusParam] = useState(rawFocusParam);
+  if (rawFocusParam !== lastFocusParam) {
+    setLastFocusParam(rawFocusParam);
+    if (isEventFocus(rawFocusParam)) setIncludeEvents(true);
+  }
   const [dagDirection, setDagDirection] = useState<DagDirection>('LR');
   const [dagScope, setDagScope] = useState<DagScope>('focused');
   const [searchQuery, setSearchQuery] = useState('');
@@ -235,6 +242,7 @@ const CortexPage: FC = () => {
 
   const handleSelectNode = useCallback((nodeId: string) => {
     const canonicalId = resolveCanonicalPulseId(nodeId, aliasToCanonicalMap);
+    if (isEventFocus(canonicalId)) setIncludeEvents(true);
     setLookupError(null);
     setFailedLookupId(null);
     if (knownNodeIds.has(canonicalId) || lookupNeuron?.id === canonicalId) {
@@ -300,6 +308,7 @@ const CortexPage: FC = () => {
     inFlightLookupRef.current = null;
     setFailedLookupId(null);
     setSelectedEdgeId(null);
+    setIncludeEvents(true);
     setRailOpen(true);
     setActiveTab('inspector');
     setSearchParams(prev => {
@@ -322,6 +331,9 @@ const CortexPage: FC = () => {
     try {
       const neuron = await fetchOffRingNeuron(lookupCollection, id);
       const canonicalId = resolveCanonicalPulseId(neuron.id, aliasToCanonicalMap);
+      if (lookupCollection === 'event' || lookupCollection === 'memory' || isEventFocus(canonicalId)) {
+        setIncludeEvents(true);
+      }
       setLookupNeuron(canonicalId === neuron.id ? neuron : { ...neuron, id: canonicalId });
       setSelectedEdgeId(null);
       setRailOpen(true);

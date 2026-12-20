@@ -36,7 +36,17 @@ vi.mock('./CortexGraph', () => ({
 }));
 
 vi.mock('./CortexLiveFeed', () => ({ default: () => <div data-testid="mock-live-feed" /> }));
-vi.mock('./EventDrillDown', () => ({ default: () => <div data-testid="mock-event-drilldown" /> }));
+vi.mock('./EventDrillDown', () => ({
+  default: ({ eventId, onTraceCausalDag }: { eventId: string; onTraceCausalDag?: (id: string) => void }) => (
+    <div data-testid="mock-event-drilldown">
+      {onTraceCausalDag && (
+        <button type="button" onClick={() => onTraceCausalDag(eventId)}>
+          Trace Causal Lineage in DAG
+        </button>
+      )}
+    </div>
+  ),
+}));
 vi.mock('../MarkdownViewer', () => ({ default: () => null }));
 
 const mockState = {
@@ -423,5 +433,49 @@ describe('CortexPage Unified 3-Lens Cutover (T-13a / T-13b / T-13d)', () => {
     renderCortexRoute('/cortex?focus=memory:uuid-mem-1');
     await waitFor(() => expect(capturedGraphProps.current?.includeEvents).toBe(true));
     expect(useCognitiveTopologySpy).toHaveBeenCalledWith({ days: 30, includeEvents: true });
+  });
+
+  it('enables includeEvents when Trace Causal Lineage in DAG is clicked from EventDrillDown', async () => {
+    mockState.activeEvents = [{ id: 'evt-trace-99', status: 'active', service: 'kargo' } as ActiveEvent];
+    renderCortexRoute('/cortex');
+    await waitFor(() => expect(capturedGraphProps.current?.includeEvents).toBe(false));
+
+    fireEvent.click(screen.getByRole('button', { name: /evt-trac/i }));
+    const traceBtn = await screen.findByRole('button', { name: /Trace Causal Lineage in DAG/i });
+    fireEvent.click(traceBtn);
+
+    await waitFor(() => expect(capturedGraphProps.current?.view).toBe('dag'));
+    await waitFor(() => expect(capturedGraphProps.current?.includeEvents).toBe(true));
+    expect(screen.getByTestId('location-probe').textContent).toContain('focus=event%3Aevt-trace-99');
+  });
+
+  it('enables includeEvents on off-ring event lookup and lets ID Lookup collapse while lookupError is displayed', async () => {
+    getKnowledgeById.mockRejectedValueOnce(new Error('not found'));
+    getMemory.mockResolvedValue({
+      id: 'uuid-evt-lookup',
+      payload: { event_id: 'evt-lookup-1', service: 'kargo', symptom: 'Looked up event' },
+    });
+    renderCortexRoute('/cortex');
+    await waitFor(() => expect(capturedGraphProps.current?.includeEvents).toBe(false));
+
+    const toggleBtn = screen.getByRole('button', { name: /ID Lookup/i });
+    fireEvent.click(toggleBtn);
+    const input = screen.getByPlaceholderText('Lookup off-ring by ID...');
+    fireEvent.change(input, { target: { value: 'missing-fact' } });
+    fireEvent.click(screen.getByRole('button', { name: /Look up off-ring neuron/i }));
+    await waitFor(() => expect(screen.getByText(/No knowledge found for "missing-fact"/)).toBeInTheDocument());
+
+    // Collapsing works even while lookupError is set
+    fireEvent.click(toggleBtn);
+    expect(screen.queryByPlaceholderText('Lookup off-ring by ID...')).toBeNull();
+    expect(toggleBtn.getAttribute('aria-expanded')).toBe('false');
+
+    // Re-open, look up an event ID, and confirm includeEvents flips true
+    fireEvent.click(toggleBtn);
+    fireEvent.change(screen.getByLabelText('Off-ring collection'), { target: { value: 'event' } });
+    fireEvent.change(screen.getByPlaceholderText('Lookup off-ring by ID...'), { target: { value: 'evt-lookup-1' } });
+    fireEvent.click(screen.getByRole('button', { name: /Look up off-ring neuron/i }));
+    await waitFor(() => expect(getMemory).toHaveBeenCalledWith('evt-lookup-1'));
+    await waitFor(() => expect(capturedGraphProps.current?.includeEvents).toBe(true));
   });
 });
