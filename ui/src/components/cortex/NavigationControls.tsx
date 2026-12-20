@@ -3,13 +3,14 @@
 // 1. [Pattern]: StrictMode-safe one-shot auto-fit (marks fitted inside callback, skipped when focusNodeId is set)
 //    + smooth camera pan on focusNodeId/focusTarget change.
 // 2. [Constraint]: Cleans up pending auto-fit timeout on unmount; icon buttons carry explicit aria-labels.
-import { useEffect, useRef, type CSSProperties, type FC } from 'react';
+import { useEffect, useRef, type CSSProperties, type FC, type RefObject } from 'react';
 import { useSigma } from '@react-sigma/core';
 import { DEFAULT_LENS_DURATION_MS } from './lensAnimator';
 
 export interface NavigationControlsProps {
   focusNodeId?: string | null;
   focusTarget?: { x: number; y: number } | null;
+  lensTransitionUntilRef?: RefObject<number>;
 }
 
 const navBtnStyle: CSSProperties = {
@@ -26,7 +27,7 @@ const navBtnStyle: CSSProperties = {
   padding: 0,
 };
 
-export const NavigationControls: FC<NavigationControlsProps> = ({ focusNodeId, focusTarget }) => {
+export const NavigationControls: FC<NavigationControlsProps> = ({ focusNodeId, focusTarget, lensTransitionUntilRef }) => {
   const sigma = useSigma();
   const fitted = useRef(false);
 
@@ -53,17 +54,20 @@ export const NavigationControls: FC<NavigationControlsProps> = ({ focusNodeId, f
     };
     const curX = graph.getNodeAttribute(focusNodeId, 'x') as number | undefined;
     const curY = graph.getNodeAttribute(focusNodeId, 'y') as number | undefined;
-    const needsSettle = Boolean(
+    const fallbackNeedsSettle = Boolean(
       focusTarget && curX !== undefined && curY !== undefined
       && (Math.abs(curX - focusTarget.x) > 1 || Math.abs(curY - focusTarget.y) > 1),
     );
+    const needsSettle = lensTransitionUntilRef
+      ? performance.now() < (lensTransitionUntilRef.current ?? 0)
+      : fallbackNeedsSettle;
     if (!needsSettle) {
       pan();
       return;
     }
     const t = window.setTimeout(pan, DEFAULT_LENS_DURATION_MS + 30);
     return () => window.clearTimeout(t);
-  }, [sigma, focusNodeId, focusTarget]);
+  }, [sigma, focusNodeId, focusTarget, lensTransitionUntilRef]);
 
   const zoomIn = () => sigma.getCamera().animatedZoom({ duration: 200, factor: 1.5 });
   const zoomOut = () => sigma.getCamera().animatedUnzoom({ duration: 200, factor: 1.5 });

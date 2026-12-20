@@ -1,12 +1,13 @@
 // BlackBoard/ui/src/components/cortex/graphMerge.ts
 // @ai-rules:
-// 1. [Constraint]: Pure data prep (zero Sigma/DOM). Normalizes PascalCase TopologyNode.type to lowercase.
+// 1. [Constraint]: Pure data prep (zero Sigma/DOM). Normalizes PascalCase TopologyNode.type to lowercase;
+//    strips synthetic 'global' hub node and its spoke edges.
 // 2. [Pattern]: Builds aliasToCanonicalMap (qdrant_alias -> event:{id}); suppresses event/fix/memory:* when !includeEvents.
 // 3. [Gotcha]: Service nodes MUST set explicit non-#000000 borderColor (NodeBorderProgram defaults to #000000).
 // 4. [Constraint]: DAG mode pre-filters via selectColdStartDagNodes (focused) or degree>0 (all), never coldStart:true.
 import { NEURON_COLORS, AGENT_NEURON_COLORS, DOMAIN_NEURON_COLORS, SKILL_TAG_COLORS } from '../../constants/colors';
 import { getExecutiveNeurons, getStructuralEdges, eventColor, PHASE_SKILL_FOLDERS } from './cortex-constants';
-import { computeFermatLayout, ORBIT_EVEN_TIER_R, ORBIT_ODD_TIER_R } from '../../lib/graph/fermatLayout';
+import { computeFermatLayout, DUST_BELT_OUTER_R, ORBIT_EVEN_TIER_R, ORBIT_ODD_TIER_R } from '../../lib/graph/fermatLayout';
 import { buildCausalDagLevels, selectColdStartDagNodes } from '../../lib/graph/causalDag';
 import { assignParallelEdgeCurves } from '../../lib/graph/edgeCurves';
 import { dimHexColor, STAGE_BG_HEX } from '../../lib/graph/colorDim';
@@ -15,9 +16,26 @@ import type { DagDirection, GraphKernelEdge, GraphKernelNode } from '../../lib/g
 import type { Neuron } from './types';
 
 export type CortexView = 'orbit' | 'nebulae' | 'dag';
-export const RING = { executive: 280, skills: 460, knowledge: { min: ORBIT_EVEN_TIER_R, max: ORBIT_ODD_TIER_R }, events: 1140 } as const;
+export const RING = { executive: 280, skills: 460, knowledge: { min: ORBIT_EVEN_TIER_R, max: ORBIT_ODD_TIER_R }, events: DUST_BELT_OUTER_R + 120 } as const;
 const SERVICE_BORDER_COLOR = '#93c5fd';
 const EXEC_TYPES = new Set(['tool', 'phase', 'agent', 'domain', 'thinking']);
+
+export function computeActiveEventRadius(view: CortexView, maxPosRadius: number): number {
+  if (view === 'nebulae' && Number.isFinite(maxPosRadius) && maxPosRadius > 0) {
+    return Math.max(RING.events, Math.ceil(maxPosRadius + 140));
+  }
+  return RING.events;
+}
+
+function softenGlobalDust(rawSize: number, rawColor: string, community: string, nt: string): { size: number; color: string } {
+  if (community === 'global' && nt !== 'service' && nt !== 'event') {
+    return {
+      size: Math.max(2, Math.round(rawSize * 0.72 * 10) / 10),
+      color: dimHexColor(rawColor, 0.28, STAGE_BG_HEX),
+    };
+  }
+  return { size: rawSize, color: rawColor };
+}
 
 export interface MergeGraphInput {
   neurons: Neuron[]; executiveHeat?: Record<string, number>; topology?: CognitiveTopologyResponse | null;
@@ -87,17 +105,19 @@ export function buildMergedGraphData(input: MergeGraphInput): MergedGraphData {
   const candidates = new Map<string, { id: string; degree: number; heat: number; community: string; communityId?: string; attrs: Omit<MergedNodeAttrs, 'x' | 'y'> }>();
 
   for (const tn of topology?.nodes ?? []) {
+    if (tn.id === 'global') continue;
     if (tn.qdrant_alias) aliasToCanonicalMap.set(tn.qdrant_alias, tn.id);
     const nt = normalizeTopologyType(tn.type);
-    if (nt === 'service') serviceCommMap.set(tn.id, tn.community || 'global');
+    const community = tn.community || 'global';
+    if (nt === 'service') serviceCommMap.set(tn.id, community);
     if (!includeEvents && (nt === 'event' || nt === 'fix')) continue;
-    const size = getNeuronSize(tn.heat ?? 0, nt);
+    const { size, color } = softenGlobalDust(getNeuronSize(tn.heat ?? 0, nt), NEURON_COLORS[nt] ?? '#6b7280', community, nt);
     const shape = nt === 'service' ? 'border' : nt === 'event' ? 'diamond' : 'circle';
     candidates.set(tn.id, {
-      id: tn.id, degree: tn.degree ?? 0, heat: tn.heat ?? 0, community: tn.community || 'global', communityId: tn.community_id,
+      id: tn.id, degree: tn.degree ?? 0, heat: tn.heat ?? 0, community, communityId: tn.community_id,
       attrs: {
-        size, trueBaseSize: size, color: NEURON_COLORS[nt] ?? '#6b7280', label: tn.label || tn.id.split(':')[1]?.slice(0, 20) || tn.id.slice(0, 15),
-        type: shape, neuronType: nt, community: tn.community || 'global', fixed: true, ring: 'knowledge',
+        size, trueBaseSize: size, color, label: tn.label || tn.id.split(':')[1]?.slice(0, 20) || tn.id.slice(0, 15),
+        type: shape, neuronType: nt, community, fixed: true, ring: 'knowledge',
         ...(nt === 'service' ? { borderColor: SERVICE_BORDER_COLOR } : {}),
       },
     });
@@ -111,7 +131,12 @@ export function buildMergedGraphData(input: MergeGraphInput): MergedGraphData {
     if (existing) {
       if (n.heat > existing.heat) {
         existing.heat = n.heat;
-        const nextSize = getNeuronSize(existing.heat, existing.attrs.neuronType);
+        const { size: nextSize } = softenGlobalDust(
+          getNeuronSize(existing.heat, existing.attrs.neuronType),
+          existing.attrs.color,
+          existing.community,
+          existing.attrs.neuronType,
+        );
         existing.attrs.size = nextSize;
         existing.attrs.trueBaseSize = nextSize;
       }
@@ -120,10 +145,10 @@ export function buildMergedGraphData(input: MergeGraphInput): MergedGraphData {
     const rawSvc = typeof n.payload?.service === 'string' ? n.payload.service : '';
     const svcKey = rawSvc ? (rawSvc.startsWith('service:') ? rawSvc : `service:${rawSvc}`) : '';
     const community = (svcKey && serviceCommMap.get(svcKey)) || 'global';
-    const size = getNeuronSize(n.heat, n.type);
+    const { size, color } = softenGlobalDust(getNeuronSize(n.heat, n.type), getNeuronColor(n), community, n.type);
     candidates.set(n.id, {
       id: n.id, degree: 0, heat: n.heat, community,
-      attrs: { size, trueBaseSize: size, color: getNeuronColor(n), label: neuronLabel(n), type: 'circle', neuronType: n.type, community, fixed: true, ring: 'knowledge' },
+      attrs: { size, trueBaseSize: size, color, label: neuronLabel(n), type: 'circle', neuronType: n.type, community, fixed: true, ring: 'knowledge' },
     });
   }
 
@@ -176,15 +201,14 @@ export function buildMergedGraphData(input: MergeGraphInput): MergedGraphData {
     const size = getNeuronSize(n.heat, 'skill');
     pushNode(n.id, { x: RING.skills * Math.cos(a), y: RING.skills * Math.sin(a), size, trueBaseSize: size, color: n.heat === 0 ? dimHexColor(rawCol, 0.6, STAGE_BG_HEX) : rawCol, label: '', type: 'circle', neuronType: 'skill', fixed: true, ring: 'skill' });
   });
-  let activeEventRadius: number = RING.events;
+  let maxPosRadius = 0;
   if (view === 'nebulae' && posMap.size > 0) {
-    let maxPosRadius = 0;
     for (const pt of posMap.values()) {
       const r = Math.hypot(pt.x, pt.y);
       if (r > maxPosRadius) maxPosRadius = r;
     }
-    activeEventRadius = Math.max(RING.events, Math.ceil(maxPosRadius + 140));
   }
+  const activeEventRadius = computeActiveEventRadius(view, maxPosRadius);
   activeEvents.forEach((evt, i) => {
     const a = (i / Math.max(activeEvents.length, 1)) * 2 * Math.PI - Math.PI / 2;
     pushNode(evt.id, { x: activeEventRadius * Math.cos(a), y: activeEventRadius * Math.sin(a), size: 5, trueBaseSize: 5, color: eventColor(evt.id), label: evt.id.slice(0, 12), type: 'square', neuronType: 'event', fixed: true, ring: 'event' });

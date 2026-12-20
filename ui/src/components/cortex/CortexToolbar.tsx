@@ -1,10 +1,11 @@
 // BlackBoard/ui/src/components/cortex/CortexToolbar.tsx
 // @ai-rules:
 // 1. [Constraint]: Use explicit px text sizing (text-[10px]/text-[11px]) to stay crisp under html { font-size: 124% }.
-// 2. [Pattern]: Lens button labels match /Live Orbit/i, /Knowledge Nebulae/i, /Causal DAG/i for URL-synced lens ATDD contracts.
+// 2. [Pattern]: Lens button labels match /Live Orbit/i, /Knowledge Nebulae/i, /Causal DAG/i for URL-synced lens ATDD contracts;
+//    Motion Play/Pause toggle is disabled with aria-pressed="false" in 'dag' lens.
 // 3. [Gotcha]: Cluster pills render c.id as button text so getByRole('button', { name }) stays unambiguous; c.label is used only in title and <option> — prefer getByRole over broad getByText in tests.
 import { memo, useState, type FC } from 'react';
-import { AlertTriangle, Hash, RotateCcw, Search } from 'lucide-react';
+import { AlertTriangle, Hash, Pause, Play, RotateCcw, Search } from 'lucide-react';
 import type { TopologyCommunity } from '../../api/types';
 
 export type CortexViewLens = 'orbit' | 'nebulae' | 'dag';
@@ -26,6 +27,8 @@ export interface CortexToolbarProps {
   onDagScopeChange: (scope: DagScope) => void;
   includeEvents: boolean;
   onIncludeEventsChange: (include: boolean) => void;
+  physicsEnabled?: boolean;
+  onPhysicsToggle?: () => void;
   searchQuery: string;
   onSearchChange: (query: string) => void;
   typeFilter: string;
@@ -82,6 +85,8 @@ const CortexToolbar: FC<CortexToolbarProps> = ({
   onDagScopeChange,
   includeEvents,
   onIncludeEventsChange,
+  physicsEnabled,
+  onPhysicsToggle,
   searchQuery,
   onSearchChange,
   typeFilter,
@@ -111,6 +116,7 @@ const CortexToolbar: FC<CortexToolbarProps> = ({
   };
   const clusterPills = communities.filter(c => !c.is_global).slice(0, 12);
   const hasGlobalEntry = communities.some(c => c.is_global || c.id === 'global');
+  const motionActive = Boolean(physicsEnabled) && view !== 'dag';
 
   return (
     <div className="flex-shrink-0 bg-[#080d17] border-b border-slate-800/90 px-3 py-1.5 space-y-1.5 select-none">
@@ -207,6 +213,20 @@ const CortexToolbar: FC<CortexToolbarProps> = ({
           >
             Past Events
           </button>
+
+          {onPhysicsToggle && (
+            <button
+              type="button"
+              aria-pressed={motionActive}
+              disabled={view === 'dag'}
+              title={view === 'dag' ? 'Motion disabled in Causal DAG lens' : motionActive ? 'Pause orbital motion' : 'Resume orbital motion'}
+              onClick={onPhysicsToggle}
+              className={`inline-flex items-center gap-1 ${pillCls(motionActive)} ${view === 'dag' ? 'opacity-50 cursor-not-allowed' : ''}`}
+            >
+              {motionActive ? <Pause size={10} /> : <Play size={10} />}
+              Motion
+            </button>
+          )}
         </div>
       </div>
 

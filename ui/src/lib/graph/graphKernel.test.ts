@@ -39,7 +39,7 @@ describe('graphKernel (T-11)', () => {
       expect(layout1).toEqual(layout2);
     });
 
-    it('orbit mode places 2-tier staggered discs in (480, 1080), routes global to [980, 1040], and hulls NEVER enclose (0,0)', () => {
+    it('orbit mode places 2-tier staggered discs in (480, 1080), routes global to [980, 1220], and hulls NEVER enclose (0,0)', () => {
       const nodes = [
         { id: '1', degree: 1, community: 'C0' }, { id: '2', degree: 1, community: 'C0' }, { id: '3', degree: 1, community: 'C0' },
         { id: '4', degree: 1, community: 'C1' }, { id: '5', degree: 1, community: 'C1' }, { id: '6', degree: 1, community: 'C1' },
@@ -56,7 +56,7 @@ describe('graphKernel (T-11)', () => {
         const d = Math.hypot(pt.x, pt.y);
         if (n.community === 'global') {
           expect(d).toBeGreaterThanOrEqual(980);
-          expect(d).toBeLessThanOrEqual(1040);
+          expect(d).toBeLessThanOrEqual(1220);
         } else {
           expect(d).toBeGreaterThan(480);
           expect(d).toBeLessThan(1080);
@@ -82,7 +82,7 @@ describe('graphKernel (T-11)', () => {
       }
     });
 
-    it('orbit mode with 55 communities and 2,000 nodes keeps C0..C11 disc radius >= 55px and folds overflow + global to [980, 1040]', () => {
+    it('orbit mode with 55 communities and 2,000 nodes keeps C0..C11 disc radius >= 55px and folds overflow + global to [980, 1220]', () => {
       const nodes: Array<{ id: string; degree: number; community: string }> = [];
       // 12 orbital communities with 60 nodes each (720 nodes)
       for (let c = 0; c < 12; c++) {
@@ -135,7 +135,7 @@ describe('graphKernel (T-11)', () => {
           const pt = layout.get(n.id)!;
           const d = Math.hypot(pt.x, pt.y);
           expect(d).toBeGreaterThanOrEqual(980);
-          expect(d).toBeLessThanOrEqual(1040);
+          expect(d).toBeLessThanOrEqual(1220);
         }
       }
     });

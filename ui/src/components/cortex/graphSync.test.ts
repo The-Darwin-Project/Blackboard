@@ -359,7 +359,7 @@ describe('graphMerge & graphSync pure invariants (T-13c)', () => {
         includeEvents: true,
       });
 
-      expect(RING.events).toBe(1140);
+      expect(RING.events).toBe(1340);
       expect(merged.communityLabels.C0).toBe('C0 · kargo');
       expect(merged.communityLabels.global).toBeUndefined();
 
@@ -438,6 +438,47 @@ describe('graphMerge & graphSync pure invariants (T-13c)', () => {
       );
       const activePt = merged.targetPositions['evt-active-neb'];
       expect(Math.hypot(activePt.x, activePt.y)).toBeGreaterThanOrEqual(maxKnowledgeRadius + 100);
+    });
+
+    it('strips synthetic global hub node and -> global spoke edges while softening unclustered global starfield nodes', () => {
+      const topology = makeTopology(
+        [
+          { id: 'global', type: 'Service', label: 'global', properties: {}, heat: 0, degree: 2, community: 'global', community_id: 'global', store_origin: 'pg' },
+          { id: 'lesson:clustered', type: 'Lesson', label: 'Clustered Lesson', properties: {}, heat: 2, degree: 1, community: 'C0', community_id: '0', store_origin: 'pg' },
+          { id: 'lesson:orphan', type: 'Lesson', label: 'Orphan Lesson', properties: {}, heat: 2, degree: 1, community: 'global', community_id: 'global', store_origin: 'pg' },
+          { id: 'knowledge:gfact', type: 'Knowledge', label: 'Global Fact', properties: {}, heat: 0, degree: 1, community: 'global', community_id: 'global', store_origin: 'qdrant' },
+        ],
+        [
+          { id: 'e-les-global', source: 'lesson:orphan', target: 'global', rel_type: 'APPLIES_TO', weight: 1, evidence: 'x', source_event_id: 'e1', store_origin: 'pg' },
+          { id: 'e-know-global', source: 'knowledge:gfact', target: 'global', rel_type: 'APPLIES_TO', weight: 1, evidence: 'y', source_event_id: 'e2', store_origin: 'qdrant' },
+        ],
+      );
+      const neurons: Neuron[] = [
+        { id: 'knowledge:neuron-global', type: 'knowledge', heat: 0, payload: { topic: 'Unclustered', scope: 'ownership' } },
+      ];
+
+      const merged = buildMergedGraphData({
+        neurons,
+        topology,
+        view: 'orbit',
+        includeEvents: true,
+      });
+
+      expect(merged.nodes.some((n) => n.id === 'global')).toBe(false);
+      expect(merged.edges.some((e) => e.id === 'e-les-global' || e.id === 'e-know-global')).toBe(false);
+      expect(merged.edges.some((e) => e.source === 'global' || e.target === 'global')).toBe(false);
+
+      const clusteredLesson = merged.nodes.find((n) => n.id === 'lesson:clustered')!;
+      const orphanLesson = merged.nodes.find((n) => n.id === 'lesson:orphan')!;
+      const gfact = merged.nodes.find((n) => n.id === 'knowledge:gfact')!;
+      const nGlobal = merged.nodes.find((n) => n.id === 'knowledge:neuron-global')!;
+
+      expect(orphanLesson.attrs.community).toBe('global');
+      expect(orphanLesson.attrs.size).toBeLessThan(clusteredLesson.attrs.size);
+      expect(orphanLesson.attrs.color).not.toBe(clusteredLesson.attrs.color);
+      expect(gfact.attrs.community).toBe('global');
+      expect(nGlobal.attrs.community).toBe('global');
+      expect(nGlobal.attrs.size).toBeLessThanOrEqual(3);
     });
   });
 });

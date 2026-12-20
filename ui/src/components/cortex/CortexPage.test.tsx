@@ -20,6 +20,7 @@ interface CapturedGraphProps {
   liveBatches: PulseBatch[];
   view?: 'orbit' | 'nebulae' | 'dag';
   includeEvents?: boolean;
+  physicsEnabled?: boolean;
   focusNodeId?: string | null;
   selectedEdgeId?: string | null;
   onClickNeuron?: (id: string | null, pos?: { x: number; y: number }) => void;
@@ -484,5 +485,57 @@ describe('CortexPage Unified 3-Lens Cutover (T-13a / T-13b / T-13d)', () => {
     fireEvent.click(screen.getByRole('button', { name: /Look up off-ring neuron/i }));
     await waitFor(() => expect(getMemory).toHaveBeenCalledWith('evt-lookup-1'));
     await waitFor(() => expect(capturedGraphProps.current?.includeEvents).toBe(true));
+  });
+
+  it('toggles physicsEnabled via the Motion button and disables Motion in Causal DAG lens', async () => {
+    renderCortexRoute('/cortex?view=orbit');
+    const motionBtn = screen.getByRole('button', { name: /Motion/i });
+    expect(motionBtn).not.toBeDisabled();
+    expect(motionBtn.getAttribute('aria-pressed')).toBe('true');
+    await waitFor(() => expect(capturedGraphProps.current?.physicsEnabled).toBe(true));
+
+    fireEvent.click(motionBtn);
+    expect(motionBtn.getAttribute('aria-pressed')).toBe('false');
+    await waitFor(() => expect(capturedGraphProps.current?.physicsEnabled).toBe(false));
+
+    fireEvent.click(motionBtn);
+    expect(motionBtn.getAttribute('aria-pressed')).toBe('true');
+    await waitFor(() => expect(capturedGraphProps.current?.physicsEnabled).toBe(true));
+
+    fireEvent.click(screen.getByRole('button', { name: /Causal DAG/i }));
+    await waitFor(() => expect(capturedGraphProps.current?.view).toBe('dag'));
+    const dagMotionBtn = screen.getByRole('button', { name: /Motion/i });
+    expect(dagMotionBtn).toBeDisabled();
+    expect(dagMotionBtn.getAttribute('aria-pressed')).toBe('false');
+  });
+
+  it('defaults physicsEnabled to false when prefers-reduced-motion: reduce matches', async () => {
+    const origMatchMedia = window.matchMedia;
+    Object.defineProperty(window, 'matchMedia', {
+      configurable: true,
+      writable: true,
+      value: vi.fn((query: string) => ({
+        matches: query === '(prefers-reduced-motion: reduce)',
+        media: query,
+        onchange: null,
+        addListener: vi.fn(),
+        removeListener: vi.fn(),
+        addEventListener: vi.fn(),
+        removeEventListener: vi.fn(),
+        dispatchEvent: vi.fn(),
+      })),
+    });
+    try {
+      renderCortexRoute('/cortex?view=orbit');
+      const motionBtn = screen.getByRole('button', { name: /Motion/i });
+      expect(motionBtn.getAttribute('aria-pressed')).toBe('false');
+      await waitFor(() => expect(capturedGraphProps.current?.physicsEnabled).toBe(false));
+    } finally {
+      Object.defineProperty(window, 'matchMedia', {
+        configurable: true,
+        writable: true,
+        value: origMatchMedia,
+      });
+    }
   });
 });

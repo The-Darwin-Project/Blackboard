@@ -2,7 +2,8 @@
 // @ai-rules:
 // 1. [Pattern]: Syncs MergedGraphData into Sigma's live MultiGraph in-place via syncGraphInPlace,
 //    animates lens coordinate transitions via createLensAnimator, and renders HullLayerController underlay.
-// 2. [Constraint]: Installs merged nodeReducer (hiding exec/skills outside orbit, RGB #080d17 dim of color & borderColor,
+// 2. [Constraint]: Same-lens updates preserve live/paused coordinates — only (viewChanged || view === 'dag') triggers animation.
+// 3. [Constraint]: Installs merged nodeReducer (hiding exec/skills outside orbit, RGB #080d17 dim of color & borderColor,
 //    glowingIds highlight + skill label reveal) and edgeReducer (hiding exec/skill edges, active edge highlight).
 import { useCallback, useEffect, useRef, type FC, type RefObject } from 'react';
 import { useSigma } from '@react-sigma/core';
@@ -24,13 +25,16 @@ export interface GraphLoaderProps {
   dimmedIds?: Set<string>;
   selectedNodeId?: string | null;
   selectedEdgeId?: string | null;
+  lensTransitionUntilRef?: RefObject<number>;
 }
 
 export const GraphLoader: FC<GraphLoaderProps> = ({
   merged, workingSetRef, view, neurons, glowingIds, dimmedIds, selectedNodeId, selectedEdgeId,
+  lensTransitionUntilRef,
 }) => {
   const sigma = useSigma();
   const animatorRef = useRef<ReturnType<typeof createLensAnimator> | null>(null);
+  const prevViewRef = useRef<CortexView>(view);
 
   useEffect(() => {
     const animator = (animatorRef.current ??= createLensAnimator());
@@ -41,14 +45,25 @@ export const GraphLoader: FC<GraphLoaderProps> = ({
     const graph = sigma.getGraph() as MultiGraph;
     if (!graph || typeof graph.addNode !== 'function') return;
     const hadNodes = graph.order > 0;
+    const viewChanged = prevViewRef.current !== view;
     syncGraphInPlace(graph, merged, workingSetRef.current);
     if (hadNodes && Object.keys(merged.targetPositions).length > 0) {
-      const animator = (animatorRef.current ??= createLensAnimator());
-      animator.animate(graph, merged.targetPositions, { duration: DEFAULT_LENS_DURATION_MS });
+      if (viewChanged || view === 'dag') {
+        const animator = (animatorRef.current ??= createLensAnimator());
+        animator.animate(graph, merged.targetPositions, { duration: DEFAULT_LENS_DURATION_MS });
+        if (lensTransitionUntilRef && lensTransitionUntilRef.current !== undefined) {
+          lensTransitionUntilRef.current = performance.now() + DEFAULT_LENS_DURATION_MS + 50;
+        }
+      } else if (typeof sigma.scheduleRender === 'function') {
+        sigma.scheduleRender();
+      } else {
+        sigma.refresh();
+      }
     } else {
       sigma.refresh();
     }
-  }, [sigma, merged, workingSetRef]);
+    prevViewRef.current = view;
+  }, [sigma, merged, view, workingSetRef, lensTransitionUntilRef]);
 
   const computeLiveHulls = useCallback(
     (graph: ReturnType<Sigma['getGraph']>) => {
