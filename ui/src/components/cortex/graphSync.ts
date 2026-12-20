@@ -1,0 +1,104 @@
+// BlackBoard/ui/src/components/cortex/graphSync.ts
+// @ai-rules:
+// 1. [Constraint]: Pure MultiGraph in-place diffing + WebGL probe (kept in .ts for ESLint react-refresh).
+// 2. [Pattern]: Enforces all 4 LRU working-set invariants: preserve materializedNodes & pulse edges,
+//    reconcile cold-start collisions, recount typeCounts & rebuildMerge on remount, atomic evictLru trim.
+// 3. [Gotcha]: probeWebGLAvailability immediately releases scratch context via WEBGL_lose_context.
+import type { MultiGraph } from 'graphology';
+import { COMMUNITY_HULL_COLORS } from '../../constants/colors';
+import { computeCommunityHulls } from '../../lib/graph/communityHulls';
+import type { CommunityHull, Point2D } from '../../lib/graph/types';
+import {
+  DEFAULT_TYPE_BUDGET, evictLru, rebuildMerge, seedLastPulse, type KnowledgeNodeAttributes,
+} from './cortex-pulse-handler';
+import type { MergedGraphData } from './graphMerge';
+
+const KNOWLEDGE_RING_TYPES = new Set(['lesson', 'memory', 'knowledge']);
+
+export interface WorkingSetRefs {
+  materializedNodes: Map<string, KnowledgeNodeAttributes>;
+  typeCounts: Map<string, number>;
+  lastPulse: Map<string, number>;
+}
+
+/** Pre-mount WebGL capability probe; releases the scratch context immediately. */
+export function probeWebGLAvailability(): boolean {
+  try {
+    const canvas = document.createElement('canvas');
+    const gl = canvas.getContext('webgl2') ?? canvas.getContext('webgl');
+    if (!gl) return false;
+    (gl as WebGLRenderingContext).getExtension?.('WEBGL_lose_context')?.loseContext();
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function syncGraphInPlace(
+  graph: MultiGraph,
+  merged: MergedGraphData,
+  workingSet: WorkingSetRefs,
+  budget: number = DEFAULT_TYPE_BUDGET,
+): { hulls: CommunityHull[] } {
+  const wasEmpty = graph.order === 0;
+  const desiredNodes = new Map(merged.nodes.map((n) => [n.id, n.attrs]));
+
+  // 1) Drop stale nodes, NEVER dropping pulse-materialized nodes
+  for (const id of graph.nodes()) {
+    if (!desiredNodes.has(id) && !workingSet.materializedNodes.has(id)) graph.dropNode(id);
+  }
+
+  // 2) Upsert desired nodes; cold-start wins collisions & preserves lastPulse write-if-absent
+  for (const { id, attrs } of merged.nodes) {
+    if (workingSet.materializedNodes.has(id)) workingSet.materializedNodes.delete(id);
+    if (graph.hasNode(id)) {
+      const { x, y, ...nonPos } = attrs;
+      void x; void y;
+      graph.mergeNodeAttributes(id, nonPos);
+    } else {
+      graph.addNode(id, attrs);
+    }
+    if (KNOWLEDGE_RING_TYPES.has(attrs.neuronType)) seedLastPulse(workingSet.lastPulse, id);
+  }
+
+  // 3) Recount typeCounts from actual graph state & restore materializedNodes on remount
+  workingSet.typeCounts.clear();
+  for (const id of graph.nodes()) {
+    const nt = graph.getNodeAttribute(id, 'neuronType') as string | undefined;
+    if (nt && KNOWLEDGE_RING_TYPES.has(nt)) workingSet.typeCounts.set(nt, (workingSet.typeCounts.get(nt) ?? 0) + 1);
+  }
+  if (wasEmpty && workingSet.materializedNodes.size > 0) {
+    rebuildMerge(graph, workingSet.materializedNodes, workingSet.typeCounts, workingSet.lastPulse, budget);
+  }
+
+  // 4) Atomic over-budget trim via evictLru
+  for (const [nt] of workingSet.typeCounts) {
+    while ((workingSet.typeCounts.get(nt) ?? 0) > budget) {
+      if (!evictLru(graph, nt, workingSet.typeCounts, workingSet.lastPulse, workingSet.materializedNodes, budget)) break;
+    }
+  }
+
+  // Diff structural edges in place (never drop structural:false live pulse edges)
+  const desiredEdgeIds = new Set(merged.edges.map((e) => e.id));
+  for (const edgeId of graph.edges()) {
+    if (graph.getEdgeAttribute(edgeId, 'structural') === true && !desiredEdgeIds.has(edgeId)) graph.dropEdge(edgeId);
+  }
+  for (const e of merged.edges) {
+    if (!graph.hasNode(e.source) || !graph.hasNode(e.target)) continue;
+    if (graph.hasEdge(e.id)) graph.mergeEdgeAttributes(e.id, e.attrs);
+    else graph.addEdgeWithKey(e.id, e.source, e.target, e.attrs);
+  }
+
+  const groups = new Map<string, Point2D[]>();
+  for (const { id, attrs } of merged.nodes) {
+    const pt = attrs.community && graph.hasNode(id) ? merged.targetPositions[id] : undefined;
+    if (!pt || !attrs.community) continue;
+    const list = groups.get(attrs.community);
+    if (list) list.push(pt); else groups.set(attrs.community, [pt]);
+  }
+  const hulls = computeCommunityHulls(
+    [...groups.entries()].map(([id, points]) => ({ id, label: id, points, color: COMMUNITY_HULL_COLORS[id] ?? '#64748b' })),
+    1.15,
+  );
+  return { hulls };
+}

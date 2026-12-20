@@ -1,29 +1,47 @@
 // BlackBoard/ui/src/components/cortex/CortexPage.tsx
 // @ai-rules:
-// 1. [Pattern]: Split layout -- left panel (global topology), right panel (drill-down on event select).
-// 2. [Pattern]: Active events bar at bottom of left panel. Click event -> opens drill-down.
-// 3. [Constraint]: Uses useCortexGraph for initial load, usePulseStream for real-time, usePulseGlow for animation.
-// 4. [Pattern]: Lookup search box (top-left overlay) queries GET /queue/admin/{collection}/{id}
-//    directly -- finds facts/lessons/memories NOT on the 600/type ring sample without growing the
-//    ring itself. If the resolved neuron is already on-graph, selects it in place; otherwise opens
-//    NeuronInfoPanel with the fetched payload via the `lookupNeuron` fallback (off-graph render path).
-import { useState, useMemo, useCallback, useEffect, type FC } from 'react';
-import { Loader2, Brain, ChevronLeft, ChevronRight, Search } from 'lucide-react';
-import { useCortexGraph, useKGServiceDetail, useKGServices, usePulseStream, usePulseGlow, useCortexThinking, useCortexShadow, useCortexWhispers, useCortexStatus, useHeartbeat } from '../../hooks/useCortexData';
+// 1. [Pattern]: Unified 3-lens Cortex page (?view=orbit|nebulae|dag&focus=<id>) with CortexToolbar, CortexGraph, and 3-tab CortexInspectorRail.
+// 2. [Pattern]: URL ?focus= is the single source of truth for position-less node selection; canonicalizes memory:{uuid5} via topology qdrant_alias -> event:{id}.
+// 3. [Constraint]: Uses useCortexGraph + useCognitiveTopology({ days: 30, includeEvents }); legacy useKG* hooks are retired.
+// 4. [Pattern]: Off-ring lookup (knowledge|lesson|memory|event) resolves scrolled-past nodes via GET /queue/admin/* without mutating ring samples.
+import { useState, useMemo, useCallback, useEffect, useRef, type FC } from 'react';
+import { useSearchParams } from 'react-router-dom';
+import { Loader2, Brain, Search } from 'lucide-react';
+import {
+  useCortexGraph,
+  useCognitiveTopology,
+  usePulseStream,
+  usePulseGlow,
+  useCortexThinking,
+  useCortexShadow,
+  useCortexWhispers,
+  useCortexStatus,
+  useHeartbeat,
+} from '../../hooks/useCortexData';
 import { useActiveEvents } from '../../hooks/useQueue';
 import { getEventReport, getKnowledgeById, getLessonById, getMemory } from '../../api/client';
 import CortexGraph from './CortexGraph';
-import CortexLiveFeed from './CortexLiveFeed';
-import EventDrillDown from './EventDrillDown';
-import NeuronInfoPanel from './NeuronInfoPanel';
+import CortexToolbar, { type CortexViewLens, type DagDirection, type DagScope } from './CortexToolbar';
+import CortexInspectorRail, { type InspectorRailTab } from './CortexInspectorRail';
 import MarkdownViewer from '../MarkdownViewer';
 import { getExecutiveNeurons } from './cortex-constants';
+import { normalizeTopologyType, resolveCanonicalPulseId } from './graphMerge';
 import type { Neuron } from './types';
 
-type OffRingCollection = 'knowledge' | 'lesson' | 'memory';
+type OffRingCollection = 'knowledge' | 'lesson' | 'memory' | 'event';
+
+const EXEC_TYPES = new Set(['tool', 'phase', 'agent', 'domain', 'thinking']);
+
+function parseViewParam(raw: string | null): CortexViewLens {
+  return raw === 'orbit' || raw === 'nebulae' || raw === 'dag' ? raw : 'orbit';
+}
 
 function isOffRingCollection(value: string): value is OffRingCollection {
-  return value === 'knowledge' || value === 'lesson' || value === 'memory';
+  return value === 'knowledge' || value === 'lesson' || value === 'memory' || value === 'event';
+}
+
+function isValidOffRingId(id: string): boolean {
+  return !/^\.{1,2}$/.test(id) && !id.includes('..') && /^[A-Za-z0-9][A-Za-z0-9._:@-]{0,127}$/.test(id);
 }
 
 async function fetchOffRingNeuron(collection: OffRingCollection, id: string): Promise<Neuron> {
@@ -36,11 +54,31 @@ async function fetchOffRingNeuron(collection: OffRingCollection, id: string): Pr
     return { id: `lesson:${lesson.id}`, type: 'lesson', heat: 0, payload: lesson.payload as unknown as Record<string, unknown> };
   }
   const memory = await getMemory(id);
-  return { id: `memory:${memory.id}`, type: 'memory', heat: 0, payload: memory.payload as Record<string, unknown> };
+  if (collection === 'event') {
+    return { id: `event:${id}`, type: 'event', heat: 0, payload: memory.payload as unknown as Record<string, unknown> };
+  }
+  return { id: `memory:${memory.id}`, type: 'memory', heat: 0, payload: memory.payload as unknown as Record<string, unknown> };
+}
+
+function extractNeuronSearchText(n: Neuron): string {
+  const p = n.payload ?? {};
+  return [p.label, p.title, p.topic, p.symptom, p.service, p.scope]
+    .filter((v): v is string => typeof v === 'string')
+    .join(' ')
+    .toLowerCase();
 }
 
 const CortexPage: FC = () => {
+  const [searchParams, setSearchParams] = useSearchParams();
+  const [includeEvents, setIncludeEvents] = useState(true);
+  const [dagDirection, setDagDirection] = useState<DagDirection>('LR');
+  const [dagScope, setDagScope] = useState<DagScope>('focused');
+  const [searchQuery, setSearchQuery] = useState('');
+  const [typeFilter, setTypeFilter] = useState('all');
+  const [selectedCommunity, setSelectedCommunity] = useState<string | null>(null);
+
   const { data: graphData, isLoading, error } = useCortexGraph();
+  const { data: topology, isLoading: topologyLoading } = useCognitiveTopology({ days: 30, includeEvents });
   const liveBatches = usePulseStream();
   const { isGlowing, glowTick } = usePulseGlow();
   const thinkingEntries = useCortexThinking();
@@ -49,110 +87,356 @@ const CortexPage: FC = () => {
   const cortexStatus = useCortexStatus();
   const { heartbeatType, tick: heartbeatTick } = useHeartbeat();
   const { data: activeEvents } = useActiveEvents();
-  const { data: kgServices } = useKGServices();
 
+  const view = parseViewParam(searchParams.get('view'));
+  const rawFocusParam = searchParams.get('focus');
+
+  const aliasToCanonicalMap = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const tn of topology?.nodes ?? []) {
+      if (tn.qdrant_alias) map.set(tn.qdrant_alias, tn.id);
+    }
+    return map;
+  }, [topology]);
+
+  const urlFocusId = useMemo(
+    () => (rawFocusParam ? resolveCanonicalPulseId(rawFocusParam, aliasToCanonicalMap) : null),
+    [rawFocusParam, aliasToCanonicalMap],
+  );
+
+  const [selectedEdgeId, setSelectedEdgeId] = useState<string | null>(null);
   const [selectedEventId, setSelectedEventId] = useState<string | null>(null);
-  const [selectedNeuron, setSelectedNeuron] = useState<{ id: string; pos: { x: number; y: number } } | null>(null);
-  const [feedOpen, setFeedOpen] = useState(true);
+  const [railOpen, setRailOpen] = useState(true);
+  const [activeTab, setActiveTab] = useState<InspectorRailTab>(() => (urlFocusId ? 'inspector' : 'feed'));
   const [reportViewer, setReportViewer] = useState<{ title: string; content: string } | null>(null);
   const [lookupNeuron, setLookupNeuron] = useState<Neuron | null>(null);
-  const [lookupCollection, setLookupCollection] = useState<'knowledge' | 'lesson' | 'memory'>('knowledge');
+  const [failedLookupId, setFailedLookupId] = useState<string | null>(null);
+  const [lookupCollection, setLookupCollection] = useState<OffRingCollection>('knowledge');
   const [lookupId, setLookupId] = useState('');
   const [lookupError, setLookupError] = useState<string | null>(null);
 
-  const selectedServiceId = selectedNeuron?.id.startsWith('service:')
-    ? selectedNeuron.id
-    : null;
-  const { data: serviceDetail } = useKGServiceDetail(selectedServiceId);
+  const inFlightLookupRef = useRef<string | null>(null);
 
-  const neurons: Neuron[] = graphData?.neurons ?? [];
+  const neurons: Neuron[] = useMemo(() => graphData?.neurons ?? [], [graphData?.neurons]);
+  const executiveHeat = graphData?.executive_heat;
 
   const mergedNeurons = useMemo(() => {
     const executive = getExecutiveNeurons();
     const heatMap = new Map(neurons.map(n => [n.id, n.heat]));
     for (const n of executive) {
-      if (heatMap.has(n.id)) n.heat = heatMap.get(n.id)!;
+      n.heat = Math.max(heatMap.get(n.id) ?? 0, executiveHeat?.[n.id] ?? 0);
     }
     return [...neurons, ...executive];
-  }, [neurons]);
+  }, [neurons, executiveHeat]);
+
+  const knownNodeIds = useMemo(() => {
+    const ids = new Set<string>();
+    for (const n of mergedNeurons) ids.add(n.id);
+    for (const tn of topology?.nodes ?? []) ids.add(tn.id);
+    for (const evt of activeEvents ?? []) ids.add(evt.id);
+    return ids;
+  }, [mergedNeurons, topology, activeEvents]);
+
+  // Derive selectedNodeId from URL ?focus=; defer stale-selection cleanup until both queries settle
+  const selectedNodeId = useMemo(() => {
+    if (!urlFocusId) return null;
+    if (isLoading || topologyLoading) return urlFocusId;
+    if (knownNodeIds.has(urlFocusId) || lookupNeuron?.id === urlFocusId) return urlFocusId;
+    const [prefix, ...rest] = urlFocusId.split(':');
+    const rawId = rest.join(':');
+    if (isValidOffRingId(rawId) && isOffRingCollection(prefix) && failedLookupId !== urlFocusId) {
+      return urlFocusId;
+    }
+    return null;
+  }, [urlFocusId, isLoading, topologyLoading, knownNodeIds, lookupNeuron, failedLookupId]);
 
   const glowingIds = useMemo(() => {
     const ids = new Set<string>();
-    for (const n of neurons) {
-      if (isGlowing(n.id)) ids.add(n.id);
+    for (const n of mergedNeurons) {
+      if (isGlowing(n.id)) ids.add(resolveCanonicalPulseId(n.id, aliasToCanonicalMap));
+    }
+    for (const tn of topology?.nodes ?? []) {
+      if (isGlowing(tn.id) || (tn.qdrant_alias && isGlowing(tn.qdrant_alias))) {
+        ids.add(tn.id);
+      }
+    }
+    for (const evt of activeEvents ?? []) {
+      if (isGlowing(evt.id)) ids.add(evt.id);
+    }
+    for (const batch of liveBatches) {
+      for (const p of batch.pulses) {
+        if (isGlowing(p.neuron_id)) {
+          ids.add(resolveCanonicalPulseId(p.neuron_id, aliasToCanonicalMap));
+        }
+      }
     }
     return ids;
-  }, [neurons, isGlowing, glowTick]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [mergedNeurons, topology, activeEvents, liveBatches, aliasToCanonicalMap, isGlowing, glowTick]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  const updateFocusParam = useCallback((nextFocus: string | null) => {
+    setSearchParams(prev => {
+      const next = new URLSearchParams(prev);
+      if (nextFocus) next.set('focus', nextFocus);
+      else next.delete('focus');
+      return next;
+    }, { replace: true });
+  }, [setSearchParams]);
+
+  const handleViewChange = useCallback((nextView: CortexViewLens) => {
+    setSearchParams(prev => {
+      const next = new URLSearchParams(prev);
+      next.set('view', nextView);
+      return next;
+    }, { replace: true });
+  }, [setSearchParams]);
+
+  const triggerOffRingResolve = useCallback((canonicalId: string, collection: OffRingCollection, rawId: string) => {
+    inFlightLookupRef.current = canonicalId;
+    fetchOffRingNeuron(collection, rawId)
+      .then(neuron => {
+        if (inFlightLookupRef.current !== canonicalId) return;
+        inFlightLookupRef.current = null;
+        const resolved = neuron.id === canonicalId ? neuron : { ...neuron, id: canonicalId };
+        setFailedLookupId(null);
+        setLookupNeuron(resolved);
+        setSelectedEdgeId(null);
+        setRailOpen(true);
+        setActiveTab('inspector');
+        updateFocusParam(canonicalId);
+      })
+      .catch(() => {
+        if (inFlightLookupRef.current !== canonicalId) return;
+        inFlightLookupRef.current = null;
+        setFailedLookupId(canonicalId);
+        setLookupError(`No ${collection} found for "${rawId}"`);
+      });
+  }, [updateFocusParam]);
+
+  // Resolve off-ring ?focus= deep links (e.g. scrolled-past event:evt-old) once queries settle
+  useEffect(() => {
+    if (!urlFocusId || isLoading || topologyLoading) return;
+    if (knownNodeIds.has(urlFocusId) || lookupNeuron?.id === urlFocusId) return;
+    if (inFlightLookupRef.current === urlFocusId || failedLookupId === urlFocusId) return;
+    const [prefix, ...rest] = urlFocusId.split(':');
+    const rawId = rest.join(':');
+    if (isValidOffRingId(rawId) && isOffRingCollection(prefix)) {
+      triggerOffRingResolve(urlFocusId, prefix, rawId);
+    }
+  }, [urlFocusId, isLoading, topologyLoading, knownNodeIds, lookupNeuron, failedLookupId, triggerOffRingResolve]);
 
   const handleSelectEvent = useCallback((id: string) => {
-    setSelectedEventId(prev => prev === id ? null : id);
-  }, []);
+    if (selectedEventId === id) {
+      setSelectedEventId(null);
+    } else {
+      setSelectedEventId(id);
+      setRailOpen(true);
+      setActiveTab('drilldown');
+    }
+  }, [selectedEventId]);
 
-  const handleClickNeuron = useCallback((id: string | null, pos?: { x: number; y: number }) => {
-    if (id === null) { setSelectedNeuron(null); return; }
-    // Event nodes: fetch report and show in floating viewer
+  const handleSelectNode = useCallback((nodeId: string) => {
+    const canonicalId = resolveCanonicalPulseId(nodeId, aliasToCanonicalMap);
+    setLookupError(null);
+    setFailedLookupId(null);
+    if (knownNodeIds.has(canonicalId) || lookupNeuron?.id === canonicalId) {
+      inFlightLookupRef.current = null;
+      setSelectedEdgeId(null);
+      setRailOpen(true);
+      setActiveTab('inspector');
+      updateFocusParam(canonicalId);
+      return;
+    }
+    const [prefix, ...rest] = canonicalId.split(':');
+    const rawId = rest.join(':');
+    if (isValidOffRingId(rawId) && isOffRingCollection(prefix)) {
+      triggerOffRingResolve(canonicalId, prefix, rawId);
+    }
+  }, [aliasToCanonicalMap, knownNodeIds, lookupNeuron, updateFocusParam, triggerOffRingResolve]);
+
+  const handleClickNeuron = useCallback((id: string | null) => {
+    if (id === null) {
+      inFlightLookupRef.current = null;
+      setSelectedEdgeId(null);
+      updateFocusParam(null);
+      return;
+    }
     if (activeEvents?.some(e => e.id === id)) {
-      setSelectedEventId(prev => prev === id ? null : id);
+      handleSelectEvent(id);
       getEventReport(id)
         .then(data => setReportViewer({ title: `Report: ${id.slice(0, 12)}`, content: data.markdown }))
         .catch(() => {});
       return;
     }
-    // Service nodes are dynamically added by CortexGraph — synthesize a Neuron for the panel
-    if (id.startsWith('service:')) {
-      setSelectedNeuron(prev => prev?.id === id ? null : (pos ? { id, pos } : null));
+    const canonicalId = resolveCanonicalPulseId(id, aliasToCanonicalMap);
+    if (selectedNodeId === canonicalId) {
+      inFlightLookupRef.current = null;
+      setSelectedEdgeId(null);
+      updateFocusParam(null);
       return;
     }
-    if (mergedNeurons.some(n => n.id === id)) {
-      setSelectedNeuron(prev => prev?.id === id ? null : (pos ? { id, pos } : null));
-      return;
-    }
-    // Live pulse-materialized knowledge-ring nodes (see cortex-pulse-handler.ts's
-    // materializeNeuron) exist on the Sigma graph but not yet in the REST-fetched
-    // mergedNeurons -- resolve them the same way the manual off-ring lookup box does.
-    const [neuronType, ...rest] = id.split(':');
-    const rawId = rest.join(':');
-    if (!rawId || !isOffRingCollection(neuronType)) return;
-    let closed = false;
-    setSelectedNeuron(prev => {
-      if (prev?.id === id) { closed = true; return null; }
-      return prev;
-    });
-    if (closed) return;
-    fetchOffRingNeuron(neuronType, rawId)
-      .then(neuron => {
-        setLookupNeuron(neuron);
-        setSelectedNeuron(pos ? { id, pos } : null);
-      })
-      .catch(() => setLookupError(`No ${neuronType} found for "${rawId}"`));
-  }, [mergedNeurons, activeEvents]);
+    handleSelectNode(canonicalId);
+  }, [activeEvents, aliasToCanonicalMap, selectedNodeId, handleSelectEvent, handleSelectNode, updateFocusParam]);
 
-  const handleCloseNeuron = useCallback(() => setSelectedNeuron(null), []);
+  const handleClickEdge = useCallback((edgeId: string | null) => {
+    if (edgeId === null) {
+      setSelectedEdgeId(null);
+      return;
+    }
+    if (!topology?.edges.some(e => e.id === edgeId)) return;
+    inFlightLookupRef.current = null;
+    setSelectedEdgeId(edgeId);
+    updateFocusParam(null);
+    setRailOpen(true);
+    setActiveTab('inspector');
+  }, [topology, updateFocusParam]);
+
+  const handleCloseInspector = useCallback(() => {
+    inFlightLookupRef.current = null;
+    setSelectedEdgeId(null);
+    updateFocusParam(null);
+  }, [updateFocusParam]);
+
+  const handleTraceCausalDag = useCallback((eventId: string) => {
+    const canonicalFocus = eventId.startsWith('event:') ? eventId : `event:${eventId}`;
+    inFlightLookupRef.current = null;
+    setFailedLookupId(null);
+    setSelectedEdgeId(null);
+    setRailOpen(true);
+    setActiveTab('inspector');
+    setSearchParams(prev => {
+      const next = new URLSearchParams(prev);
+      next.set('view', 'dag');
+      next.set('focus', canonicalFocus);
+      return next;
+    }, { replace: true });
+  }, [setSearchParams]);
 
   const handleLookup = useCallback(async () => {
     const id = lookupId.trim();
     if (!id) return;
+    if (!isValidOffRingId(id)) {
+      setLookupError(`Invalid ${lookupCollection} ID "${id}"`);
+      return;
+    }
     setLookupError(null);
+    setFailedLookupId(null);
     try {
       const neuron = await fetchOffRingNeuron(lookupCollection, id);
-      setLookupNeuron(neuron);
-      const centerPos = { x: window.innerWidth / 2 - 160, y: window.innerHeight / 2 - 100 };
-      setSelectedNeuron({ id: neuron.id, pos: centerPos });
+      const canonicalId = resolveCanonicalPulseId(neuron.id, aliasToCanonicalMap);
+      setLookupNeuron(canonicalId === neuron.id ? neuron : { ...neuron, id: canonicalId });
+      setSelectedEdgeId(null);
+      setRailOpen(true);
+      setActiveTab('inspector');
+      updateFocusParam(canonicalId);
     } catch {
       setLookupError(`No ${lookupCollection} found for "${id}"`);
     }
-  }, [lookupId, lookupCollection]);
+  }, [lookupId, lookupCollection, aliasToCanonicalMap, updateFocusParam]);
 
-  useEffect(() => {
-    if (
-      selectedNeuron
-      && !selectedNeuron.id.startsWith('service:')
-      && lookupNeuron?.id !== selectedNeuron.id
-      && !mergedNeurons.some(n => n.id === selectedNeuron.id)
-    ) {
-      setSelectedNeuron(null);
+  const selectedTopologyNode = useMemo(
+    () => (selectedNodeId ? (topology?.nodes.find(n => n.id === selectedNodeId) ?? null) : null),
+    [selectedNodeId, topology],
+  );
+
+  const selectedEdge = useMemo(
+    () => (selectedEdgeId ? (topology?.edges.find(e => e.id === selectedEdgeId) ?? null) : null),
+    [selectedEdgeId, topology],
+  );
+
+  const selectedNeuron = useMemo(() => {
+    if (!selectedNodeId) return null;
+    const direct = mergedNeurons.find(n => n.id === selectedNodeId);
+    if (direct) return direct;
+    if (selectedTopologyNode?.qdrant_alias) {
+      const viaAlias = mergedNeurons.find(n => n.id === selectedTopologyNode.qdrant_alias);
+      if (viaAlias) return { ...viaAlias, id: selectedTopologyNode.id };
     }
-  }, [selectedNeuron, mergedNeurons, lookupNeuron]);
+    if (lookupNeuron?.id === selectedNodeId) return lookupNeuron;
+    return null;
+  }, [selectedNodeId, mergedNeurons, selectedTopologyNode, lookupNeuron]);
+
+  const hasSpotlight = Boolean(
+    searchQuery.trim()
+    || typeFilter !== 'all'
+    || selectedCommunity !== null
+    || selectedNodeId !== null
+    || selectedEdge !== null,
+  );
+
+  const handleClearSpotlight = useCallback(() => {
+    inFlightLookupRef.current = null;
+    setSearchQuery('');
+    setTypeFilter('all');
+    setSelectedCommunity(null);
+    setSelectedEdgeId(null);
+    updateFocusParam(null);
+  }, [updateFocusParam]);
+
+  const dimmedIds = useMemo(() => {
+    const dimmed = new Set<string>();
+    if (!hasSpotlight) return dimmed;
+
+    const q = searchQuery.trim().toLowerCase();
+    let spotlightKeep: Set<string> | null = null;
+    if (selectedNodeId) {
+      spotlightKeep = new Set<string>([selectedNodeId]);
+      for (const e of topology?.edges ?? []) {
+        if (e.source === selectedNodeId) spotlightKeep.add(e.target);
+        if (e.target === selectedNodeId) spotlightKeep.add(e.source);
+      }
+    } else if (selectedEdge) {
+      spotlightKeep = new Set<string>([selectedEdge.source, selectedEdge.target]);
+    }
+
+    const serviceCommMap = new Map<string, string>();
+    const candidates = new Map<string, { normType: string; text: string; community: string }>();
+    for (const tn of topology?.nodes ?? []) {
+      const nt = normalizeTopologyType(tn.type);
+      const comm = tn.community || 'global';
+      if (nt === 'service') serviceCommMap.set(tn.id, comm);
+      candidates.set(tn.id, {
+        normType: nt,
+        text: `${tn.label || ''} ${tn.id}`.toLowerCase(),
+        community: comm,
+      });
+    }
+    for (const n of mergedNeurons) {
+      const cid = resolveCanonicalPulseId(n.id, aliasToCanonicalMap);
+      const extraText = extractNeuronSearchText(n);
+      const existing = candidates.get(cid);
+      if (existing) {
+        if (extraText) existing.text = `${existing.text} ${extraText}`;
+        continue;
+      }
+      const rawSvc = typeof n.payload?.service === 'string' ? n.payload.service : '';
+      const svcKey = rawSvc ? (rawSvc.startsWith('service:') ? rawSvc : `service:${rawSvc}`) : '';
+      const community = (svcKey && serviceCommMap.get(svcKey)) || 'global';
+      candidates.set(cid, {
+        normType: n.type.toLowerCase(),
+        text: `${extraText} ${cid}`.toLowerCase(),
+        community,
+      });
+    }
+    for (const evt of activeEvents ?? []) {
+      if (!candidates.has(evt.id)) {
+        candidates.set(evt.id, {
+          normType: 'event',
+          text: `${evt.id} ${evt.service ?? ''}`.toLowerCase(),
+          community: 'global',
+        });
+      }
+    }
+
+    for (const [id, meta] of candidates) {
+      const okSearch = !q || meta.text.includes(q);
+      const okType = typeFilter === 'all'
+        || (typeFilter === 'executive' ? EXEC_TYPES.has(meta.normType) : meta.normType === typeFilter);
+      const okComm = !selectedCommunity || meta.community === selectedCommunity;
+      const okSpot = !spotlightKeep || spotlightKeep.has(id);
+      if (!(okSearch && okType && okComm && okSpot)) dimmed.add(id);
+    }
+    return dimmed;
+  }, [hasSpotlight, searchQuery, typeFilter, selectedCommunity, selectedNodeId, selectedEdge, topology, mergedNeurons, activeEvents, aliasToCanonicalMap]);
 
   if (isLoading) {
     return (
@@ -171,160 +455,167 @@ const CortexPage: FC = () => {
     );
   }
 
+  const nodeCount = (topology?.stats?.node_count ?? 0) > 0
+    ? topology!.stats.node_count
+    : (topology?.nodes.length || mergedNeurons.length);
+  const edgeCount = topology?.stats?.edge_count ?? topology?.edges.length ?? 0;
+  const communityCount = topology?.stats?.community_count ?? topology?.communities.length ?? 0;
+
   return (
-    <div className="h-full flex overflow-hidden">
-      {/* Center: Graph + events bar */}
-      <div className="flex-1 flex flex-col overflow-hidden min-w-0 relative">
-        <div className="absolute top-2 left-2 z-10 flex items-center gap-1 bg-bg-primary/90 border border-border rounded-lg p-1.5 shadow-lg">
-          <select
-            value={lookupCollection}
-            onChange={e => setLookupCollection(e.target.value as 'knowledge' | 'lesson' | 'memory')}
-            className="bg-bg-primary border border-border rounded px-1.5 py-1 text-[10px] text-text-secondary"
-          >
-            <option value="knowledge">Fact ID</option>
-            <option value="lesson">Lesson ID</option>
-            <option value="memory">Event ID</option>
-          </select>
-          <input
-            value={lookupId}
-            onChange={e => { setLookupId(e.target.value); setLookupError(null); }}
-            onKeyDown={e => { if (e.key === 'Enter') handleLookup(); }}
-            placeholder="Lookup off-ring by ID..."
-            className="w-40 bg-bg-primary border border-border rounded px-2 py-1 text-[10px] text-text-primary"
-          />
-          <button onClick={handleLookup} className="p-1.5 rounded text-text-muted hover:text-accent hover:bg-bg-tertiary transition-colors" title="Look up">
-            <Search size={12} />
-          </button>
-        </div>
-        {lookupError && (
-          <div className="absolute top-11 left-2 z-10 text-[10px] text-red-400 bg-bg-primary/90 px-2 py-1 rounded border border-red-400/30">
-            {lookupError}
-          </div>
-        )}
-        <CortexGraph
-          neurons={neurons}
-          glowingIds={glowingIds}
-          activeEvents={activeEvents ?? []}
-          liveBatches={liveBatches}
-          kgServices={kgServices}
-          className="flex-1 min-h-0"
-          onClickNeuron={handleClickNeuron}
-        />
-        {selectedNeuron && (() => {
-          let neuron = mergedNeurons.find(n => n.id === selectedNeuron.id);
-          if (!neuron && selectedNeuron.id.startsWith('service:')) {
-            const svc = kgServices?.find(s => s.entity_id === selectedNeuron.id);
-            const label = selectedNeuron.id.replace('service:', '');
-            neuron = {
-              id: selectedNeuron.id,
-              type: 'service',
-              heat: 0,
-              payload: { label, ...(svc?.properties ?? {}), relationship_count: svc?.relationship_count ?? 0, last_seen: svc?.last_seen ?? '' },
-            };
-          }
-          if (!neuron && lookupNeuron?.id === selectedNeuron.id) neuron = lookupNeuron;
-          return neuron ? (
-            <NeuronInfoPanel
-              neuron={neuron}
-              position={selectedNeuron.pos}
-              onClose={() => { handleCloseNeuron(); setLookupNeuron(null); }}
-              serviceDetail={serviceDetail}
+    <div className="h-full flex flex-col overflow-hidden bg-[#080d17]">
+      <CortexToolbar
+        view={view}
+        onViewChange={handleViewChange}
+        nodeCount={nodeCount}
+        edgeCount={edgeCount}
+        communityCount={communityCount}
+        activeEventCount={activeEvents?.length ?? 0}
+        kgDegraded={Boolean(topology?.kg_degraded || topology?.stats?.kg_degraded)}
+        dagDirection={dagDirection}
+        onDagDirectionChange={setDagDirection}
+        dagScope={dagScope}
+        onDagScopeChange={setDagScope}
+        includeEvents={includeEvents}
+        onIncludeEventsChange={setIncludeEvents}
+        searchQuery={searchQuery}
+        onSearchChange={setSearchQuery}
+        typeFilter={typeFilter}
+        onTypeFilterChange={setTypeFilter}
+        communities={topology?.communities ?? []}
+        selectedCommunity={selectedCommunity}
+        onCommunityChange={setSelectedCommunity}
+        hasSpotlight={hasSpotlight}
+        onClearSpotlight={handleClearSpotlight}
+      />
+
+      <div className="flex-1 flex overflow-hidden min-h-0">
+        {/* Center: Graph + off-ring lookup + active events bar */}
+        <div className="flex-1 flex flex-col overflow-hidden min-w-0 relative">
+          <div className="absolute top-2 left-2 z-10 flex items-center gap-1 bg-bg-primary/90 border border-border rounded-lg p-1.5 shadow-lg">
+            <select
+              value={lookupCollection}
+              onChange={e => setLookupCollection(e.target.value as OffRingCollection)}
+              aria-label="Off-ring collection"
+              className="bg-bg-primary border border-border rounded px-1.5 py-1 text-[10px] text-text-secondary"
+            >
+              <option value="knowledge">Fact ID</option>
+              <option value="lesson">Lesson ID</option>
+              <option value="memory">Memory ID</option>
+              <option value="event">Event ID</option>
+            </select>
+            <input
+              value={lookupId}
+              onChange={e => { setLookupId(e.target.value); setLookupError(null); }}
+              onKeyDown={e => { if (e.key === 'Enter') handleLookup(); }}
+              placeholder="Lookup off-ring by ID..."
+              aria-label="Lookup off-ring neuron ID"
+              className="w-40 bg-bg-primary border border-border rounded px-2 py-1 text-[10px] text-text-primary"
             />
-          ) : null;
-        })()}
-        {reportViewer && (
-          <MarkdownViewer
-            filename={reportViewer.title}
-            content={reportViewer.content}
-            onClose={() => setReportViewer(null)}
-          />
-        )}
-
-        {/* Active events bar */}
-        <div className="flex-shrink-0 border-t border-border px-3 py-1.5 flex items-center gap-1.5 overflow-x-auto">
-          <Brain size={12} className="text-text-muted flex-shrink-0" />
-          {(!activeEvents || activeEvents.length === 0) && (
-            <span className="text-[10px] text-text-muted">No active events</span>
-          )}
-          {activeEvents?.map(evt => {
-            const isActive = selectedEventId === evt.id;
-            const hasPulse = liveBatches.some(b => b.event_id === evt.id);
-            const hasShadow = shadowEntries.some(s => s.event_id === evt.id);
-            const hasWhisper = whisperEntries.some(w => w.event_id === evt.id);
-            const hasAlert = whisperEntries.some(w => w.event_id === evt.id && w.severity === 'alert');
-            return (
-              <button
-                key={evt.id}
-                onClick={() => handleSelectEvent(evt.id)}
-                className={`relative px-2 py-1 rounded text-[10px] font-mono transition-colors flex-shrink-0 ${
-                  isActive
-                    ? 'bg-accent/20 text-accent border border-accent/40'
-                    : 'bg-bg-tertiary text-text-secondary hover:bg-bg-secondary border border-transparent'
-                }`}
-              >
-                {evt.id.slice(0, 8)}
-                {hasPulse && <span className="ml-1 inline-block w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse" />}
-                {(hasShadow || hasWhisper) && (
-                  <span className={`absolute -top-1 -right-1 w-2 h-2 rounded-full ${
-                    hasAlert ? 'bg-red-500' : hasWhisper ? 'bg-red-400' : 'bg-amber-400'
-                  }`} />
-                )}
-              </button>
-            );
-          })}
-        </div>
-      </div>
-
-      {/* Right panel: collapsible Cortex Live Feed + Event drill-down */}
-      <div className={`flex-shrink-0 flex flex-col border-l border-border transition-all duration-300 ${
-        feedOpen ? 'w-96' : 'w-10'
-      }`}>
-        {/* Collapse toggle -- sticky header */}
-        <button
-          onClick={() => setFeedOpen(prev => !prev)}
-          className="flex-shrink-0 z-10 flex items-center gap-1.5 px-3 py-2 bg-bg-primary text-text-muted hover:text-text-primary transition-colors border-b border-border"
-          title={feedOpen ? 'Collapse Cortex panel' : 'Expand Cortex panel'}
-        >
-          {feedOpen ? <ChevronRight size={14} /> : <ChevronLeft size={14} />}
-          {feedOpen && <span className="text-[11px] font-semibold uppercase tracking-wider">Cortex</span>}
-        </button>
-
-        {feedOpen && (
-          <div className="flex-1 flex flex-col min-h-0 overflow-hidden">
-            {/* Event drill-down (when selected) */}
-            {selectedEventId && (
-              <div className="flex-1 min-h-0 overflow-y-auto border-b border-border">
-                <EventDrillDown
-                  eventId={selectedEventId}
-                  allNeurons={neurons}
-                  liveBatches={liveBatches}
-                  thinkingEntries={thinkingEntries}
-                  shadowEntries={shadowEntries}
-                  whisperEntries={whisperEntries}
-                  cortexStatus={cortexStatus}
-                  heartbeatType={heartbeatType}
-                  heartbeatTick={heartbeatTick}
-                  glowingIds={glowingIds}
-                  onClose={() => setSelectedEventId(null)}
-                />
-              </div>
-            )}
-
-            {/* Live Feed -- only when no event selected (drill-down has its own) */}
-            {!selectedEventId && (
-              <div className="flex-1 min-h-0 overflow-y-auto">
-                <CortexLiveFeed
-                  entries={thinkingEntries}
-                  whispers={whisperEntries}
-                  cortexStatus={cortexStatus}
-                  heartbeatType={heartbeatType}
-                  heartbeatTick={heartbeatTick}
-                  className="h-full"
-                />
-              </div>
-            )}
+            <button
+              type="button"
+              onClick={handleLookup}
+              aria-label="Look up off-ring neuron"
+              className="p-1.5 rounded text-text-muted hover:text-accent hover:bg-bg-tertiary transition-colors"
+              title="Look up"
+            >
+              <Search size={12} />
+            </button>
           </div>
-        )}
+          {lookupError && (
+            <div className="absolute top-11 left-2 z-10 text-[10px] text-red-400 bg-bg-primary/90 px-2 py-1 rounded border border-red-400/30">
+              {lookupError}
+            </div>
+          )}
+
+          <CortexGraph
+            neurons={neurons}
+            executiveHeat={executiveHeat}
+            topology={topology}
+            glowingIds={glowingIds}
+            activeEvents={activeEvents ?? []}
+            liveBatches={liveBatches}
+            view={view}
+            includeEvents={includeEvents}
+            dagDirection={dagDirection}
+            dagScope={dagScope}
+            focusNodeId={selectedNodeId}
+            selectedEdgeId={selectedEdge?.id ?? null}
+            searchQuery={searchQuery}
+            communityId={selectedCommunity}
+            dimmedIds={dimmedIds}
+            className="flex-1 min-h-0"
+            onClickNeuron={handleClickNeuron}
+            onClickEdge={handleClickEdge}
+          />
+
+          {reportViewer && (
+            <MarkdownViewer
+              filename={reportViewer.title}
+              content={reportViewer.content}
+              onClose={() => setReportViewer(null)}
+            />
+          )}
+
+          {/* Active events bar */}
+          <div className="flex-shrink-0 border-t border-border px-3 py-1.5 flex items-center gap-1.5 overflow-x-auto">
+            <Brain size={12} className="text-text-muted flex-shrink-0" />
+            {(!activeEvents || activeEvents.length === 0) && (
+              <span className="text-[10px] text-text-muted">No active events</span>
+            )}
+            {activeEvents?.map(evt => {
+              const isActive = selectedEventId === evt.id;
+              const hasPulse = liveBatches.some(b => b.event_id === evt.id);
+              const hasShadow = shadowEntries.some(s => s.event_id === evt.id);
+              const hasWhisper = whisperEntries.some(w => w.event_id === evt.id);
+              const hasAlert = whisperEntries.some(w => w.event_id === evt.id && w.severity === 'alert');
+              return (
+                <button
+                  key={evt.id}
+                  onClick={() => handleSelectEvent(evt.id)}
+                  className={`relative px-2 py-1 rounded text-[10px] font-mono transition-colors flex-shrink-0 ${
+                    isActive
+                      ? 'bg-accent/20 text-accent border border-accent/40'
+                      : 'bg-bg-tertiary text-text-secondary hover:bg-bg-secondary border border-transparent'
+                  }`}
+                >
+                  {evt.id.slice(0, 8)}
+                  {hasPulse && <span className="ml-1 inline-block w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse" />}
+                  {(hasShadow || hasWhisper) && (
+                    <span className={`absolute -top-1 -right-1 w-2 h-2 rounded-full ${
+                      hasAlert ? 'bg-red-500' : hasWhisper ? 'bg-red-400' : 'bg-amber-400'
+                    }`} />
+                  )}
+                </button>
+              );
+            })}
+          </div>
+        </div>
+
+        <CortexInspectorRail
+          open={railOpen}
+          onToggleOpen={() => setRailOpen(prev => !prev)}
+          activeTab={activeTab}
+          onTabChange={setActiveTab}
+          selectedNeuron={selectedNeuron}
+          selectedTopologyNode={selectedTopologyNode}
+          selectedEdge={selectedEdge}
+          topologyNodes={topology?.nodes}
+          topologyEdges={topology?.edges}
+          onSelectNode={handleSelectNode}
+          onCloseInspector={handleCloseInspector}
+          selectedEventId={selectedEventId}
+          onCloseEventDrillDown={() => setSelectedEventId(null)}
+          onTraceCausalDag={handleTraceCausalDag}
+          allNeurons={neurons}
+          liveBatches={liveBatches}
+          thinkingEntries={thinkingEntries}
+          shadowEntries={shadowEntries}
+          whisperEntries={whisperEntries}
+          cortexStatus={cortexStatus}
+          heartbeatType={heartbeatType}
+          heartbeatTick={heartbeatTick}
+          glowingIds={glowingIds}
+        />
       </div>
     </div>
   );

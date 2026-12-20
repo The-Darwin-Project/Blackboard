@@ -158,6 +158,10 @@ html, body {
   animation: skill-ripple 600ms ease-out forwards;
 }
 
+:root, .react-sigma {
+  --sigma-background-color: #080d17;
+}
+
 /* Cortex: glowing spark emitted when node finishes breathing */
 @keyframes neuron-spark {
   0%   { transform: translate(0, 0) scale(1); opacity: 0.9; }
@@ -173,6 +177,14 @@ html, body {
   box-shadow: 0 0 8px 3px currentColor;
   pointer-events: none;
   animation: neuron-spark 1.2s ease-out forwards;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .skill-ripple,
+  .neuron-spark {
+    animation: none;
+    opacity: 0;
+  }
 }
 
 /* Print styles -- hide chrome, show only report content */

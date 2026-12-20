@@ -63,11 +63,12 @@ export function materializeNeuron(
   pulse: Pulse,
   materializedNodesRef: Map<string, KnowledgeNodeAttributes>,
   typeCounts: Map<string, number>,
+  coords?: { x: number; y: number },
 ): boolean {
   if (graph.hasNode(pulse.neuron_id)) return false;
   if (!KNOWLEDGE_RING_TYPES.has(pulse.neuron_type)) return false;
 
-  const { x, y } = randomKnowledgeRingPosition();
+  const { x, y } = coords ?? randomKnowledgeRingPosition();
   const attrs: KnowledgeNodeAttributes = {
     x,
     y,

@@ -8,8 +8,8 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useWSMessage, useWSReconnect } from '../contexts/WebSocketContext';
 import { useWorkspaceScope } from '../contexts/WorkspaceScopeContext';
 import { scopedKey } from '../utils/workspaceScope';
-import { getCognitiveGraph, getCortexActivity, getKGServiceDetail, getKGServices, getKGStats, getRecentPulses, getCognitiveTopology, fetchApi } from '../api/client';
-import type { KGServiceDetail, KGServiceEntity, KGStats, CognitiveTopologyResponse } from '../api/types';
+import { getCognitiveGraph, getCortexActivity, getRecentPulses, getCognitiveTopology, fetchApi } from '../api/client';
+import type { CognitiveTopologyResponse } from '../api/types';
 import type {
   CognitiveGraphResponse, PulseBatch, CortexThinkingMessage,
   CortexShadowMessage, CortexStatusMessage, CortexHeartbeatMessage,
@@ -42,33 +42,6 @@ export function useRecentPulses() {
     queryKey: scopedKey(['recent-pulses'], queryScopeKey),
     queryFn: () => getRecentPulses(5 * 60),
     staleTime: 30_000,
-  });
-}
-
-export function useKGServices() {
-  return useQuery<KGServiceEntity[]>({
-    queryKey: ['kg-services'],
-    queryFn: getKGServices,
-    staleTime: 60_000,
-    refetchInterval: 60_000,
-  });
-}
-
-export function useKGServiceDetail(entityId: string | null) {
-  return useQuery<KGServiceDetail>({
-    queryKey: ['kg-service-detail', entityId],
-    queryFn: () => getKGServiceDetail(entityId!),
-    enabled: !!entityId,
-    staleTime: 30_000,
-  });
-}
-
-export function useKGStats() {
-  return useQuery<KGStats>({
-    queryKey: ['kg-stats'],
-    queryFn: getKGStats,
-    staleTime: 60_000,
-    refetchInterval: 60_000,
   });
 }
 

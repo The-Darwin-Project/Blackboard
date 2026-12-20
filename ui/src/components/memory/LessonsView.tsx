@@ -6,7 +6,8 @@
 //    Channel filter is post-fetch (no Qdrant index on `channel`) -- pages may look sparse when
 //    filtered, an accepted limitation (see plan T-5b).
 import { useState, useMemo } from 'react';
-import { Plus, Trash2, BookOpen, Search, Loader2 } from 'lucide-react';
+import { Link } from 'react-router-dom';
+import { Plus, Trash2, BookOpen, Search, Loader2, Network } from 'lucide-react';
 import { useLessonsScroll, useCreateLesson, useDeleteLesson } from '../../hooks/useMemory';
 import { useDebouncedValue } from '../../hooks/useDebouncedValue';
 
@@ -156,16 +157,25 @@ export default function LessonsView() {
                       </div>
                     )}
                   </div>
-                  <button onClick={(e) => {
-                      e.stopPropagation();
-                      if (window.confirm(`Delete lesson "${p.title}"? This cannot be undone.`)) {
-                        deleteMutation.mutate(p.lesson_id);
-                      }
-                    }}
-                    className="p-1.5 rounded text-text-muted hover:text-red-400 hover:bg-red-400/10 transition-colors"
-                    title="Delete lesson">
-                    <Trash2 size={12} />
-                  </button>
+                  <div className="flex items-center gap-1 flex-shrink-0">
+                    <Link
+                      to={`/cortex?view=nebulae&focus=${encodeURIComponent(`lesson:${l.id}`)}`}
+                      onClick={(e) => e.stopPropagation()}
+                      className="inline-flex items-center gap-1 px-2 py-1 rounded text-[11px] font-medium text-text-muted hover:text-accent hover:bg-accent/10 transition-colors"
+                      title="View in Cortex">
+                      <Network size={11} /> View in Cortex
+                    </Link>
+                    <button onClick={(e) => {
+                        e.stopPropagation();
+                        if (window.confirm(`Delete lesson "${p.title}"? This cannot be undone.`)) {
+                          deleteMutation.mutate(p.lesson_id);
+                        }
+                      }}
+                      className="p-1.5 rounded text-text-muted hover:text-red-400 hover:bg-red-400/10 transition-colors"
+                      title="Delete lesson">
+                      <Trash2 size={12} />
+                    </button>
+                  </div>
                 </div>
                 {isExpanded && (
                   <div className="px-4 pb-3 border-t border-border pt-3 space-y-2 text-xs">

@@ -90,8 +90,8 @@ const BrainCore: FC<{ className?: string }> = ({ className }) => {
       try {
         const gltf = await loader.loadAsync('/brain.glb');
         brainModel = gltf.scene;
-        brainModel.traverse((child: any) => {
-          if (child.isMesh) {
+        brainModel.traverse((child) => {
+          if (child instanceof THREE.Mesh) {
             child.material = new THREE.MeshStandardMaterial({
               color: 0x0891b2,
               transparent: true,
@@ -129,7 +129,8 @@ const BrainCore: FC<{ className?: string }> = ({ className }) => {
         }
 
         for (const arc of arcs) {
-          if (Math.random() > 0.98 && (arc.material as any).opacity <= 0) {
+          const mat = arc.material as InstanceType<typeof THREE.LineBasicMaterial>;
+          if (Math.random() > 0.98 && mat.opacity <= 0) {
             const a = orbs[Math.floor(Math.random() * orbs.length)].position;
             const b = orbs[Math.floor(Math.random() * orbs.length)].position;
             const mid = new THREE.Vector3().addVectors(a, b).multiplyScalar(0.5);
@@ -137,9 +138,9 @@ const BrainCore: FC<{ className?: string }> = ({ className }) => {
             mid.y += (Math.random() - 0.5) * 0.5;
             mid.z += (Math.random() - 0.5) * 0.5;
             arc.geometry.setFromPoints([a, mid, b]);
-            (arc.material as any).opacity = 0.8;
-          } else if ((arc.material as any).opacity > 0) {
-            (arc.material as any).opacity -= 0.04;
+            mat.opacity = 0.8;
+          } else if (mat.opacity > 0) {
+            mat.opacity -= 0.04;
           }
         }
 

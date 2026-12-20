@@ -12,7 +12,7 @@ vi.hoisted(() => {
 
 import { HullLayerController } from './HullLayerController';
 import { NodeDiamondProgram } from './NodeDiamondProgram';
-import { createLensAnimator } from './lensAnimator';
+import { createLensAnimator, DEFAULT_LENS_DURATION_MS } from './lensAnimator';
 import React, { StrictMode } from 'react';
 
 vi.mock('@react-sigma/core', () => ({
@@ -240,6 +240,36 @@ describe('HullLayerController (T-12)', () => {
       
       animator.cancel();
       expect(cancelPrev).not.toHaveBeenCalled(); // cancelCallback was cleared by doneCb
+    });
+
+    it('createLensAnimator falls back to DEFAULT_LENS_DURATION_MS when duration is NaN or Infinity (T-16c)', () => {
+      vi.mocked(animateNodes).mockClear();
+      const graphMock = { hasNode: () => true } as unknown as Graph;
+      const animator = createLensAnimator();
+
+      animator.animate(graphMock, { n1: { x: 1, y: 1 } }, { duration: Number.NaN });
+      expect(animateNodes).toHaveBeenLastCalledWith(
+        graphMock,
+        { n1: { x: 1, y: 1 } },
+        expect.objectContaining({ duration: DEFAULT_LENS_DURATION_MS }),
+        expect.any(Function),
+      );
+
+      animator.animate(graphMock, { n1: { x: 2, y: 2 } }, { duration: Number.POSITIVE_INFINITY });
+      expect(animateNodes).toHaveBeenLastCalledWith(
+        graphMock,
+        { n1: { x: 2, y: 2 } },
+        expect.objectContaining({ duration: DEFAULT_LENS_DURATION_MS }),
+        expect.any(Function),
+      );
+
+      animator.animate(graphMock, { n1: { x: 3, y: 3 } }, { duration: Number.NEGATIVE_INFINITY });
+      expect(animateNodes).toHaveBeenLastCalledWith(
+        graphMock,
+        { n1: { x: 3, y: 3 } },
+        expect.objectContaining({ duration: DEFAULT_LENS_DURATION_MS }),
+        expect.any(Function),
+      );
     });
   });
 });

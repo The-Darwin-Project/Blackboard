@@ -48,7 +48,9 @@ export function createLensAnimator() {
         return;
       }
 
-      const duration = opts?.duration !== undefined ? Math.max(1, opts.duration) : DEFAULT_LENS_DURATION_MS;
+      const duration = typeof opts?.duration === 'number' && Number.isFinite(opts.duration)
+        ? Math.max(1, opts.duration)
+        : DEFAULT_LENS_DURATION_MS;
 
       cancelCallback = animateNodes(
         graph,

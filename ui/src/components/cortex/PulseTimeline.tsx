@@ -3,7 +3,7 @@
 // 1. [Pattern]: Horizontal timeline of pulse batches rendered as dots. Pure div-based (no recharts).
 // 2. [Constraint]: Dot position = (batch.timestamp - start) / (now - start) as percentage.
 // 3. [Pattern]: Click dot -> onSelectBatch callback highlights fired neurons in graph.
-import { useMemo, type FC } from 'react';
+import { useEffect, useMemo, useState, type FC } from 'react';
 import { NEURON_COLORS } from '../../constants/colors';
 import type { PulseBatch } from './types';
 
@@ -15,8 +15,13 @@ interface PulseTimelineProps {
 }
 
 const PulseTimeline: FC<PulseTimelineProps> = ({ batches, eventCreatedAt, onSelectBatch, className }) => {
-  const start = eventCreatedAt ?? (batches[0]?.timestamp ?? Date.now() / 1000);
-  const now = Date.now() / 1000;
+  const [now, setNow] = useState(() => Date.now() / 1000);
+  useEffect(() => {
+    const id = window.setInterval(() => setNow(Date.now() / 1000), 30_000);
+    return () => window.clearInterval(id);
+  }, []);
+
+  const start = eventCreatedAt ?? batches[0]?.timestamp ?? now;
   const span = Math.max(now - start, 60);
 
   const dots = useMemo(() =>
