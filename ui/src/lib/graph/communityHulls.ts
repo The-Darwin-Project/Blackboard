@@ -83,6 +83,7 @@ export function computeCommunityHulls(
   const hulls: CommunityHull[] = [];
   
   for (const g of groups) {
+    if (g.id === 'global') continue;
     const hullPts = convexHullAndrew(g.points);
     if (hullPts.length < 3) continue;
     

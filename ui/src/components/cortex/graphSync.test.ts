@@ -10,8 +10,10 @@ import {
   normalizeTopologyType,
   resolveCanonicalPulseId,
   buildMergedGraphData,
+  formatCommunityLabel,
+  RING,
 } from './graphMerge';
-import { syncGraphInPlace, type WorkingSetRefs } from './graphSync';
+import { buildHullsFromGraph, syncGraphInPlace, type WorkingSetRefs } from './graphSync';
 import type { KnowledgeNodeAttributes } from './cortex-pulse-handler';
 import type { Neuron } from './types';
 import type { CognitiveTopologyResponse, TopologyNode, TopologyEdge } from '../../api/types';
@@ -318,6 +320,53 @@ describe('graphMerge & graphSync pure invariants (T-13c)', () => {
       expect(ws.lastPulse.has('knowledge:coldest')).toBe(false);
       expect(ws.typeCounts.get('knowledge')).toBe(3);
       expect(graph.hasNode('knowledge:warm-3')).toBe(true);
+    });
+  });
+
+  describe('Orbit visual fidelity: nebula labels, global exclusion, and RING separation', () => {
+    it('formats human-readable C0 · <service> / custom labels without double-prefixing and excludes global hulls', () => {
+      expect(formatCommunityLabel({ id: 'C0', label: 'C0', node_count: 3, services: ['service:kargo'], is_global: false }, 'C0')).toBe('C0 · kargo');
+      expect(formatCommunityLabel({ id: 'C1', label: 'Checkout & Payments', node_count: 4, services: ['service:pay'], is_global: false }, 'C1')).toBe('C1 · Checkout & Payments');
+      expect(formatCommunityLabel({ id: 'C2', label: 'C2 · GitOps', node_count: 2, services: [], is_global: false }, 'C2')).toBe('C2 · GitOps');
+
+      const topology = makeTopology([
+        { id: 'service:kargo', type: 'Service', label: 'kargo', properties: {}, heat: 1, degree: 2, community: 'C0', community_id: '0', store_origin: 'pg' },
+        { id: 'event:e1', type: 'Event', label: 'e1', properties: {}, heat: 1, degree: 1, community: 'C0', community_id: '0', store_origin: 'pg' },
+        { id: 'fix:f1', type: 'Fix', label: 'f1', properties: {}, heat: 0, degree: 1, community: 'C0', community_id: '0', store_origin: 'pg' },
+        { id: 'knowledge:g1', type: 'Knowledge', label: 'g1', properties: {}, heat: 0, degree: 0, community: 'global', community_id: 'global', store_origin: 'qdrant' },
+        { id: 'knowledge:g2', type: 'Knowledge', label: 'g2', properties: {}, heat: 0, degree: 0, community: 'global', community_id: 'global', store_origin: 'qdrant' },
+        { id: 'knowledge:g3', type: 'Knowledge', label: 'g3', properties: {}, heat: 0, degree: 0, community: 'global', community_id: 'global', store_origin: 'qdrant' },
+      ]);
+
+      const merged = buildMergedGraphData({
+        neurons: [],
+        topology,
+        activeEvents: [{ id: 'evt-active-1', status: 'active', service: 'kargo' } as never],
+        view: 'orbit',
+        includeEvents: true,
+      });
+
+      expect(RING.events).toBeGreaterThanOrEqual(960);
+      expect(merged.communityLabels.C0).toBe('C0 · kargo');
+      expect(merged.communityLabels.global).toBeUndefined();
+
+      const graph = new MultiGraph();
+      const ws = makeWorkingSet();
+      const { hulls } = syncGraphInPlace(graph, merged, ws);
+      const c0Hull = hulls.find((h) => h.id === 'C0');
+      expect(c0Hull).toBeDefined();
+      expect(c0Hull!.label).toBe('C0 · kargo');
+      expect(hulls.some((h) => h.id === 'global')).toBe(false);
+
+      // buildHullsFromGraph tracks live graph (x, y) coordinates and preserves labels
+      const liveHulls = buildHullsFromGraph(graph, merged.communityLabels);
+      expect(liveHulls.find((h) => h.id === 'C0')?.label).toBe('C0 · kargo');
+      expect(liveHulls.some((h) => h.id === 'global')).toBe(false);
+
+      // Active event ring sits cleanly outside orbiting knowledge discs
+      const activePt = merged.targetPositions['evt-active-1'];
+      expect(Math.hypot(activePt.x, activePt.y)).toBeCloseTo(RING.events, 3);
+      expect(Math.hypot(merged.targetPositions['service:kargo'].x, merged.targetPositions['service:kargo'].y)).toBeLessThanOrEqual(800);
     });
   });
 });

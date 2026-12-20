@@ -168,6 +168,72 @@ describe('HullLayerController (T-12)', () => {
       render(<HullLayerController hulls={[]} visible={true} />);
       expect(resize).not.toHaveBeenCalled();
     });
+
+    it('recomputes live hulls from sigma.getGraph() coordinates on afterRender during animation/drag', () => {
+      const ctx = {
+        save: vi.fn(),
+        restore: vi.fn(),
+        setTransform: vi.fn(),
+        clearRect: vi.fn(),
+        beginPath: vi.fn(),
+        moveTo: vi.fn(),
+        lineTo: vi.fn(),
+        closePath: vi.fn(),
+        fill: vi.fn(),
+        stroke: vi.fn(),
+        fillText: vi.fn(),
+        canvas: { width: 200, height: 200 },
+      };
+      const sharedCanvases: Record<string, unknown> = {};
+      const nodeCoords = new Map<string, { x: number; y: number; community: string }>([
+        ['n1', { x: 0, y: 0, community: 'C0' }],
+        ['n2', { x: 10, y: 0, community: 'C0' }],
+        ['n3', { x: 0, y: 10, community: 'C0' }],
+      ]);
+      const mockGraph = {
+        nodes: () => Array.from(nodeCoords.keys()),
+        getNodeAttribute: (id: string, attr: string) =>
+          (nodeCoords.get(id) as Record<string, unknown> | undefined)?.[attr],
+      };
+      const on = vi.fn();
+      const graphToViewport = vi.fn((pt: { x: number; y: number }) => ({ x: pt.x, y: pt.y }));
+
+      vi.mocked(useSigma).mockReturnValue({
+        createCanvasContext: vi.fn((id: string) => {
+          sharedCanvases[id] = { width: 200, height: 200, getContext: vi.fn(() => ctx) };
+        }),
+        getCanvases: vi.fn(() => sharedCanvases),
+        getContainer: vi.fn().mockReturnValue({ offsetWidth: 200, offsetHeight: 200 }),
+        getGraph: vi.fn(() => mockGraph),
+        resize: vi.fn(),
+        graphToViewport,
+        on,
+        off: vi.fn(),
+        killLayer: vi.fn(),
+        scheduleRender: vi.fn(),
+      } as unknown as ReturnType<typeof useSigma>);
+
+      const computeLiveHulls = vi.fn((graph: { nodes: () => string[]; getNodeAttribute: (id: string, attr: string) => unknown }) => {
+        const pts = graph.nodes().map((id) => ({
+          x: graph.getNodeAttribute(id, 'x') as number,
+          y: graph.getNodeAttribute(id, 'y') as number,
+        }));
+        return [{ id: 'C0', label: 'C0 · kargo', polygon: pts, centroid: pts[0], color: '#3b82f6' }];
+      });
+
+      render(<HullLayerController computeLiveHulls={computeLiveHulls as never} visible={true} />);
+      const afterRenderCb = on.mock.calls.find((c) => c[0] === 'afterRender')![1];
+
+      afterRenderCb();
+      expect(computeLiveHulls).toHaveBeenCalledTimes(1);
+      expect(ctx.fillText).toHaveBeenLastCalledWith('C0 · kargo', 0, 0);
+
+      // Mutate live graph coordinates (simulating animateNodes RAF tick or node drag) without React rerender
+      nodeCoords.set('n1', { x: 100, y: 50, community: 'C0' });
+      afterRenderCb();
+      expect(computeLiveHulls).toHaveBeenCalledTimes(2);
+      expect(ctx.fillText).toHaveBeenLastCalledWith('C0 · kargo', 100, 50);
+    });
   });
 
   describe('T-12b: NodeDiamondProgram and lensAnimator', () => {

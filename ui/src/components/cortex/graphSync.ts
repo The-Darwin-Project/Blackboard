@@ -34,6 +34,33 @@ export function probeWebGLAvailability(): boolean {
   }
 }
 
+export function buildHullsFromGraph(
+  graph: Pick<MultiGraph, 'nodes' | 'getNodeAttribute'>,
+  communityLabels: Record<string, string> = {},
+): CommunityHull[] {
+  const groups = new Map<string, Point2D[]>();
+  for (const id of graph.nodes()) {
+    const ring = graph.getNodeAttribute(id, 'ring') as string | undefined;
+    if (ring === 'executive' || ring === 'skill' || ring === 'event') continue;
+    const community = graph.getNodeAttribute(id, 'community') as string | undefined;
+    if (!community || community === 'global') continue;
+    const x = graph.getNodeAttribute(id, 'x') as number | undefined;
+    const y = graph.getNodeAttribute(id, 'y') as number | undefined;
+    if (typeof x !== 'number' || typeof y !== 'number' || !Number.isFinite(x) || !Number.isFinite(y)) continue;
+    const list = groups.get(community);
+    if (list) list.push({ x, y }); else groups.set(community, [{ x, y }]);
+  }
+  return computeCommunityHulls(
+    [...groups.entries()].map(([id, points]) => ({
+      id,
+      label: communityLabels[id] ?? id,
+      points,
+      color: COMMUNITY_HULL_COLORS[id] ?? '#64748b',
+    })),
+    1.15,
+  );
+}
+
 export function syncGraphInPlace(
   graph: MultiGraph,
   merged: MergedGraphData,
@@ -91,13 +118,18 @@ export function syncGraphInPlace(
 
   const groups = new Map<string, Point2D[]>();
   for (const { id, attrs } of merged.nodes) {
-    const pt = attrs.community && graph.hasNode(id) ? merged.targetPositions[id] : undefined;
+    const pt = attrs.community && attrs.community !== 'global' && graph.hasNode(id) ? merged.targetPositions[id] : undefined;
     if (!pt || !attrs.community) continue;
     const list = groups.get(attrs.community);
     if (list) list.push(pt); else groups.set(attrs.community, [pt]);
   }
   const hulls = computeCommunityHulls(
-    [...groups.entries()].map(([id, points]) => ({ id, label: id, points, color: COMMUNITY_HULL_COLORS[id] ?? '#64748b' })),
+    [...groups.entries()].map(([id, points]) => ({
+      id,
+      label: merged.communityLabels[id] ?? id,
+      points,
+      color: COMMUNITY_HULL_COLORS[id] ?? '#64748b',
+    })),
     1.15,
   );
   return { hulls };
