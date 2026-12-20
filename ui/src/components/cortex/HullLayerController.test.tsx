@@ -322,6 +322,99 @@ describe('HullLayerController (T-12)', () => {
       expect(off).toHaveBeenCalledWith('afterRender', expect.any(Function));
       expect(killLayer).toHaveBeenCalledWith('hulls');
     });
+
+    it('clears under identity transform, draws under Sigma HiDPI transform, and restores transform on throw', () => {
+      const initialTransform = [2, 0, 0, 2, 0, 0];
+      const transformStack: number[][] = [[...initialTransform]];
+      const recorded: Array<{ op: string; matrix: number[] }> = [];
+      const snap = (op: string) => recorded.push({ op, matrix: [...transformStack[transformStack.length - 1]] });
+      let shouldThrowInFillText = false;
+
+      const ctx = {
+        save: vi.fn(() => { transformStack.push([...transformStack[transformStack.length - 1]]); }),
+        restore: vi.fn(() => { if (transformStack.length > 1) transformStack.pop(); }),
+        setTransform: vi.fn((a: number, b: number, c: number, d: number, e: number, f: number) => {
+          transformStack[transformStack.length - 1] = [a, b, c, d, e, f];
+        }),
+        clearRect: vi.fn(() => snap('clearRect')),
+        beginPath: vi.fn(),
+        moveTo: vi.fn(),
+        lineTo: vi.fn(),
+        quadraticCurveTo: vi.fn(() => snap('quadraticCurveTo')),
+        closePath: vi.fn(),
+        arc: vi.fn(() => snap('arc')),
+        roundRect: vi.fn(),
+        fillRect: vi.fn(),
+        measureText: vi.fn(() => ({ width: 48 })),
+        createRadialGradient: vi.fn(() => {
+          snap('createRadialGradient');
+          return { addColorStop: vi.fn() };
+        }),
+        fill: vi.fn(),
+        stroke: vi.fn(),
+        fillText: vi.fn(() => {
+          snap('fillText');
+          if (shouldThrowInFillText) throw new Error('boom during fillText');
+        }),
+        canvas: { width: 800, height: 800 },
+      };
+
+      const sharedCanvases: Record<string, unknown> = {};
+      const on = vi.fn();
+      const mockGraph = { nodes: () => [], getNodeAttribute: vi.fn() };
+      vi.mocked(useSigma).mockReturnValue({
+        createCanvasContext: vi.fn((id: string) => {
+          sharedCanvases[id] = { width: 800, height: 800, getContext: vi.fn(() => ctx) };
+        }),
+        getCanvases: vi.fn(() => sharedCanvases),
+        getContainer: vi.fn().mockReturnValue({ offsetWidth: 400, offsetHeight: 400 }),
+        getGraph: vi.fn(() => mockGraph),
+        resize: vi.fn(),
+        graphToViewport: vi.fn((pt: { x: number; y: number }) => ({ x: pt.x, y: pt.y })),
+        on,
+        off: vi.fn(),
+        killLayer: vi.fn((id: string) => { delete sharedCanvases[id]; }),
+        scheduleRender: vi.fn(),
+      } as unknown as ReturnType<typeof useSigma>);
+
+      const hull = {
+        id: 'C0',
+        label: 'C0 · kargo',
+        polygon: [{ x: 100, y: 100 }, { x: 200, y: 100 }, { x: 200, y: 200 }, { x: 100, y: 200 }],
+        centroid: { x: 150, y: 150 },
+        color: '#3b82f6',
+      };
+
+      const { rerender, unmount } = render(<HullLayerController hulls={[hull]} visible={true} />);
+      const afterRenderCb = [...on.mock.calls].reverse().find((c) => c[0] === 'afterRender')![1];
+
+      // Normal HiDPI render: clear under identity, draw all ops under [2,0,0,2,0,0]
+      afterRenderCb();
+      expect(recorded.find((r) => r.op === 'clearRect')?.matrix).toEqual([1, 0, 0, 1, 0, 0]);
+      for (const op of ['createRadialGradient', 'quadraticCurveTo', 'arc', 'fillText']) {
+        const ops = recorded.filter((r) => r.op === op);
+        expect(ops.length).toBeGreaterThan(0);
+        for (const r of ops) expect(r.matrix).toEqual(initialTransform);
+      }
+      expect(transformStack).toEqual([initialTransform]);
+
+      // Draw error inside try/finally restores transform stack cleanly
+      shouldThrowInFillText = true;
+      expect(() => afterRenderCb()).toThrow('boom during fillText');
+      expect(transformStack).toEqual([initialTransform]);
+
+      // Throwing computeLiveHulls after clearRect also leaves HiDPI transform intact
+      rerender(
+        <HullLayerController
+          computeLiveHulls={() => { throw new Error('computeLiveHulls failed'); }}
+          visible={true}
+        />,
+      );
+      expect(() => afterRenderCb()).toThrow('computeLiveHulls failed');
+      expect(transformStack).toEqual([initialTransform]);
+
+      unmount();
+    });
   });
 
   describe('T-12b: NodeDiamondProgram and lensAnimator', () => {

@@ -301,7 +301,7 @@ describe('CortexPage Unified 3-Lens Cutover (T-13a / T-13b / T-13d)', () => {
           store_origin: 'pg',
         },
       ],
-      communities: [{ id: 'C0', label: 'C0', node_count: 2, services: ['service:kargo', 'service:argocd'], is_global: false }],
+      communities: [{ id: 'C0', label: 'C0 · kargo, argocd', node_count: 2, services: ['service:kargo', 'service:argocd'], is_global: false }],
       stats: { node_count: 2, edge_count: 1, community_count: 1, kg_degraded: false, cache_hit: false },
       kg_degraded: false,
       days: 30,
@@ -320,6 +320,7 @@ describe('CortexPage Unified 3-Lens Cutover (T-13a / T-13b / T-13d)', () => {
     expect(screen.getByText(/store:\s*pg/i)).toBeInTheDocument();
 
     // Click endpoint chip (kargo) -> refocuses onto service:kargo and shows -> DEPENDS_ON neighbor chip
+    // Also proves cluster pill renders c.id only (not c.label 'C0 · kargo, argocd'), keeping role query unique
     fireEvent.click(screen.getByRole('button', { name: /kargo/i }));
     await waitFor(() => expect(capturedGraphProps.current?.focusNodeId).toBe('service:kargo'));
     await waitFor(() => expect(screen.getByText(/(?:->|→)\s*DEPENDS_ON/)).toBeInTheDocument());
@@ -431,6 +432,12 @@ describe('CortexPage Unified 3-Lens Cutover (T-13a / T-13b / T-13d)', () => {
       payload: { event_id: 'evt-mem', service: 'kargo', symptom: 'Deep link memory' },
     });
     renderCortexRoute('/cortex?focus=memory:uuid-mem-1');
+    await waitFor(() => expect(capturedGraphProps.current?.includeEvents).toBe(true));
+    expect(useCognitiveTopologySpy).toHaveBeenCalledWith({ days: 30, includeEvents: true });
+  });
+
+  it('defaults includeEvents to true when initial ?focus= starts with fix:', async () => {
+    renderCortexRoute('/cortex?focus=fix:evt-1:restart');
     await waitFor(() => expect(capturedGraphProps.current?.includeEvents).toBe(true));
     expect(useCognitiveTopologySpy).toHaveBeenCalledWith({ days: 30, includeEvents: true });
   });

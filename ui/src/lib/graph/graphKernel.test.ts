@@ -169,14 +169,59 @@ describe('graphKernel (T-11)', () => {
         }
       }
 
-      const maxOverflowR = Math.max(
+      const activeMaxNodeR = Math.max(
+        ...Array.from({ length: 12 }, (_, c) =>
+          Math.max(...Array.from({ length: 40 }, (_, i) => {
+            const pt = layout.get(`c${c}_${i}`)!;
+            return Math.hypot(pt.x, pt.y);
+          })),
+        ),
+      );
+      const beltRadii = [
         Math.hypot(layout.get('g0')!.x, layout.get('g0')!.y),
         ...Array.from({ length: 43 }, (_, idx) => {
           const pt = layout.get(`c${idx + 12}_0`)!;
           return Math.hypot(pt.x, pt.y);
         }),
+      ];
+      for (const r of beltRadii) {
+        expect(r).toBeGreaterThanOrEqual(activeMaxNodeR + 140);
+      }
+      expect(Math.max(...beltRadii)).toBeLessThan(2000);
+    });
+
+    it('orbit mode enforces minFloor = 58 for 4-node communities and 34 for 2-node communities', () => {
+      const nodes = [
+        { id: 'c0_0', degree: 4, community: 'C0' },
+        { id: 'c0_1', degree: 3, community: 'C0' },
+        { id: 'c0_2', degree: 2, community: 'C0' },
+        { id: 'c0_3', degree: 1, community: 'C0' },
+        { id: 'c1_0', degree: 2, community: 'C1' },
+        { id: 'c1_1', degree: 1, community: 'C1' },
+      ];
+      const layout = computeFermatLayout(nodes, { mode: 'orbit' });
+
+      const c0CenterX = 0;
+      const c0CenterY = -670; // idx=0 -> even tier 670 at -PI/2
+      const c0MaxLocalR = Math.max(
+        ...['c0_0', 'c0_1', 'c0_2', 'c0_3'].map((id) => {
+          const pt = layout.get(id)!;
+          return Math.hypot(pt.x - c0CenterX, pt.y - c0CenterY);
+        }),
       );
-      expect(maxOverflowR).toBeLessThan(2000);
+      expect(c0MaxLocalR).toBeGreaterThan(50);
+      expect(c0MaxLocalR).toBeCloseTo(58 * Math.sqrt(3.5 / 4), 3);
+
+      const c1CenterX = 0;
+      const c1CenterY = 860; // idx=1 -> odd tier 860 at +PI/2
+      const c1MaxLocalR = Math.max(
+        ...['c1_0', 'c1_1'].map((id) => {
+          const pt = layout.get(id)!;
+          return Math.hypot(pt.x - c1CenterX, pt.y - c1CenterY);
+        }),
+      );
+      expect(c1MaxLocalR).toBeLessThan(34);
+      expect(c1MaxLocalR).toBeCloseTo(34 * Math.sqrt(1.5 / 2), 3);
     });
 
     it('large 130-node orbit community stays inside compact disc (<= 115px radius) and its 1.15x hull NEVER encloses (0,0)', () => {

@@ -176,9 +176,18 @@ export function buildMergedGraphData(input: MergeGraphInput): MergedGraphData {
     const size = getNeuronSize(n.heat, 'skill');
     pushNode(n.id, { x: RING.skills * Math.cos(a), y: RING.skills * Math.sin(a), size, trueBaseSize: size, color: n.heat === 0 ? dimHexColor(rawCol, 0.6, STAGE_BG_HEX) : rawCol, label: '', type: 'circle', neuronType: 'skill', fixed: true, ring: 'skill' });
   });
+  let activeEventRadius: number = RING.events;
+  if (view === 'nebulae' && posMap.size > 0) {
+    let maxPosRadius = 0;
+    for (const pt of posMap.values()) {
+      const r = Math.hypot(pt.x, pt.y);
+      if (r > maxPosRadius) maxPosRadius = r;
+    }
+    activeEventRadius = Math.max(RING.events, Math.ceil(maxPosRadius + 140));
+  }
   activeEvents.forEach((evt, i) => {
     const a = (i / Math.max(activeEvents.length, 1)) * 2 * Math.PI - Math.PI / 2;
-    pushNode(evt.id, { x: RING.events * Math.cos(a), y: RING.events * Math.sin(a), size: 5, trueBaseSize: 5, color: eventColor(evt.id), label: evt.id.slice(0, 12), type: 'square', neuronType: 'event', fixed: true, ring: 'event' });
+    pushNode(evt.id, { x: activeEventRadius * Math.cos(a), y: activeEventRadius * Math.sin(a), size: 5, trueBaseSize: 5, color: eventColor(evt.id), label: evt.id.slice(0, 12), type: 'square', neuronType: 'event', fixed: true, ring: 'event' });
   });
 
   const edges: MergedEdge[] = [];

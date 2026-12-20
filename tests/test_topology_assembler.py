@@ -316,3 +316,88 @@ def test_max_named_communities_capped_at_12_and_tail_folded_to_global():
     assert nodes_by_id["fix:m-49"]["community_id"] == "global"
     expected_global_nodes = sum(i + 2 for i in range(4)) + 50 * 2
     assert com_by_id["global"]["node_count"] == expected_global_nodes
+
+
+def test_build_topology_include_events_false_drops_events_and_fixes():
+    from src.memory.topology_assembler import build_topology
+
+    graph_data = {
+        "entities": [
+            {"id": "event:evt-1", "type": "Event"},
+            {"id": "fix:evt-1:restart", "type": "Fix"},
+            {"id": "event:evt-orphan", "type": "Event"},
+            {"id": "fix:evt-orphan", "type": "Fix"},
+            {"id": "service:alpha", "type": "Service"},
+            {"id": "service:beta", "type": "Service"},
+        ],
+        "relationships": [
+            {"from_id": "event:evt-1", "to_id": "fix:evt-1:restart", "rel_type": "RESOLVED_BY"},
+            {"from_id": "fix:evt-1:restart", "to_id": "service:alpha", "rel_type": "APPLIED_TO"},
+            {"from_id": "event:evt-1", "to_id": "service:beta", "rel_type": "AFFECTED"},
+            {"from_id": "event:evt-orphan", "to_id": "fix:evt-orphan", "rel_type": "RESOLVED_BY"},
+        ],
+    }
+    memories = [
+        {"id": "mem-1", "payload": {"event_id": "evt-mem-1", "service": "gamma"}},
+    ]
+
+    topo = build_topology(graph_data, memories, [], [], include_events=False)
+    nodes = topo["nodes"]
+    global_com = next(c for c in topo["communities"] if c["id"] == "global")
+
+    assert all(n.get("type") not in ("Event", "Fix") for n in nodes)
+    assert all(not n["id"].startswith(("event:", "fix:", "memory:")) for n in nodes)
+    assert topo["stats"]["node_count"] == len(nodes)
+    assert global_com["node_count"] == sum(1 for n in nodes if n.get("community") == "global")
+
+    co_occ = [
+        (e["source"], e["target"])
+        for e in topo["edges"]
+        if e.get("rel_type") == "CO_OCCURRENCE"
+    ]
+    assert co_occ == [("service:alpha", "service:beta")]
+
+
+def test_cluster_communities_tie_break_order():
+    import networkx as nx
+    from src.memory.topology_assembler import _cluster_communities
+
+    G = nx.MultiDiGraph()
+
+    def _add_cluster(nodes_with_types):
+        ids = [nid for nid, _ in nodes_with_types]
+        for nid, ntype in nodes_with_types:
+            G.add_node(nid, type=ntype)
+        for i in range(len(ids) - 1):
+            G.add_edge(ids[i], ids[i + 1], rel_type="RELATED_TO")
+        return set(ids)
+
+    # All 4 clusters have equal size (4); vary service_count and min(id).
+    c_zero_svc = _add_cluster([
+        ("event:m-0", "Event"), ("event:m-1", "Event"),
+        ("event:m-2", "Event"), ("event:m-3", "Event"),
+    ])
+    c_one_svc = _add_cluster([
+        ("event:z-0", "Event"), ("event:z-1", "Event"),
+        ("event:z-2", "Event"), ("service:svc-a", "Service"),
+    ])
+    c_two_svc_b = _add_cluster([
+        ("event:b-0", "Event"), ("event:b-1", "Event"),
+        ("service:svc-b1", "Service"), ("service:svc-b2", "Service"),
+    ])
+    c_two_svc_a = _add_cluster([
+        ("event:a-0", "Event"), ("event:a-1", "Event"),
+        ("service:svc-c1", "Service"), ("service:svc-c2", "Service"),
+    ])
+
+    with patch(
+        "networkx.algorithms.community.louvain_communities",
+        return_value=[c_zero_svc, c_one_svc, c_two_svc_b, c_two_svc_a],
+    ):
+        com_list = _cluster_communities(G)
+
+    assert com_list == [c_two_svc_a, c_two_svc_b, c_one_svc, c_zero_svc]
+    assert G.nodes["event:a-0"]["community"] == "C0"
+    assert G.nodes["event:b-0"]["community"] == "C1"
+    assert G.nodes["event:z-0"]["community"] == "C2"
+    assert G.nodes["event:m-0"]["community"] == "C3"

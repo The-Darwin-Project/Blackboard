@@ -7,19 +7,21 @@ import { useCortexStatus, useCognitiveTopology } from './useCortexData';
 import { setTokenGetter, setOnUnauthorized } from '../api/client';
 import React from 'react';
 
+const mockScope = { queryScopeKey: 'team:alpha', scopeKey: 'team:alpha', teamSlug: 'alpha' };
+
 vi.mock('../contexts/WorkspaceScopeContext', () => ({
-  useWorkspaceScope: () => ({ 
-    iamEnabled: true, 
-    isPlatformAdmin: false, 
-    scope: 'team', 
-    teamSlug: 'alpha', 
-    scopeKey: 'team:alpha', 
-    queryScopeKey: 'team:alpha', 
-    isReadOnlyGlobal: false, 
-    availableTeams: ['alpha'], 
-    setScopeSelection: vi.fn() 
+  useWorkspaceScope: () => ({
+    iamEnabled: true,
+    isPlatformAdmin: false,
+    scope: 'team',
+    teamSlug: mockScope.teamSlug,
+    scopeKey: mockScope.scopeKey,
+    queryScopeKey: mockScope.queryScopeKey,
+    isReadOnlyGlobal: false,
+    availableTeams: ['alpha', 'beta'],
+    setScopeSelection: vi.fn(),
   }),
-  WorkspaceScopeProvider: ({ children }: { children: React.ReactNode }) => <>{children}</>
+  WorkspaceScopeProvider: ({ children }: { children: React.ReactNode }) => <>{children}</>,
 }));
 
 vi.mock('../contexts/WebSocketContext', () => ({
@@ -42,6 +44,9 @@ const createWrapper = () => {
 describe('hooks/useCortexData', () => {
   beforeEach(() => {
     localStorage.clear();
+    mockScope.queryScopeKey = 'team:alpha';
+    mockScope.scopeKey = 'team:alpha';
+    mockScope.teamSlug = 'alpha';
   });
 
   afterEach(() => {
@@ -156,6 +161,35 @@ describe('hooks/useCortexData', () => {
       const fetchSpy = vi.spyOn(globalThis, 'fetch');
       renderHook(() => useCognitiveTopology({ days: 30, includeEvents: true, enabled: false }), { wrapper: createWrapper() });
       expect(fetchSpy).not.toHaveBeenCalled();
+    });
+
+    it('preserves placeholderData across includeEvents toggle in the same scope and clears it when queryScopeKey changes', async () => {
+      const alphaTopology = { ...mockTopology, generated_at: 1001 };
+      const fetchSpy = vi.spyOn(globalThis, 'fetch')
+        .mockResolvedValueOnce(new Response(JSON.stringify(alphaTopology), { status: 200, headers: { 'Content-Type': 'application/json' } }))
+        .mockImplementation(() => new Promise(() => {}));
+
+      const wrapper = createWrapper();
+      const { result, rerender } = renderHook(
+        ({ includeEvents }: { includeEvents: boolean }) => useCognitiveTopology({ days: 30, includeEvents }),
+        { initialProps: { includeEvents: false }, wrapper },
+      );
+
+      await waitFor(() => expect(result.current.data?.generated_at).toBe(1001));
+
+      // Toggle includeEvents under the same scope -> retains previous data as placeholder
+      rerender({ includeEvents: true });
+      await waitFor(() => expect(fetchSpy).toHaveBeenCalledTimes(2));
+      expect(result.current.isPlaceholderData).toBe(true);
+      expect(result.current.data?.generated_at).toBe(1001);
+
+      // Switch tenant scope -> clears placeholderData immediately
+      mockScope.queryScopeKey = 'team:beta';
+      mockScope.scopeKey = 'team:beta';
+      mockScope.teamSlug = 'beta';
+      rerender({ includeEvents: true });
+      await waitFor(() => expect(result.current.data).toBeUndefined());
+      expect(result.current.isPlaceholderData).toBe(false);
     });
   });
 

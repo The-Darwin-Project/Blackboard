@@ -131,15 +131,19 @@ export function HullLayerController({ hulls, computeLiveHulls, visible }: HullLa
       ctx.save();
       ctx.setTransform(1, 0, 0, 1, 0, 0);
       ctx.clearRect(0, 0, canvas.width, canvas.height);
-      if (visibleRef.current) {
-        const liveCompute = computeLiveHullsRef.current;
-        const graph = liveCompute ? sigma.getGraph?.() : undefined;
-        const currentHulls = liveCompute && graph ? liveCompute(graph) : hullsRef.current;
+      ctx.restore();
+      if (!visibleRef.current) return;
+      const liveCompute = computeLiveHullsRef.current;
+      const graph = liveCompute ? sigma.getGraph?.() : undefined;
+      const currentHulls = liveCompute && graph ? liveCompute(graph) : hullsRef.current;
+      ctx.save();
+      try {
         for (const hull of currentHulls) {
           if (hull.polygon.length >= 3) drawNebulaHull(ctx, sigma, hull);
         }
+      } finally {
+        ctx.restore();
       }
-      ctx.restore();
     };
 
     sigma.on('afterRender', drawHulls);

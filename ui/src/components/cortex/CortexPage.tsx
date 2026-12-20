@@ -67,7 +67,7 @@ function extractNeuronSearchText(n: Neuron): string {
 }
 
 function isEventFocus(id: string | null): boolean {
-  return Boolean(id && (id.startsWith('event:') || id.startsWith('memory:')));
+  return Boolean(id && (id.startsWith('event:') || id.startsWith('memory:') || id.startsWith('fix:')));
 }
 
 const CortexPage: FC = () => {
@@ -366,10 +366,15 @@ const CortexPage: FC = () => {
     return null;
   }, [selectedNodeId, mergedNeurons, selectedTopologyNode, lookupNeuron]);
 
+  const effectiveSelectedCommunity = useMemo(
+    () => (selectedCommunity && (selectedCommunity === 'global' || !topology || topology.communities.some(c => c.id === selectedCommunity)) ? selectedCommunity : null),
+    [selectedCommunity, topology],
+  );
+
   const hasSpotlight = Boolean(
     searchQuery.trim()
     || typeFilter !== 'all'
-    || selectedCommunity !== null
+    || effectiveSelectedCommunity !== null
     || selectedNodeId !== null
     || selectedEdge !== null,
   );
@@ -442,12 +447,12 @@ const CortexPage: FC = () => {
       const okSearch = !q || meta.text.includes(q);
       const okType = typeFilter === 'all'
         || (typeFilter === 'executive' ? EXEC_TYPES.has(meta.normType) : meta.normType === typeFilter);
-      const okComm = !selectedCommunity || meta.community === selectedCommunity;
+      const okComm = !effectiveSelectedCommunity || meta.community === effectiveSelectedCommunity;
       const okSpot = !spotlightKeep || spotlightKeep.has(id);
       if (!(okSearch && okType && okComm && okSpot)) dimmed.add(id);
     }
     return dimmed;
-  }, [hasSpotlight, searchQuery, typeFilter, selectedCommunity, selectedNodeId, selectedEdge, topology, mergedNeurons, activeEvents, aliasToCanonicalMap]);
+  }, [hasSpotlight, searchQuery, typeFilter, effectiveSelectedCommunity, selectedNodeId, selectedEdge, topology, mergedNeurons, activeEvents, aliasToCanonicalMap]);
 
   if (isLoading) {
     return (
@@ -493,7 +498,7 @@ const CortexPage: FC = () => {
         typeFilter={typeFilter}
         onTypeFilterChange={setTypeFilter}
         communities={topology?.communities ?? []}
-        selectedCommunity={selectedCommunity}
+        selectedCommunity={effectiveSelectedCommunity}
         onCommunityChange={setSelectedCommunity}
         hasSpotlight={hasSpotlight}
         onClearSpotlight={handleClearSpotlight}
@@ -522,7 +527,7 @@ const CortexPage: FC = () => {
             focusNodeId={selectedNodeId}
             selectedEdgeId={selectedEdge?.id ?? null}
             searchQuery={searchQuery}
-            communityId={selectedCommunity}
+            communityId={effectiveSelectedCommunity}
             dimmedIds={dimmedIds}
             className="flex-1 min-h-0"
             onClickNeuron={handleClickNeuron}

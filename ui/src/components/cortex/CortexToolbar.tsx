@@ -2,7 +2,7 @@
 // @ai-rules:
 // 1. [Constraint]: Use explicit px text sizing (text-[10px]/text-[11px]) to stay crisp under html { font-size: 124% }.
 // 2. [Pattern]: Lens button labels match /Live Orbit/i, /Knowledge Nebulae/i, /Causal DAG/i for URL-synced lens ATDD contracts.
-// 3. [Gotcha]: Keep cluster pill labels concise (C0..C11) without embedding service names so button queries do not collide with Inspector endpoints.
+// 3. [Gotcha]: Cluster pills render c.id as button text so getByRole('button', { name }) stays unambiguous; c.label is used only in title and <option> — prefer getByRole over broad getByText in tests.
 import { memo, useState, type FC } from 'react';
 import { AlertTriangle, Hash, RotateCcw, Search } from 'lucide-react';
 import type { TopologyCommunity } from '../../api/types';

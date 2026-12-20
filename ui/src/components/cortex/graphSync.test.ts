@@ -405,6 +405,39 @@ describe('graphMerge & graphSync pure invariants (T-13c)', () => {
       const { hulls } = syncGraphInPlace(graph, merged, ws);
       expect(hulls.length).toBe(12);
       expect(hulls.some((h) => h.id === 'C12' || h.id === 'C13' || h.id === 'C14')).toBe(false);
+
+      const liveHulls = buildHullsFromGraph(graph, merged.communityLabels);
+      expect(liveHulls.length).toBe(12);
+      expect(liveHulls.some((h) => h.id === 'C12' || h.id === 'C13' || h.id === 'C14')).toBe(false);
+    });
+
+    it('places activeEvents at least 100px outside the outermost nebulae node when view is nebulae', () => {
+      const nodes = Array.from({ length: 12 }, (_, i) => [0, 1, 2, 3].map((j) => ({
+        id: `service:svc-${i}-${j}`,
+        type: 'Service' as const,
+        label: `svc-${i}-${j}`,
+        properties: {},
+        heat: 0,
+        degree: 1,
+        community: `C${i}`,
+        community_id: String(i),
+        store_origin: 'pg' as const,
+      }))).flat();
+      const merged = buildMergedGraphData({
+        neurons: [],
+        topology: makeTopology(nodes),
+        activeEvents: [{ id: 'evt-active-neb', status: 'active', service: 'svc-0-0' } as never],
+        view: 'nebulae',
+        includeEvents: true,
+      });
+
+      const maxKnowledgeRadius = Math.max(
+        ...merged.nodes
+          .filter((n) => n.attrs.ring === 'knowledge')
+          .map((n) => Math.hypot(n.attrs.x, n.attrs.y)),
+      );
+      const activePt = merged.targetPositions['evt-active-neb'];
+      expect(Math.hypot(activePt.x, activePt.y)).toBeGreaterThanOrEqual(maxKnowledgeRadius + 100);
     });
   });
 });

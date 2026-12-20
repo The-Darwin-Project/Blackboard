@@ -407,7 +407,7 @@ def build_topology(
     _ingest_lessons(G, lessons, service_re)
     
     if not include_events:
-        nodes_to_remove = [n for n in G.nodes if G.nodes[n].get("type") == "Event"]
+        nodes_to_remove = [n for n in G.nodes if G.nodes[n].get("type") in ("Event", "Fix")]
         G.remove_nodes_from(nodes_to_remove)
         
     com_list = _cluster_communities(G)
