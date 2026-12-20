@@ -89,4 +89,45 @@ describe('DragAndEdgeHandler', () => {
     expect(latestNeuronCb).toHaveBeenCalledWith(null);
     expect(latestEdgeCb).toHaveBeenCalledWith(null);
   });
+
+  it('clears dragging, restores wasFixed, re-enables camera, and skips onClickNeuron on window mouseup outside canvas', () => {
+    const { graph, camera } = makeSigmaHarness();
+    graph.setNodeAttribute('n1', 'fixed', true);
+    const onClickNeuron = vi.fn();
+
+    render(<DragAndEdgeHandler onClickNeuron={onClickNeuron} />);
+
+    latestHandlers.downNode({ node: 'n1' });
+    expect(graph.getNodeAttribute('n1', 'dragging')).toBe(true);
+    expect(graph.getNodeAttribute('n1', 'fixed')).toBe(true);
+    expect(camera.disable).toHaveBeenCalledTimes(1);
+
+    window.dispatchEvent(new MouseEvent('mouseup'));
+
+    expect(graph.getNodeAttribute('n1', 'dragging')).toBe(false);
+    expect(graph.getNodeAttribute('n1', 'fixed')).toBe(true);
+    expect(camera.enable).toHaveBeenCalledTimes(1);
+    expect(onClickNeuron).not.toHaveBeenCalled();
+  });
+
+  it('cleans up active drag state, restores wasFixed, re-enables camera, and removes window mouseup listener on unmount', () => {
+    const { graph, camera } = makeSigmaHarness();
+    const removeSpy = vi.spyOn(window, 'removeEventListener');
+    const onClickNeuron = vi.fn();
+
+    const { unmount } = render(<DragAndEdgeHandler onClickNeuron={onClickNeuron} />);
+
+    latestHandlers.downNode({ node: 'n1' });
+    expect(graph.getNodeAttribute('n1', 'dragging')).toBe(true);
+    expect(graph.getNodeAttribute('n1', 'fixed')).toBe(true);
+
+    unmount();
+
+    expect(graph.getNodeAttribute('n1', 'dragging')).toBe(false);
+    expect(graph.getNodeAttribute('n1', 'fixed')).toBe(false);
+    expect(camera.enable).toHaveBeenCalledTimes(1);
+    expect(onClickNeuron).not.toHaveBeenCalled();
+    expect(removeSpy.mock.calls.some(([type]) => type === 'mouseup')).toBe(true);
+    removeSpy.mockRestore();
+  });
 });

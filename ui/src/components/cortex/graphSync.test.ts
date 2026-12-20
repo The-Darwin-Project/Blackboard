@@ -13,7 +13,13 @@ import {
   formatCommunityLabel,
   RING,
 } from './graphMerge';
-import { buildHullsFromGraph, syncGraphInPlace, type WorkingSetRefs } from './graphSync';
+import {
+  buildHullsFromGraph,
+  createCachedBucketHullComputer,
+  precomputeHullBuckets,
+  syncGraphInPlace,
+  type WorkingSetRefs,
+} from './graphSync';
 import type { KnowledgeNodeAttributes } from './cortex-pulse-handler';
 import type { Neuron } from './types';
 import type { CognitiveTopologyResponse, TopologyNode, TopologyEdge } from '../../api/types';
@@ -479,6 +485,94 @@ describe('graphMerge & graphSync pure invariants (T-13c)', () => {
       expect(gfact.attrs.community).toBe('global');
       expect(nGlobal.attrs.community).toBe('global');
       expect(nGlobal.attrs.size).toBeLessThanOrEqual(3);
+    });
+
+    it('dynamically expands activeEvents radius to Math.ceil(maxPosRadius + 140) > RING.events on 12x60 nebulae layout', () => {
+      const nodes = Array.from({ length: 12 }, (_, c) => Array.from({ length: 60 }, (_, i) => ({
+        id: `service:svc-${c}-${i}`,
+        type: 'Service' as const,
+        label: `svc-${c}-${i}`,
+        properties: {},
+        heat: 0,
+        degree: 1,
+        community: `C${c}`,
+        community_id: String(c),
+        store_origin: 'pg' as const,
+      }))).flat();
+
+      const merged = buildMergedGraphData({
+        neurons: [],
+        topology: makeTopology(nodes),
+        activeEvents: [{ id: 'evt-big-neb', status: 'active', service: 'svc-0-0' } as never],
+        view: 'nebulae',
+        includeEvents: true,
+      });
+
+      const maxPosRadius = Math.max(
+        ...merged.nodes
+          .filter((n) => n.attrs.ring === 'knowledge')
+          .map((n) => Math.hypot(n.attrs.x, n.attrs.y)),
+      );
+      const evt = merged.targetPositions['evt-big-neb'];
+      const evtRadius = Math.hypot(evt.x, evt.y);
+      expect(evtRadius).toBeGreaterThan(RING.events);
+      expect(evtRadius).toBeCloseTo(Math.ceil(maxPosRadius + 140), 5);
+    });
+
+    it('computes and caches 2,500-node bucket hulls under strict time budget', () => {
+      const nodes = Array.from({ length: 2500 }, (_, i) => {
+        const comm = i < 1200 ? `C${i % 12}` : 'global';
+        return {
+          id: `knowledge:n-${i}`,
+          type: 'Knowledge' as const,
+          label: `n-${i}`,
+          properties: {},
+          heat: 0,
+          degree: 1,
+          community: comm,
+          community_id: comm === 'global' ? 'global' : String(i % 12),
+          store_origin: 'qdrant' as const,
+        };
+      });
+
+      const merged = buildMergedGraphData({
+        neurons: [],
+        topology: makeTopology(nodes),
+        view: 'orbit',
+        includeEvents: false,
+      });
+
+      const graph = new MultiGraph();
+      for (const n of merged.nodes) graph.addNode(n.id, { ...n.attrs });
+
+      const computer = createCachedBucketHullComputer(precomputeHullBuckets(merged));
+
+      // Warm up JIT / GC like orbitalPhysics benchmark does (60-step average)
+      const firstCold = computer(graph);
+      const firstCached = computer(graph);
+      expect(firstCold.length).toBe(12);
+      expect(firstCached).toBe(firstCold);
+
+      const t0 = performance.now();
+      let cold = firstCold;
+      for (let i = 0; i < 10; i++) {
+        graph.setNodeAttribute('knowledge:n-0', 'x', 500 + i);
+        cold = computer(graph);
+      }
+      const coldAvgMs = (performance.now() - t0) / 10;
+
+      const t1 = performance.now();
+      let cached = cold;
+      for (let i = 0; i < 50; i++) {
+        cached = computer(graph);
+      }
+      const cachedAvgMs = (performance.now() - t1) / 50;
+
+      console.log(`[hull-bench] 2500 nodes: coldAvg=${coldAvgMs.toFixed(3)}ms cachedAvg=${cachedAvgMs.toFixed(3)}ms hulls=${cold.length}`);
+      expect(cold.length).toBe(12);
+      expect(coldAvgMs).toBeLessThan(5);
+      expect(cached).toBe(cold);
+      expect(cachedAvgMs).toBeLessThan(0.5);
     });
   });
 });

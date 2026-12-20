@@ -3150,9 +3150,9 @@ class TestActivityHeartbeatAndCarbonTtfbATDD:
     async def test_t3_silent_sse_frames_emit_bare_heartbeats_preserving_sig_and_split_call_syntax(
         self, monkeypatch
     ):
-        """T-3: Given inter_chunk_timeout=0.04s, when GeminiAdapter._stream_chunks receives silent non-text
+        """T-3: Given inter_chunk_timeout=0.16s, when GeminiAdapter._stream_chunks receives silent non-text
         SDK SSE frames (empty-text thought=True, _is_empty_sig_carrier with thought_signature, split [!call:
-        holdback fragments, and usage_metadata-only frame) spaced 0.025s apart (> 3x inter_chunk_timeout total),
+        holdback fragments, and usage_metadata-only frame) spaced 0.10s apart (> 3x inter_chunk_timeout total),
         _stream_chunks emits bare LLMChunk() heartbeats keeping Brain._process_with_llm alive without WS spam,
         corrupting thought_signature, or breaking split [!call:...] tool extraction.
         """
@@ -3160,29 +3160,29 @@ class TestActivityHeartbeatAndCarbonTtfbATDD:
         from src.agents.llm.gemini_client import _extract_part_signature
         from src.agents.llm.types import LLMChunk
 
-        monkeypatch.setenv("LLM_STREAM_TTFB_TIMEOUT_SEC", "0.08")
-        monkeypatch.setenv("LLM_STREAM_INTER_CHUNK_TIMEOUT_SEC", "0.04")
-        monkeypatch.setenv("LLM_STREAM_TOTAL_TIMEOUT_SEC", "0.60")
+        monkeypatch.setenv("LLM_STREAM_TTFB_TIMEOUT_SEC", "0.35")
+        monkeypatch.setenv("LLM_STREAM_INTER_CHUNK_TIMEOUT_SEC", "0.16")
+        monkeypatch.setenv("LLM_STREAM_TOTAL_TIMEOUT_SEC", "2.00")
 
         async def _silent_categories_sdk_stream(**kw):
             # 1. Initial substantive thought chunk
             await asyncio.sleep(0.01)
             yield self._sdk_frame(parts=[types.Part(thought=True, text="Planning action.")])
             # 2. Empty-text thought=True frame (silent branch a)
-            await asyncio.sleep(0.025)
+            await asyncio.sleep(0.10)
             yield self._sdk_frame(parts=[types.Part(thought=True, text="")])
             # 3. _is_empty_sig_carrier with thought_signature (silent branch b)
-            await asyncio.sleep(0.025)
+            await asyncio.sleep(0.10)
             yield self._sdk_frame(parts=[types.Part(text="", thought_signature=b"sig-t3")])
             # 4. [!call: holdback fragment 1 where to_yield == "" (silent branch c)
-            await asyncio.sleep(0.025)
+            await asyncio.sleep(0.10)
             frag1 = '[!call:close_event:{"reason":'
             yield self._sdk_frame(parts=[types.Part(text=frag1)], text=frag1)
             # 5. usage_metadata-only / empty-candidate frame (silent branch e)
-            await asyncio.sleep(0.025)
+            await asyncio.sleep(0.10)
             yield self._sdk_frame(parts=None, usage_total=210)
             # 6. [!call: holdback completion where to_yield == "" (silent branch c)
-            await asyncio.sleep(0.025)
+            await asyncio.sleep(0.10)
             frag2 = ' "done"}!]'
             yield self._sdk_frame(parts=[types.Part(text=frag2)], text=frag2)
 
@@ -3206,7 +3206,7 @@ class TestActivityHeartbeatAndCarbonTtfbATDD:
         brain._execute_function_call = AsyncMock(return_value=False)
 
         with _gate_patch(), _gate_ctx_patch():
-            await asyncio.wait_for(brain._process_with_llm("evt-t3", _make_event("evt-t3")), timeout=1.0)
+            await asyncio.wait_for(brain._process_with_llm("evt-t3", _make_event("evt-t3")), timeout=3.0)
 
         assert _get_error_turns(brain) == []
         ws_frames = self._ws_thinking_frames(brain)

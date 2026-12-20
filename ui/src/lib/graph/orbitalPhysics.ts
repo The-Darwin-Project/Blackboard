@@ -5,6 +5,7 @@
  * - Deterministic only: zero Math.random(); phases derived via FNV-1a.
  * - Simulates knowledge-ring nodes only (ring === 'knowledge' or undefined).
  */
+import { MAX_ORBIT_DISCS, compareCommunityIds } from './fermatLayout';
 import type { Point2D } from './types';
 
 export type PhysicsMode = 'orbit' | 'nebulae';
@@ -147,6 +148,28 @@ function computeNodeHome(
   };
 }
 
+export function isBeltCommunity(world: PhysicsWorld, community: string): boolean {
+  return community === 'global' || !world.communities.has(community);
+}
+
+export function getWorldRestPositions(world: PhysicsWorld): Record<string, Point2D> {
+  const out: Record<string, Point2D> = {};
+  if (!world.mode) return out;
+
+  const motions = new Map<string, { rotCx: number; rotCy: number; thetaC: number }>();
+  for (const [cid, comm] of world.communities) {
+    if (cid !== 'global') {
+      motions.set(cid, computeCommunityMotion(comm, world.mode, world.elapsed));
+    }
+  }
+
+  for (const n of world.nodes.values()) {
+    const motion = isBeltCommunity(world, n.community) ? undefined : motions.get(n.community);
+    out[n.id] = computeNodeHome(n, motion, world.mode, world.elapsed);
+  }
+  return out;
+}
+
 export function createPhysicsWorld(): PhysicsWorld {
   return {
     mode: null,
@@ -187,8 +210,13 @@ export function syncPhysicsWorld(
     }
   }
 
+  const activeCommIds = new Set(
+    [...sums.keys()].filter((id) => id !== 'global').sort(compareCommunityIds).slice(0, MAX_ORBIT_DISCS),
+  );
+
   const nextCommunities = new Map<string, CommunitySeed>();
-  for (const [cid, acc] of sums) {
+  for (const cid of activeCommIds) {
+    const acc = sums.get(cid)!;
     const cx0 = acc.sx / acc.count;
     const cy0 = acc.sy / acc.count;
     nextCommunities.set(cid, { id: cid, cx0, cy0, rc: Math.hypot(cx0, cy0) });
@@ -197,7 +225,7 @@ export function syncPhysicsWorld(
   const nextNodes = new Map<string, PhysicsNodeState>();
   const motionCache = new Map<string, { rotCx: number; rotCy: number; thetaC: number }>();
   const getMotion = (cid: string) => {
-    if (cid === 'global') return undefined;
+    if (!activeCommIds.has(cid)) return undefined;
     let m = motionCache.get(cid);
     if (!m) {
       const comm = nextCommunities.get(cid);
@@ -211,9 +239,9 @@ export function syncPhysicsWorld(
 
   for (const n of simulated) {
     const seed = seedById.get(n.id)!;
-    const comm = nextCommunities.get(seed.community)!;
-    const homeDx = seed.x - comm.cx0;
-    const homeDy = seed.y - comm.cy0;
+    const comm = activeCommIds.has(seed.community) ? nextCommunities.get(seed.community) : undefined;
+    const homeDx = comm ? seed.x - comm.cx0 : 0;
+    const homeDy = comm ? seed.y - comm.cy0 : 0;
     const r0 = Math.hypot(seed.x, seed.y);
     const a0 = Math.atan2(seed.y, seed.x);
     const prev = !modeChanged ? world.nodes.get(n.id) : undefined;
@@ -311,7 +339,7 @@ export function stepPhysicsWorld(
       n.vx = 0;
       n.vy = 0;
     }
-    if (n.community !== 'global') {
+    if (!isBeltCommunity(world, n.community)) {
       let bucket = commBuckets.get(n.community);
       if (!bucket) {
         bucket = [];
@@ -332,13 +360,14 @@ export function stepPhysicsWorld(
   // 1. Tether + cluster-centroid gravity
   for (const n of world.nodes.values()) {
     if (pinnedIds?.has(n.id)) continue;
-    const motion = motions.get(n.community);
+    const isBelt = isBeltCommunity(world, n.community);
+    const motion = isBelt ? undefined : motions.get(n.community);
     const home = computeNodeHome(n, motion, world.mode, t);
     const targetX = home.x + 2.5 * Math.cos(1.3 * t + n.phi);
     const targetY = home.y + 2.5 * Math.sin(1.7 * t + n.phi);
     n.fx += K_HOME * (targetX - n.x);
     n.fy += K_HOME * (targetY - n.y);
-    if (n.community !== 'global' && motion) {
+    if (!isBelt && motion) {
       const acc = liveCentroids.get(n.community);
       if (acc) {
         const liveCx = acc.sx / acc.count;

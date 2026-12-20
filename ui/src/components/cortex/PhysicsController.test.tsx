@@ -6,12 +6,18 @@ import { StrictMode, createRef } from 'react';
 import { render, cleanup } from '@testing-library/react';
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { MultiGraph } from 'graphology';
+import * as orbitalPhysics from '../../lib/graph/orbitalPhysics';
+import { GraphLoader } from './GraphLoader';
 import { PhysicsController } from './PhysicsController';
 import type { MergedGraphData } from './graphMerge';
 import type { WorkingSetRefs } from './graphSync';
 
 vi.mock('@react-sigma/core', () => ({
   useSigma: vi.fn(),
+}));
+
+vi.mock('./HullLayerController', () => ({
+  HullLayerController: () => null,
 }));
 
 import { useSigma } from '@react-sigma/core';
@@ -83,12 +89,14 @@ function makeMerged(): { merged: MergedGraphData; graph: MultiGraph } {
 function mockSigma(graph: MultiGraph) {
   const scheduleRender = vi.fn();
   const refresh = vi.fn();
+  const setSetting = vi.fn();
   vi.mocked(useSigma).mockReturnValue({
     getGraph: () => graph,
     scheduleRender,
     refresh,
+    setSetting,
   } as unknown as ReturnType<typeof useSigma>);
-  return { scheduleRender, refresh };
+  return { scheduleRender, refresh, setSetting };
 }
 
 let hiddenState = false;
@@ -510,5 +518,199 @@ describe('PhysicsController', () => {
     };
     expect(Math.hypot(afterSwitchA.x - nebulaTargetA.x, afterSwitchA.y - nebulaTargetA.y)).toBeLessThan(10);
     expect(Math.hypot(afterSwitchA.x - oldOrbitA.x, afterSwitchA.y - oldOrbitA.y)).toBeGreaterThan(500);
+  });
+
+  it('places paused mid-orbit newcomer at rotated t=elapsed slot without snapping peers to t=0 via shared physicsWorldRef', () => {
+    const raf = createRafHarness();
+    const { merged, graph } = makeMerged();
+    const freshGraph = new MultiGraph();
+    void graph;
+    mockSigma(freshGraph);
+    const wsRef = { current: makeWorkingSet() };
+    const transitionRef = { current: 0 };
+    const physicsWorldRef = { current: orbitalPhysics.createPhysicsWorld() };
+    const glowingIds = new Set<string>();
+
+    const { rerender } = render(
+      <>
+        <GraphLoader
+          merged={merged}
+          workingSetRef={wsRef}
+          view="orbit"
+          neurons={[]}
+          glowingIds={glowingIds}
+          lensTransitionUntilRef={transitionRef}
+          physicsEnabled
+          physicsWorldRef={physicsWorldRef}
+        />
+        <PhysicsController
+          merged={merged}
+          view="orbit"
+          enabled
+          workingSetRef={wsRef}
+          lensTransitionUntilRef={transitionRef}
+          physicsWorldRef={physicsWorldRef}
+        />
+      </>,
+    );
+
+    // Orbit forward so world.elapsed > 0 and nodes rotate significantly away from t=0 seed
+    raf.step(1000);
+    for (let t = 1033; t <= 4000; t += 33) raf.step(t);
+    expect(physicsWorldRef.current.elapsed).toBeGreaterThan(1);
+
+    const peerBeforePause = {
+      x: freshGraph.getNodeAttribute('service:a', 'x') as number,
+      y: freshGraph.getNodeAttribute('service:a', 'y') as number,
+    };
+    const seedA = merged.targetPositions['service:a'];
+    expect(Math.hypot(peerBeforePause.x - seedA.x, peerBeforePause.y - seedA.y)).toBeGreaterThan(20);
+
+    // Pause motion
+    rerender(
+      <>
+        <GraphLoader
+          merged={merged}
+          workingSetRef={wsRef}
+          view="orbit"
+          neurons={[]}
+          glowingIds={glowingIds}
+          lensTransitionUntilRef={transitionRef}
+          physicsEnabled={false}
+          physicsWorldRef={physicsWorldRef}
+        />
+        <PhysicsController
+          merged={merged}
+          view="orbit"
+          enabled={false}
+          workingSetRef={wsRef}
+          lensTransitionUntilRef={transitionRef}
+          physicsWorldRef={physicsWorldRef}
+        />
+      </>,
+    );
+
+    // Same-lens poll adds lesson:new in C0 while paused
+    const newMerged: MergedGraphData = {
+      ...merged,
+      nodes: [
+        ...merged.nodes,
+        {
+          id: 'lesson:new',
+          attrs: { x: 685, y: 15, size: 5, trueBaseSize: 5, color: '#10b981', label: 'new', type: 'circle', neuronType: 'lesson', community: 'C0', ring: 'knowledge' },
+        },
+      ],
+      targetPositions: {
+        ...merged.targetPositions,
+        'lesson:new': { x: 685, y: 15 },
+      },
+    };
+
+    rerender(
+      <>
+        <GraphLoader
+          merged={newMerged}
+          workingSetRef={wsRef}
+          view="orbit"
+          neurons={[]}
+          glowingIds={glowingIds}
+          lensTransitionUntilRef={transitionRef}
+          physicsEnabled={false}
+          physicsWorldRef={physicsWorldRef}
+        />
+        <PhysicsController
+          merged={newMerged}
+          view="orbit"
+          enabled={false}
+          workingSetRef={wsRef}
+          lensTransitionUntilRef={transitionRef}
+          physicsWorldRef={physicsWorldRef}
+        />
+      </>,
+    );
+
+    const rest = orbitalPhysics.getWorldRestPositions(physicsWorldRef.current);
+    const newPos = {
+      x: freshGraph.getNodeAttribute('lesson:new', 'x') as number,
+      y: freshGraph.getNodeAttribute('lesson:new', 'y') as number,
+    };
+    expect(newPos.x).toBeCloseTo(rest['lesson:new'].x, 2);
+    expect(newPos.y).toBeCloseTo(rest['lesson:new'].y, 2);
+    // Rotated t=elapsed slot differs noticeably from unrotated t=0 seed
+    expect(Math.hypot(newPos.x - 685, newPos.y - 15)).toBeGreaterThan(20);
+    // Existing peer stays at rotated slot (not snapped to t=0)
+    const peerAfterAdd = {
+      x: freshGraph.getNodeAttribute('service:a', 'x') as number,
+      y: freshGraph.getNodeAttribute('service:a', 'y') as number,
+    };
+    expect(Math.hypot(peerAfterAdd.x - seedA.x, peerAfterAdd.y - seedA.y)).toBeGreaterThan(20);
+
+    // Resume motion -> advances smoothly from paused rotated state
+    rerender(
+      <>
+        <GraphLoader
+          merged={newMerged}
+          workingSetRef={wsRef}
+          view="orbit"
+          neurons={[]}
+          glowingIds={glowingIds}
+          lensTransitionUntilRef={transitionRef}
+          physicsEnabled
+          physicsWorldRef={physicsWorldRef}
+        />
+        <PhysicsController
+          merged={newMerged}
+          view="orbit"
+          enabled
+          workingSetRef={wsRef}
+          lensTransitionUntilRef={transitionRef}
+          physicsWorldRef={physicsWorldRef}
+        />
+      </>,
+    );
+
+    raf.step(5000);
+    raf.step(5016);
+    const resumedNewPos = {
+      x: freshGraph.getNodeAttribute('lesson:new', 'x') as number,
+      y: freshGraph.getNodeAttribute('lesson:new', 'y') as number,
+    };
+    expect(Math.hypot(resumedNewPos.x - newPos.x, resumedNewPos.y - newPos.y)).toBeLessThan(20);
+  });
+
+  it('skips graph writes and scheduleRender when physics delta is <= 0.04px', () => {
+    const raf = createRafHarness();
+    const { merged, graph } = makeMerged();
+    const { scheduleRender } = mockSigma(graph);
+    const wsRef = { current: makeWorkingSet() };
+    const transitionRef = { current: 0 };
+
+    const stepSpy = vi.spyOn(orbitalPhysics, 'stepPhysicsWorld').mockImplementation(() => new Map([
+      ['service:a', { x: 670.03, y: -0.02 }],
+      ['service:b', { x: 670.04, y: 30.04 }],
+    ]));
+
+    render(
+      <PhysicsController
+        merged={merged}
+        view="orbit"
+        enabled
+        workingSetRef={wsRef}
+        lensTransitionUntilRef={transitionRef}
+      />,
+    );
+
+    raf.step(1000);
+    raf.step(1016);
+    expect(stepSpy).toHaveBeenCalledTimes(1);
+    expect(scheduleRender).not.toHaveBeenCalled();
+    expect(graph.getNodeAttribute('service:a', 'x')).toBe(670);
+
+    stepSpy.mockImplementationOnce(() => new Map([
+      ['service:a', { x: 670.2, y: 0 }],
+    ]));
+    raf.step(1032);
+    expect(scheduleRender).toHaveBeenCalledTimes(1);
+    expect(graph.getNodeAttribute('service:a', 'x')).toBe(670.2);
   });
 });
