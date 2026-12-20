@@ -1,7 +1,9 @@
 // BlackBoard/ui/src/components/cortex/DragAndEdgeHandler.tsx
 // @ai-rules:
 // 1. [Constraint]: Clear selection ONLY on clickStage (NEVER downStage — avoids cancelling drag/clickEdge).
-// 2. [Pattern]: Preserves node wasFixed state across drag gestures; wires Sigma v3 clickEdge events.
+// 2. [Pattern]: Preserves node wasFixed state across drag gestures; wires Sigma v3 clickEdge events;
+//    sets 'dragging' node attribute consumed by PhysicsController for pinning, cleans up via window mouseup fallback.
+// 3. [Gotcha]: Mirrors onClickNeuron/onClickEdge into refs so event registration deps stay stable across polls.
 import { useEffect, useRef, type FC } from 'react';
 import { useRegisterEvents, useSigma } from '@react-sigma/core';
 

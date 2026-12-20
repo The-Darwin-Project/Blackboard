@@ -68,6 +68,7 @@ export type PhysicsWorld = {
 };
 
 const MAX_STRUCTURAL_EDGES = 800;
+const MAX_REPULSION_BUCKET = 80;
 const K_HOME = 0.055;
 const K_CLUSTER = 0.035;
 const MIN_SEP = 26;
@@ -348,9 +349,10 @@ export function stepPhysicsWorld(
     }
   }
 
-  // 2. Intra-community soft-core repulsion (non-global only)
+  // 2. Intra-community soft-core repulsion (non-global only, capped to avoid O(n^2) spikes)
   const minSepSq = MIN_SEP * MIN_SEP;
   for (const bucket of commBuckets.values()) {
+    if (bucket.length > MAX_REPULSION_BUCKET) continue;
     for (let i = 0; i < bucket.length; i++) {
       const a = bucket[i];
       const aPinned = Boolean(pinnedIds?.has(a.id));

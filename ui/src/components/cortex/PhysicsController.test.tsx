@@ -436,4 +436,79 @@ describe('PhysicsController', () => {
     expect(distFromDragged).toBeLessThan(35);
     expect(distFromPrePause).toBeGreaterThan(400);
   });
+
+  it('does not overwrite new nebulae seed coordinates with stale orbit graph coords on enabled lens switch', () => {
+    const raf = createRafHarness();
+    const { merged: orbitMerged, graph } = makeMerged();
+    const { scheduleRender } = mockSigma(graph);
+    const wsRef = { current: makeWorkingSet() };
+    const transitionRef = { current: 0 };
+
+    const { rerender } = render(
+      <PhysicsController
+        merged={orbitMerged}
+        view="orbit"
+        enabled
+        workingSetRef={wsRef}
+        lensTransitionUntilRef={transitionRef}
+      />,
+    );
+
+    raf.step(1000);
+    raf.step(1016);
+    const oldOrbitA = {
+      x: graph.getNodeAttribute('service:a', 'x') as number,
+      y: graph.getNodeAttribute('service:a', 'y') as number,
+    };
+    const renderCallsBeforeSwitch = scheduleRender.mock.calls.length;
+
+    const nebulaTargetA = { x: -200, y: 150 };
+    const nebulaTargetB = { x: -170, y: 150 };
+    const nebulaeMerged: MergedGraphData = {
+      ...orbitMerged,
+      nodes: orbitMerged.nodes.map((n) => ({
+        ...n,
+        attrs: {
+          ...n.attrs,
+          ...(n.id === 'service:a' ? nebulaTargetA : nebulaTargetB),
+        },
+      })),
+      targetPositions: {
+        'service:a': nebulaTargetA,
+        'service:b': nebulaTargetB,
+      },
+    };
+
+    // Graph still holds old orbit coordinates while transition window blocks ticks
+    transitionRef.current = 3000;
+    rerender(
+      <PhysicsController
+        merged={nebulaeMerged}
+        view="nebulae"
+        enabled
+        workingSetRef={wsRef}
+        lensTransitionUntilRef={transitionRef}
+      />,
+    );
+
+    raf.step(2000);
+    raf.step(2500);
+    raf.step(2999);
+    expect(scheduleRender.mock.calls.length).toBe(renderCallsBeforeSwitch);
+    expect(graph.getNodeAttribute('service:a', 'x')).toBe(oldOrbitA.x);
+    expect(graph.getNodeAttribute('service:a', 'y')).toBe(oldOrbitA.y);
+
+    // Once transition expires: first frame sets lastFrameMs, second frame steps from nebulae targets
+    raf.step(3000);
+    expect(scheduleRender.mock.calls.length).toBe(renderCallsBeforeSwitch);
+    raf.step(3016);
+    expect(scheduleRender.mock.calls.length).toBe(renderCallsBeforeSwitch + 1);
+
+    const afterSwitchA = {
+      x: graph.getNodeAttribute('service:a', 'x') as number,
+      y: graph.getNodeAttribute('service:a', 'y') as number,
+    };
+    expect(Math.hypot(afterSwitchA.x - nebulaTargetA.x, afterSwitchA.y - nebulaTargetA.y)).toBeLessThan(10);
+    expect(Math.hypot(afterSwitchA.x - oldOrbitA.x, afterSwitchA.y - oldOrbitA.y)).toBeGreaterThan(500);
+  });
 });

@@ -1,6 +1,7 @@
 // BlackBoard/ui/src/components/cortex/graphMerge.ts
 // @ai-rules:
-// 1. [Constraint]: Pure data prep (zero Sigma/DOM). Normalizes PascalCase TopologyNode.type to lowercase.
+// 1. [Constraint]: Pure data prep (zero Sigma/DOM). Normalizes PascalCase TopologyNode.type to lowercase;
+//    strips synthetic 'global' hub node and its spoke edges.
 // 2. [Pattern]: Builds aliasToCanonicalMap (qdrant_alias -> event:{id}); suppresses event/fix/memory:* when !includeEvents.
 // 3. [Gotcha]: Service nodes MUST set explicit non-#000000 borderColor (NodeBorderProgram defaults to #000000).
 // 4. [Constraint]: DAG mode pre-filters via selectColdStartDagNodes (focused) or degree>0 (all), never coldStart:true.

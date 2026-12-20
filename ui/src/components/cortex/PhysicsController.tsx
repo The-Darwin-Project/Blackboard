@@ -22,6 +22,8 @@ export interface PhysicsControllerProps {
 export const PhysicsController: FC<PhysicsControllerProps> = ({ merged, view, enabled, workingSetRef, lensTransitionUntilRef }) => {
   const sigma = useSigma();
   const worldRef = useRef<PhysicsWorld | null>(null);
+  const prevViewRef = useRef<CortexView>(view);
+  const prevEnabledRef = useRef<boolean>(enabled);
 
   useEffect(() => {
     if (view === 'dag') { worldRef.current = createPhysicsWorld(); return; }
@@ -32,12 +34,18 @@ export const PhysicsController: FC<PhysicsControllerProps> = ({ merged, view, en
   }, [merged, view]);
 
   useEffect(() => {
+    const prevView = prevViewRef.current;
+    const prevEnabled = prevEnabledRef.current;
+    prevViewRef.current = view;
+    prevEnabledRef.current = enabled;
+
     if (!enabled || view === 'dag') return;
     const graph = sigma.getGraph() as MultiGraph;
     if (!graph || typeof graph.hasNode !== 'function') return;
 
+    const shouldSeedFromGraph = prevView === view && !prevEnabled && enabled;
     const initialWorld = worldRef.current;
-    if (initialWorld) {
+    if (shouldSeedFromGraph && initialWorld) {
       for (const [id, state] of initialWorld.nodes) {
         if (!graph.hasNode(id)) continue;
         const gx = graph.getNodeAttribute(id, 'x') as number;

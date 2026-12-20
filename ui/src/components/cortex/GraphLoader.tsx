@@ -2,7 +2,8 @@
 // @ai-rules:
 // 1. [Pattern]: Syncs MergedGraphData into Sigma's live MultiGraph in-place via syncGraphInPlace,
 //    animates lens coordinate transitions via createLensAnimator, and renders HullLayerController underlay.
-// 2. [Constraint]: Installs merged nodeReducer (hiding exec/skills outside orbit, RGB #080d17 dim of color & borderColor,
+// 2. [Constraint]: Same-lens updates preserve live/paused coordinates — only (viewChanged || view === 'dag') triggers animation.
+// 3. [Constraint]: Installs merged nodeReducer (hiding exec/skills outside orbit, RGB #080d17 dim of color & borderColor,
 //    glowingIds highlight + skill label reveal) and edgeReducer (hiding exec/skill edges, active edge highlight).
 import { useCallback, useEffect, useRef, type FC, type RefObject } from 'react';
 import { useSigma } from '@react-sigma/core';

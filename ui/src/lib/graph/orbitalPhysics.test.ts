@@ -128,6 +128,31 @@ describe('orbitalPhysics', () => {
     expect(d13).toBeGreaterThan(1);
   });
 
+  it('skips intra-community repulsion when bucket exceeds 80 nodes to bound O(n^2) work', () => {
+    const makeStacked = (count: number): PhysicsNodeSeed[] =>
+      Array.from({ length: count }, (_, i) => ({
+        id: `n-${i}`,
+        x: 670,
+        y: 0,
+        community: 'C0',
+        ring: 'knowledge',
+      }));
+
+    const wSmall = createPhysicsWorld();
+    syncPhysicsWorld(wSmall, makeStacked(80), [], 'orbit');
+    const pSmall = stepPhysicsWorld(wSmall, 1 / 60);
+
+    const wLarge = createPhysicsWorld();
+    syncPhysicsWorld(wLarge, makeStacked(81), [], 'orbit');
+    const pLarge = stepPhysicsWorld(wLarge, 1 / 60);
+
+    const maxDisp = (pts: Map<string, { x: number; y: number }>) =>
+      Math.max(...Array.from(pts.values(), (p) => Math.hypot(p.x - 670, p.y)));
+
+    expect(maxDisp(pSmall)).toBeGreaterThan(1);
+    expect(maxDisp(pLarge)).toBeLessThan(0.5);
+  });
+
   it('pulse inward gravitational pull brings pulsed node closer to (0,0) than unpulsed peer', () => {
     const nodes: PhysicsNodeSeed[] = [
       { id: 'pulsed', x: 670, y: 0, community: 'C0', ring: 'knowledge' },
