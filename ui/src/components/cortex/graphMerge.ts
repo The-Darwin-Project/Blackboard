@@ -6,17 +6,16 @@
 // 4. [Constraint]: DAG mode pre-filters via selectColdStartDagNodes (focused) or degree>0 (all), never coldStart:true.
 import { NEURON_COLORS, AGENT_NEURON_COLORS, DOMAIN_NEURON_COLORS, SKILL_TAG_COLORS } from '../../constants/colors';
 import { getExecutiveNeurons, getStructuralEdges, eventColor, PHASE_SKILL_FOLDERS } from './cortex-constants';
-import { KNOWLEDGE_RING } from './cortex-pulse-handler';
 import { computeFermatLayout } from '../../lib/graph/fermatLayout';
 import { buildCausalDagLevels, selectColdStartDagNodes } from '../../lib/graph/causalDag';
 import { assignParallelEdgeCurves } from '../../lib/graph/edgeCurves';
 import { dimHexColor, STAGE_BG_HEX } from '../../lib/graph/colorDim';
-import type { ActiveEvent, CognitiveTopologyResponse } from '../../api/types';
+import type { ActiveEvent, CognitiveTopologyResponse, TopologyCommunity } from '../../api/types';
 import type { DagDirection, GraphKernelEdge, GraphKernelNode } from '../../lib/graph/types';
 import type { Neuron } from './types';
 
 export type CortexView = 'orbit' | 'nebulae' | 'dag';
-export const RING = { executive: 280, skills: 460, knowledge: KNOWLEDGE_RING, events: 880 } as const;
+export const RING = { executive: 280, skills: 460, knowledge: { min: 560, max: 800 }, events: 960 } as const;
 const SERVICE_BORDER_COLOR = '#93c5fd';
 const EXEC_TYPES = new Set(['tool', 'phase', 'agent', 'domain', 'thinking']);
 
@@ -38,10 +37,24 @@ export interface MergedEdge {
 export interface MergedGraphData {
   nodes: MergedNode[]; edges: MergedEdge[];
   aliasToCanonicalMap: Map<string, string>; targetPositions: Record<string, { x: number; y: number }>;
+  communityLabels: Record<string, string>;
 }
 
 export const normalizeTopologyType = (type: string): string => type.trim().toLowerCase();
 export const resolveCanonicalPulseId = (id: string, aliasMap: ReadonlyMap<string, string>): string => aliasMap.get(id) ?? id;
+
+export function formatCommunityLabel(community: TopologyCommunity | undefined, id: string): string {
+  if (!community) return id;
+  const raw = (community.label || '').trim();
+  if (raw && raw !== community.id) {
+    return raw.startsWith(community.id) ? raw : `${community.id} · ${raw}`;
+  }
+  const svcs = (community.services ?? [])
+    .filter((s) => Boolean(s) && s !== 'global')
+    .map((s) => s.replace(/^service:/, ''));
+  if (svcs.length === 0) return community.id;
+  return svcs.length <= 2 ? `${community.id} · ${svcs.join(', ')}` : `${community.id} · ${svcs[0]} +${svcs.length - 1}`;
+}
 
 export function getNeuronColor(neuron: { type: string; id: string }): string {
   if (neuron.type === 'agent') return AGENT_NEURON_COLORS[neuron.id.replace('agent:', '')] ?? NEURON_COLORS.agent;
@@ -200,5 +213,12 @@ export function buildMergedGraphData(input: MergeGraphInput): MergedGraphData {
     pushEdge({ id: `svc-evt:${svcId}:${evt.id}`, source: svcId, target: evt.id, attrs: { structural: true, type: 'line', color: '#926217', size: 1 } });
   }
 
-  return { nodes, edges, aliasToCanonicalMap, targetPositions };
+  const communityLabels: Record<string, string> = {};
+  for (const c of topology?.communities ?? []) {
+    if (c.id && c.id !== 'global' && !c.is_global) {
+      communityLabels[c.id] = formatCommunityLabel(c, c.id);
+    }
+  }
+
+  return { nodes, edges, aliasToCanonicalMap, targetPositions, communityLabels };
 }

@@ -11,7 +11,7 @@ import type { ActiveEvent } from '../../api/types';
 import { NEURON_COLORS } from '../../constants/colors';
 import { eventColor } from './cortex-constants';
 import { evictLru, materializeNeuron } from './cortex-pulse-handler';
-import { getNeuronColor, resolveCanonicalPulseId } from './graphMerge';
+import { getNeuronColor, resolveCanonicalPulseId, RING } from './graphMerge';
 import type { WorkingSetRefs } from './graphSync';
 import type { PulseBatch } from './types';
 
@@ -81,7 +81,7 @@ export const PulseEffectsOverlay: FC<PulseEffectsOverlayProps> = ({
         if (!activeEvents.some((e) => e.id === evtId)) continue;
         const evtCount = graph.nodes().filter((n) => graph.getNodeAttribute(n, 'type') === 'square').length;
         graph.addNode(evtId, {
-          x: 880 * Math.cos(evtCount * 1.5), y: 880 * Math.sin(evtCount * 1.5),
+          x: RING.events * Math.cos(evtCount * 1.5), y: RING.events * Math.sin(evtCount * 1.5),
           size: 5, trueBaseSize: 5, color: eventColor(evtId), label: evtId.slice(0, 12),
           type: 'square', neuronType: 'event', fixed: true, ring: 'event',
         });

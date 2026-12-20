@@ -39,54 +39,73 @@ describe('graphKernel (T-11)', () => {
       expect(layout1).toEqual(layout2);
     });
 
-    it('orbit mode 560 <= Math.hypot(x,y) <= 720 and multi-community hulls do NOT enclose (0,0)', () => {
+    it('orbit mode places compact discs in [560, 800] and multi-community 1.15x hulls NEVER enclose (0,0)', () => {
       const nodes = [
         { id: '1', degree: 1, community: 'C0' }, { id: '2', degree: 1, community: 'C0' }, { id: '3', degree: 1, community: 'C0' },
         { id: '4', degree: 1, community: 'C1' }, { id: '5', degree: 1, community: 'C1' }, { id: '6', degree: 1, community: 'C1' },
-        { id: '7', degree: 1, community: 'C2' }, { id: '8', degree: 1, community: 'C2' }, { id: '9', degree: 1, community: 'C2' }
+        { id: '7', degree: 1, community: 'C2' }, { id: '8', degree: 1, community: 'C2' }, { id: '9', degree: 1, community: 'C2' },
+        { id: 'g1', degree: 0, community: 'global' }, { id: 'g2', degree: 0, community: 'global' }, { id: 'g3', degree: 0, community: 'global' }
       ];
       const layout = computeFermatLayout(nodes, { mode: 'orbit' });
-      
+
       expect(layout.has('1')).toBe(true);
-      
+      expect(layout.has('g1')).toBe(true);
+
       for (const pt of layout.values()) {
         const d = Math.hypot(pt.x, pt.y);
         expect(d).toBeGreaterThanOrEqual(560);
-        expect(d).toBeLessThanOrEqual(720);
+        expect(d).toBeLessThanOrEqual(800);
       }
-      
+
       const groups = [
         { id: 'C0', label: 'C0', points: [layout.get('1')!, layout.get('2')!, layout.get('3')!] },
         { id: 'C1', label: 'C1', points: [layout.get('4')!, layout.get('5')!, layout.get('6')!] },
-        { id: 'C2', label: 'C2', points: [layout.get('7')!, layout.get('8')!, layout.get('9')!] }
+        { id: 'C2', label: 'C2', points: [layout.get('7')!, layout.get('8')!, layout.get('9')!] },
+        { id: 'global', label: 'Global', points: [layout.get('g1')!, layout.get('g2')!, layout.get('g3')!] }
       ];
-      const hulls = computeCommunityHulls(groups, 1.0);
-      
+      const hulls = computeCommunityHulls(groups, 1.15);
+
+      expect(hulls.some(h => h.id === 'global')).toBe(false);
+      expect(hulls.length).toBe(3);
       for (const hull of hulls) {
         expect(pointInPolygon({ x: 0, y: 0 }, hull.polygon)).toBe(false);
+        for (const v of hull.polygon) {
+          expect(Math.hypot(v.x, v.y)).toBeGreaterThan(460);
+          expect(Math.hypot(v.x, v.y)).toBeLessThan(960);
+        }
       }
     });
 
-    it('small-wedge >= 130 nodes stays inside angular wedge (<= 0.85 * Math.PI)', () => {
+    it('large 130-node orbit community stays inside compact disc (<= 115px radius) and its 1.15x hull NEVER encloses (0,0)', () => {
       const nodes = [{ id: 't1', degree: 1, community: 'C1' }];
       for (let i = 0; i < 130; i++) {
         nodes.push({ id: `c0_${i}`, degree: 1, community: 'C0' });
       }
       const layout = computeFermatLayout(nodes, { mode: 'orbit' });
-      
-      let minAngle = Infinity;
-      let maxAngle = -Infinity;
+
+      const c0Pts: Point2D[] = [];
+      let cx = 0;
+      let cy = 0;
       for (let i = 0; i < 130; i++) {
         const pt = layout.get(`c0_${i}`)!;
-        let a = Math.atan2(pt.y, pt.x);
-        if (a < 0) a += 2 * Math.PI;
-        if (a < minAngle) minAngle = a;
-        if (a > maxAngle) maxAngle = a;
+        c0Pts.push(pt);
+        cx += pt.x;
+        cy += pt.y;
       }
-      
-      let spread = maxAngle - minAngle;
-      if (spread > Math.PI) spread = 2 * Math.PI - spread; // wrapped
-      expect(spread).toBeLessThanOrEqual(0.85 * Math.PI);
+      cx /= c0Pts.length;
+      cy /= c0Pts.length;
+
+      for (const pt of c0Pts) {
+        expect(Math.hypot(pt.x - cx, pt.y - cy)).toBeLessThanOrEqual(120);
+      }
+
+      const hulls = computeCommunityHulls([{ id: 'C0', label: 'C0', points: c0Pts }], 1.15);
+      expect(hulls.length).toBe(1);
+      expect(pointInPolygon({ x: 0, y: 0 }, hulls[0].polygon)).toBe(false);
+      for (const v of hulls[0].polygon) {
+        expect(Math.hypot(v.x, v.y)).toBeGreaterThan(460);
+        expect(Math.hypot(v.x, v.y)).toBeLessThan(960);
+      }
     });
 
     it('nebulae mode with 13 communities keeps global centroid distinct from C10/C11', () => {
@@ -126,16 +145,18 @@ describe('graphKernel (T-11)', () => {
       expect(expanded[0].x).toBeLessThan(0);
     });
 
-    it('computeCommunityHulls drops < 3 point communities and collinear points', () => {
+    it('computeCommunityHulls drops < 3 point communities, collinear points, and global bucket', () => {
       const groups = [
         { id: 'C1', label: 'C1', points: [{x:0,y:0}, {x:1,y:1}] }, // < 3
         { id: 'C2', label: 'C2', points: [{x:0,y:0}, {x:10,y:0}, {x:20,y:20}, {x:30,y:20}, {x:20,y:30}] },
-        { id: 'Collinear', label: 'Collinear', points: [{ x: 0, y: 0 }, { x: 5, y: 5 }, { x: 10, y: 10 }] }
+        { id: 'Collinear', label: 'Collinear', points: [{ x: 0, y: 0 }, { x: 5, y: 5 }, { x: 10, y: 10 }] },
+        { id: 'global', label: 'Global', points: [{x:0,y:0}, {x:10,y:0}, {x:0,y:10}] }
       ];
       
       const hulls = computeCommunityHulls(groups, 1.15);
       expect(hulls.find(h => h.id === 'C1')).toBeUndefined();
       expect(hulls.find(h => h.id === 'Collinear')).toBeUndefined();
+      expect(hulls.find(h => h.id === 'global')).toBeUndefined();
       expect(hulls.find(h => h.id === 'C2')).toBeDefined();
     });
   });

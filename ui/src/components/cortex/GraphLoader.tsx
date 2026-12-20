@@ -4,15 +4,15 @@
 //    animates lens coordinate transitions via createLensAnimator, and renders HullLayerController underlay.
 // 2. [Constraint]: Installs merged nodeReducer (hiding exec/skills outside orbit, RGB #080d17 dim of color & borderColor,
 //    glowingIds highlight + skill label reveal) and edgeReducer (hiding exec/skill edges, active edge highlight).
-import { useEffect, useRef, useState, type FC, type RefObject } from 'react';
+import { useCallback, useEffect, useRef, type FC, type RefObject } from 'react';
 import { useSigma } from '@react-sigma/core';
+import type Sigma from 'sigma';
 import type { MultiGraph } from 'graphology';
 import { dimHexColor, STAGE_BG_HEX } from '../../lib/graph/colorDim';
-import type { CommunityHull } from '../../lib/graph/types';
 import { HullLayerController } from './HullLayerController';
 import { createLensAnimator, DEFAULT_LENS_DURATION_MS } from './lensAnimator';
 import type { CortexView, MergedGraphData } from './graphMerge';
-import { syncGraphInPlace, type WorkingSetRefs } from './graphSync';
+import { buildHullsFromGraph, syncGraphInPlace, type WorkingSetRefs } from './graphSync';
 import type { Neuron } from './types';
 
 export interface GraphLoaderProps {
@@ -30,7 +30,6 @@ export const GraphLoader: FC<GraphLoaderProps> = ({
   merged, workingSetRef, view, neurons, glowingIds, dimmedIds, selectedNodeId, selectedEdgeId,
 }) => {
   const sigma = useSigma();
-  const [hulls, setHulls] = useState<CommunityHull[]>([]);
   const animatorRef = useRef<ReturnType<typeof createLensAnimator> | null>(null);
 
   useEffect(() => {
@@ -42,8 +41,7 @@ export const GraphLoader: FC<GraphLoaderProps> = ({
     const graph = sigma.getGraph() as MultiGraph;
     if (!graph || typeof graph.addNode !== 'function') return;
     const hadNodes = graph.order > 0;
-    const { hulls: nextHulls } = syncGraphInPlace(graph, merged, workingSetRef.current);
-    setHulls(nextHulls);
+    syncGraphInPlace(graph, merged, workingSetRef.current);
     if (hadNodes && Object.keys(merged.targetPositions).length > 0) {
       const animator = (animatorRef.current ??= createLensAnimator());
       animator.animate(graph, merged.targetPositions, { duration: DEFAULT_LENS_DURATION_MS });
@@ -51,6 +49,14 @@ export const GraphLoader: FC<GraphLoaderProps> = ({
       sigma.refresh();
     }
   }, [sigma, merged, workingSetRef]);
+
+  const computeLiveHulls = useCallback(
+    (graph: ReturnType<Sigma['getGraph']>) => {
+      if (typeof graph.getNodeAttribute !== 'function') return [];
+      return buildHullsFromGraph(graph as unknown as MultiGraph, merged.communityLabels);
+    },
+    [merged.communityLabels],
+  );
 
   useEffect(() => {
     const graph = sigma.getGraph() as MultiGraph;
@@ -107,5 +113,5 @@ export const GraphLoader: FC<GraphLoaderProps> = ({
     sigma.refresh();
   }, [sigma, view, merged, neurons, glowingIds, dimmedIds, selectedNodeId, selectedEdgeId]);
 
-  return <HullLayerController hulls={hulls} visible={view !== 'dag'} />;
+  return <HullLayerController computeLiveHulls={computeLiveHulls} visible={view !== 'dag'} />;
 };

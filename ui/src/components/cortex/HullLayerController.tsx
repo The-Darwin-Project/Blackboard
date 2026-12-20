@@ -2,6 +2,7 @@
 /**
  * @ai-rules
  * - export ONLY type HullLayerControllerProps and HullLayerController
+ * - supports both static hulls prop and live computeLiveHulls(graph) callback executed on Sigma afterRender
  */
 import { useEffect, useRef } from 'react';
 import { useSigma } from '@react-sigma/core';
@@ -9,13 +10,15 @@ import type Sigma from 'sigma';
 import type { CommunityHull } from '../../lib/graph/types';
 
 export type HullLayerControllerProps = {
-  hulls: CommunityHull[];
+  hulls?: CommunityHull[];
+  computeLiveHulls?: (graph: ReturnType<Sigma['getGraph']>) => CommunityHull[];
   visible?: boolean;
 };
 
-export function HullLayerController({ hulls, visible }: HullLayerControllerProps) {
+export function HullLayerController({ hulls, computeLiveHulls, visible }: HullLayerControllerProps) {
   const sigma = useSigma();
-  const hullsRef = useRef<CommunityHull[]>(hulls);
+  const hullsRef = useRef<CommunityHull[]>(hulls ?? []);
+  const computeLiveHullsRef = useRef(computeLiveHulls);
   const visibleRef = useRef(visible ?? true);
 
   useEffect(() => {
@@ -41,7 +44,9 @@ export function HullLayerController({ hulls, visible }: HullLayerControllerProps
 
       if (!visibleRef.current) return;
 
-      const currentHulls = hullsRef.current;
+      const liveCompute = computeLiveHullsRef.current;
+      const graph = liveCompute ? sigma.getGraph?.() : undefined;
+      const currentHulls = liveCompute && graph ? liveCompute(graph) : hullsRef.current;
       for (let i = 0; i < currentHulls.length; i++) {
         const hull = currentHulls[i];
         if (hull.polygon.length >= 3) {
@@ -82,10 +87,11 @@ export function HullLayerController({ hulls, visible }: HullLayerControllerProps
   }, [sigma]);
 
   useEffect(() => {
-    hullsRef.current = hulls;
+    hullsRef.current = hulls ?? [];
+    computeLiveHullsRef.current = computeLiveHulls;
     visibleRef.current = visible ?? true;
     sigma.scheduleRender?.();
-  }, [sigma, hulls, visible]);
+  }, [sigma, hulls, computeLiveHulls, visible]);
 
   return null;
 }
