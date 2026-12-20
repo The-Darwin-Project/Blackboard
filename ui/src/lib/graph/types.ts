@@ -24,8 +24,6 @@ export type FermatLayoutMode = 'orbit' | 'nebulae';
 
 export type FermatLayoutOptions = {
   mode: FermatLayoutMode;
-  innerRadius?: number;
-  outerRadius?: number;
 };
 
 export type CommunityHull = {

@@ -2,15 +2,22 @@
 /**
  * @ai-rules
  * - Deterministic, no Math.random()
- * - Orbit mode places each community as a compact orbiting Fermat spiral disc centered around
- *   R_orbit so no community hull ever cuts across (0, 0) or overlaps Skills (r=460) / Events (r=960).
+ * - Orbit mode caps active nebula discs to MAX_ORBIT_DISCS (12) on a 2-tier staggered ring
+ *   (r=670 even, r=860 odd) and routes global + overflow communities into the r=980..1040 dust belt.
  */
 import type { GraphKernelNode, FermatLayoutOptions, Point2D } from './types';
 
 const GOLDEN_ANGLE = Math.PI * (3 - Math.sqrt(5));
-const DEFAULT_ORBIT_INNER_R = 560;
-const DEFAULT_ORBIT_OUTER_R = 800;
+export const MAX_ORBIT_DISCS = 12;
+export const ORBIT_EVEN_TIER_R = 670;
+export const ORBIT_ODD_TIER_R = 860;
 const MAX_ORBIT_DISC_R = 115;
+const DUST_BELT_INNER_R = 980;
+const DUST_BELT_OUTER_R = 1040;
+const NEBULA_MIN_DISC_R = 45;
+const NEBULA_MAX_DISC_R = 210;
+const NEBULA_MIN_CLEARANCE = 340;
+const NEBULA_PAD = 100;
 
 export function computeFermatLayout(nodes: GraphKernelNode[], options: FermatLayoutOptions): Map<string, Point2D> {
   const layout = new Map<string, Point2D>();
@@ -36,7 +43,7 @@ export function computeFermatLayout(nodes: GraphKernelNode[], options: FermatLay
   }
 
   if (options.mode === 'orbit') {
-    layoutOrbit(layout, commIds, byComm, options);
+    layoutOrbit(layout, commIds, byComm);
   } else if (options.mode === 'nebulae') {
     layoutNebulae(layout, commIds, byComm);
   }
@@ -44,68 +51,88 @@ export function computeFermatLayout(nodes: GraphKernelNode[], options: FermatLay
   return layout;
 }
 
-function layoutOrbit(
-  layout: Map<string, Point2D>,
-  commIds: string[],
-  byComm: Map<string, GraphKernelNode[]>,
-  opts: FermatLayoutOptions,
-) {
-  const innerR = opts.innerRadius ?? DEFAULT_ORBIT_INNER_R;
-  const outerR = opts.outerRadius ?? DEFAULT_ORBIT_OUTER_R;
-  const bandHalf = Math.max(20, (outerR - innerR) / 2);
-  const orbitR = innerR + bandHalf;
-  const count = commIds.length;
-  const chordCap = count > 1 ? orbitR * Math.sin(Math.PI / count) * 0.85 : MAX_ORBIT_DISC_R;
-  const baseMaxDisc = Math.min(MAX_ORBIT_DISC_R, bandHalf, chordCap);
-
-  for (let idx = 0; idx < count; idx++) {
-    const cid = commIds[idx];
-    const cNodes = byComm.get(cid)!;
-    const isGlobal = cid === 'global';
-    const centerAngle = (idx / Math.max(count, 1)) * 2 * Math.PI - Math.PI / 2;
-    const centerR = isGlobal ? Math.min(outerR - 45, orbitR + bandHalf * 0.35) : orbitR;
-    const maxDiscR = isGlobal ? Math.min(baseMaxDisc, outerR - centerR, 75) : baseMaxDisc;
-    const discR = Math.min(maxDiscR, Math.sqrt(cNodes.length) * 18);
-    const cx = centerR * Math.cos(centerAngle);
-    const cy = centerR * Math.sin(centerAngle);
-
-    for (let i = 0; i < cNodes.length; i++) {
-      if (i === 0 && cNodes.length === 1) {
-        layout.set(cNodes[i].id, { x: cx, y: cy });
-      } else {
-        const localR = discR * Math.sqrt((i + 0.5) / cNodes.length);
-        const a = i * GOLDEN_ANGLE;
-        layout.set(cNodes[i].id, { x: cx + localR * Math.cos(a), y: cy + localR * Math.sin(a) });
-      }
+function placeFermatDisc(layout: Map<string, Point2D>, cNodes: GraphKernelNode[], cx: number, cy: number, discR: number) {
+  for (let i = 0; i < cNodes.length; i++) {
+    if (i === 0 && cNodes.length === 1) {
+      layout.set(cNodes[i].id, { x: cx, y: cy });
+    } else {
+      const localR = discR * Math.sqrt((i + 0.5) / cNodes.length);
+      const a = i * GOLDEN_ANGLE;
+      layout.set(cNodes[i].id, { x: cx + localR * Math.cos(a), y: cy + localR * Math.sin(a) });
     }
   }
 }
 
+function placeDustBelt(
+  layout: Map<string, Point2D>,
+  overflowIds: string[],
+  byComm: Map<string, GraphKernelNode[]>,
+  innerR: number,
+  outerR: number,
+) {
+  const beltNodes: GraphKernelNode[] = [];
+  for (const cid of overflowIds) beltNodes.push(...byComm.get(cid)!);
+  if (byComm.has('global')) beltNodes.push(...byComm.get('global')!);
+  for (let i = 0; i < beltNodes.length; i++) {
+    const frac = beltNodes.length === 1 ? 0.5 : (i + 0.5) / beltNodes.length;
+    const r = innerR + (outerR - innerR) * frac;
+    const a = i * GOLDEN_ANGLE;
+    layout.set(beltNodes[i].id, { x: r * Math.cos(a), y: r * Math.sin(a) });
+  }
+}
+
+function layoutOrbit(
+  layout: Map<string, Point2D>,
+  commIds: string[],
+  byComm: Map<string, GraphKernelNode[]>,
+) {
+  const nonGlobal = commIds.filter((id) => id !== 'global');
+  const orbitalIds = nonGlobal.slice(0, MAX_ORBIT_DISCS);
+  const overflowIds = nonGlobal.slice(MAX_ORBIT_DISCS);
+  const count = orbitalIds.length;
+  const chordCap = count > 1 ? ORBIT_EVEN_TIER_R * Math.sin(Math.PI / count) * 0.85 : MAX_ORBIT_DISC_R;
+  const maxDiscR = Math.min(MAX_ORBIT_DISC_R, chordCap);
+
+  for (let idx = 0; idx < count; idx++) {
+    const cNodes = byComm.get(orbitalIds[idx])!;
+    const centerR = idx % 2 === 0 ? ORBIT_EVEN_TIER_R : ORBIT_ODD_TIER_R;
+    const centerAngle = (idx / Math.max(count, 1)) * 2 * Math.PI - Math.PI / 2;
+    const minFloor = cNodes.length >= 4 ? 58 : 34;
+    const discR = Math.min(maxDiscR, Math.max(minFloor, Math.sqrt(cNodes.length) * 18));
+    placeFermatDisc(layout, cNodes, centerR * Math.cos(centerAngle), centerR * Math.sin(centerAngle), discR);
+  }
+
+  placeDustBelt(layout, overflowIds, byComm, DUST_BELT_INNER_R, DUST_BELT_OUTER_R);
+}
+
 function layoutNebulae(layout: Map<string, Point2D>, commIds: string[], byComm: Map<string, GraphKernelNode[]>) {
-  let ngIdx = 0;
-  for (const cid of commIds) {
-    const cNodes = byComm.get(cid)!;
+  const nonGlobal = commIds.filter((id) => id !== 'global');
+  const activeIds = nonGlobal.slice(0, MAX_ORBIT_DISCS);
+  const overflowIds = nonGlobal.slice(MAX_ORBIT_DISCS);
+  const placed: Array<{ x: number; y: number; r: number }> = [];
+  let maxOuterR = 0;
+
+  for (let idx = 0; idx < activeIds.length; idx++) {
+    const cNodes = byComm.get(activeIds[idx])!;
+    const discR = Math.min(NEBULA_MAX_DISC_R, Math.max(NEBULA_MIN_DISC_R, Math.sqrt(cNodes.length) * 14));
     let cx = 0;
     let cy = 0;
-    if (cid === 'global') {
-      const gR = Math.max(680, Math.sqrt(ngIdx + 2) * 200);
-      const gA = (ngIdx + 0.5) * GOLDEN_ANGLE;
-      cx = gR * Math.cos(gA);
-      cy = gR * Math.sin(gA);
-    } else if (cid !== 'C0') {
-      ngIdx++;
-      const cR = Math.sqrt(ngIdx) * 200;
-      const cA = ngIdx * GOLDEN_ANGLE;
-      cx = cR * Math.cos(cA);
-      cy = cR * Math.sin(cA);
-    }
-    for (let i = 0; i < cNodes.length; i++) {
-      if (i === 0 && cid !== 'global') {
-        layout.set(cNodes[i].id, { x: cx, y: cy });
-      } else {
-        const a = i * GOLDEN_ANGLE;
-        layout.set(cNodes[i].id, { x: cx + Math.sqrt(i) * 25 * Math.cos(a), y: cy + Math.sqrt(i) * 25 * Math.sin(a) });
+    if (idx > 0) {
+      let cR = Math.max(420, Math.sqrt(idx) * NEBULA_MIN_CLEARANCE);
+      const cA = idx * GOLDEN_ANGLE;
+      for (let attempt = 0; attempt < 40; attempt++) {
+        cx = cR * Math.cos(cA);
+        cy = cR * Math.sin(cA);
+        const overlaps = placed.some((p) => Math.hypot(cx - p.x, cy - p.y) < Math.max(NEBULA_MIN_CLEARANCE, discR + p.r + NEBULA_PAD));
+        if (!overlaps) break;
+        cR += 60;
       }
     }
+    placed.push({ x: cx, y: cy, r: discR });
+    maxOuterR = Math.max(maxOuterR, Math.hypot(cx, cy) + discR);
+    placeFermatDisc(layout, cNodes, cx, cy, discR);
   }
+
+  const beltInnerR = Math.max(900, maxOuterR + 160);
+  placeDustBelt(layout, overflowIds, byComm, beltInnerR, beltInnerR + 120);
 }

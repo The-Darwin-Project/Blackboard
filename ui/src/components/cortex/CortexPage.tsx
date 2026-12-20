@@ -6,7 +6,7 @@
 // 4. [Pattern]: Off-ring lookup (knowledge|lesson|memory|event) resolves scrolled-past nodes via GET /queue/admin/* without mutating ring samples.
 import { useState, useMemo, useCallback, useEffect, useRef, type FC } from 'react';
 import { useSearchParams } from 'react-router-dom';
-import { Loader2, Brain, Search } from 'lucide-react';
+import { Loader2, Brain } from 'lucide-react';
 import {
   useCortexGraph,
   useCognitiveTopology,
@@ -21,14 +21,12 @@ import {
 import { useActiveEvents } from '../../hooks/useQueue';
 import { getEventReport, getKnowledgeById, getLessonById, getMemory } from '../../api/client';
 import CortexGraph from './CortexGraph';
-import CortexToolbar, { type CortexViewLens, type DagDirection, type DagScope } from './CortexToolbar';
+import CortexToolbar, { type CortexViewLens, type DagDirection, type DagScope, type OffRingCollection } from './CortexToolbar';
 import CortexInspectorRail, { type InspectorRailTab } from './CortexInspectorRail';
 import MarkdownViewer from '../MarkdownViewer';
 import { getExecutiveNeurons } from './cortex-constants';
 import { normalizeTopologyType, resolveCanonicalPulseId } from './graphMerge';
 import type { Neuron } from './types';
-
-type OffRingCollection = 'knowledge' | 'lesson' | 'memory' | 'event';
 
 const EXEC_TYPES = new Set(['tool', 'phase', 'agent', 'domain', 'thinking']);
 
@@ -68,9 +66,20 @@ function extractNeuronSearchText(n: Neuron): string {
     .toLowerCase();
 }
 
+function isEventFocus(id: string | null): boolean {
+  return Boolean(id && (id.startsWith('event:') || id.startsWith('memory:') || id.startsWith('fix:')));
+}
+
 const CortexPage: FC = () => {
   const [searchParams, setSearchParams] = useSearchParams();
-  const [includeEvents, setIncludeEvents] = useState(true);
+  const view = parseViewParam(searchParams.get('view'));
+  const rawFocusParam = searchParams.get('focus');
+  const [includeEvents, setIncludeEvents] = useState(() => isEventFocus(rawFocusParam));
+  const [lastFocusParam, setLastFocusParam] = useState(rawFocusParam);
+  if (rawFocusParam !== lastFocusParam) {
+    setLastFocusParam(rawFocusParam);
+    if (isEventFocus(rawFocusParam)) setIncludeEvents(true);
+  }
   const [dagDirection, setDagDirection] = useState<DagDirection>('LR');
   const [dagScope, setDagScope] = useState<DagScope>('focused');
   const [searchQuery, setSearchQuery] = useState('');
@@ -87,9 +96,6 @@ const CortexPage: FC = () => {
   const cortexStatus = useCortexStatus();
   const { heartbeatType, tick: heartbeatTick } = useHeartbeat();
   const { data: activeEvents } = useActiveEvents();
-
-  const view = parseViewParam(searchParams.get('view'));
-  const rawFocusParam = searchParams.get('focus');
 
   const aliasToCanonicalMap = useMemo(() => {
     const map = new Map<string, string>();
@@ -236,6 +242,7 @@ const CortexPage: FC = () => {
 
   const handleSelectNode = useCallback((nodeId: string) => {
     const canonicalId = resolveCanonicalPulseId(nodeId, aliasToCanonicalMap);
+    if (isEventFocus(canonicalId)) setIncludeEvents(true);
     setLookupError(null);
     setFailedLookupId(null);
     if (knownNodeIds.has(canonicalId) || lookupNeuron?.id === canonicalId) {
@@ -301,6 +308,7 @@ const CortexPage: FC = () => {
     inFlightLookupRef.current = null;
     setFailedLookupId(null);
     setSelectedEdgeId(null);
+    setIncludeEvents(true);
     setRailOpen(true);
     setActiveTab('inspector');
     setSearchParams(prev => {
@@ -323,6 +331,9 @@ const CortexPage: FC = () => {
     try {
       const neuron = await fetchOffRingNeuron(lookupCollection, id);
       const canonicalId = resolveCanonicalPulseId(neuron.id, aliasToCanonicalMap);
+      if (lookupCollection === 'event' || lookupCollection === 'memory' || isEventFocus(canonicalId)) {
+        setIncludeEvents(true);
+      }
       setLookupNeuron(canonicalId === neuron.id ? neuron : { ...neuron, id: canonicalId });
       setSelectedEdgeId(null);
       setRailOpen(true);
@@ -355,10 +366,15 @@ const CortexPage: FC = () => {
     return null;
   }, [selectedNodeId, mergedNeurons, selectedTopologyNode, lookupNeuron]);
 
+  const effectiveSelectedCommunity = useMemo(
+    () => (selectedCommunity && (selectedCommunity === 'global' || !topology || topology.communities.some(c => c.id === selectedCommunity)) ? selectedCommunity : null),
+    [selectedCommunity, topology],
+  );
+
   const hasSpotlight = Boolean(
     searchQuery.trim()
     || typeFilter !== 'all'
-    || selectedCommunity !== null
+    || effectiveSelectedCommunity !== null
     || selectedNodeId !== null
     || selectedEdge !== null,
   );
@@ -431,12 +447,12 @@ const CortexPage: FC = () => {
       const okSearch = !q || meta.text.includes(q);
       const okType = typeFilter === 'all'
         || (typeFilter === 'executive' ? EXEC_TYPES.has(meta.normType) : meta.normType === typeFilter);
-      const okComm = !selectedCommunity || meta.community === selectedCommunity;
+      const okComm = !effectiveSelectedCommunity || meta.community === effectiveSelectedCommunity;
       const okSpot = !spotlightKeep || spotlightKeep.has(id);
       if (!(okSearch && okType && okComm && okSpot)) dimmed.add(id);
     }
     return dimmed;
-  }, [hasSpotlight, searchQuery, typeFilter, selectedCommunity, selectedNodeId, selectedEdge, topology, mergedNeurons, activeEvents, aliasToCanonicalMap]);
+  }, [hasSpotlight, searchQuery, typeFilter, effectiveSelectedCommunity, selectedNodeId, selectedEdge, topology, mergedNeurons, activeEvents, aliasToCanonicalMap]);
 
   if (isLoading) {
     return (
@@ -482,51 +498,21 @@ const CortexPage: FC = () => {
         typeFilter={typeFilter}
         onTypeFilterChange={setTypeFilter}
         communities={topology?.communities ?? []}
-        selectedCommunity={selectedCommunity}
+        selectedCommunity={effectiveSelectedCommunity}
         onCommunityChange={setSelectedCommunity}
         hasSpotlight={hasSpotlight}
         onClearSpotlight={handleClearSpotlight}
+        lookupCollection={lookupCollection}
+        onLookupCollectionChange={col => { setLookupCollection(col); setLookupError(null); }}
+        lookupId={lookupId}
+        onLookupIdChange={val => { setLookupId(val); setLookupError(null); }}
+        onLookupSubmit={handleLookup}
+        lookupError={lookupError}
       />
 
       <div className="flex-1 flex overflow-hidden min-h-0">
-        {/* Center: Graph + off-ring lookup + active events bar */}
+        {/* Center: Graph + active events bar */}
         <div className="flex-1 flex flex-col overflow-hidden min-w-0 relative">
-          <div className="absolute top-2 left-2 z-10 flex items-center gap-1 bg-bg-primary/90 border border-border rounded-lg p-1.5 shadow-lg">
-            <select
-              value={lookupCollection}
-              onChange={e => setLookupCollection(e.target.value as OffRingCollection)}
-              aria-label="Off-ring collection"
-              className="bg-bg-primary border border-border rounded px-1.5 py-1 text-[10px] text-text-secondary"
-            >
-              <option value="knowledge">Fact ID</option>
-              <option value="lesson">Lesson ID</option>
-              <option value="memory">Memory ID</option>
-              <option value="event">Event ID</option>
-            </select>
-            <input
-              value={lookupId}
-              onChange={e => { setLookupId(e.target.value); setLookupError(null); }}
-              onKeyDown={e => { if (e.key === 'Enter') handleLookup(); }}
-              placeholder="Lookup off-ring by ID..."
-              aria-label="Lookup off-ring neuron ID"
-              className="w-40 bg-bg-primary border border-border rounded px-2 py-1 text-[10px] text-text-primary"
-            />
-            <button
-              type="button"
-              onClick={handleLookup}
-              aria-label="Look up off-ring neuron"
-              className="p-1.5 rounded text-text-muted hover:text-accent hover:bg-bg-tertiary transition-colors"
-              title="Look up"
-            >
-              <Search size={12} />
-            </button>
-          </div>
-          {lookupError && (
-            <div className="absolute top-11 left-2 z-10 text-[10px] text-red-400 bg-bg-primary/90 px-2 py-1 rounded border border-red-400/30">
-              {lookupError}
-            </div>
-          )}
-
           <CortexGraph
             neurons={neurons}
             executiveHeat={executiveHeat}
@@ -541,7 +527,7 @@ const CortexPage: FC = () => {
             focusNodeId={selectedNodeId}
             selectedEdgeId={selectedEdge?.id ?? null}
             searchQuery={searchQuery}
-            communityId={selectedCommunity}
+            communityId={effectiveSelectedCommunity}
             dimmedIds={dimmedIds}
             className="flex-1 min-h-0"
             onClickNeuron={handleClickNeuron}

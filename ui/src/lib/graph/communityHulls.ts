@@ -106,3 +106,44 @@ export function computeCommunityHulls(
   
   return hulls;
 }
+
+export type NebulaParticle = { angle: number; radiusFrac: number; size: number; alpha: number };
+
+export function hexToRgba(hex: string, alpha: number): string {
+  const raw = hex.trim().replace(/^#/, '');
+  let r = 59; let g = 130; let b = 246;
+  if (/^[0-9a-fA-F]{3}$/.test(raw)) {
+    r = parseInt(raw[0] + raw[0], 16);
+    g = parseInt(raw[1] + raw[1], 16);
+    b = parseInt(raw[2] + raw[2], 16);
+  } else if (/^[0-9a-fA-F]{6,8}$/.test(raw)) {
+    r = parseInt(raw.slice(0, 2), 16);
+    g = parseInt(raw.slice(2, 4), 16);
+    b = parseInt(raw.slice(4, 6), 16);
+  }
+  return `rgba(${r}, ${g}, ${b}, ${alpha})`;
+}
+
+export function generateNebulaParticles(seedKey: string, count = 16): NebulaParticle[] {
+  let state = 2166136261;
+  for (let i = 0; i < seedKey.length; i++) {
+    state ^= seedKey.charCodeAt(i);
+    state = Math.imul(state, 16777619);
+  }
+  const next = () => {
+    state = (state + 0x6d2b79f5) | 0;
+    let t = Math.imul(state ^ (state >>> 15), 1 | state);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+  const particles: NebulaParticle[] = [];
+  for (let i = 0; i < count; i++) {
+    particles.push({
+      angle: next() * Math.PI * 2,
+      radiusFrac: 0.12 + next() * 0.82,
+      size: 0.8 + next() * 1.4,
+      alpha: 0.18 + next() * 0.37,
+    });
+  }
+  return particles;
+}

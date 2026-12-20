@@ -1,12 +1,12 @@
 // BlackBoard/ui/src/components/cortex/graphMerge.ts
 // @ai-rules:
 // 1. [Constraint]: Pure data prep (zero Sigma/DOM). Normalizes PascalCase TopologyNode.type to lowercase.
-// 2. [Pattern]: Builds aliasToCanonicalMap (qdrant_alias -> event:{id}); suppresses memory:* when !includeEvents.
+// 2. [Pattern]: Builds aliasToCanonicalMap (qdrant_alias -> event:{id}); suppresses event/fix/memory:* when !includeEvents.
 // 3. [Gotcha]: Service nodes MUST set explicit non-#000000 borderColor (NodeBorderProgram defaults to #000000).
 // 4. [Constraint]: DAG mode pre-filters via selectColdStartDagNodes (focused) or degree>0 (all), never coldStart:true.
 import { NEURON_COLORS, AGENT_NEURON_COLORS, DOMAIN_NEURON_COLORS, SKILL_TAG_COLORS } from '../../constants/colors';
 import { getExecutiveNeurons, getStructuralEdges, eventColor, PHASE_SKILL_FOLDERS } from './cortex-constants';
-import { computeFermatLayout } from '../../lib/graph/fermatLayout';
+import { computeFermatLayout, ORBIT_EVEN_TIER_R, ORBIT_ODD_TIER_R } from '../../lib/graph/fermatLayout';
 import { buildCausalDagLevels, selectColdStartDagNodes } from '../../lib/graph/causalDag';
 import { assignParallelEdgeCurves } from '../../lib/graph/edgeCurves';
 import { dimHexColor, STAGE_BG_HEX } from '../../lib/graph/colorDim';
@@ -15,7 +15,7 @@ import type { DagDirection, GraphKernelEdge, GraphKernelNode } from '../../lib/g
 import type { Neuron } from './types';
 
 export type CortexView = 'orbit' | 'nebulae' | 'dag';
-export const RING = { executive: 280, skills: 460, knowledge: { min: 560, max: 800 }, events: 960 } as const;
+export const RING = { executive: 280, skills: 460, knowledge: { min: ORBIT_EVEN_TIER_R, max: ORBIT_ODD_TIER_R }, events: 1140 } as const;
 const SERVICE_BORDER_COLOR = '#93c5fd';
 const EXEC_TYPES = new Set(['tool', 'phase', 'agent', 'domain', 'thinking']);
 
@@ -63,7 +63,7 @@ export function getNeuronColor(neuron: { type: string; id: string }): string {
 }
 
 export function getNeuronSize(heat: number, type: string): number {
-  const base = type === 'agent' ? 6 : (type === 'phase' || type === 'domain' || type === 'event' || type === 'service' || type === 'thinking') ? 5 : type === 'tool' ? 4 : 3;
+  const base = type === 'service' ? 8 : type === 'agent' ? 6 : (type === 'phase' || type === 'domain' || type === 'event' || type === 'thinking') ? 5 : type === 'tool' ? 4 : 3;
   return base + (heat > 0 ? Math.min(Math.log(heat + 1), type === 'skill' ? 2 : 4) : 0);
 }
 
@@ -90,7 +90,7 @@ export function buildMergedGraphData(input: MergeGraphInput): MergedGraphData {
     if (tn.qdrant_alias) aliasToCanonicalMap.set(tn.qdrant_alias, tn.id);
     const nt = normalizeTopologyType(tn.type);
     if (nt === 'service') serviceCommMap.set(tn.id, tn.community || 'global');
-    if (!includeEvents && nt === 'event') continue;
+    if (!includeEvents && (nt === 'event' || nt === 'fix')) continue;
     const size = getNeuronSize(tn.heat ?? 0, nt);
     const shape = nt === 'service' ? 'border' : nt === 'event' ? 'diamond' : 'circle';
     candidates.set(tn.id, {
@@ -143,7 +143,7 @@ export function buildMergedGraphData(input: MergeGraphInput): MergedGraphData {
     allowedIds = new Set(dag.nodes.map((n) => n.id));
     for (const dn of dag.nodes) posMap.set(dn.id, { x: dn.x, y: dn.y });
   } else {
-    posMap = computeFermatLayout(kNodes, view === 'orbit' ? { mode: 'orbit', innerRadius: RING.knowledge.min, outerRadius: RING.knowledge.max } : { mode: 'nebulae' });
+    posMap = computeFermatLayout(kNodes, { mode: view });
   }
 
   const nodes: MergedNode[] = [];
@@ -176,9 +176,18 @@ export function buildMergedGraphData(input: MergeGraphInput): MergedGraphData {
     const size = getNeuronSize(n.heat, 'skill');
     pushNode(n.id, { x: RING.skills * Math.cos(a), y: RING.skills * Math.sin(a), size, trueBaseSize: size, color: n.heat === 0 ? dimHexColor(rawCol, 0.6, STAGE_BG_HEX) : rawCol, label: '', type: 'circle', neuronType: 'skill', fixed: true, ring: 'skill' });
   });
+  let activeEventRadius: number = RING.events;
+  if (view === 'nebulae' && posMap.size > 0) {
+    let maxPosRadius = 0;
+    for (const pt of posMap.values()) {
+      const r = Math.hypot(pt.x, pt.y);
+      if (r > maxPosRadius) maxPosRadius = r;
+    }
+    activeEventRadius = Math.max(RING.events, Math.ceil(maxPosRadius + 140));
+  }
   activeEvents.forEach((evt, i) => {
     const a = (i / Math.max(activeEvents.length, 1)) * 2 * Math.PI - Math.PI / 2;
-    pushNode(evt.id, { x: RING.events * Math.cos(a), y: RING.events * Math.sin(a), size: 5, trueBaseSize: 5, color: eventColor(evt.id), label: evt.id.slice(0, 12), type: 'square', neuronType: 'event', fixed: true, ring: 'event' });
+    pushNode(evt.id, { x: activeEventRadius * Math.cos(a), y: activeEventRadius * Math.sin(a), size: 5, trueBaseSize: 5, color: eventColor(evt.id), label: evt.id.slice(0, 12), type: 'square', neuronType: 'event', fixed: true, ring: 'event' });
   });
 
   const edges: MergedEdge[] = [];

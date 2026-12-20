@@ -7,6 +7,7 @@
 import type { MultiGraph } from 'graphology';
 import { COMMUNITY_HULL_COLORS } from '../../constants/colors';
 import { computeCommunityHulls } from '../../lib/graph/communityHulls';
+import { MAX_ORBIT_DISCS } from '../../lib/graph/fermatLayout';
 import type { CommunityHull, Point2D } from '../../lib/graph/types';
 import {
   DEFAULT_TYPE_BUDGET, evictLru, rebuildMerge, seedLastPulse, type KnowledgeNodeAttributes,
@@ -34,6 +35,24 @@ export function probeWebGLAvailability(): boolean {
   }
 }
 
+function computeCappedCommunityHulls(
+  groups: Map<string, Point2D[]>,
+  communityLabels: Record<string, string>,
+): CommunityHull[] {
+  const activeHullEntries = [...groups.entries()]
+    .sort(([a], [b]) => (parseInt(a.replace(/\D/g, ''), 10) || 0) - (parseInt(b.replace(/\D/g, ''), 10) || 0) || a.localeCompare(b))
+    .slice(0, MAX_ORBIT_DISCS);
+  return computeCommunityHulls(
+    activeHullEntries.map(([id, points]) => ({
+      id,
+      label: communityLabels[id] ?? id,
+      points,
+      color: COMMUNITY_HULL_COLORS[id] ?? '#64748b',
+    })),
+    1.15,
+  );
+}
+
 export function buildHullsFromGraph(
   graph: Pick<MultiGraph, 'nodes' | 'getNodeAttribute'>,
   communityLabels: Record<string, string> = {},
@@ -50,15 +69,7 @@ export function buildHullsFromGraph(
     const list = groups.get(community);
     if (list) list.push({ x, y }); else groups.set(community, [{ x, y }]);
   }
-  return computeCommunityHulls(
-    [...groups.entries()].map(([id, points]) => ({
-      id,
-      label: communityLabels[id] ?? id,
-      points,
-      color: COMMUNITY_HULL_COLORS[id] ?? '#64748b',
-    })),
-    1.15,
-  );
+  return computeCappedCommunityHulls(groups, communityLabels);
 }
 
 export function syncGraphInPlace(
@@ -123,14 +134,6 @@ export function syncGraphInPlace(
     const list = groups.get(attrs.community);
     if (list) list.push(pt); else groups.set(attrs.community, [pt]);
   }
-  const hulls = computeCommunityHulls(
-    [...groups.entries()].map(([id, points]) => ({
-      id,
-      label: merged.communityLabels[id] ?? id,
-      points,
-      color: COMMUNITY_HULL_COLORS[id] ?? '#64748b',
-    })),
-    1.15,
-  );
+  const hulls = computeCappedCommunityHulls(groups, merged.communityLabels);
   return { hulls };
 }

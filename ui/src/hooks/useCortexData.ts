@@ -33,6 +33,11 @@ export function useCognitiveTopology(options?: { days?: number; includeEvents?: 
     staleTime: 30_000,
     refetchInterval: 30_000,
     enabled: options?.enabled ?? true,
+    placeholderData: (previousData, previousQuery) => {
+      const prevKey = previousQuery?.queryKey;
+      const prevScope = Array.isArray(prevKey) && prevKey.length >= 4 ? prevKey[3] : undefined;
+      return prevScope === (queryScopeKey || undefined) ? previousData : undefined;
+    },
   });
 }
 

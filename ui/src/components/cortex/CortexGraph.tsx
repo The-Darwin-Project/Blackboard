@@ -2,8 +2,8 @@
 // @ai-rules:
 // 1. [Pattern]: Thin <=100L Sigma v3 shell owning lifted workingSetRefs (cleared ONLY on CortexGraph unmount),
 //    pre-mount WebGL probe, WebGLErrorBoundary, and bounded remount recovery (MAX_REMOUNTS = 3).
-// 2. [Constraint]: Ring layout (Orbit lens): executive (r=280), skills (r=460), knowledge (r=560-800, orbiting Fermat discs),
-//    events (r=960). Zero FA2 WebWorker. @react-sigma/core/lib/style.css is imported in main.tsx before index.css.
+// 2. [Constraint]: Ring layout (Orbit lens): executive (r=280), skills (r=460), knowledge (2-tier r=670/860 Fermat discs, global dust belt r=980-1040),
+//    events (r=1140). Zero FA2 WebWorker. @react-sigma/core/lib/style.css is imported in main.tsx before index.css.
 // 3. [Gotcha]: SIGMA_SETTINGS is a stable module constant so SigmaContainer never recreates WebGL contexts on re-render.
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { SigmaContainer } from '@react-sigma/core';
@@ -33,7 +33,7 @@ const SIGMA_SETTINGS = {
   labelColor: { color: '#94a3b8' },
   labelFont: 'Inter, system-ui, sans-serif',
   labelSize: 10,
-  labelRenderedSizeThreshold: 4,
+  labelRenderedSizeThreshold: 6,
   renderLabels: true,
   enableEdgeEvents: true,
   zIndex: true,
