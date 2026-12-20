@@ -83,6 +83,16 @@ const CortexPage: FC = () => {
   const [dagDirection, setDagDirection] = useState<DagDirection>('LR');
   const [dagScope, setDagScope] = useState<DagScope>('focused');
   const [physicsEnabled, setPhysicsEnabled] = useState<boolean>(() => !(typeof window !== 'undefined' && typeof window.matchMedia === 'function' && window.matchMedia('(prefers-reduced-motion: reduce)').matches));
+  useEffect(() => {
+    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return;
+    const mql = window.matchMedia('(prefers-reduced-motion: reduce)');
+    if (!mql || typeof mql.addEventListener !== 'function') return;
+    const onChange = (event: MediaQueryListEvent) => setPhysicsEnabled(!event.matches);
+    mql.addEventListener('change', onChange);
+    return () => {
+      if (typeof mql.removeEventListener === 'function') mql.removeEventListener('change', onChange);
+    };
+  }, []);
   const [searchQuery, setSearchQuery] = useState('');
   const [typeFilter, setTypeFilter] = useState('all');
   const [selectedCommunity, setSelectedCommunity] = useState<string | null>(null);
@@ -320,6 +330,16 @@ const CortexPage: FC = () => {
     }, { replace: true });
   }, [setSearchParams]);
 
+  const handleTogglePhysics = useCallback(() => setPhysicsEnabled(prev => !prev), []);
+  const handleLookupCollectionChange = useCallback((col: OffRingCollection) => {
+    setLookupCollection(col);
+    setLookupError(null);
+  }, []);
+  const handleLookupIdChange = useCallback((val: string) => {
+    setLookupId(val);
+    setLookupError(null);
+  }, []);
+
   const handleLookup = useCallback(async () => {
     const id = lookupId.trim();
     if (!id) return;
@@ -495,7 +515,7 @@ const CortexPage: FC = () => {
         includeEvents={includeEvents}
         onIncludeEventsChange={setIncludeEvents}
         physicsEnabled={physicsEnabled}
-        onPhysicsToggle={() => setPhysicsEnabled(prev => !prev)}
+        onPhysicsToggle={handleTogglePhysics}
         searchQuery={searchQuery}
         onSearchChange={setSearchQuery}
         typeFilter={typeFilter}
@@ -506,9 +526,9 @@ const CortexPage: FC = () => {
         hasSpotlight={hasSpotlight}
         onClearSpotlight={handleClearSpotlight}
         lookupCollection={lookupCollection}
-        onLookupCollectionChange={col => { setLookupCollection(col); setLookupError(null); }}
+        onLookupCollectionChange={handleLookupCollectionChange}
         lookupId={lookupId}
-        onLookupIdChange={val => { setLookupId(val); setLookupError(null); }}
+        onLookupIdChange={handleLookupIdChange}
         onLookupSubmit={handleLookup}
         lookupError={lookupError}
       />

@@ -4,7 +4,7 @@
 //    VMER-2725 PR 4 ATDD acceptance scenarios T-13a, T-13b, T-13d.
 // 2. [Constraint]: NeuronInfoPanel and CortexInspectorRail are left unmocked so passing tests prove
 //    resolved payloads, edge evidence, neighbor chips, and Memory Tab curation links actually render.
-import { render, screen, cleanup, waitFor, fireEvent } from '@testing-library/react';
+import { act, render, screen, cleanup, waitFor, fireEvent } from '@testing-library/react';
 import { MemoryRouter, useLocation } from 'react-router-dom';
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import CortexPage from './CortexPage';
@@ -530,6 +530,60 @@ describe('CortexPage Unified 3-Lens Cutover (T-13a / T-13b / T-13d)', () => {
       const motionBtn = screen.getByRole('button', { name: /Motion/i });
       expect(motionBtn.getAttribute('aria-pressed')).toBe('false');
       await waitFor(() => expect(capturedGraphProps.current?.physicsEnabled).toBe(false));
+    } finally {
+      Object.defineProperty(window, 'matchMedia', {
+        configurable: true,
+        writable: true,
+        value: origMatchMedia,
+      });
+    }
+  });
+
+  it('reacts to live prefers-reduced-motion media query change events and cleans up listener on unmount', async () => {
+    const origMatchMedia = window.matchMedia;
+    let changeHandler: ((event: MediaQueryListEvent) => void) | null = null;
+    const addEventListener = vi.fn((type: string, cb: EventListenerOrEventListenerObject) => {
+      if (type === 'change' && typeof cb === 'function') {
+        changeHandler = cb as (event: MediaQueryListEvent) => void;
+      }
+    });
+    const removeEventListener = vi.fn();
+
+    Object.defineProperty(window, 'matchMedia', {
+      configurable: true,
+      writable: true,
+      value: vi.fn((query: string) => ({
+        matches: false,
+        media: query,
+        onchange: null,
+        addListener: vi.fn(),
+        removeListener: vi.fn(),
+        addEventListener,
+        removeEventListener,
+        dispatchEvent: vi.fn(),
+      })),
+    });
+
+    try {
+      const { unmount } = renderCortexRoute('/cortex?view=orbit');
+      await waitFor(() => expect(capturedGraphProps.current?.physicsEnabled).toBe(true));
+      expect(addEventListener).toHaveBeenCalledWith('change', expect.any(Function));
+      expect(changeHandler).toBeTypeOf('function');
+
+      // Flip prefers-reduced-motion -> true
+      act(() => {
+        changeHandler!({ matches: true } as MediaQueryListEvent);
+      });
+      await waitFor(() => expect(capturedGraphProps.current?.physicsEnabled).toBe(false));
+
+      // Flip prefers-reduced-motion -> false
+      act(() => {
+        changeHandler!({ matches: false } as MediaQueryListEvent);
+      });
+      await waitFor(() => expect(capturedGraphProps.current?.physicsEnabled).toBe(true));
+
+      unmount();
+      expect(removeEventListener).toHaveBeenCalledWith('change', changeHandler);
     } finally {
       Object.defineProperty(window, 'matchMedia', {
         configurable: true,

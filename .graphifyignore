@@ -90,6 +90,7 @@ gemini-sidecar/agents/**
 # Non-code prompt skills (excluded from graphify corpus)
 src/agents/brain_skills/**
 src/agents/headhunter_skills/*.md
+src/agents/jarvis_instructions.py
 
 # Cursor IDE prompt rules (markdown-only, unused by --code-only)
 .cursor/rules/**
@@ -118,18 +119,3 @@ ui/src/components/cortex/BrainCore.tsx
 ui/src/components/cortex/CortexHeartbeat.tsx
 ui/src/components/cortex/NodeDiamondProgram.ts
 ui/src/utils/stripAnsi.ts
-
-# Pure visual physics/animation helpers & static UI chrome (VMER-2725)
-ui/src/lib/graph/orbitalPhysics.ts
-ui/src/components/cortex/PhysicsController.tsx
-ui/src/lib/graph/fermatLayout.ts
-ui/src/lib/graph/communityHulls.ts
-ui/src/lib/graph/edgeCurves.ts
-ui/src/lib/graph/colorDim.ts
-ui/src/components/cortex/lensAnimator.ts
-ui/src/components/cortex/HullLayerController.tsx
-ui/src/components/cortex/WebGLContextGuard.tsx
-ui/src/components/cortex/NavigationControls.tsx
-ui/src/components/cortex/PulseTimeline.tsx
-ui/src/components/workspace/WorkspaceEmptyState.tsx
-ui/src/utils/imageResize.ts

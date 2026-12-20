@@ -4,10 +4,12 @@
 // 2. [Pattern]: Enforces all 4 LRU working-set invariants: preserve materializedNodes & pulse edges,
 //    reconcile cold-start collisions, recount typeCounts & rebuildMerge on remount, atomic evictLru trim.
 // 3. [Gotcha]: probeWebGLAvailability immediately releases scratch context via WEBGL_lose_context.
+// 4. [Pattern]: precomputeHullBuckets + createCachedBucketHullComputer skip non-hull nodes and cache
+//    convex hulls across camera pan/zoom/hover frames via a fast numeric coordinate signature.
 import type { MultiGraph } from 'graphology';
 import { COMMUNITY_HULL_COLORS } from '../../constants/colors';
 import { computeCommunityHulls } from '../../lib/graph/communityHulls';
-import { MAX_ORBIT_DISCS } from '../../lib/graph/fermatLayout';
+import { compareCommunityIds, MAX_ORBIT_DISCS } from '../../lib/graph/fermatLayout';
 import type { CommunityHull, Point2D } from '../../lib/graph/types';
 import {
   DEFAULT_TYPE_BUDGET, evictLru, rebuildMerge, seedLastPulse, type KnowledgeNodeAttributes,
@@ -15,6 +17,13 @@ import {
 import type { MergedGraphData } from './graphMerge';
 
 const KNOWLEDGE_RING_TYPES = new Set(['lesson', 'memory', 'knowledge']);
+
+export interface HullBucket {
+  id: string;
+  label: string;
+  color: string;
+  nodeIds: string[];
+}
 
 export interface WorkingSetRefs {
   materializedNodes: Map<string, KnowledgeNodeAttributes>;
@@ -40,7 +49,7 @@ function computeCappedCommunityHulls(
   communityLabels: Record<string, string>,
 ): CommunityHull[] {
   const activeHullEntries = [...groups.entries()]
-    .sort(([a], [b]) => (parseInt(a.replace(/\D/g, ''), 10) || 0) - (parseInt(b.replace(/\D/g, ''), 10) || 0) || a.localeCompare(b))
+    .sort(([a], [b]) => compareCommunityIds(a, b))
     .slice(0, MAX_ORBIT_DISCS);
   return computeCommunityHulls(
     activeHullEntries.map(([id, points]) => ({
@@ -51,6 +60,89 @@ function computeCappedCommunityHulls(
     })),
     1.15,
   );
+}
+
+/** Precomputes capped C0..C11 community node buckets so live hull updates skip non-hull nodes. */
+export function precomputeHullBuckets(merged: MergedGraphData): HullBucket[] {
+  const groups = new Map<string, string[]>();
+  for (const { id, attrs } of merged.nodes) {
+    if (attrs.ring === 'executive' || attrs.ring === 'skill' || attrs.ring === 'event') continue;
+    const community = attrs.community;
+    if (!community || community === 'global') continue;
+    const list = groups.get(community);
+    if (list) list.push(id); else groups.set(community, [id]);
+  }
+  return [...groups.entries()]
+    .sort(([a], [b]) => compareCommunityIds(a, b))
+    .slice(0, MAX_ORBIT_DISCS)
+    .map(([id, nodeIds]) => ({
+      id,
+      label: merged.communityLabels[id] ?? id,
+      color: COMMUNITY_HULL_COLORS[id] ?? '#64748b',
+      nodeIds,
+    }));
+}
+
+/** Creates a memoized live hull computer backed by precomputed community buckets. */
+export function createCachedBucketHullComputer(
+  buckets: readonly HullBucket[],
+): (graph: Pick<MultiGraph, 'hasNode' | 'getNodeAttribute'>) => CommunityHull[] {
+  let lastSig: string | null = null;
+  let lastHulls: CommunityHull[] = [];
+  const totalIds = buckets.reduce((sum, b) => sum + b.nodeIds.length, 0);
+  const xs = new Float64Array(totalIds);
+  const ys = new Float64Array(totalIds);
+  const counts = new Int32Array(buckets.length);
+
+  return (graph) => {
+    let count = 0;
+    let sumX = 0;
+    let sumY = 0;
+    let wSum = 0;
+    let cursor = 0;
+
+    for (let b = 0; b < buckets.length; b++) {
+      const ids = buckets[b].nodeIds;
+      let bCount = 0;
+      for (let i = 0; i < ids.length; i++) {
+        const id = ids[i];
+        if (!graph.hasNode(id)) continue;
+        const x = graph.getNodeAttribute(id, 'x') as number;
+        const y = graph.getNodeAttribute(id, 'y') as number;
+        if (!Number.isFinite(x) || !Number.isFinite(y)) continue;
+        xs[cursor] = x;
+        ys[cursor] = y;
+        cursor += 1;
+        bCount += 1;
+        count += 1;
+        sumX += x;
+        sumY += y;
+        wSum += count * (x * 0.31 + y * 0.73);
+      }
+      counts[b] = bCount;
+    }
+
+    const sig = `${count}|${sumX.toFixed(2)}|${sumY.toFixed(2)}|${wSum.toFixed(2)}`;
+    if (lastSig !== null && sig === lastSig) return lastHulls;
+
+    const groups: Array<{ id: string; label: string; points: Point2D[]; color: string }> = [];
+    let offset = 0;
+    for (let b = 0; b < buckets.length; b++) {
+      const bCount = counts[b];
+      if (bCount === 0) continue;
+      const bucket = buckets[b];
+      const points = new Array<Point2D>(bCount);
+      for (let i = 0; i < bCount; i++) {
+        points[i] = { x: xs[offset + i], y: ys[offset + i] };
+      }
+      offset += bCount;
+      groups.push({ id: bucket.id, label: bucket.label, points, color: bucket.color });
+    }
+
+    lastSig = sig;
+    lastHulls = computeCommunityHulls(groups, 1.15);
+    return lastHulls;
+  };
 }
 
 export function buildHullsFromGraph(

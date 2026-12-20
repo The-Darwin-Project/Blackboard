@@ -13,6 +13,7 @@ import { NodeSquareProgram } from '@sigma/node-square';
 import { NodeBorderProgram } from '@sigma/node-border';
 import EdgeCurveProgram from '@sigma/edge-curve';
 import type { ActiveEvent, CognitiveTopologyResponse } from '../../api/types';
+import { createPhysicsWorld, type PhysicsWorld } from '../../lib/graph/orbitalPhysics';
 import type { DagDirection } from '../../lib/graph/types';
 import { DragAndEdgeHandler } from './DragAndEdgeHandler';
 import { GraphLoader } from './GraphLoader';
@@ -73,6 +74,7 @@ export default function CortexGraph({
   onClickNeuron, onClickEdge, cooldownMs = 500, className,
 }: CortexGraphProps) {
   const workingSetRef = useRef<WorkingSetRefs>({ materializedNodes: new Map(), typeCounts: new Map(), lastPulse: new Map() });
+  const physicsWorldRef = useRef<PhysicsWorld>(createPhysicsWorld());
   const lensTransitionUntilRef = useRef(0);
   const [webglOk, setWebglOk] = useState<boolean>(() => probeWebGLAvailability());
   const [remountCount, setRemountCount] = useState(0);
@@ -102,8 +104,8 @@ export default function CortexGraph({
         <WebGLErrorBoundary onRetry={handleRetry}>
           <SigmaContainer key={remountKey} graph={MultiGraph} style={SIGMA_STYLE} settings={SIGMA_SETTINGS}>
             <WebGLContextGuard onContextLost={handleContextLost} cooldownMs={cooldownMs} />
-            <GraphLoader merged={merged} workingSetRef={workingSetRef} view={view} neurons={neurons} glowingIds={glowingIds} dimmedIds={dimmedIds} selectedNodeId={focusNodeId} selectedEdgeId={selectedEdgeId} lensTransitionUntilRef={lensTransitionUntilRef} />
-            <PhysicsController merged={merged} view={view} enabled={physicsEnabled} workingSetRef={workingSetRef} lensTransitionUntilRef={lensTransitionUntilRef} />
+            <GraphLoader merged={merged} workingSetRef={workingSetRef} view={view} neurons={neurons} glowingIds={glowingIds} dimmedIds={dimmedIds} selectedNodeId={focusNodeId} selectedEdgeId={selectedEdgeId} lensTransitionUntilRef={lensTransitionUntilRef} physicsEnabled={physicsEnabled} physicsWorldRef={physicsWorldRef} />
+            <PhysicsController merged={merged} view={view} enabled={physicsEnabled} workingSetRef={workingSetRef} lensTransitionUntilRef={lensTransitionUntilRef} physicsWorldRef={physicsWorldRef} />
             <PulseEffectsOverlay liveBatches={liveBatches} activeEvents={activeEvents} workingSetRef={workingSetRef} aliasToCanonicalMap={merged.aliasToCanonicalMap} includeEvents={includeEvents} view={view} />
             <DragAndEdgeHandler onClickNeuron={onClickNeuron} onClickEdge={onClickEdge} />
             <NavigationControls focusNodeId={focusNodeId} focusTarget={focusTarget} lensTransitionUntilRef={lensTransitionUntilRef} />

@@ -19,6 +19,15 @@ const NEBULA_MAX_DISC_R = 210;
 const NEBULA_MIN_CLEARANCE = 340;
 const NEBULA_PAD = 100;
 
+export function compareCommunityIds(a: string, b: string): number {
+  if (a === b) return 0;
+  if (a === 'global') return 1;
+  if (b === 'global') return -1;
+  const na = parseInt(a.replace(/\D/g, ''), 10) || 0;
+  const nb = parseInt(b.replace(/\D/g, ''), 10) || 0;
+  return na - nb || a.localeCompare(b);
+}
+
 export function computeFermatLayout(nodes: GraphKernelNode[], options: FermatLayoutOptions): Map<string, Point2D> {
   const layout = new Map<string, Point2D>();
   if (!nodes.length) return layout;
@@ -29,14 +38,7 @@ export function computeFermatLayout(nodes: GraphKernelNode[], options: FermatLay
     byComm.get(n.community)!.push(n);
   }
 
-  const cidMeta = Array.from(byComm.keys()).map((id) => ({ id, num: parseInt(id.replace(/\D/g, ''), 10) || 0 }));
-  const commIds = cidMeta
-    .sort((a, b) => {
-      if (a.id === 'global') return 1;
-      if (b.id === 'global') return -1;
-      return a.num - b.num || a.id.localeCompare(b.id);
-    })
-    .map((m) => m.id);
+  const commIds = Array.from(byComm.keys()).sort(compareCommunityIds);
 
   for (const cid of commIds) {
     byComm.get(cid)!.sort((a, b) => (b.degree - a.degree) || ((b.heat ?? 0) - (a.heat ?? 0)) || a.id.localeCompare(b.id));

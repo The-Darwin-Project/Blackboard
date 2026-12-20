@@ -1,3 +1,9 @@
+// BlackBoard/ui/src/lib/graph/graphKernel.test.ts
+/**
+ * @ai-rules
+ * - Unit tests for pure graph kernel algorithms (layout, hulls, SCC, DAG, curves, color dimming).
+ * - No React/DOM/Sigma dependencies; keep deterministic assertions without Math.random.
+ */
 import { describe, expect, it, vi, afterEach } from 'vitest';
 import { computeFermatLayout } from './fermatLayout';
 import { computeCommunityHulls, convexHullAndrew, expandPolygonFromCentroid, generateNebulaParticles, hexToRgba } from './communityHulls';

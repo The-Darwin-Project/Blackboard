@@ -1,13 +1,20 @@
 // BlackBoard/ui/src/lib/graph/orbitalPhysics.test.ts
+/**
+ * @ai-rules
+ * - Unit and fitness tests for the pure orbital physics kernel.
+ * - No React/DOM/Sigma dependencies; keep deterministic assertions without Math.random.
+ */
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   createPhysicsWorld,
+  getWorldRestPositions,
+  isBeltCommunity,
   stepPhysicsWorld,
   syncPhysicsWorld,
   type PhysicsEdgeSeed,
   type PhysicsNodeSeed,
 } from './orbitalPhysics';
-import { DUST_BELT_INNER_R, DUST_BELT_OUTER_R } from './fermatLayout';
+import { computeFermatLayout, DUST_BELT_INNER_R, DUST_BELT_OUTER_R } from './fermatLayout';
 import { generateNebulaParticles } from './communityHulls';
 
 function angleDiff(fromAngle: number, toAngle: number): number {
@@ -275,5 +282,147 @@ describe('orbitalPhysics', () => {
     const afterEvict = generateNebulaParticles('memo-test-0', 12);
     expect(afterEvict).not.toBe(first);
     expect(afterEvict).toEqual(first);
+  });
+
+  it('treats overflow communities (C12..C14) as outer belt nodes with matching angular speed (M2)', () => {
+    const rawNodes: Array<{ id: string; degree: number; community: string }> = [];
+    for (let c = 0; c < 15; c++) {
+      for (let i = 0; i < 6; i++) {
+        rawNodes.push({ id: `c${c}_${i}`, degree: 6 - i, community: `C${c}` });
+      }
+    }
+    for (let i = 0; i < 6; i++) {
+      rawNodes.push({ id: `g_${i}`, degree: 0, community: 'global' });
+    }
+
+    const layout = computeFermatLayout(rawNodes, { mode: 'orbit' });
+    const seeds: PhysicsNodeSeed[] = rawNodes.map((n) => {
+      const pt = layout.get(n.id)!;
+      return { id: n.id, x: pt.x, y: pt.y, community: n.community, ring: 'knowledge' };
+    });
+
+    const world = createPhysicsWorld();
+    syncPhysicsWorld(world, seeds, [], 'orbit');
+
+    for (let c = 0; c < 12; c++) {
+      expect(isBeltCommunity(world, `C${c}`)).toBe(false);
+    }
+    for (let c = 12; c < 15; c++) {
+      expect(isBeltCommunity(world, `C${c}`)).toBe(true);
+    }
+    expect(isBeltCommunity(world, 'global')).toBe(true);
+
+    let pos = new Map<string, { x: number; y: number }>();
+    for (let i = 0; i < 60; i++) {
+      pos = stepPhysicsWorld(world, 1 / 60);
+    }
+
+    const angularDisp = (id: string) => {
+      const start = layout.get(id)!;
+      const end = pos.get(id)!;
+      return angleDiff(Math.atan2(start.y, start.x), Math.atan2(end.y, end.x));
+    };
+
+    const avgGlobalOmega =
+      Array.from({ length: 6 }, (_, i) => angularDisp(`g_${i}`)).reduce((s, a) => s + a, 0) / 6;
+    const avgC0Omega =
+      Array.from({ length: 6 }, (_, i) => angularDisp(`c0_${i}`)).reduce((s, a) => s + a, 0) / 6;
+
+    expect(avgC0Omega).toBeGreaterThan(avgGlobalOmega * 2);
+
+    for (let c = 12; c < 15; c++) {
+      for (let i = 0; i < 6; i++) {
+        const id = `c${c}_${i}`;
+        const p = pos.get(id)!;
+        const r = Math.hypot(p.x, p.y);
+        expect(r).toBeGreaterThanOrEqual(975);
+        expect(r).toBeLessThanOrEqual(1225);
+        const startR = Math.hypot(layout.get(id)!.x, layout.get(id)!.y);
+        const expectedOmega = 0.014 * Math.sqrt(980 / Math.max(startR, 980)) * 1.0;
+        expect(Math.abs(angularDisp(id) - expectedOmega)).toBeLessThan(0.008);
+        expect(Math.abs(angularDisp(id) - avgGlobalOmega)).toBeLessThan(0.008);
+        expect(angularDisp(id)).toBeLessThan(avgC0Omega * 0.5);
+      }
+    }
+  });
+
+  it('getWorldRestPositions matches seed positions at t=0 and rotated slots after stepping', () => {
+    const emptyWorld = createPhysicsWorld();
+    expect(getWorldRestPositions(emptyWorld)).toEqual({});
+
+    const rawNodes: Array<{ id: string; degree: number; community: string }> = [
+      { id: 'c0_0', degree: 2, community: 'C0' },
+      { id: 'c0_1', degree: 1, community: 'C0' },
+      { id: 'g_0', degree: 0, community: 'global' },
+    ];
+    const layout = computeFermatLayout(rawNodes, { mode: 'orbit' });
+    const seeds: PhysicsNodeSeed[] = rawNodes.map((n) => {
+      const pt = layout.get(n.id)!;
+      return { id: n.id, x: pt.x, y: pt.y, community: n.community, ring: 'knowledge' };
+    });
+
+    const world = createPhysicsWorld();
+    syncPhysicsWorld(world, seeds, [], 'orbit');
+
+    const restT0 = getWorldRestPositions(world);
+    for (const s of seeds) {
+      expect(restT0[s.id].x).toBeCloseTo(s.x, 6);
+      expect(restT0[s.id].y).toBeCloseTo(s.y, 6);
+    }
+
+    for (let i = 0; i < 120; i++) {
+      stepPhysicsWorld(world, 1 / 60);
+    }
+    const restLater = getWorldRestPositions(world);
+    for (const s of seeds) {
+      const moved = Math.hypot(restLater[s.id].x - s.x, restLater[s.id].y - s.y);
+      expect(moved).toBeGreaterThan(5);
+      // Pure rotation preserves orbital radius
+      expect(Math.hypot(restLater[s.id].x, restLater[s.id].y)).toBeCloseTo(Math.hypot(s.x, s.y), 4);
+    }
+  });
+
+  it('benchmarks 2,500 nodes and 800 structural edges over 60 steps under 15ms/step (M3)', () => {
+    const rawNodes: Array<{ id: string; degree: number; community: string }> = [];
+    for (let c = 0; c < 12; c++) {
+      for (let i = 0; i < 50; i++) {
+        rawNodes.push({ id: `c${c}_${i}`, degree: 50 - i, community: `C${c}` });
+      }
+    }
+    for (let i = 0; i < 1900; i++) {
+      rawNodes.push({ id: `g_${i}`, degree: 0, community: 'global' });
+    }
+    expect(rawNodes.length).toBe(2500);
+
+    const layout = computeFermatLayout(rawNodes, { mode: 'orbit' });
+    const seeds: PhysicsNodeSeed[] = rawNodes.map((n) => {
+      const pt = layout.get(n.id)!;
+      return { id: n.id, x: pt.x, y: pt.y, community: n.community, ring: 'knowledge' };
+    });
+
+    const edges: PhysicsEdgeSeed[] = [];
+    for (let i = 0; i < 800; i++) {
+      const a = rawNodes[i % 600].id;
+      const b = rawNodes[(i * 7 + 13) % rawNodes.length].id;
+      edges.push({ source: a, target: b, structural: true });
+    }
+
+    const world = createPhysicsWorld();
+    syncPhysicsWorld(world, seeds, edges, 'orbit');
+
+    let pos = new Map<string, { x: number; y: number }>();
+    const startMs = performance.now();
+    for (let i = 0; i < 60; i++) {
+      pos = stepPhysicsWorld(world, 1 / 60);
+    }
+    const avgMs = (performance.now() - startMs) / 60;
+    console.info(`[M3 benchmark] 2500 nodes / 800 edges avg step: ${avgMs.toFixed(3)}ms`);
+
+    expect(pos.size).toBe(2500);
+    for (const p of pos.values()) {
+      expect(Number.isFinite(p.x)).toBe(true);
+      expect(Number.isFinite(p.y)).toBe(true);
+    }
+    expect(avgMs).toBeLessThan(15);
   });
 });
