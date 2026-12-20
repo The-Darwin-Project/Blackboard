@@ -1101,36 +1101,8 @@ export interface KnowledgeScrollResponse {
 }
 
 // =============================================================================
-// Knowledge Graph (Postgres KG service entities)
+// Cognitive Topology (Bridged PG KG + Qdrant Recall Graph)
 // =============================================================================
-
-export interface KGServiceEntity {
-  entity_id: string;
-  properties: Record<string, string>;
-  last_seen: string;
-  relationship_count: number;
-}
-
-export interface KGRelationship {
-  rel_type: string;
-  entity_type: string;
-  entity_id: string;
-  direction: 'outgoing' | 'incoming';
-  properties?: Record<string, string>;
-}
-
-export interface KGServiceDetail {
-  entity_id: string;
-  properties: Record<string, string>;
-  last_seen: string;
-  relationships: KGRelationship[];
-}
-
-export interface KGStats {
-  entities: Record<string, number>;
-  relationships: Record<string, number>;
-  last_updated: string | null;
-}
 
 export interface TopologyNode {
   id: string;

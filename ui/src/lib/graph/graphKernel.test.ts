@@ -208,6 +208,26 @@ describe('graphKernel (T-11)', () => {
       ];
       expect(selectColdStartDagNodes(allGlobal, [])).toEqual([]);
     });
+
+    it('selectColdStartDagNodes with stale activeNodeId absent from nodes falls back to C0 / max component instead of [] (T-16c)', () => {
+      const c0Nodes = [
+        { id: 'n1', degree: 1, community: 'C0' },
+        { id: 'n2', degree: 1, community: 'C0' },
+        { id: 'g1', degree: 0, community: 'global' },
+      ];
+      const c0Edges: GraphKernelEdge[] = [{ id: 'e1', source: 'n1', target: 'n2' }];
+      const fallbackC0 = selectColdStartDagNodes(c0Nodes, c0Edges, { activeNodeId: 'service:deleted' });
+      expect(fallbackC0.map(n => n.id)).toEqual(['n1', 'n2']);
+
+      const nonC0Nodes = [
+        { id: 'a1', degree: 1, community: 'C1' },
+        { id: 'a2', degree: 1, community: 'C1' },
+        { id: 'b1', degree: 0, community: 'C2' },
+      ];
+      const nonC0Edges: GraphKernelEdge[] = [{ id: 'e2', source: 'a1', target: 'a2' }];
+      const fallbackMax = selectColdStartDagNodes(nonC0Nodes, nonC0Edges, { activeNodeId: 'service:deleted' });
+      expect(fallbackMax.map(n => n.id)).toEqual(['a1', 'a2']);
+    });
   });
 
   describe('edgeCurves', () => {

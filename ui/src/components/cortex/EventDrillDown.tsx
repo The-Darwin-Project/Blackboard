@@ -5,9 +5,9 @@
 // 3. [Constraint]: Uses getEventPulses for historical data + live pulse stream filtered by event_id.
 // 4. [Pattern]: Friction indicators derived client-side from pulse data (spiral/plateau/agent_churn/thinking_dwell).
 // 5. [Pattern]: Cortex Observations section merges shadow + live whisper entries with [shadow]/[live] badges.
-import { useMemo, type FC } from 'react';
+import { useEffect, useMemo, useState, type FC } from 'react';
 import { useQuery } from '@tanstack/react-query';
-import { X, Clock, Layers, Zap, AlertTriangle } from 'lucide-react';
+import { X, Clock, Layers, Zap, AlertTriangle, GitBranch } from 'lucide-react';
 import { getEventPulses } from '../../api/client';
 import { PHASE_COLORS, ACTOR_COLORS } from '../../constants/colors';
 import BrainCore from './BrainCore';
@@ -27,7 +27,7 @@ const FRICTION_COLORS: Record<string, string> = {
   amber: 'bg-amber-500/20 text-amber-400 border-amber-500/30',
 };
 
-interface EventDrillDownProps {
+export interface EventDrillDownProps {
   eventId: string;
   allNeurons: Neuron[];
   liveBatches: PulseBatch[];
@@ -39,10 +39,11 @@ interface EventDrillDownProps {
   heartbeatTick?: number;
   glowingIds: Set<string>;
   onClose: () => void;
+  onTraceCausalDag?: (eventId: string) => void;
 }
 
 const EventDrillDown: FC<EventDrillDownProps> = ({
-  eventId, allNeurons, liveBatches, thinkingEntries, shadowEntries, whisperEntries, cortexStatus, heartbeatType, heartbeatTick, onClose,
+  eventId, allNeurons, liveBatches, thinkingEntries, shadowEntries, whisperEntries, cortexStatus, heartbeatType, heartbeatTick, onClose, onTraceCausalDag,
 }) => {
   const { data: historicalBatches } = useQuery({
     queryKey: ['event-pulses', eventId],
@@ -133,8 +134,14 @@ const EventDrillDown: FC<EventDrillDownProps> = ({
     return null;
   }, [eventBatches]);
 
+  const [nowSec, setNowSec] = useState(() => Date.now() / 1000);
+  useEffect(() => {
+    const id = window.setInterval(() => setNowSec(Date.now() / 1000), 60_000);
+    return () => window.clearInterval(id);
+  }, []);
+
   const elapsed = eventBatches.length > 0
-    ? Math.round((Date.now() / 1000 - eventBatches[0].timestamp) / 60)
+    ? Math.max(0, Math.round((nowSec - eventBatches[0].timestamp) / 60))
     : 0;
 
   return (
@@ -163,6 +170,19 @@ const EventDrillDown: FC<EventDrillDownProps> = ({
           <X size={14} />
         </button>
       </div>
+
+      {onTraceCausalDag && (
+        <div className="flex-shrink-0 px-3 py-1.5 border-b border-border bg-slate-950/60">
+          <button
+            type="button"
+            onClick={() => onTraceCausalDag(eventId)}
+            className="w-full inline-flex items-center justify-center gap-1.5 px-2.5 py-1 rounded text-[10px] font-medium bg-indigo-500/15 text-indigo-300 border border-indigo-500/35 hover:bg-indigo-500/25 transition-colors"
+          >
+            <GitBranch size={11} />
+            Trace Causal Lineage in DAG
+          </button>
+        </div>
+      )}
 
       {/* 3D Brain visualization */}
       <div className="h-56 flex-shrink-0 relative">

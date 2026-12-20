@@ -1,0 +1,323 @@
+// BlackBoard/ui/src/components/cortex/graphSync.test.ts
+// @ai-rules:
+// 1. [Pattern]: Pure unit tests (zero useSigma/DOM) covering T-13c contracts for graphMerge.ts and graphSync.ts.
+// 2. [Constraint]: Verifies lowercase TopologyNode.type normalization, qdrant_alias canonical mapping,
+//    includeEvents=false memory:* suppression, non-relationship knowledge anchoring, service borderColor,
+//    DAG All Chains degree-0 filtering (without coldStart: true), and all 4 in-place MultiGraph LRU invariants.
+import { describe, it, expect } from 'vitest';
+import { MultiGraph } from 'graphology';
+import {
+  normalizeTopologyType,
+  resolveCanonicalPulseId,
+  buildMergedGraphData,
+} from './graphMerge';
+import { syncGraphInPlace, type WorkingSetRefs } from './graphSync';
+import type { KnowledgeNodeAttributes } from './cortex-pulse-handler';
+import type { Neuron } from './types';
+import type { CognitiveTopologyResponse, TopologyNode, TopologyEdge } from '../../api/types';
+
+function makeWorkingSet(): WorkingSetRefs {
+  return {
+    materializedNodes: new Map<string, KnowledgeNodeAttributes>(),
+    typeCounts: new Map<string, number>(),
+    lastPulse: new Map<string, number>(),
+  };
+}
+
+function makeTopology(nodes: TopologyNode[], edges: TopologyEdge[] = []): CognitiveTopologyResponse {
+  return {
+    nodes,
+    edges,
+    communities: [
+      { id: 'C0', label: 'C0', node_count: nodes.filter((n) => n.community === 'C0').length, services: ['service:kargo'], is_global: false },
+      { id: 'C1', label: 'C1', node_count: nodes.filter((n) => n.community === 'C1').length, services: ['service:argocd'], is_global: false },
+    ],
+    stats: { node_count: nodes.length, edge_count: edges.length, community_count: 2, kg_degraded: false, cache_hit: false },
+    kg_degraded: false,
+    days: 30,
+    generated_at: 1700000000,
+  };
+}
+
+describe('graphMerge & graphSync pure invariants (T-13c)', () => {
+  describe('normalizeTopologyType & resolveCanonicalPulseId', () => {
+    it.each([
+      ['Service', 'service'],
+      ['Event', 'event'],
+      ['Fix', 'fix'],
+      ['Lesson', 'lesson'],
+      ['Knowledge', 'knowledge'],
+    ])('normalizes PascalCase TopologyNode.type %s -> %s', (raw, expected) => {
+      expect(normalizeTopologyType(raw)).toBe(expected);
+    });
+
+    it('maps memory:{uuid5} -> event:{id} via qdrant_alias and passes unmapped ids through', () => {
+      const aliasMap = new Map<string, string>([['memory:uuid-42', 'event:evt-42']]);
+      expect(resolveCanonicalPulseId('memory:uuid-42', aliasMap)).toBe('event:evt-42');
+      expect(resolveCanonicalPulseId('knowledge:fact-1', aliasMap)).toBe('knowledge:fact-1');
+    });
+  });
+
+  describe('buildMergedGraphData', () => {
+    it('normalizes topology types, deduplicates qdrant_alias, and sets explicit borderColor on service nodes', () => {
+      const topology = makeTopology([
+        { id: 'service:kargo', type: 'Service', label: 'kargo', properties: {}, heat: 2, degree: 2, community: 'C0', community_id: '0', store_origin: 'pg' },
+        { id: 'event:evt-42', type: 'Event', label: 'evt-42', properties: {}, heat: 1, degree: 1, community: 'C0', community_id: '0', qdrant_alias: 'memory:uuid-42', store_origin: 'pg' },
+        { id: 'fix:fix-1', type: 'Fix', label: 'Restart pod', properties: {}, heat: 0, degree: 1, community: 'C0', community_id: '0', store_origin: 'pg' },
+      ]);
+      const neurons: Neuron[] = [
+        { id: 'memory:uuid-42', type: 'memory', heat: 3, payload: { event_id: 'evt-42', symptom: 'CrashLoop' } },
+      ];
+
+      const merged = buildMergedGraphData({
+        neurons,
+        topology,
+        view: 'nebulae',
+        includeEvents: true,
+      });
+
+      expect(merged.aliasToCanonicalMap.get('memory:uuid-42')).toBe('event:evt-42');
+      // Canonical event exists, aliased memory duplicate is suppressed
+      expect(merged.nodes.some((n) => n.id === 'event:evt-42')).toBe(true);
+      expect(merged.nodes.some((n) => n.id === 'memory:uuid-42')).toBe(false);
+
+      const svc = merged.nodes.find((n) => n.id === 'service:kargo')!;
+      expect(svc.attrs.neuronType).toBe('service');
+      expect(svc.attrs.type).toBe('border');
+      expect(svc.attrs.borderColor).toBeTruthy();
+      expect(svc.attrs.borderColor).not.toBe('#000000');
+
+      const evt = merged.nodes.find((n) => n.id === 'event:evt-42')!;
+      expect(evt.attrs.neuronType).toBe('event');
+      expect(evt.attrs.type).toBe('diamond');
+
+      const fix = merged.nodes.find((n) => n.id === 'fix:fix-1')!;
+      expect(fix.attrs.neuronType).toBe('fix');
+    });
+
+    it('suppresses useCortexGraph() memory:* neurons when includeEvents is false even with empty aliasMap', () => {
+      const topology = makeTopology([
+        { id: 'service:kargo', type: 'Service', label: 'kargo', properties: {}, heat: 0, degree: 0, community: 'C0', community_id: '0', store_origin: 'pg' },
+      ]);
+      const neurons: Neuron[] = [
+        { id: 'memory:raw-1', type: 'memory', heat: 1, payload: { symptom: 'OOM' } },
+        { id: 'memory:raw-2', type: 'memory', heat: 0, payload: { symptom: 'Timeout' } },
+        { id: 'lesson:les-1', type: 'lesson', heat: 1, payload: { title: 'Keep limits' } },
+      ];
+
+      const merged = buildMergedGraphData({
+        neurons,
+        topology,
+        view: 'nebulae',
+        includeEvents: false,
+      });
+
+      expect(merged.aliasToCanonicalMap.size).toBe(0);
+      expect(merged.nodes.some((n) => n.id === 'memory:raw-1')).toBe(false);
+      expect(merged.nodes.some((n) => n.id === 'memory:raw-2')).toBe(false);
+      expect(merged.nodes.some((n) => n.id === 'lesson:les-1')).toBe(true);
+    });
+
+    it('merges non-relationship knowledge facts from useCortexGraph() and anchors to service community or global', () => {
+      const topology = makeTopology([
+        { id: 'service:kargo', type: 'Service', label: 'kargo', properties: {}, heat: 0, degree: 1, community: 'C0', community_id: '0', store_origin: 'pg' },
+      ]);
+      const neurons: Neuron[] = [
+        { id: 'knowledge:fact-conv', type: 'knowledge', heat: 0, payload: { topic: 'Naming', scope: 'convention', service: 'kargo' } },
+        { id: 'knowledge:fact-own', type: 'knowledge', heat: 0, payload: { topic: 'Owner', scope: 'ownership' } },
+        { id: 'knowledge:fact-hist', type: 'knowledge', heat: 0, payload: { topic: 'Migration', scope: 'historical', service: 'unknown-svc' } },
+      ];
+
+      const merged = buildMergedGraphData({
+        neurons,
+        topology,
+        view: 'nebulae',
+        includeEvents: true,
+      });
+
+      const conv = merged.nodes.find((n) => n.id === 'knowledge:fact-conv');
+      const own = merged.nodes.find((n) => n.id === 'knowledge:fact-own');
+      const hist = merged.nodes.find((n) => n.id === 'knowledge:fact-hist');
+
+      expect(conv).toBeDefined();
+      expect(conv!.attrs.community).toBe('C0');
+      expect(own).toBeDefined();
+      expect(own!.attrs.community).toBe('global');
+      expect(hist).toBeDefined();
+      expect(hist!.attrs.community).toBe('global');
+    });
+
+    it('filters degree-0 isolates in DAG All Chains mode without coldStart: true dropping non-C0 connected chains', () => {
+      const topology = makeTopology(
+        [
+          { id: 'service:kargo', type: 'Service', label: 'kargo', properties: {}, heat: 0, degree: 1, community: 'C0', community_id: '0', store_origin: 'pg' },
+          { id: 'event:evt-c0', type: 'Event', label: 'evt-c0', properties: {}, heat: 0, degree: 1, community: 'C0', community_id: '0', store_origin: 'pg' },
+          { id: 'service:argocd', type: 'Service', label: 'argocd', properties: {}, heat: 0, degree: 1, community: 'C1', community_id: '1', store_origin: 'pg' },
+          { id: 'event:evt-c1', type: 'Event', label: 'evt-c1', properties: {}, heat: 0, degree: 1, community: 'C1', community_id: '1', store_origin: 'pg' },
+          { id: 'knowledge:isolate', type: 'Knowledge', label: 'orphan', properties: {}, heat: 0, degree: 0, community: 'global', community_id: 'global', store_origin: 'qdrant' },
+        ],
+        [
+          { id: 'e1', source: 'service:kargo', target: 'event:evt-c0', rel_type: 'AFFECTS', weight: 1, evidence: 'c0', source_event_id: 'evt-c0', store_origin: 'pg' },
+          { id: 'e2', source: 'service:argocd', target: 'event:evt-c1', rel_type: 'AFFECTS', weight: 1, evidence: 'c1', source_event_id: 'evt-c1', store_origin: 'pg' },
+        ],
+      );
+
+      const merged = buildMergedGraphData({
+        neurons: [],
+        topology,
+        view: 'dag',
+        dagDirection: 'LR',
+        dagScope: 'all',
+        includeEvents: true,
+      });
+
+      const ids = merged.nodes.map((n) => n.id);
+      // Both C0 and C1 connected chains survive (proves coldStart: true was NOT used)
+      expect(ids).toContain('service:kargo');
+      expect(ids).toContain('event:evt-c0');
+      expect(ids).toContain('service:argocd');
+      expect(ids).toContain('event:evt-c1');
+      // Degree-0 isolate is filtered out
+      expect(ids).not.toContain('knowledge:isolate');
+    });
+  });
+
+  describe('syncGraphInPlace (4 LRU & in-place diff invariants)', () => {
+    it('1) preserves nodes in materializedNodes and non-structural pulse edges across 30s polls', () => {
+      const graph = new MultiGraph();
+      const ws = makeWorkingSet();
+
+      const matAttrs: KnowledgeNodeAttributes = {
+        x: 600, y: 100, size: 4, trueBaseSize: 4, color: '#06b6d4',
+        label: 'pulsed-1', type: 'circle', neuronType: 'knowledge', fixed: true,
+      };
+      graph.addNode('knowledge:pulsed-1', matAttrs);
+      graph.addNode('service:kargo', { x: 0, y: 0, size: 5, trueBaseSize: 5, color: '#3b82f6', label: 'kargo', type: 'border', borderColor: '#93c5fd', neuronType: 'service', fixed: true });
+      graph.addEdgeWithKey('pulse-edge-1', 'service:kargo', 'knowledge:pulsed-1', { structural: false, color: '#fbbf24' });
+      ws.materializedNodes.set('knowledge:pulsed-1', matAttrs);
+      ws.typeCounts.set('knowledge', 1);
+      ws.lastPulse.set('knowledge:pulsed-1', 5000);
+
+      const merged = buildMergedGraphData({
+        neurons: [],
+        topology: makeTopology([
+          { id: 'service:kargo', type: 'Service', label: 'kargo', properties: {}, heat: 1, degree: 0, community: 'C0', community_id: '0', store_origin: 'pg' },
+        ]),
+        view: 'nebulae',
+        includeEvents: true,
+      });
+
+      syncGraphInPlace(graph, merged, ws);
+
+      expect(graph.hasNode('knowledge:pulsed-1')).toBe(true);
+      expect(ws.materializedNodes.has('knowledge:pulsed-1')).toBe(true);
+      expect(graph.hasEdge('pulse-edge-1')).toBe(true);
+    });
+
+    it('2) reconciles cold-start collision: cold-start wins, removes from materializedNodes, preserves lastPulse write-if-absent', () => {
+      const graph = new MultiGraph();
+      const ws = makeWorkingSet();
+
+      const matAttrs: KnowledgeNodeAttributes = {
+        x: 600, y: 100, size: 4, trueBaseSize: 4, color: '#06b6d4',
+        label: 'old-materialized', type: 'circle', neuronType: 'knowledge', fixed: true,
+      };
+      graph.addNode('knowledge:collides', matAttrs);
+      ws.materializedNodes.set('knowledge:collides', matAttrs);
+      ws.typeCounts.set('knowledge', 1);
+      ws.lastPulse.set('knowledge:collides', 99_000);
+
+      const merged = buildMergedGraphData({
+        neurons: [
+          { id: 'knowledge:collides', type: 'knowledge', heat: 5, payload: { topic: 'Fresh Cold-Start', scope: 'convention' } },
+        ],
+        topology: makeTopology([]),
+        view: 'nebulae',
+        includeEvents: true,
+      });
+
+      syncGraphInPlace(graph, merged, ws);
+
+      expect(graph.hasNode('knowledge:collides')).toBe(true);
+      expect(graph.getNodeAttribute('knowledge:collides', 'label')).toContain('Fresh Cold-Start');
+      expect(ws.materializedNodes.has('knowledge:collides')).toBe(false);
+      expect(ws.typeCounts.get('knowledge')).toBe(1);
+      expect(ws.lastPulse.get('knowledge:collides')).toBe(99_000);
+    });
+
+    it('3) recounts typeCounts on node drops and restores materializedNodes via rebuildMerge on fresh-graph remount', () => {
+      const graph = new MultiGraph();
+      const ws = makeWorkingSet();
+
+      // Poll 1: two cold-start knowledge nodes
+      const poll1 = buildMergedGraphData({
+        neurons: [
+          { id: 'knowledge:k1', type: 'knowledge', heat: 0, payload: { topic: 'K1', scope: 'convention' } },
+          { id: 'knowledge:k2', type: 'knowledge', heat: 0, payload: { topic: 'K2', scope: 'convention' } },
+        ],
+        topology: makeTopology([]),
+        view: 'nebulae',
+        includeEvents: true,
+      });
+      syncGraphInPlace(graph, poll1, ws);
+      expect(ws.typeCounts.get('knowledge')).toBe(2);
+
+      // Poll 2: k2 disappears -> dropped and typeCounts decremented
+      const poll2 = buildMergedGraphData({
+        neurons: [
+          { id: 'knowledge:k1', type: 'knowledge', heat: 0, payload: { topic: 'K1', scope: 'convention' } },
+        ],
+        topology: makeTopology([]),
+        view: 'nebulae',
+        includeEvents: true,
+      });
+      syncGraphInPlace(graph, poll2, ws);
+      expect(graph.hasNode('knowledge:k2')).toBe(false);
+      expect(ws.typeCounts.get('knowledge')).toBe(1);
+
+      // Simulate SigmaContainer remount with fresh empty MultiGraph & lifted workingSet containing a materialized node
+      const matAttrs: KnowledgeNodeAttributes = {
+        x: 610, y: 20, size: 4, trueBaseSize: 4, color: '#06b6d4',
+        label: 'mat-survives', type: 'circle', neuronType: 'knowledge', fixed: true,
+      };
+      ws.materializedNodes.set('knowledge:mat-survives', matAttrs);
+      ws.lastPulse.set('knowledge:mat-survives', 12345);
+
+      const remountedGraph = new MultiGraph();
+      syncGraphInPlace(remountedGraph, poll2, ws);
+
+      expect(remountedGraph.hasNode('knowledge:k1')).toBe(true);
+      expect(remountedGraph.hasNode('knowledge:mat-survives')).toBe(true);
+      expect(ws.typeCounts.get('knowledge')).toBe(2);
+    });
+
+    it('4) trims atomically via evictLru when diff additions push a neuronType over budget', () => {
+      const graph = new MultiGraph();
+      const ws = makeWorkingSet();
+      ws.lastPulse.set('knowledge:coldest', 0);
+      ws.lastPulse.set('knowledge:warm-1', 100);
+      ws.lastPulse.set('knowledge:warm-2', 200);
+      ws.lastPulse.set('knowledge:warm-3', 300);
+
+      const merged = buildMergedGraphData({
+        neurons: [
+          { id: 'knowledge:coldest', type: 'knowledge', heat: 0, payload: { topic: 'Coldest', scope: 'convention' } },
+          { id: 'knowledge:warm-1', type: 'knowledge', heat: 0, payload: { topic: 'W1', scope: 'convention' } },
+          { id: 'knowledge:warm-2', type: 'knowledge', heat: 0, payload: { topic: 'W2', scope: 'convention' } },
+          { id: 'knowledge:warm-3', type: 'knowledge', heat: 0, payload: { topic: 'W3', scope: 'convention' } },
+        ],
+        topology: makeTopology([]),
+        view: 'nebulae',
+        includeEvents: true,
+      });
+
+      syncGraphInPlace(graph, merged, ws, 3);
+
+      expect(graph.hasNode('knowledge:coldest')).toBe(false);
+      expect(ws.materializedNodes.has('knowledge:coldest')).toBe(false);
+      expect(ws.lastPulse.has('knowledge:coldest')).toBe(false);
+      expect(ws.typeCounts.get('knowledge')).toBe(3);
+      expect(graph.hasNode('knowledge:warm-3')).toBe(true);
+    });
+  });
+});

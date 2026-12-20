@@ -25,10 +25,13 @@ export function selectColdStartDagNodes(
   edges: GraphKernelEdge[], 
   options?: { activeNodeId?: string | null; searchQuery?: string; communityId?: string | null }
 ): GraphKernelNode[] {
+  const nodeMap = new Map<string, GraphKernelNode>();
+  for (const n of nodes) nodeMap.set(n.id, n);
+
   let hasActive = false;
   let keepSet = new Set<string>();
 
-  if (options?.activeNodeId) {
+  if (options?.activeNodeId && nodeMap.has(options.activeNodeId)) {
     keepSet.add(options.activeNodeId);
     hasActive = true;
   }
@@ -58,9 +61,6 @@ export function selectColdStartDagNodes(
       adj.get(e.target)!.push(e.source);
     }
   }
-
-  const nodeMap = new Map<string, GraphKernelNode>();
-  for (const n of nodes) nodeMap.set(n.id, n);
 
   if (hasActive) {
     keepSet = bfsCollect(Array.from(keepSet), adj, false, nodeMap);

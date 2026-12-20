@@ -106,3 +106,15 @@ ui/src/components/ops/MockConversationFeed.tsx
 ui/src/components/ops/mockData.ts
 ui/src/components/cortex/mockCortexData.ts
 ui/src/components/cortex/CortexDevPage.tsx
+
+# Non-architectural shell wrappers, static prose/SVG/shader chrome & ANSI util (VMER-2725 PR 4)
+gemini-sidecar/*.sh
+gemini-sidecar/git-credential-darwin
+ui/src/components/GuidePage.tsx
+ui/src/components/LoginPage.tsx
+ui/src/components/SourceIcon.tsx
+ui/src/constants/colors.ts
+ui/src/components/cortex/BrainCore.tsx
+ui/src/components/cortex/CortexHeartbeat.tsx
+ui/src/components/cortex/NodeDiamondProgram.ts
+ui/src/utils/stripAnsi.ts

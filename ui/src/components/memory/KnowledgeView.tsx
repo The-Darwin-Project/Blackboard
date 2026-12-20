@@ -8,7 +8,8 @@
 //    "loaded N" + "Load more" never implies N is the corpus size. Scope filter is server-side
 //    (Qdrant indexed); q is a free-text substring applied on each fetched page only.
 import { useState, useCallback, useMemo } from 'react';
-import { Plus, Trash2, Library, Pencil, Check, X, AlertTriangle, Search, Loader2 } from 'lucide-react';
+import { Link } from 'react-router-dom';
+import { Plus, Trash2, Library, Pencil, Check, X, AlertTriangle, Search, Loader2, Network } from 'lucide-react';
 import { useKnowledgeScroll, useCreateKnowledge, useUpdateKnowledge, useDeleteKnowledge } from '../../hooks/useMemory';
 import { useDebouncedValue } from '../../hooks/useDebouncedValue';
 import type { KnowledgeScope } from '../../api/types';
@@ -57,8 +58,8 @@ function ConfidenceBadge({ value }: { value: number }) {
 }
 
 function StaleBadge({ validUntil }: { validUntil: number | null }) {
-  if (!validUntil) return null;
-  if (validUntil > Date.now() / 1000) return null;
+  const [nowSec] = useState(() => Date.now() / 1000);
+  if (!validUntil || validUntil > nowSec) return null;
   return (
     <span className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded text-[9px] font-medium bg-red-500/20 text-red-300">
       <AlertTriangle size={9} /> STALE
@@ -263,21 +264,30 @@ export default function KnowledgeView() {
                     )}
                   </div>
                   {!isEditing && (
-                    <div className="flex items-center gap-0.5 opacity-0 group-hover:opacity-100 transition-opacity flex-shrink-0">
-                      <button onClick={(e) => { e.stopPropagation(); startEdit(p.knowledge_id, p.fact); }}
-                        className="p-1 text-text-muted hover:text-accent" title="Edit fact">
-                        <Pencil size={12} />
-                      </button>
-                      <button onClick={(e) => {
-                          e.stopPropagation();
-                          if (window.confirm(`Delete fact "${p.topic}"? This cannot be undone.`)) {
-                            deleteMutation.mutate(p.knowledge_id);
-                          }
-                        }}
-                        className="p-1.5 rounded text-text-muted hover:text-red-400 hover:bg-red-400/10 transition-colors"
-                        title="Delete fact">
-                        <Trash2 size={12} />
-                      </button>
+                    <div className="flex items-center gap-1 flex-shrink-0">
+                      <Link
+                        to={`/cortex?view=nebulae&focus=${encodeURIComponent(`knowledge:${point.id}`)}`}
+                        onClick={(e) => e.stopPropagation()}
+                        className="inline-flex items-center gap-1 px-2 py-1 rounded text-[11px] font-medium text-text-muted hover:text-accent hover:bg-accent/10 transition-colors"
+                        title="View in Cortex">
+                        <Network size={11} /> View in Cortex
+                      </Link>
+                      <div className="flex items-center gap-0.5 opacity-0 group-hover:opacity-100 focus-within:opacity-100 transition-opacity">
+                        <button onClick={(e) => { e.stopPropagation(); startEdit(p.knowledge_id, p.fact); }}
+                          className="p-1 text-text-muted hover:text-accent" title="Edit fact">
+                          <Pencil size={12} />
+                        </button>
+                        <button onClick={(e) => {
+                            e.stopPropagation();
+                            if (window.confirm(`Delete fact "${p.topic}"? This cannot be undone.`)) {
+                              deleteMutation.mutate(p.knowledge_id);
+                            }
+                          }}
+                          className="p-1.5 rounded text-text-muted hover:text-red-400 hover:bg-red-400/10 transition-colors"
+                          title="Delete fact">
+                          <Trash2 size={12} />
+                        </button>
+                      </div>
                     </div>
                   )}
                 </div>

@@ -2,7 +2,8 @@
 import { renderHook, waitFor } from '@testing-library/react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { useCortexStatus, useCognitiveTopology, useKGServices, useKGServiceDetail, useKGStats } from './useCortexData';
+import * as cortexHooks from './useCortexData';
+import { useCortexStatus, useCognitiveTopology } from './useCortexData';
 import { setTokenGetter, setOnUnauthorized } from '../api/client';
 import React from 'react';
 
@@ -159,10 +160,13 @@ describe('hooks/useCortexData', () => {
   });
 
   describe('exports check', () => {
-    it('T-15: verifies useKGServices, useKGServiceDetail, and useKGStats remain exported', () => {
-      expect(useKGServices).toBeDefined();
-      expect(useKGServiceDetail).toBeDefined();
-      expect(useKGStats).toBeDefined();
+    it('T-17: verifies useCognitiveTopology/useCortexGraph/useCortexStatus are exported and legacy useKG* hooks are retired', () => {
+      expect(cortexHooks.useCognitiveTopology).toBeTypeOf('function');
+      expect(cortexHooks.useCortexGraph).toBeTypeOf('function');
+      expect(cortexHooks.useCortexStatus).toBeTypeOf('function');
+      expect('useKGServices' in cortexHooks).toBe(false);
+      expect('useKGServiceDetail' in cortexHooks).toBe(false);
+      expect('useKGStats' in cortexHooks).toBe(false);
     });
   });
 });

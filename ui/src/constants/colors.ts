@@ -76,8 +76,27 @@ export const NEURON_COLORS: Record<string, string> = {
   domain:    '#eab308',   // amber -- default; overridden per domain below
   skill:     '#f472b6',   // rose  -- brain skills ring (overridden per tag_type inline)
   service:   '#3b82f6',   // blue  -- KG service entities
+  event:     '#f97316',   // orange -- archived/canonical events
+  fix:       '#10b981',   // emerald -- applied fixes
   thinking:  '#f59e0b',   // amber -- internal cognitive reasoning
   system:    '#64748b',   // slate -- infrastructure / dispatcher
+};
+
+/** Community convex hull palette for C0..C11 and global cross-service nodes */
+export const COMMUNITY_HULL_COLORS: Record<string, string> = {
+  C0: '#3b82f6',
+  C1: '#10b981',
+  C2: '#a855f7',
+  C3: '#f59e0b',
+  C4: '#06b6d4',
+  C5: '#ec4899',
+  C6: '#6366f1',
+  C7: '#f97316',
+  C8: '#14b8a6',
+  C9: '#eab308',
+  C10: '#84cc16',
+  C11: '#fb7185',
+  global: '#64748b',
 };
 
 export const DOMAIN_NEURON_COLORS: Record<string, string> = {
@@ -99,7 +118,7 @@ export const AGENT_NEURON_COLORS: Record<string, string> = {
   explorer:  '#06b6d4', // cyan (reclaimed from deprecated flash)
 };
 
-/** Brain skill tag_type colors for the Cortex skill ring (ring 2, r=320) */
+/** Brain skill tag_type colors for the Cortex skill ring (ring 2, r=460) */
 export const SKILL_TAG_COLORS: Record<string, string> = {
   rule:       '#22c55e', // green  -- always/, source/ (persistent rules)
   skill:      '#f472b6', // rose   -- dispatch/, close/, post-agent/, etc.
