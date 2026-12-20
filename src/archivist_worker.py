@@ -8,6 +8,7 @@
 #    loop runs independently with touch_liveness=False so long rebuilds never trip liveness probes.
 import asyncio
 import logging
+import math
 import os
 import signal
 import sys
@@ -23,14 +24,21 @@ logger = logging.getLogger("darwin.archivist_worker")
 HEALTH_FILE = os.getenv("ARCHIVIST_HEALTH_FILE", "/tmp/.archivist_healthy")
 SWEEP_HEALTH_FILE = os.getenv("ARCHIVIST_SWEEP_HEALTH_FILE", "/tmp/.archivist_sweeper_healthy")
 BOOT_FILE = os.getenv("ARCHIVIST_BOOT_FILE", "/tmp/.archivist_boot")
-SWEEP_INTERVAL_S = float(os.getenv("ARCHIVE_SWEEP_INTERVAL_S", "300"))
-REBUILD_INTERVAL_S = float(os.getenv("ARCHIVE_REBUILD_INTERVAL_S", "30.0"))
+def _parse_interval(env_name: str, default: float, minimum: float = 1.0) -> float:
+    try:
+        val = float(os.getenv(env_name, str(default)))
+        if not math.isfinite(val) or val < minimum:
+            logger.warning("invalid %s %s, using default %s", env_name, val, default)
+            return default
+        return val
+    except ValueError:
+        logger.warning("invalid %s, using default %s", env_name, default)
+        return default
 
-
+SWEEP_INTERVAL_S = _parse_interval("ARCHIVE_SWEEP_INTERVAL_S", 300.0)
+REBUILD_INTERVAL_S = _parse_interval("ARCHIVE_REBUILD_INTERVAL_S", 30.0)
 def touch_health(path: str | None = None) -> None:
     _touch_health(path or HEALTH_FILE)
-
-
 async def _loop(stop: asyncio.Event, step, name: str, *, interval_s: float,
                 delay_s=None, healthy=None, health_file: str | None = None,
                 on_tick=None, on_error=None, touch_liveness: bool = True) -> None:
@@ -86,7 +94,5 @@ async def main() -> None:
             except Exception as exc:
                 logger.warning("cleanup failed (%s): %s", type(exc).__name__, exc)
         await client.close()
-
-
 if __name__ == "__main__":
     asyncio.run(main())

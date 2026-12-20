@@ -363,11 +363,14 @@ The `darwin-archivist` worker moves closed events from Redis into the PostgreSQL
 | `ARCHIVE_PG_USER` / `ARCHIVE_PG_PASSWORD` | Brain, worker | Credentials (Helm: `darwin.postgresSecretName`, key `password`) | `darwin` / (empty) |
 | `ARCHIVE_PG_URL` | Brain, worker | DSN that overrides `ARCHIVE_PG_*` | (unset) |
 | `ARCHIVE_SWEEP_INTERVAL_S` | worker | Sweeper tick | `300` |
+| `ARCHIVE_REBUILD_INTERVAL_S` | worker | Decoupled rebuild loop poll interval (min `1.0`) | `30.0` |
 | `ARCHIVE_REBUILD_STREAMS` / `ARCHIVE_REBUILD_PACE_S` | worker | Concurrency of the deep-memory rebuild (clamped to 2–4) and pacing between batches | `2` / `0.5` |
 | `ARCHIVIST_HEALTH_FILE` | worker | Consumer loop heartbeat (`/tmp/.archivist_healthy`); sweeper writes `/tmp/.archivist_sweeper_healthy` and startup touches `/tmp/.archivist_boot` for initial-sweep grace | `/tmp/.archivist_healthy` |
 | `ARCHIVIST_SKIP_REDIS_SELFTEST` | worker | Skips the startup check (Redis >= 7.0 plus `allow-oom` `EVAL`). Use only for tests or local dev. | `false` |
 
 The worker also receives `REDIS_*`, `QDRANT_URL`, `KG_POSTGRES_PASSWORD`/`KG_POSTGRES_URL`, GCP credentials, and `darwin.tenancyEnv` (`IAM_*`, `DARWIN_TASK_TOKEN_MODE`, `DEX_ENABLED`, and the `TRUSTED_PROXY_ENABLED` flag only). It does **not** receive `TRUSTED_PROXY_SECRET`, and it runs with `automountServiceAccountToken: false`.
+
+Note: The worker requires Redis ≥ 7.0 (`allow-oom` on both Brain and worker) and PostgreSQL ≥ 12 (`plan_cache_mode=force_custom_plan`). Deep-memory rebuild state is persisted in the Redis key `darwin:archive:rebuild_cursor`.
 
 ### Rollout (Values-First, Zero-Delta GitOps)
 

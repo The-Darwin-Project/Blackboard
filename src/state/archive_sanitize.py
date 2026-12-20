@@ -4,9 +4,11 @@
 # 2. [Pattern]: Recursive, NON-mutating scrub of NUL bytes + lone UTF-16 surrogates in dict keys,
 #    values and list items so PostgreSQL JSONB/TEXT accepts the payload.
 # 3. [Gotcha]: Callers hash the RAW Redis GET string (sha1 CAS) BEFORE sanitizing.
+# 4. [Gotcha]: Non-finite floats (NaN/Infinity) are invalid in JSONB; replaced with None.
 """PostgreSQL-safe sanitization for archived Redis JSON payloads (VMER-2983)."""
 from __future__ import annotations
 
+import math
 import re
 from typing import Any
 
@@ -30,6 +32,8 @@ def sanitize_archive_payload(value: Any) -> Any:
 
     Dict keys and str values are scrubbed; lists/tuples become lists; scalars pass through.
     """
+    if isinstance(value, float) and not math.isfinite(value):
+        return None
     if isinstance(value, str):
         return sanitize_text(value)
     if isinstance(value, dict):

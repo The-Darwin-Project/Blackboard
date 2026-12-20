@@ -350,7 +350,7 @@ class TestT3DedicatedRebuildLoopAndCursor:
     @pytest.mark.parametrize("bad_cursor", [
         "not-json", "[123]", '["NaN", "bad id"]', '["inf", "evt-1"]',
         '[NaN, "evt-1"]', '[Infinity, "evt-1"]', '[true, "evt-1"]',
-        "[" + "1," * 140 + '"evt-1"]'
+        "[1.0, " + " " * 250 + '"evt-1"]'
     ])
     async def test_corrupt_cursor_logs_warning_and_resets_to_none(self, caplog, bad_cursor):
         cursor_mod = sut("src.state.archive_rebuild_cursor")
@@ -383,15 +383,21 @@ class TestT3DedicatedRebuildLoopAndCursor:
         repo.get_event = _flaky
         arch = _FakeArchivist()
         rebuilder = rebuild_mod.ArchiveRebuilder(redis=redis, event_repo=repo, archivist=arch, pace_s=0.0)
-        await rebuilder.rebuild_if_requested()
+        
+        delays = []
+        for _ in range(6):
+            await rebuilder.rebuild_if_requested()
+            delays.append(rebuilder.next_delay_s)
+        assert delays == [30.0, 60.0, 120.0, 240.0, 300.0, 300.0]
+
         assert await redis.zrange(keys.ARCHIVE_DEEP_RETRY, 0, -1) == []
         assert await redis.get(keys.ARCHIVE_REBUILD_CURSOR) == initial_cursor
         assert await redis.get(keys.ARCHIVE_REBUILD_FLAG) == "1"
         assert "evt-u2" not in arch.archived
 
-        # Exponential outage backoff: 30 -> 60 -> 120 -> 240 -> 300 -> 300
-        delays = [cursor_mod.next_outage_backoff(attempt) for attempt in range(6)]
-        assert delays == [30.0, 60.0, 120.0, 240.0, 300.0, 300.0]
+        repo.get_event = orig_get
+        await rebuilder.rebuild_if_requested()
+        assert rebuilder.next_delay_s == 0.0
 
     @pytest.mark.asyncio
     async def test_rebuild_resets_delay_even_if_stopped(self):
@@ -507,7 +513,8 @@ class TestT3DedicatedRebuildLoopAndCursor:
         async def _step():
             stop.set()
 
-        await loops.run_loop(stop, _step, "rebuild", interval_s=0.0, touch_liveness=False)
+        await loops.run_loop(stop, _step, "rebuild", interval_s=0.0, health_file=str(tmp_path / "rebuild_health"), touch_liveness=False)
+        assert not (tmp_path / "rebuild_health").exists()
         assert not health.exists() and not sweep_health.exists()
 
         stop2 = asyncio.Event()
@@ -531,6 +538,71 @@ class TestT3DedicatedRebuildLoopAndCursor:
         from src import archivist_wiring
         assert list(inspect.signature(archivist_wiring.build).parameters) == ["redis", "closers"]
         assert "tuple" in str(inspect.signature(archivist_wiring.build).return_annotation).lower()
+
+    @pytest.mark.asyncio
+    async def test_t6_r1_archivist_failure_with_stop_leaves_state_intact(self, monkeypatch):
+        keys = sut("src.state.archive_keys")
+        rebuild_mod = sut("src.state.archive_rebuild")
+        monkeypatch.setattr(rebuild_mod, "PAGE", 2)
+        redis, repo, _ = await dsl.make_env()
+        await dsl.seed_closed_cold(repo, "evt-r1", 500.0)
+        await dsl.seed_closed_cold(repo, "evt-r2", 400.0)
+        await redis.set(keys.ARCHIVE_REBUILD_FLAG, "1")
+        initial_cursor = json.dumps([900.0, "evt-start"])
+        await redis.set(keys.ARCHIVE_REBUILD_CURSOR, initial_cursor)
+
+        stop = asyncio.Event()
+
+        class _FailAndStopArchivist:
+            async def archive_event(self, event) -> bool:
+                if event.id == "evt-r1":
+                    stop.set()
+                return False
+
+        rebuilder = rebuild_mod.ArchiveRebuilder(redis=redis, event_repo=repo, archivist=_FailAndStopArchivist(), pace_s=0.0)
+        await rebuilder.rebuild_if_requested(stop=stop)
+
+        assert await redis.get(keys.ARCHIVE_REBUILD_CURSOR) == initial_cursor
+        assert await redis.get(keys.ARCHIVE_REBUILD_FLAG) == "1"
+        assert await redis.zrange(keys.ARCHIVE_DEEP_RETRY, 0, -1) == []
+
+    @pytest.mark.asyncio
+    async def test_m2_checkpoint_cursor_and_run_rebuild_page_failures(self, monkeypatch, caplog):
+        cursor_mod = sut("src.state.archive_rebuild_cursor")
+        redis = MagicMock()
+        redis.set = AsyncMock(side_effect=RuntimeError("redis set boom"))
+        with caplog.at_level("WARNING"):
+            assert await cursor_mod.checkpoint_cursor(redis, 100.0, "evt-1") is False
+        assert any("rebuild cursor checkpoint failed" in r.message for r in caplog.records)
+
+        caplog.clear()
+        monkeypatch.setattr(cursor_mod, "safe_cold_get", AsyncMock(side_effect=RuntimeError("boom")))
+        
+        summaries = [{"id": "evt-1", "closed_score": 100.0}]
+        
+        with caplog.at_level("WARNING"):
+            _, _, incomplete = await cursor_mod.run_rebuild_page(
+                redis, MagicMock(), MagicMock(), ["evt-1"], asyncio.Semaphore(1), None
+            )
+            assert incomplete is True
+        assert any("rebuild task failed" in r.message for r in caplog.records)
+
+    @pytest.mark.asyncio
+    async def test_l8_rebuild_clears_deep_retry_if_already_in_cold_repo(self):
+        keys = sut("src.state.archive_keys")
+        rebuild_mod = sut("src.state.archive_rebuild")
+        redis, repo, _ = await dsl.make_env()
+        await dsl.seed_closed_cold(repo, "evt-lr1", 500.0)
+        await redis.zadd(keys.ARCHIVE_DEEP_RETRY, {"evt-lr1": 1.0})
+        await redis.set(keys.ARCHIVE_REBUILD_FLAG, "1")
+        initial_cursor = json.dumps([900.0, "evt-start"])
+        await redis.set(keys.ARCHIVE_REBUILD_CURSOR, initial_cursor)
+
+        arch = _FakeArchivist()
+        rebuilder = rebuild_mod.ArchiveRebuilder(redis=redis, event_repo=repo, archivist=arch, pace_s=0.0)
+        await rebuilder.rebuild_if_requested()
+
+        assert await redis.zscore(keys.ARCHIVE_DEEP_RETRY, "evt-lr1") is None
 
 
 # --------------------------------------------------------------------------- T-4: Lossless Raw Doc
@@ -664,6 +736,7 @@ class TestT4LosslessRawDocRoundTrip:
         await redis.set("darwin:event:evt-big-bytes", oversize_payload)
         res = await proc.process("evt-big-bytes", "darwin:archive:inflight", oom=False)
         assert res.outcome == item_mod.FAILED
+        assert isinstance(ledger.handle.call_args.args[2], ValueError)
 
     @pytest.mark.asyncio
     async def test_event_document_stays_strict_and_item_enforces_utf8_bytes_and_json_errors(self, monkeypatch):
@@ -680,16 +753,19 @@ class TestT4LosslessRawDocRoundTrip:
         await redis.set("darwin:event:evt-mb", "é" * 101)  # 101 chars <= 200, 202 UTF-8 bytes > 200
         res_big = await proc.process("evt-mb", "darwin:archive:inflight", oom=False)
         assert res_big.outcome == item_mod.FAILED
+        assert isinstance(ledger.handle.call_args.args[2], ValueError)
 
         for eid, bad in (("evt-badj", "{broken"), ("evt-arr", "[]"), ("evt-num", "123")):
             await redis.set(f"darwin:event:{eid}", bad)
             res = await proc.process(eid, "darwin:archive:inflight", oom=False)
             assert res.outcome == item_mod.FAILED
+            assert isinstance(ledger.handle.call_args.args[2], ValueError)
 
         with patch("src.state.archive_item.json.loads", side_effect=RecursionError("deep")):
             await redis.set("darwin:event:evt-rec", "{}")
             res_rec = await proc.process("evt-rec", "darwin:archive:inflight", oom=False)
         assert res_rec.outcome == item_mod.FAILED
+        assert isinstance(ledger.handle.call_args.args[2], ValueError)
 
     @pytest.mark.asyncio
     async def test_unknown_top_and_nested_fields_preserved_and_spoof_defended(self):
@@ -756,6 +832,16 @@ class TestT4LosslessRawDocRoundTrip:
         repo = _StaleRepo()
         assert await raw_mod.upsert_with_raw_sha1(repo, ev, "abc", raw_doc={"id": "evt-leg1", "x": 1}) is True
         assert repo.seen == ["evt-leg1"]
+
+    def test_c1_sanitize_archive_payload(self):
+        mod = sut("src.state.archive_sanitize")
+        func = mod.sanitize_archive_payload
+        import math
+        raw = {"a": float("nan"), "b": [float("inf"), float("-inf"), 1.5, True]}
+        sanitized = func(raw)
+        assert sanitized == {"a": None, "b": [None, None, 1.5, True]}
+        assert math.isnan(raw["a"])
+        assert raw["b"][0] == float("inf")
 
 
 # --------------------------------------------------------------------------- T-5: PG Plan Mode
@@ -903,7 +989,10 @@ class TestT6ClosedListShapeAndFlowRedis:
         monkeypatch.setattr(auth, "DEX_ENABLED", True)
         monkeypatch.setattr(auth, "TRUSTED_PROXY_ENABLED", False)
         _, _, bb = await dsl.make_env()
-        bb.redis = MagicMock(side_effect=AssertionError("zero Redis I/O allowed"))
+        class _FailRedis:
+            def __getattr__(self, item):
+                raise AssertionError("zero Redis I/O allowed")
+        bb.redis = _FailRedis()
         anon = await dsl.asgi_request(bb, "GET", "/flow/redis")
         assert anon.status_code in (401, 403)
 
@@ -919,6 +1008,17 @@ class TestT6ClosedListShapeAndFlowRedis:
         resp_empty = await dsl.asgi_request(bb, "GET", "/flow/redis", flow_collector=None)
         assert resp_empty.status_code == 200
         assert resp_empty.json() == default_h
+
+    @pytest.mark.asyncio
+    async def test_f1_flow_collector_redis_health_timeout_warning(self, monkeypatch, caplog):
+        fc_mod = sut("src.observers.flow_collector")
+        monkeypatch.setattr(fc_mod, "collect_redis_health", AsyncMock(side_effect=TimeoutError("timeout")))
+        
+        bb = MagicMock()
+        fc = fc_mod.FlowCollector(MagicMock(), bb)
+        with caplog.at_level("WARNING"):
+            await fc._collect_redis_health()
+        assert any("timed out" in r.message.lower() for r in caplog.records)
 
 
 # --------------------------------------------------------------------------- T-7: Shared Follow-Up
@@ -1016,3 +1116,13 @@ class TestT8TenantStampsColdImportAndNoCramming:
         proc = subprocess.run([sys.executable, "-c", code], cwd=str(REPO_ROOT),
                               capture_output=True, text=True, timeout=30)
         assert proc.returncode == 0, proc.stderr[-1000:]
+
+    def test_l1_archivist_worker_parse_interval(self, monkeypatch):
+        worker = sut("src.archivist_worker")
+        default = 30.0
+        env_name = "TEST_REBUILD_INT_S"
+        for bad in ("bad", "0", "-5", "nan", "inf"):
+            monkeypatch.setenv(env_name, bad)
+            assert worker._parse_interval(env_name, default) == default
+        monkeypatch.setenv(env_name, "12.5")
+        assert worker._parse_interval(env_name, default) == 12.5

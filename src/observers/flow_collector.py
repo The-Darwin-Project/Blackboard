@@ -200,6 +200,9 @@ class FlowCollector:
             self.redis_health = await collect_redis_health(redis)
         except asyncio.CancelledError:
             raise
+        except TimeoutError:
+            logger.warning("FlowCollector: redis health poll timed out after %.1fs; retaining stale cache", REDIS_HEALTH_TIMEOUT_S)
+            return
         except Exception as e:
             logger.debug("FlowCollector: redis health gauges unavailable (%s)", type(e).__name__)
             return
