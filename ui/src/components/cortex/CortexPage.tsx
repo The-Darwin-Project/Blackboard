@@ -82,6 +82,7 @@ const CortexPage: FC = () => {
   }
   const [dagDirection, setDagDirection] = useState<DagDirection>('LR');
   const [dagScope, setDagScope] = useState<DagScope>('focused');
+  const [physicsEnabled, setPhysicsEnabled] = useState<boolean>(() => !(typeof window !== 'undefined' && typeof window.matchMedia === 'function' && window.matchMedia('(prefers-reduced-motion: reduce)').matches));
   const [searchQuery, setSearchQuery] = useState('');
   const [typeFilter, setTypeFilter] = useState('all');
   const [selectedCommunity, setSelectedCommunity] = useState<string | null>(null);
@@ -493,6 +494,8 @@ const CortexPage: FC = () => {
         onDagScopeChange={setDagScope}
         includeEvents={includeEvents}
         onIncludeEventsChange={setIncludeEvents}
+        physicsEnabled={physicsEnabled}
+        onPhysicsToggle={() => setPhysicsEnabled(prev => !prev)}
         searchQuery={searchQuery}
         onSearchChange={setSearchQuery}
         typeFilter={typeFilter}
@@ -522,6 +525,7 @@ const CortexPage: FC = () => {
             liveBatches={liveBatches}
             view={view}
             includeEvents={includeEvents}
+            physicsEnabled={physicsEnabled}
             dagDirection={dagDirection}
             dagScope={dagScope}
             focusNodeId={selectedNodeId}

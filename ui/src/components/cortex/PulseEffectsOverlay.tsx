@@ -11,7 +11,7 @@ import type { ActiveEvent } from '../../api/types';
 import { NEURON_COLORS } from '../../constants/colors';
 import { eventColor } from './cortex-constants';
 import { evictLru, materializeNeuron } from './cortex-pulse-handler';
-import { getNeuronColor, resolveCanonicalPulseId, RING } from './graphMerge';
+import { computeActiveEventRadius, getNeuronColor, resolveCanonicalPulseId, type CortexView } from './graphMerge';
 import type { WorkingSetRefs } from './graphSync';
 import type { PulseBatch } from './types';
 
@@ -21,6 +21,7 @@ export interface PulseEffectsOverlayProps {
   workingSetRef: RefObject<WorkingSetRefs>;
   aliasToCanonicalMap: ReadonlyMap<string, string>;
   includeEvents?: boolean;
+  view?: CortexView;
 }
 
 export const PulseEffectsOverlay: FC<PulseEffectsOverlayProps> = ({
@@ -29,6 +30,7 @@ export const PulseEffectsOverlay: FC<PulseEffectsOverlayProps> = ({
   workingSetRef,
   aliasToCanonicalMap,
   includeEvents = true,
+  view = 'orbit',
 }) => {
   const sigma = useSigma();
   const activityTimersRef = useRef<Map<string, number>>(new Map());
@@ -79,9 +81,25 @@ export const PulseEffectsOverlay: FC<PulseEffectsOverlayProps> = ({
 
       if (!graph.hasNode(evtId)) {
         if (!activeEvents.some((e) => e.id === evtId)) continue;
-        const evtCount = graph.nodes().filter((n) => graph.getNodeAttribute(n, 'type') === 'square').length;
+        let evtCount = 0;
+        let maxKnowledgeR = 0;
+        for (const n of graph.nodes()) {
+          if (graph.getNodeAttribute(n, 'type') === 'square') evtCount += 1;
+          if (view === 'nebulae') {
+            const ring = graph.getNodeAttribute(n, 'ring');
+            if (ring !== 'event' && ring !== 'executive' && ring !== 'skill') {
+              const x = graph.getNodeAttribute(n, 'x');
+              const y = graph.getNodeAttribute(n, 'y');
+              if (typeof x === 'number' && typeof y === 'number' && Number.isFinite(x) && Number.isFinite(y)) {
+                const r = Math.hypot(x, y);
+                if (r > maxKnowledgeR) maxKnowledgeR = r;
+              }
+            }
+          }
+        }
+        const eventR = computeActiveEventRadius(view, maxKnowledgeR);
         graph.addNode(evtId, {
-          x: RING.events * Math.cos(evtCount * 1.5), y: RING.events * Math.sin(evtCount * 1.5),
+          x: eventR * Math.cos(evtCount * 1.5), y: eventR * Math.sin(evtCount * 1.5),
           size: 5, trueBaseSize: 5, color: eventColor(evtId), label: evtId.slice(0, 12),
           type: 'square', neuronType: 'event', fixed: true, ring: 'event',
         });
@@ -217,7 +235,7 @@ export const PulseEffectsOverlay: FC<PulseEffectsOverlayProps> = ({
         }, batch.pulses.length * 120);
       }
     }
-  }, [liveBatches, sigma, activeEvents, workingSetRef, aliasToCanonicalMap, includeEvents]);
+  }, [liveBatches, sigma, activeEvents, workingSetRef, aliasToCanonicalMap, includeEvents, view]);
 
   return null;
 };

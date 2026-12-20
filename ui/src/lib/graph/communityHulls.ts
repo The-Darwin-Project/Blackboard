@@ -124,7 +124,14 @@ export function hexToRgba(hex: string, alpha: number): string {
   return `rgba(${r}, ${g}, ${b}, ${alpha})`;
 }
 
+const MAX_PARTICLE_CACHE_SIZE = 64;
+const nebulaParticleCache = new Map<string, NebulaParticle[]>();
+
 export function generateNebulaParticles(seedKey: string, count = 16): NebulaParticle[] {
+  const cacheKey = `${seedKey}:${count}`;
+  const cached = nebulaParticleCache.get(cacheKey);
+  if (cached) return cached;
+
   let state = 2166136261;
   for (let i = 0; i < seedKey.length; i++) {
     state ^= seedKey.charCodeAt(i);
@@ -144,6 +151,11 @@ export function generateNebulaParticles(seedKey: string, count = 16): NebulaPart
       size: 0.8 + next() * 1.4,
       alpha: 0.18 + next() * 0.37,
     });
+  }
+  nebulaParticleCache.set(cacheKey, particles);
+  if (nebulaParticleCache.size > MAX_PARTICLE_CACHE_SIZE) {
+    const oldestKey = nebulaParticleCache.keys().next().value;
+    if (oldestKey !== undefined) nebulaParticleCache.delete(oldestKey);
   }
   return particles;
 }

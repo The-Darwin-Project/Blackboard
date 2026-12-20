@@ -16,11 +16,30 @@ export const DragAndEdgeHandler: FC<DragAndEdgeHandlerProps> = ({ onClickNeuron,
   const dragStateRef = useRef<{ node: string; dragged: boolean; wasFixed: boolean } | null>(null);
 
   useEffect(() => {
+    const finishDrag = () => {
+      const state = dragStateRef.current;
+      if (!state) return null;
+      const { node, dragged, wasFixed } = state;
+      const graph = sigma.getGraph();
+      if (graph.hasNode(node)) {
+        graph.setNodeAttribute(node, 'dragging', false);
+        graph.setNodeAttribute(node, 'fixed', wasFixed);
+      }
+      dragStateRef.current = null;
+      sigma.getCamera().enable();
+      return { node, dragged };
+    };
+
+    const onWindowMouseUp = () => {
+      if (dragStateRef.current) finishDrag();
+    };
+
     registerEvents({
       downNode: (e) => {
         const graph = sigma.getGraph();
         const wasFixed = (graph.getNodeAttribute(e.node, 'fixed') as boolean) ?? false;
         dragStateRef.current = { node: e.node, dragged: false, wasFixed };
+        graph.setNodeAttribute(e.node, 'dragging', true);
         graph.setNodeAttribute(e.node, 'fixed', true);
         sigma.getCamera().disable();
       },
@@ -34,14 +53,9 @@ export const DragAndEdgeHandler: FC<DragAndEdgeHandlerProps> = ({ onClickNeuron,
         graph.setNodeAttribute(dragStateRef.current.node, 'y', pos.y);
       },
       mouseup: (e) => {
-        if (!dragStateRef.current) return;
-        const { node, dragged, wasFixed } = dragStateRef.current;
-        const graph = sigma.getGraph();
-        if (graph.hasNode(node)) graph.setNodeAttribute(node, 'fixed', wasFixed);
-        dragStateRef.current = null;
-        sigma.getCamera().enable();
-        if (!dragged && onClickNeuron && e.original instanceof MouseEvent) {
-          onClickNeuron(node, { x: e.original.clientX, y: e.original.clientY });
+        const ended = finishDrag();
+        if (ended && !ended.dragged && onClickNeuron && e.original instanceof MouseEvent) {
+          onClickNeuron(ended.node, { x: e.original.clientX, y: e.original.clientY });
         }
       },
       clickEdge: (e) => {
@@ -52,6 +66,12 @@ export const DragAndEdgeHandler: FC<DragAndEdgeHandlerProps> = ({ onClickNeuron,
         onClickEdge?.(null);
       },
     });
+
+    window.addEventListener('mouseup', onWindowMouseUp);
+    return () => {
+      window.removeEventListener('mouseup', onWindowMouseUp);
+      finishDrag();
+    };
   }, [registerEvents, sigma, onClickNeuron, onClickEdge]);
 
   return null;

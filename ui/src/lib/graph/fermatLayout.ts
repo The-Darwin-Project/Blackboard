@@ -3,7 +3,7 @@
  * @ai-rules
  * - Deterministic, no Math.random()
  * - Orbit mode caps active nebula discs to MAX_ORBIT_DISCS (12) on a 2-tier staggered ring
- *   (r=670 even, r=860 odd) and routes global + overflow communities into the r=980..1040 dust belt.
+ *   (r=670 even, r=860 odd) and routes global + overflow communities into the r=980..1220 dust belt.
  */
 import type { GraphKernelNode, FermatLayoutOptions, Point2D } from './types';
 
@@ -12,8 +12,8 @@ export const MAX_ORBIT_DISCS = 12;
 export const ORBIT_EVEN_TIER_R = 670;
 export const ORBIT_ODD_TIER_R = 860;
 const MAX_ORBIT_DISC_R = 115;
-const DUST_BELT_INNER_R = 980;
-const DUST_BELT_OUTER_R = 1040;
+export const DUST_BELT_INNER_R = 980;
+export const DUST_BELT_OUTER_R = 1220;
 const NEBULA_MIN_DISC_R = 45;
 const NEBULA_MAX_DISC_R = 210;
 const NEBULA_MIN_CLEARANCE = 340;
@@ -63,6 +63,15 @@ function placeFermatDisc(layout: Map<string, Point2D>, cNodes: GraphKernelNode[]
   }
 }
 
+function hashUnitSigned(key: string): number {
+  let h = 2166136261;
+  for (let i = 0; i < key.length; i++) {
+    h ^= key.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  return ((h >>> 0) / 4294967295) * 2 - 1;
+}
+
 function placeDustBelt(
   layout: Map<string, Point2D>,
   overflowIds: string[],
@@ -74,10 +83,14 @@ function placeDustBelt(
   for (const cid of overflowIds) beltNodes.push(...byComm.get(cid)!);
   if (byComm.has('global')) beltNodes.push(...byComm.get('global')!);
   for (let i = 0; i < beltNodes.length; i++) {
+    const node = beltNodes[i];
     const frac = beltNodes.length === 1 ? 0.5 : (i + 0.5) / beltNodes.length;
-    const r = innerR + (outerR - innerR) * frac;
+    const rawR = Math.sqrt(innerR * innerR + frac * (outerR * outerR - innerR * innerR));
+    const jitter = hashUnitSigned(node.id) * 14;
+    const eps = outerR > innerR ? Math.min(1e-6, (outerR - innerR) * 0.01) : 0;
+    const r = Math.min(outerR - eps, Math.max(innerR + eps, rawR + jitter));
     const a = i * GOLDEN_ANGLE;
-    layout.set(beltNodes[i].id, { x: r * Math.cos(a), y: r * Math.sin(a) });
+    layout.set(node.id, { x: r * Math.cos(a), y: r * Math.sin(a) });
   }
 }
 

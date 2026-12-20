@@ -3,8 +3,8 @@
 // 1. [Constraint]: Pure functions only -- no React, no refs. Callers (CortexGraph.tsx) unwrap
 //    their `useRef` Maps to `.current` before passing them in. This keeps the module unit-testable
 //    without a Sigma/React harness (see cortex-pulse-handler.test.ts).
-// 2. [Pattern]: KNOWLEDGE_RING (980-1040) matches the outer knowledge dust belt for live pulse materializations
-//    (clear of RING.skills=460, fermatLayout's 2-tier r=670/860 orbital discs, and RING.events=1140).
+// 2. [Pattern]: KNOWLEDGE_RING (980-1220) matches the outer knowledge dust belt for live pulse materializations
+//    (clear of RING.skills=460, fermatLayout's 2-tier r=670/860 orbital discs, and RING.events=1340).
 // 3. [Pattern]: typeCounts is an O(1) budget tracker (Map<neuronType, count>), incremented on
 //    materialize/merge and decremented on evict -- avoids an O(n) filterNodes scan per pulse.
 // 4. [Gotcha]: evictLru scans graph.nodes() (not materializedNodesRef) for the neuronType attr --
@@ -13,10 +13,11 @@
 //    Non-knowledge-ring pulses (tool/phase/agent/domain/skill/service) are never materialized here.
 import type { MultiGraph } from 'graphology';
 import { NEURON_COLORS } from '../../constants/colors';
+import { DUST_BELT_INNER_R, DUST_BELT_OUTER_R } from '../../lib/graph/fermatLayout';
 import type { Pulse } from './types';
 
-/** Randomized outer knowledge dust-belt radius for live pulse materializations (980-1040, clear of skills=460, discs=670/860, events=1140). */
-export const KNOWLEDGE_RING = { min: 980, max: 1040 } as const;
+/** Randomized outer knowledge dust-belt radius for live pulse materializations (980-1220, clear of skills=460, discs=670/860, events=1340). */
+export const KNOWLEDGE_RING = { min: DUST_BELT_INNER_R, max: DUST_BELT_OUTER_R } as const;
 
 /** Default per-type budget for the knowledge ring's LRU eviction. */
 export const DEFAULT_TYPE_BUDGET = 600;

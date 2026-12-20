@@ -2,8 +2,8 @@
 // @ai-rules:
 // 1. [Pattern]: Thin <=100L Sigma v3 shell owning lifted workingSetRefs (cleared ONLY on CortexGraph unmount),
 //    pre-mount WebGL probe, WebGLErrorBoundary, and bounded remount recovery (MAX_REMOUNTS = 3).
-// 2. [Constraint]: Ring layout (Orbit lens): executive (r=280), skills (r=460), knowledge (2-tier r=670/860 Fermat discs, global dust belt r=980-1040),
-//    events (r=1140). Zero FA2 WebWorker. @react-sigma/core/lib/style.css is imported in main.tsx before index.css.
+// 2. [Constraint]: Ring layout (Orbit lens): executive (r=280), skills (r=460), knowledge (2-tier r=670/860 Fermat discs, global dust belt r=980-1220),
+//    events (r=1340). Zero FA2 WebWorker. @react-sigma/core/lib/style.css is imported in main.tsx before index.css.
 // 3. [Gotcha]: SIGMA_SETTINGS is a stable module constant so SigmaContainer never recreates WebGL contexts on re-render.
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { SigmaContainer } from '@react-sigma/core';
@@ -18,6 +18,7 @@ import { DragAndEdgeHandler } from './DragAndEdgeHandler';
 import { GraphLoader } from './GraphLoader';
 import { NavigationControls } from './NavigationControls';
 import { NodeDiamondProgram } from './NodeDiamondProgram';
+import { PhysicsController } from './PhysicsController';
 import { PulseEffectsOverlay } from './PulseEffectsOverlay';
 import { WebGLContextGuard, WebGLErrorBoundary, WebGLFallbackCard } from './WebGLContextGuard';
 import { buildMergedGraphData, type CortexView } from './graphMerge';
@@ -51,6 +52,7 @@ export interface CortexGraphProps {
   executiveHeat?: Record<string, number>;
   view?: CortexView;
   includeEvents?: boolean;
+  physicsEnabled?: boolean;
   dagDirection?: DagDirection;
   dagScope?: 'focused' | 'all';
   focusNodeId?: string | null;
@@ -66,11 +68,12 @@ export interface CortexGraphProps {
 
 export default function CortexGraph({
   neurons, glowingIds, activeEvents = [], liveBatches = [], topology, executiveHeat,
-  view = 'orbit', includeEvents = true, dagDirection = 'LR', dagScope = 'focused',
+  view = 'orbit', includeEvents = true, physicsEnabled = true, dagDirection = 'LR', dagScope = 'focused',
   focusNodeId, selectedEdgeId, searchQuery, communityId, dimmedIds,
   onClickNeuron, onClickEdge, cooldownMs = 500, className,
 }: CortexGraphProps) {
   const workingSetRef = useRef<WorkingSetRefs>({ materializedNodes: new Map(), typeCounts: new Map(), lastPulse: new Map() });
+  const lensTransitionUntilRef = useRef(0);
   const [webglOk, setWebglOk] = useState<boolean>(() => probeWebGLAvailability());
   const [remountCount, setRemountCount] = useState(0);
   const [remountKey, setRemountKey] = useState(0);
@@ -99,10 +102,11 @@ export default function CortexGraph({
         <WebGLErrorBoundary onRetry={handleRetry}>
           <SigmaContainer key={remountKey} graph={MultiGraph} style={SIGMA_STYLE} settings={SIGMA_SETTINGS}>
             <WebGLContextGuard onContextLost={handleContextLost} cooldownMs={cooldownMs} />
-            <GraphLoader merged={merged} workingSetRef={workingSetRef} view={view} neurons={neurons} glowingIds={glowingIds} dimmedIds={dimmedIds} selectedNodeId={focusNodeId} selectedEdgeId={selectedEdgeId} />
-            <PulseEffectsOverlay liveBatches={liveBatches} activeEvents={activeEvents} workingSetRef={workingSetRef} aliasToCanonicalMap={merged.aliasToCanonicalMap} includeEvents={includeEvents} />
+            <GraphLoader merged={merged} workingSetRef={workingSetRef} view={view} neurons={neurons} glowingIds={glowingIds} dimmedIds={dimmedIds} selectedNodeId={focusNodeId} selectedEdgeId={selectedEdgeId} lensTransitionUntilRef={lensTransitionUntilRef} />
+            <PhysicsController merged={merged} view={view} enabled={physicsEnabled} workingSetRef={workingSetRef} lensTransitionUntilRef={lensTransitionUntilRef} />
+            <PulseEffectsOverlay liveBatches={liveBatches} activeEvents={activeEvents} workingSetRef={workingSetRef} aliasToCanonicalMap={merged.aliasToCanonicalMap} includeEvents={includeEvents} view={view} />
             <DragAndEdgeHandler onClickNeuron={onClickNeuron} onClickEdge={onClickEdge} />
-            <NavigationControls focusNodeId={focusNodeId} focusTarget={focusTarget} />
+            <NavigationControls focusNodeId={focusNodeId} focusTarget={focusTarget} lensTransitionUntilRef={lensTransitionUntilRef} />
           </SigmaContainer>
         </WebGLErrorBoundary>
       )}
