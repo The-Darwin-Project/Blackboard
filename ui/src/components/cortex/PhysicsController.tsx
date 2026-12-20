@@ -36,6 +36,21 @@ export const PhysicsController: FC<PhysicsControllerProps> = ({ merged, view, en
     const graph = sigma.getGraph() as MultiGraph;
     if (!graph || typeof graph.hasNode !== 'function') return;
 
+    const initialWorld = worldRef.current;
+    if (initialWorld) {
+      for (const [id, state] of initialWorld.nodes) {
+        if (!graph.hasNode(id)) continue;
+        const gx = graph.getNodeAttribute(id, 'x') as number;
+        const gy = graph.getNodeAttribute(id, 'y') as number;
+        if (Number.isFinite(gx) && Number.isFinite(gy)) {
+          state.x = gx;
+          state.y = gy;
+          state.vx = 0;
+          state.vy = 0;
+        }
+      }
+    }
+
     let rafId: number | null = null;
     let lastFrameMs: number | null = null;
     let cancelled = false;

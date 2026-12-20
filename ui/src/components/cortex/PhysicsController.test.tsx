@@ -372,4 +372,68 @@ describe('PhysicsController', () => {
     expect(Math.hypot(afterReturnA.x - seedA.x, afterReturnA.y - seedA.y)).toBeLessThan(5);
     expect(Math.hypot(afterReturnA.x - preDagA.x, afterReturnA.y - preDagA.y)).toBeGreaterThan(15);
   });
+
+  it('seeds physics state from live graph coordinates when resuming motion after a paused drag', () => {
+    const raf = createRafHarness();
+    const { merged, graph } = makeMerged();
+    mockSigma(graph);
+    const wsRef = { current: makeWorkingSet() };
+    const transitionRef = { current: 0 };
+
+    const { rerender } = render(
+      <PhysicsController
+        merged={merged}
+        view="orbit"
+        enabled
+        workingSetRef={wsRef}
+        lensTransitionUntilRef={transitionRef}
+      />,
+    );
+
+    raf.step(1000);
+    raf.step(1016);
+    const prePauseA = {
+      x: graph.getNodeAttribute('service:a', 'x') as number,
+      y: graph.getNodeAttribute('service:a', 'y') as number,
+    };
+
+    // Pause motion and drag node far from pre-pause position
+    rerender(
+      <PhysicsController
+        merged={merged}
+        view="orbit"
+        enabled={false}
+        workingSetRef={wsRef}
+        lensTransitionUntilRef={transitionRef}
+      />,
+    );
+    expect(raf.pending.size).toBe(0);
+
+    const draggedA = { x: 1200, y: 500 };
+    graph.mergeNodeAttributes('service:a', draggedA);
+
+    // Resume motion: first step seeds lastFrameMs, second step integrates from live dragged position
+    rerender(
+      <PhysicsController
+        merged={merged}
+        view="orbit"
+        enabled
+        workingSetRef={wsRef}
+        lensTransitionUntilRef={transitionRef}
+      />,
+    );
+
+    raf.step(2000);
+    raf.step(2016);
+
+    const afterResumeA = {
+      x: graph.getNodeAttribute('service:a', 'x') as number,
+      y: graph.getNodeAttribute('service:a', 'y') as number,
+    };
+    const distFromDragged = Math.hypot(afterResumeA.x - draggedA.x, afterResumeA.y - draggedA.y);
+    const distFromPrePause = Math.hypot(afterResumeA.x - prePauseA.x, afterResumeA.y - prePauseA.y);
+    expect(distFromDragged).toBeGreaterThan(0);
+    expect(distFromDragged).toBeLessThan(35);
+    expect(distFromPrePause).toBeGreaterThan(400);
+  });
 });

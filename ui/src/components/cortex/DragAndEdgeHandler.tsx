@@ -14,6 +14,13 @@ export const DragAndEdgeHandler: FC<DragAndEdgeHandlerProps> = ({ onClickNeuron,
   const registerEvents = useRegisterEvents();
   const sigma = useSigma();
   const dragStateRef = useRef<{ node: string; dragged: boolean; wasFixed: boolean } | null>(null);
+  const onClickNeuronRef = useRef(onClickNeuron);
+  const onClickEdgeRef = useRef(onClickEdge);
+
+  useEffect(() => {
+    onClickNeuronRef.current = onClickNeuron;
+    onClickEdgeRef.current = onClickEdge;
+  }, [onClickNeuron, onClickEdge]);
 
   useEffect(() => {
     const finishDrag = () => {
@@ -54,16 +61,16 @@ export const DragAndEdgeHandler: FC<DragAndEdgeHandlerProps> = ({ onClickNeuron,
       },
       mouseup: (e) => {
         const ended = finishDrag();
-        if (ended && !ended.dragged && onClickNeuron && e.original instanceof MouseEvent) {
-          onClickNeuron(ended.node, { x: e.original.clientX, y: e.original.clientY });
+        if (ended && !ended.dragged && onClickNeuronRef.current && e.original instanceof MouseEvent) {
+          onClickNeuronRef.current(ended.node, { x: e.original.clientX, y: e.original.clientY });
         }
       },
       clickEdge: (e) => {
-        onClickEdge?.(e.edge);
+        onClickEdgeRef.current?.(e.edge);
       },
       clickStage: () => {
-        onClickNeuron?.(null);
-        onClickEdge?.(null);
+        onClickNeuronRef.current?.(null);
+        onClickEdgeRef.current?.(null);
       },
     });
 
@@ -72,7 +79,7 @@ export const DragAndEdgeHandler: FC<DragAndEdgeHandlerProps> = ({ onClickNeuron,
       window.removeEventListener('mouseup', onWindowMouseUp);
       finishDrag();
     };
-  }, [registerEvents, sigma, onClickNeuron, onClickEdge]);
+  }, [registerEvents, sigma]);
 
   return null;
 };
