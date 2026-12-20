@@ -313,6 +313,7 @@ POST /api/cortex/proposals/dismiss    # Dismiss proposals by timestamps {timesta
 ```text
 GET /flow                             # Queue depth, active events, automated WIP (excludes chat, slack, jarvis), wip_by_team, agent utilization, token totals, per-pool TPM metrics (vertex_gemini, vertex_claude, enmaas, peak_pool_utilization_pct)
 GET /flow/history                     # FlowSnapshot time-series (60s intervals, Redis sorted set; includes automated WIP and per-pool TPM metrics)
+GET /flow/redis                       # Cached zero-I/O Redis and archive health telemetry from FlowCollector (require_tenant_read)
 GET /flow/{event_id}                  # Value stream breakdown (queue_wait, routing, execution, total_lead_time)
 ```
 

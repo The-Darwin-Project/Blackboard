@@ -58,3 +58,11 @@ return 0
 """
 
 SELFTEST_SCRIPT = ALLOW_OOM_HEADER + "return 1\n"
+
+# KEYS = [pending, queue]; ARGV = [now, event_id] -- coalesced archive enqueue.
+LUA_COALESCE_ARCHIVE = ALLOW_OOM_HEADER + """
+if redis.call('ZADD', KEYS[1], 'NX', ARGV[1], ARGV[2]) == 1 then
+    redis.call('LPUSH', KEYS[2], ARGV[2])
+end
+return 1
+"""

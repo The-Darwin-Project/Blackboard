@@ -52,7 +52,7 @@ from ..utils.attachments import (
     validate_turn_attachments,
 )
 from ..utils.attachment_limits import enforce_event_attachment_budget
-from ..utils.followup_context import build_followup_turns
+from ..utils.followup_creation import create_followup_event
 from ..utils.prompt_sanitize import fallback_title
 from ..utils.vcs_approval import check_approval_sha_drift, resolve_live_head_sha
 
@@ -584,27 +584,18 @@ class DashboardWSAdapter:
 
     async def _create_ws_followup(self, ws: WebSocket, parent: Any, message: str, user, atts: list[TurnAttachment], image: str | None) -> None:
         """D-5: a reply to a CLOSED event seeds a linked follow-up (caller already passed the mutate gate)."""
-        stamp = None
-        if self._auth_enabled and is_iam_enabled():
-            try: stamp = resolve_followup_stamp(user, parent)
-            except IAMForbiddenError:
-                logger.warning("[Audit] Denied WS follow-up: event_id=%s caller_email=%s", parent.id, user.email)
-                await self._ws_err(ws, "auth_rejected", parent.id, "Not authorized to follow up on this event"); return
-        text = message if message.strip() else (synthesize_attachment_seed_text(atts) or "Attached: image")
-        user_turn = ConversationTurn(turn=2, actor="user", action="message", thoughts=message, image=image, attachments=atts or None, user_name=prompt_display_name(user))
-        tenant_kw: dict[str, Any] = {"workspace_scope": stamp.workspace_scope, "team_id": stamp.team_id, "workspace_id": stamp.workspace_id} if stamp is not None else {}
-        reason = f"Follow-up on {parent.id}: {text[:200]}"
-        new_id = await self._blackboard.create_event(
-            source="chat", service=parent.service, reason=reason,
-            evidence=EventEvidence(display_text=f"Follow-up on [{parent.id}]: {text}", source_type="chat", triggered_by=prompt_display_name(user) or "dashboard", domain="disorder", severity="info"),
-            created_by_email=(stamp.created_by_email if stamp is not None else None) or user.email,
-            initial_turns=build_followup_turns(parent, user_turn), followup_from=parent.id,
-            title=fallback_title(text), title_source="fallback", **tenant_kw,
-        )
         try:
-            spawn_event_namer_task(self._blackboard, self._brain, new_id, text, "chat")
-        except Exception as e:
-            logger.warning("Failed to spawn event namer task for %s: %s", new_id, e)
+            new_id, reason = await create_followup_event(
+                blackboard=self._blackboard, parent=parent, message=message, user=user,
+                iam_active=(self._auth_enabled and is_iam_enabled()),
+                display_name=prompt_display_name(user), atts=atts, image=image,
+                brain=self._brain, spawn_namer=spawn_event_namer_task,
+                resolve_stamp=resolve_followup_stamp,
+            )
+        except IAMForbiddenError:
+            logger.warning("[Audit] Denied WS follow-up: event_id=%s caller_email=%s", parent.id, user.email)
+            await self._ws_err(ws, "auth_rejected", parent.id, "Not authorized to follow up on this event")
+            return
         logger.info("[Audit] WS follow-up created: event_id=%s followup_from=%s caller_email=%s", new_id, parent.id, user.email)
         await ws.send_json({"type": "event_created", "event_id": new_id, "followup_from": parent.id, "service": parent.service, "reason": reason})
 

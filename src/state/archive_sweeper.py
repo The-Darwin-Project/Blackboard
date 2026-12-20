@@ -5,8 +5,8 @@
 #    cannot stall the scan. Cheap TTL/STRLEN/ZSCORE pipeline first; GET only TTL-less,
 #    non-pending, non-dead survivors in byte-budgeted chunks (archive_sweep_fetch).
 # 2. [Pattern]: L1 -- PG doc_version == Redis doc_version AND raw_sha1 match (D-2; legacy NULL -> canonical
-#    digest) (and PG report present when a report repo is wired) -> 4-KEY CAS TTL directly (no re-enqueue); PG absent/older -> shared
-#    _coalesce_archive_script (ZADD NX pending + LPUSH) capped per tick.
+#    digest) (and PG report present when a report repo is wired) -> 4-KEY CAS TTL directly (no re-enqueue); PG absent/older ->
+#    public EventRepository.enqueue_archive capped per tick.
 # 3. [Pattern]: >7d PG-verified index trim (closed + reports index) delegated to
 #    archive_sweep_trim.trim_index (persisted per-index cursor; alive-old head never blocks).
 # 4. [Constraint]: <= 100 lines; never import src.agents.*; every sub-step is isolated (logged).
@@ -14,9 +14,9 @@ from __future__ import annotations
 
 import hashlib
 import logging
-import time
 from typing import Any
 
+from src.state import archive_keys as AK
 from src.state.archive_lua import CAS_TTL_SCRIPT
 from src.state.archive_raw_sha1 import stored_raw_sha1s, warm_copy_confirmed
 from src.state.archive_sweep_fetch import cheap_candidates, fetch_docs, safe_doc_version
@@ -46,7 +46,6 @@ class ArchiveBackfillSweeper:
             steps.append(("relief", self.relief.relieve_if_needed))
         if self.rebuilder is not None:
             steps.append(("deep_retry", self.rebuilder.drain_deep_retry))
-            steps.append(("rebuild", self.rebuilder.rebuild_if_requested))
         for name, step in steps:
             try:
                 stats[name] = await step()
@@ -60,7 +59,7 @@ class ArchiveBackfillSweeper:
             rows = await self._backfill_cursor.next_page(self.batch)
             await self._backfill_cursor.advance(rows, self.batch)
             cands = await cheap_candidates(self.redis, rows, BB.EVENT_PREFIX,
-                                           BB.ARCHIVE_PENDING, BB.ARCHIVE_DEAD)
+                                           AK.ARCHIVE_PENDING, AK.ARCHIVE_DEAD)
             async for docs in fetch_docs(self.redis, cands, BB.EVENT_PREFIX):
                 await self._reconcile(docs, stats)
             if len(rows) < self.batch or stats["enqueued"] >= self.enqueue_cap:
@@ -77,12 +76,11 @@ class ArchiveBackfillSweeper:
                     and (self.report_repo is None or await self.report_repo.has_report(eid)) \
                     and await warm_copy_confirmed(self.repo, raw, sha, shas.get(eid)):
                 keys = [f"{BB.EVENT_PREFIX}{eid}", f"{BB.REPORT_PREFIX}{eid}",
-                        BB.ARCHIVE_INFLIGHT, BB.ARCHIVE_ATTEMPTS]
+                        AK.ARCHIVE_INFLIGHT, AK.ARCHIVE_ATTEMPTS]
                 await self.redis.eval(CAS_TTL_SCRIPT, 4, *keys, sha, WARM_TTL_S, eid)
                 stats["ttl_set"] += 1
             elif stats["enqueued"] < self.enqueue_cap:
-                await self.bb._coalesce_archive_script(keys=[BB.ARCHIVE_PENDING, BB.ARCHIVE_QUEUE],
-                                                       args=[time.time(), eid])
+                await self.bb.enqueue_archive(eid)
                 stats["enqueued"] += 1
 
     async def _trim(self) -> int:

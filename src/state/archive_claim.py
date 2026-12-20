@@ -9,21 +9,21 @@ from __future__ import annotations
 
 from typing import Any
 
-from src.state.blackboard import BlackboardState as BB
+from src.state.archive_keys import ARCHIVE_INFLIGHT, ARCHIVE_QUEUE
 
 
 async def claim_batch(redis: Any, batch: int, block_s: int) -> list[tuple[str, str]]:
-    first = await redis.blmove(BB.ARCHIVE_QUEUE, BB.ARCHIVE_INFLIGHT, block_s, "RIGHT", "LEFT")
+    first = await redis.blmove(ARCHIVE_QUEUE, ARCHIVE_INFLIGHT, block_s, "RIGHT", "LEFT")
     ids = [first] if first else []
     while ids and len(ids) < batch:
-        if not (nxt := await redis.lmove(BB.ARCHIVE_QUEUE, BB.ARCHIVE_INFLIGHT, "RIGHT", "LEFT")):
+        if not (nxt := await redis.lmove(ARCHIVE_QUEUE, ARCHIVE_INFLIGHT, "RIGHT", "LEFT")):
             break
         ids.append(nxt)
-    return [(i, BB.ARCHIVE_INFLIGHT) for i in ids]
+    return [(i, ARCHIVE_INFLIGHT) for i in ids]
 
 
 async def oom_tail(redis: Any) -> list[tuple[str, str]]:
-    for source in (BB.ARCHIVE_INFLIGHT, BB.ARCHIVE_QUEUE):
+    for source in (ARCHIVE_INFLIGHT, ARCHIVE_QUEUE):
         if (eid := await redis.lindex(source, -1)):
             return [(eid, source)]
     return []

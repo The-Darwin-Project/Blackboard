@@ -19,6 +19,7 @@ import logging
 import time
 from typing import Any, Callable
 
+from src.state.archive_keys import ARCHIVE_PENDING
 from src.state.archive_lua import RELIEF_SCRIPT
 from src.state.archive_relief_gate import IntervalGate, memory_ratio
 from src.state.archive_sweep_scan import ZsetKeysetCursor, relief_attempts
@@ -55,7 +56,7 @@ class MemoryRelief:
             rows = await self._cursor.next_page(BATCH)
             await self._cursor.advance(rows, BATCH)
             ids = await relief_attempts(self.redis, [eid for eid, _s in rows], BB.EVENT_PREFIX,
-                                        BB.ARCHIVE_PENDING)
+                                        ARCHIVE_PENDING)
             batch_relieved = sum([int(await self._relieve_one(event_id) == 1) for event_id in ids])
             scanned, relieved = scanned + len(rows), relieved + batch_relieved
             if len(rows) < BATCH or (forced and ids and batch_relieved == 0):
@@ -74,7 +75,7 @@ class MemoryRelief:
         return relieved
 
     async def _relieve_one(self, event_id: str) -> int:
-        keys = [f"{BB.EVENT_PREFIX}{event_id}", f"{BB.REPORT_PREFIX}{event_id}", BB.ARCHIVE_PENDING]
+        keys = [f"{BB.EVENT_PREFIX}{event_id}", f"{BB.REPORT_PREFIX}{event_id}", ARCHIVE_PENDING]
         try:
             return int(await self.redis.eval(RELIEF_SCRIPT, 3, *keys, event_id) or 0)
         except Exception as exc:  # noqa: BLE001 -- best effort, continue with the next id

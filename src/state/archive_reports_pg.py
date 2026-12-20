@@ -11,14 +11,14 @@ from __future__ import annotations
 import time
 from typing import Any
 
+from src.state.archive_models import REPORT_STAMP_FIELDS
 from src.state.archive_sanitize import sanitize_archive_payload, sanitize_text
 from src.state.archive_schema import ensure_schema as _ensure_schema
 from src.state.archive_tenant_filter import ArchiveTenantFilter, tenant_sql_args
 from src.state.archive_tenant_sql import LIST_REPORTS_SQL
 
-_STAMP_COLS = ("workspace_scope", "team_id", "workspace_id", "created_by_email")
-_INSERT = """INSERT INTO closed_reports (report_id, event_id, service, workspace_scope, team_id, workspace_id,
-  created_by_email, indexed_at, meta_json, markdown)
+_INSERT = """INSERT INTO closed_reports (report_id, event_id, service, workspace_scope, team_id,
+  workspace_id, created_by_email, indexed_at, meta_json, markdown)
 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
 ON CONFLICT (report_id) DO NOTHING RETURNING report_id"""
 _GET = """SELECT meta_json, markdown FROM closed_reports WHERE report_id = $1 OR event_id = $1
@@ -53,8 +53,11 @@ class PgReportArchiveRepository:
     async def insert_report_if_absent(self, report: dict) -> bool:
         clean = sanitize_archive_payload(report)
         meta = {k: v for k, v in clean.items() if k != "markdown"}
-        args = (sanitize_text(report_key(report)), clean["event_id"], clean.get("service"),
-                *(clean.get(c) for c in _STAMP_COLS), _indexed_at(clean), meta, clean.get("markdown") or "")
+        args = (
+            sanitize_text(report_key(report)), clean["event_id"], clean.get("service"),
+            *(clean.get(c) for c in REPORT_STAMP_FIELDS), _indexed_at(clean), meta,
+            clean.get("markdown") or "",
+        )
         async with self._pool.acquire() as conn:
             return await conn.fetchval(_INSERT, *args) is not None
 

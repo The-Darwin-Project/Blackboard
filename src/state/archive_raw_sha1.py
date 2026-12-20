@@ -22,22 +22,32 @@ from src.state.archive_content import stored_copy_matches
 logger = logging.getLogger("darwin.archive.raw_sha1")
 
 
-def raw_sha1(raw: str) -> str:
-    return hashlib.sha1(raw.encode("utf-8")).hexdigest()
+def raw_sha1(raw: str | bytes | bytearray) -> str:
+    if isinstance(raw, (bytes, bytearray)):
+        data = raw
+    else:
+        data = raw.encode("utf-8", errors="surrogatepass")
+    return hashlib.sha1(data).hexdigest()
 
 
-def _accepts_raw_sha1(fn: Any) -> bool:
+def _accepts_param(fn: Any, name: str) -> bool:
     try:
-        return "raw_sha1" in inspect.signature(fn).parameters
+        return name in inspect.signature(fn).parameters
     except (TypeError, ValueError):
         return False
 
 
-async def upsert_with_raw_sha1(repo: Any, event: EventDocument, sha: str) -> bool:
-    """repo.upsert_event, recording `sha` when the repo supports the raw_sha1 column."""
-    if _accepts_raw_sha1(repo.upsert_event):
-        return await repo.upsert_event(event, raw_sha1=sha)
-    return await repo.upsert_event(event)
+async def upsert_with_raw_sha1(
+    repo: Any, event: EventDocument, sha: str, *, raw_doc: dict | None = None,
+) -> bool:
+    """repo.upsert_event, passing raw_sha1/raw_doc only when the repo signature accepts them."""
+    fn = repo.upsert_event
+    kwargs: dict[str, Any] = {}
+    if _accepts_param(fn, "raw_sha1"):
+        kwargs["raw_sha1"] = sha
+    if raw_doc is not None and _accepts_param(fn, "raw_doc"):
+        kwargs["raw_doc"] = raw_doc
+    return await fn(event, **kwargs)
 
 
 async def stored_raw_sha1s(repo: Any, event_ids: Iterable[str]) -> dict[str, str]:

@@ -62,7 +62,7 @@ USER_GATED_ROUTES: frozenset[tuple[str, str]] = frozenset({
     ("GET", "/queue/closed/list"), ("GET", "/queue/aligner/pending"), ("GET", "/queue/jenkins/pending"), ("GET", "/queue/headhunter/pending"),
     ("GET", "/queue/headhunter/status"), ("GET", "/queue/{event_id}"), ("GET", "/queue/{event_id}/report"), ("GET", "/reports/list"),
     ("GET", "/reports/search"), ("GET", "/reports/{event_id}"), ("GET", "/jira/missions"), ("GET", "/api/kargo/stages"),
-    ("GET", "/api/agents"), ("GET", "/api/queue/{event_id}/observations"), ("GET", "/flow"), ("GET", "/flow/history"),
+    ("GET", "/api/agents"), ("GET", "/api/queue/{event_id}/observations"), ("GET", "/flow"), ("GET", "/flow/history"), ("GET", "/flow/redis"),
     ("GET", "/flow/{event_id}"), ("GET", "/telemetry/llm"), ("GET", "/topology/"), ("GET", "/topology/services"), ("GET", "/topology/graph"),
 })
 GATED_ROUTES = PRIVILEGE_GATED_ROUTES | USER_GATED_ROUTES

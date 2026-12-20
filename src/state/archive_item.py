@@ -10,27 +10,32 @@
 #    Never import src.agents.*.
 from __future__ import annotations
 
-import inspect
-import json
-import logging
+import inspect, json, logging
 from typing import Any, NamedTuple
 
 from src.models import EventDocument
 from src.state.archive_raw_sha1 import raw_sha1, stale_copy_matches, upsert_with_raw_sha1
 from src.state.archive_errors import FailureLedger, is_oom, is_transient
+from src.state.archive_keys import ARCHIVE_ATTEMPTS, ARCHIVE_INFLIGHT, ARCHIVE_PENDING
 from src.state.archive_lua import CAS_TTL_SCRIPT, CLAIM_SCRIPT
 from src.state.blackboard import BlackboardState as BB
 
 logger = logging.getLogger("darwin.archive.consumer")
-WARM_TTL_S = 7 * 86400
+WARM_TTL_S, MAX_RAW_BYTES = 7 * 86400, 16 * 1024 * 1024
 ARCHIVED, SKIPPED, TRANSIENT, FAILED = "archived", "skipped", "transient", "failed"
 
+def _raw_exceeds_limit(raw: str | bytes | bytearray) -> bool:
+    if isinstance(raw, (bytes, bytearray)):
+        return len(raw) > MAX_RAW_BYTES
+    return len(raw) > MAX_RAW_BYTES or (
+        len(raw) * 4 > MAX_RAW_BYTES and
+        len(raw.encode("utf-8", "surrogatepass")) > MAX_RAW_BYTES
+    )
 
 class ItemResult(NamedTuple):
     outcome: str
-    stuck: bool = False  # id could not leave the inflight list -> consumer must recover
+    stuck: bool = False
     oom: bool = False
-
 
 class ArchiveItemProcessor:
     def __init__(self, *, redis: Any, event_repo: Any, report_writer: Any, archivist: Any,
@@ -40,14 +45,25 @@ class ArchiveItemProcessor:
 
     async def process(self, event_id: str, source: str, *, oom: bool) -> ItemResult:
         try:
-            await self.redis.eval(CLAIM_SCRIPT, 1, BB.ARCHIVE_PENDING, event_id)
+            await self.redis.eval(CLAIM_SCRIPT, 1, ARCHIVE_PENDING, event_id)
             raw = await self.redis.get(f"{BB.EVENT_PREFIX}{event_id}")
-            event = EventDocument(**json.loads(raw)) if raw else None
-            if event is None or str(getattr(event.status, "value", event.status)) != "closed":
+            if not raw:
+                await self.redis.lrem(source, 1, event_id)
+                return ItemResult(SKIPPED)
+            if _raw_exceeds_limit(raw):
+                raise ValueError(f"raw event payload exceeds {MAX_RAW_BYTES} bytes")
+            try:
+                raw_doc = json.loads(raw)
+            except (json.JSONDecodeError, TypeError, RecursionError) as exc:
+                raise ValueError(f"invalid raw event JSON: {type(exc).__name__}") from exc
+            if not isinstance(raw_doc, dict):
+                raise ValueError("raw event JSON must be an object")
+            event = EventDocument(**raw_doc)
+            if str(getattr(event.status, "value", event.status)) != "closed":
                 await self.redis.lrem(source, 1, event_id)
                 return ItemResult(SKIPPED)
             sha = raw_sha1(raw)
-            stored = await upsert_with_raw_sha1(self.repo, event, sha)
+            stored = await upsert_with_raw_sha1(self.repo, event, sha, raw_doc=raw_doc)
             if not stored and not await stale_copy_matches(self.repo, event, sha):
                 logger.warning("archive %s: stored PG copy differs from warm copy; quarantining",
                                event_id)
@@ -57,7 +73,7 @@ class ArchiveItemProcessor:
             if not await self._deep_archive(event):
                 await self.ledger.schedule_deep_retry(event_id)
             keys = [f"{BB.EVENT_PREFIX}{event_id}", f"{BB.REPORT_PREFIX}{event_id}", source,
-                    BB.ARCHIVE_ATTEMPTS]
+                    ARCHIVE_ATTEMPTS]
             await self.redis.eval(CAS_TTL_SCRIPT, 4, *keys, sha, WARM_TTL_S, event_id)
             return ItemResult(ARCHIVED)
         except Exception as exc:  # noqa: BLE001 -- ledger classifies; the loop survives every item
@@ -67,7 +83,7 @@ class ArchiveItemProcessor:
         if self.schema is not None:
             self.schema.observe(exc)
         retry = is_transient(exc) or is_oom(exc)
-        left = not await self.ledger.handle(event_id, source, exc) and source == BB.ARCHIVE_INFLIGHT
+        left = not await self.ledger.handle(event_id, source, exc) and source == ARCHIVE_INFLIGHT
         return ItemResult(TRANSIENT if retry else FAILED, stuck=left, oom=is_oom(exc))
 
     async def _deep_archive(self, event: EventDocument) -> bool:

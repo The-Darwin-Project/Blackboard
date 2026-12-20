@@ -12,7 +12,7 @@ import time
 import pytest
 
 from src.models import ConversationTurn
-from tests.archive_dsl import FakeColdRepo, create_closed_event, make_blackboard, make_event, make_lua_redis
+from tests.archive_dsl import FakeColdRepo, create_closed_event, make_blackboard, make_event, make_lua_redis, sut
 
 QUEUE, PENDING = "darwin:archive:queue", "darwin:archive:pending"
 
@@ -177,6 +177,38 @@ class TestColdReadFallback:
         bb = make_blackboard(redis, event_archive_repo=repo)
         assert await bb.get_event_hot("evt-hot00001") is None
         assert repo.calls == 0
+
+    async def test_negative_miss_cache_evicts_lru(self):
+        cache_mod = sut("src.state.archive_cold_cache")
+        cache = cache_mod.NegativeMissCache(max_size=2)
+        cache.put("e1")
+        cache.put("e2")
+        cache.put("e3")
+        assert cache.hit("e1") is False
+        assert cache.hit("e2") is True
+        assert cache.hit("e3") is True
+
+        cache2 = cache_mod.NegativeMissCache(max_size=2)
+        cache2.put("e1")
+        cache2.put("e2")
+        cache2.hit("e1")
+        cache2.put("e3")
+        assert cache2.hit("e1") is True
+        assert cache2.hit("e2") is False
+        assert cache2.hit("e3") is True
+
+    async def test_negative_miss_cache_ttl_expiry(self, monkeypatch):
+        import time
+        cache_mod = sut("src.state.archive_cold_cache")
+        now = [100.0]
+        monkeypatch.setattr(time, "monotonic", lambda: now[0])
+        cache = cache_mod.NegativeMissCache(max_size=2, ttl_seconds=10.0)
+        
+        cache.put("e1")
+        assert cache.hit("e1") is True
+        
+        now[0] = 115.0
+        assert cache.hit("e1") is False
 
     async def test_get_tenant_stamps_batches_warm_events(self, redis):
         bb = make_blackboard(redis)

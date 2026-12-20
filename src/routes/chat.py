@@ -55,7 +55,7 @@ from ..utils.attachments import (
     synthesize_attachment_seed_text,
     validate_turn_attachments,
 )
-from ..utils.followup_context import build_followup_turns
+from ..utils.followup_creation import create_followup_event
 from ..utils.prompt_sanitize import fallback_title
 
 logger = logging.getLogger(__name__)
@@ -86,37 +86,22 @@ class ChatEventResponse(BaseModel):
 
 async def _create_followup(blackboard, parent, request: ChatEventRequest, user, iam_active: bool, atts, image) -> ChatEventResponse:
     """Seed a linked follow-up of a CLOSED parent (caller already passed the mutate gate)."""
-    stamp = None
-    if iam_active:
-        try: stamp = resolve_followup_stamp(user, parent)
-        except IAMForbiddenError as exc:
-            logger.warning("[Audit] Denied chat follow-up: event_id=%s caller_email=%s", parent.id, getattr(user, "email", None))
-            raise HTTPException(status_code=403, detail="Not authorized to follow up on this event") from exc
-    text = request.message if request.message.strip() else (synthesize_attachment_seed_text(atts) or "Attached: image")
-    user_turn = ConversationTurn(
-        turn=2, actor="user", action="message", thoughts=request.message,
-        image=image, attachments=atts or None, user_name=prompt_display_name(user),
-    )
-    tenant_kw = {"workspace_scope": stamp.workspace_scope, "team_id": stamp.team_id, "workspace_id": stamp.workspace_id} if stamp is not None else {}
-    new_id = await blackboard.create_event(
-        source="chat",
-        service=parent.service,
-        reason=f"Follow-up on {parent.id}: {text[:200]}",
-        evidence=EventEvidence(
-            display_text=f"Follow-up on [{parent.id}]: {text}", source_type="chat",
-            triggered_by=prompt_display_name(user) or "dashboard", domain="disorder", severity="info",
-        ),
-        created_by_email=(stamp.created_by_email if stamp is not None else None) or user.email,
-        initial_turns=build_followup_turns(parent, user_turn),
-        followup_from=parent.id,
-        title=fallback_title(text),
-        title_source="fallback",
-        **tenant_kw,
-    )
+    brain = None
     try:
-        spawn_event_namer_task(blackboard, await get_brain(), new_id, text, "chat")
-    except Exception as e:
-        logger.warning("Failed to spawn event namer task for %s: %s", new_id, e)
+        brain = await get_brain()
+    except Exception as exc:
+        logger.warning("Failed to resolve brain for follow-up namer: %s", exc)
+    try:
+        new_id, _ = await create_followup_event(
+            blackboard=blackboard, parent=parent, message=request.message, user=user,
+            iam_active=iam_active, display_name=prompt_display_name(user),
+            atts=atts, image=image, brain=brain,
+            spawn_namer=(spawn_event_namer_task if brain is not None else None),
+            resolve_stamp=resolve_followup_stamp,
+        )
+    except IAMForbiddenError as exc:
+        logger.warning("[Audit] Denied chat follow-up: event_id=%s caller_email=%s", parent.id, getattr(user, "email", None))
+        raise HTTPException(status_code=403, detail="Not authorized to follow up on this event") from exc
     logger.info("[Audit] Chat follow-up created: event_id=%s followup_from=%s caller_email=%s", new_id, parent.id, user.email)
     return ChatEventResponse(event_id=new_id, status="followup_created", followup_from=parent.id)
 

@@ -5,7 +5,7 @@
 #    else regenerate via BlackboardState.build_report_data stamped with event.closed_at.
 # 2. [Constraint]: PG insert is ON CONFLICT DO NOTHING (insert_report_if_absent). Under Redis OOM the regenerated
 #    report is written PG-only (no Redis SET/ZADD). Obs cleanup reads SMEMBERS :obs:_names (legacy bounded SCAN
-#    fallback lives in _obs_keys_for_event) and deletes :obs:* + :obs:_names.
+#    fallback lives in obs_keys_for_event) and deletes :obs:* + :obs:_names.
 # 3. [Constraint]: <= 100 lines; never import src.agents.*.
 """Archive worker closed-report writer (VMER-2983)."""
 from __future__ import annotations
@@ -15,6 +15,7 @@ import logging
 from typing import Any
 
 from src.state.archive_errors import is_oom
+from src.state.archive_keys import OBS_NAMES_SUFFIX
 from src.state.blackboard import BlackboardState as BB
 
 logger = logging.getLogger("darwin.archive.report_writer")
@@ -39,7 +40,9 @@ class ArchiveReportWriter:
             await self.repo.insert_report_if_absent(legacy)
             await self._cleanup_obs(event_id)
             return True
-        report = await self.blackboard.build_report_data(event, closed_at=getattr(event, "closed_at", None))
+        report = await self.blackboard.build_report_data(
+            event, closed_at=getattr(event, "closed_at", None),
+        )
         await self.repo.insert_report_if_absent(report)
         if not oom:
             await self._write_redis(event_id, report)
@@ -63,16 +66,20 @@ class ArchiveReportWriter:
 
     async def _write_redis(self, event_id: str, report: dict) -> None:
         try:
-            await self.redis.set(f"{BB.REPORT_PREFIX}{event_id}", json.dumps(report), ex=BB.REPORT_TTL)
+            await self.redis.set(
+                f"{BB.REPORT_PREFIX}{event_id}", json.dumps(report), ex=BB.REPORT_TTL,
+            )
             await self.redis.zadd(BB.REPORT_INDEX, {event_id: report.get("indexed_at") or 0})
         except Exception as exc:  # noqa: BLE001 -- PG already holds the report
             level = logging.WARNING if is_oom(exc) else logging.ERROR
-            logger.log(level, "Redis report write %s skipped (%s); PG-only", event_id, type(exc).__name__)
+            logger.log(
+                level, "Redis report write %s skipped (%s); PG-only", event_id, type(exc).__name__,
+            )
 
     async def _cleanup_obs(self, event_id: str) -> None:
         try:
-            keys = list((await self.blackboard._obs_keys_for_event(event_id)).values())
-            keys.append(f"{BB.OBS_KEY_PREFIX}{event_id}{BB.OBS_NAMES_SUFFIX}")
+            keys = list((await self.blackboard.obs_keys_for_event(event_id)).values())
+            keys.append(f"{BB.OBS_KEY_PREFIX}{event_id}{OBS_NAMES_SUFFIX}")
             await self.redis.delete(*keys)
         except Exception as exc:  # noqa: BLE001 -- obs keys carry their own TTL
             logger.debug("obs cleanup %s failed (%s)", event_id, type(exc).__name__)
