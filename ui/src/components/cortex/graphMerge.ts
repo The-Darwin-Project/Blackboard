@@ -1,7 +1,7 @@
 // BlackBoard/ui/src/components/cortex/graphMerge.ts
 // @ai-rules:
 // 1. [Constraint]: Pure data prep (zero Sigma/DOM). Normalizes PascalCase TopologyNode.type to lowercase.
-// 2. [Pattern]: Builds aliasToCanonicalMap (qdrant_alias -> event:{id}); suppresses memory:* when !includeEvents.
+// 2. [Pattern]: Builds aliasToCanonicalMap (qdrant_alias -> event:{id}); suppresses event/fix/memory:* when !includeEvents.
 // 3. [Gotcha]: Service nodes MUST set explicit non-#000000 borderColor (NodeBorderProgram defaults to #000000).
 // 4. [Constraint]: DAG mode pre-filters via selectColdStartDagNodes (focused) or degree>0 (all), never coldStart:true.
 import { NEURON_COLORS, AGENT_NEURON_COLORS, DOMAIN_NEURON_COLORS, SKILL_TAG_COLORS } from '../../constants/colors';
@@ -15,7 +15,7 @@ import type { DagDirection, GraphKernelEdge, GraphKernelNode } from '../../lib/g
 import type { Neuron } from './types';
 
 export type CortexView = 'orbit' | 'nebulae' | 'dag';
-export const RING = { executive: 280, skills: 460, knowledge: { min: 560, max: 800 }, events: 960 } as const;
+export const RING = { executive: 280, skills: 460, knowledge: { min: 560, max: 800 }, events: 1140 } as const;
 const SERVICE_BORDER_COLOR = '#93c5fd';
 const EXEC_TYPES = new Set(['tool', 'phase', 'agent', 'domain', 'thinking']);
 
@@ -63,7 +63,7 @@ export function getNeuronColor(neuron: { type: string; id: string }): string {
 }
 
 export function getNeuronSize(heat: number, type: string): number {
-  const base = type === 'agent' ? 6 : (type === 'phase' || type === 'domain' || type === 'event' || type === 'service' || type === 'thinking') ? 5 : type === 'tool' ? 4 : 3;
+  const base = type === 'service' ? 8 : type === 'agent' ? 6 : (type === 'phase' || type === 'domain' || type === 'event' || type === 'thinking') ? 5 : type === 'tool' ? 4 : 3;
   return base + (heat > 0 ? Math.min(Math.log(heat + 1), type === 'skill' ? 2 : 4) : 0);
 }
 
@@ -90,7 +90,7 @@ export function buildMergedGraphData(input: MergeGraphInput): MergedGraphData {
     if (tn.qdrant_alias) aliasToCanonicalMap.set(tn.qdrant_alias, tn.id);
     const nt = normalizeTopologyType(tn.type);
     if (nt === 'service') serviceCommMap.set(tn.id, tn.community || 'global');
-    if (!includeEvents && nt === 'event') continue;
+    if (!includeEvents && (nt === 'event' || nt === 'fix')) continue;
     const size = getNeuronSize(tn.heat ?? 0, nt);
     const shape = nt === 'service' ? 'border' : nt === 'event' ? 'diamond' : 'circle';
     candidates.set(tn.id, {

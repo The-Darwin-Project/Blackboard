@@ -6,7 +6,7 @@
 // 4. [Pattern]: Off-ring lookup (knowledge|lesson|memory|event) resolves scrolled-past nodes via GET /queue/admin/* without mutating ring samples.
 import { useState, useMemo, useCallback, useEffect, useRef, type FC } from 'react';
 import { useSearchParams } from 'react-router-dom';
-import { Loader2, Brain, Search } from 'lucide-react';
+import { Loader2, Brain } from 'lucide-react';
 import {
   useCortexGraph,
   useCognitiveTopology,
@@ -21,14 +21,12 @@ import {
 import { useActiveEvents } from '../../hooks/useQueue';
 import { getEventReport, getKnowledgeById, getLessonById, getMemory } from '../../api/client';
 import CortexGraph from './CortexGraph';
-import CortexToolbar, { type CortexViewLens, type DagDirection, type DagScope } from './CortexToolbar';
+import CortexToolbar, { type CortexViewLens, type DagDirection, type DagScope, type OffRingCollection } from './CortexToolbar';
 import CortexInspectorRail, { type InspectorRailTab } from './CortexInspectorRail';
 import MarkdownViewer from '../MarkdownViewer';
 import { getExecutiveNeurons } from './cortex-constants';
 import { normalizeTopologyType, resolveCanonicalPulseId } from './graphMerge';
 import type { Neuron } from './types';
-
-type OffRingCollection = 'knowledge' | 'lesson' | 'memory' | 'event';
 
 const EXEC_TYPES = new Set(['tool', 'phase', 'agent', 'domain', 'thinking']);
 
@@ -70,7 +68,11 @@ function extractNeuronSearchText(n: Neuron): string {
 
 const CortexPage: FC = () => {
   const [searchParams, setSearchParams] = useSearchParams();
-  const [includeEvents, setIncludeEvents] = useState(true);
+  const view = parseViewParam(searchParams.get('view'));
+  const rawFocusParam = searchParams.get('focus');
+  const [includeEvents, setIncludeEvents] = useState(() =>
+    Boolean(rawFocusParam && (rawFocusParam.startsWith('event:') || rawFocusParam.startsWith('memory:'))),
+  );
   const [dagDirection, setDagDirection] = useState<DagDirection>('LR');
   const [dagScope, setDagScope] = useState<DagScope>('focused');
   const [searchQuery, setSearchQuery] = useState('');
@@ -87,9 +89,6 @@ const CortexPage: FC = () => {
   const cortexStatus = useCortexStatus();
   const { heartbeatType, tick: heartbeatTick } = useHeartbeat();
   const { data: activeEvents } = useActiveEvents();
-
-  const view = parseViewParam(searchParams.get('view'));
-  const rawFocusParam = searchParams.get('focus');
 
   const aliasToCanonicalMap = useMemo(() => {
     const map = new Map<string, string>();
@@ -486,47 +485,17 @@ const CortexPage: FC = () => {
         onCommunityChange={setSelectedCommunity}
         hasSpotlight={hasSpotlight}
         onClearSpotlight={handleClearSpotlight}
+        lookupCollection={lookupCollection}
+        onLookupCollectionChange={col => { setLookupCollection(col); setLookupError(null); }}
+        lookupId={lookupId}
+        onLookupIdChange={val => { setLookupId(val); setLookupError(null); }}
+        onLookupSubmit={handleLookup}
+        lookupError={lookupError}
       />
 
       <div className="flex-1 flex overflow-hidden min-h-0">
-        {/* Center: Graph + off-ring lookup + active events bar */}
+        {/* Center: Graph + active events bar */}
         <div className="flex-1 flex flex-col overflow-hidden min-w-0 relative">
-          <div className="absolute top-2 left-2 z-10 flex items-center gap-1 bg-bg-primary/90 border border-border rounded-lg p-1.5 shadow-lg">
-            <select
-              value={lookupCollection}
-              onChange={e => setLookupCollection(e.target.value as OffRingCollection)}
-              aria-label="Off-ring collection"
-              className="bg-bg-primary border border-border rounded px-1.5 py-1 text-[10px] text-text-secondary"
-            >
-              <option value="knowledge">Fact ID</option>
-              <option value="lesson">Lesson ID</option>
-              <option value="memory">Memory ID</option>
-              <option value="event">Event ID</option>
-            </select>
-            <input
-              value={lookupId}
-              onChange={e => { setLookupId(e.target.value); setLookupError(null); }}
-              onKeyDown={e => { if (e.key === 'Enter') handleLookup(); }}
-              placeholder="Lookup off-ring by ID..."
-              aria-label="Lookup off-ring neuron ID"
-              className="w-40 bg-bg-primary border border-border rounded px-2 py-1 text-[10px] text-text-primary"
-            />
-            <button
-              type="button"
-              onClick={handleLookup}
-              aria-label="Look up off-ring neuron"
-              className="p-1.5 rounded text-text-muted hover:text-accent hover:bg-bg-tertiary transition-colors"
-              title="Look up"
-            >
-              <Search size={12} />
-            </button>
-          </div>
-          {lookupError && (
-            <div className="absolute top-11 left-2 z-10 text-[10px] text-red-400 bg-bg-primary/90 px-2 py-1 rounded border border-red-400/30">
-              {lookupError}
-            </div>
-          )}
-
           <CortexGraph
             neurons={neurons}
             executiveHeat={executiveHeat}

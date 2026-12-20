@@ -156,6 +156,54 @@ class TestCognitiveGraphRoutes:
             finally:
                 app.dependency_overrides.clear()
 
+    def test_topology_collapses_micro_pairs_and_labels_communities(self):
+        from src.main import app
+        _topo_cache._cache.clear()
+
+        entities = [{"id": "service:alpha", "type": "Service", "properties": {}}]
+        relationships = []
+        for i in range(4):
+            eid = f"event:alpha-{i}"
+            entities.append({"id": eid, "type": "Event", "properties": {}})
+            relationships.append({"from_id": eid, "to_id": "service:alpha", "rel_type": "AFFECTED", "source_event_id": f"alpha-{i}"})
+        for i in range(55):
+            entities.extend([
+                {"id": f"event:micro-{i}", "type": "Event", "properties": {}},
+                {"id": f"fix:micro-{i}", "type": "Fix", "properties": {}},
+            ])
+            relationships.append({"from_id": f"event:micro-{i}", "to_id": f"fix:micro-{i}", "rel_type": "RESOLVED_BY", "source_event_id": f"micro-{i}"})
+
+        mock_store = AsyncMock()
+        mock_store.get_full_graph_with_status = AsyncMock(return_value=({"entities": entities, "relationships": relationships}, False))
+
+        mock_archivist = AsyncMock()
+        mock_archivist.list_lessons = AsyncMock(return_value=[])
+        mock_archivist.list_memories = AsyncMock(return_value=[])
+        mock_archivist.list_knowledge = AsyncMock(return_value=[])
+
+        with patch("src.routes.cognitive_graph.is_auth_enabled", return_value=True), \
+             patch("src.routes.cognitive_graph.get_kg_store", new=AsyncMock(return_value=mock_store)), \
+             patch("src.routes.cognitive_graph.get_archivist", new=AsyncMock(return_value=mock_archivist)), \
+             patch("src.routes.cognitive_graph.get_pulse_tracker", new=AsyncMock(return_value=None)), \
+             patch("src.routes.cognitive_graph.is_tenant_iam_active", return_value=True), \
+             patch("src.routes.tenant_http_helpers.is_tenant_iam_active", return_value=True):
+            from src.routes.cognitive_graph import require_authenticated_if_enabled
+            try:
+                app.dependency_overrides[require_authenticated_if_enabled] = lambda: MockUser(is_admin=True)
+                client = TestClient(app)
+                res = client.get("/api/cognitive-graph/topology")
+                assert res.status_code == 200
+                data = res.json()
+                communities = data["communities"]
+                com_by_id = {c["id"]: c for c in communities}
+                assert len(communities) <= 13
+                assert com_by_id["C0"]["label"] == "C0 · alpha"
+                assert com_by_id["global"]["is_global"] is True
+                assert com_by_id["global"]["label"] == "Global / Cross-Service"
+                assert com_by_id["global"]["node_count"] == 110
+            finally:
+                app.dependency_overrides.clear()
+
     def test_graph_endpoint(self):
         from src.routes.knowledge_graph_api import router as kg_router
         

@@ -3,13 +3,14 @@
 // 1. [Constraint]: Use explicit px text sizing (text-[10px]/text-[11px]) to stay crisp under html { font-size: 124% }.
 // 2. [Pattern]: Lens button labels match /Live Orbit/i, /Knowledge Nebulae/i, /Causal DAG/i for URL-synced lens ATDD contracts.
 // 3. [Gotcha]: Keep cluster pill labels concise (C0..C11) without embedding service names so button queries do not collide with Inspector endpoints.
-import { memo, type FC } from 'react';
-import { AlertTriangle, RotateCcw, Search } from 'lucide-react';
+import { memo, useState, type FC } from 'react';
+import { AlertTriangle, Hash, RotateCcw, Search } from 'lucide-react';
 import type { TopologyCommunity } from '../../api/types';
 
 export type CortexViewLens = 'orbit' | 'nebulae' | 'dag';
 export type DagDirection = 'LR' | 'UD';
 export type DagScope = 'focused' | 'all';
+export type OffRingCollection = 'knowledge' | 'lesson' | 'memory' | 'event';
 
 export interface CortexToolbarProps {
   view: CortexViewLens;
@@ -34,6 +35,12 @@ export interface CortexToolbarProps {
   onCommunityChange: (communityId: string | null) => void;
   hasSpotlight: boolean;
   onClearSpotlight: () => void;
+  lookupCollection?: OffRingCollection;
+  onLookupCollectionChange?: (collection: OffRingCollection) => void;
+  lookupId?: string;
+  onLookupIdChange?: (id: string) => void;
+  onLookupSubmit?: () => void;
+  lookupError?: string | null;
 }
 
 const LENS_OPTIONS: ReadonlyArray<{ id: CortexViewLens; label: string }> = [
@@ -84,13 +91,21 @@ const CortexToolbar: FC<CortexToolbarProps> = ({
   onCommunityChange,
   hasSpotlight,
   onClearSpotlight,
+  lookupCollection = 'knowledge',
+  onLookupCollectionChange,
+  lookupId = '',
+  onLookupIdChange,
+  onLookupSubmit,
+  lookupError = null,
 }) => {
+  const [lookupOpen, setLookupOpen] = useState(false);
+  const showLookup = lookupOpen || Boolean(lookupError);
   const clusterPills = communities.filter(c => !c.is_global).slice(0, 12);
   const hasGlobalEntry = communities.some(c => c.is_global || c.id === 'global');
 
   return (
     <div className="flex-shrink-0 bg-[#080d17] border-b border-slate-800/90 px-3 py-1.5 space-y-1.5 select-none">
-      {/* Row 1: KPI ribbon + 3 Lens pills + DAG controls + Past Events */}
+      {/* Row 1: KPI ribbon + 3 Lens pills (left) | DAG controls + Past Events (right) */}
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex flex-wrap items-center gap-1.5">
           <div className="flex items-center gap-2 px-2 py-1 rounded bg-slate-900/90 border border-slate-800 text-[10px] font-mono text-slate-300">
@@ -101,6 +116,19 @@ const CortexToolbar: FC<CortexToolbarProps> = ({
             <span><strong className="text-slate-100">{communityCount}</strong> clusters</span>
             <span className="text-slate-700">|</span>
             <span><strong className="text-emerald-400">{activeEventCount}</strong> active</span>
+          </div>
+          <div className="flex flex-wrap items-center gap-1" role="group" aria-label="Cortex lenses">
+            {LENS_OPTIONS.map(lens => (
+              <button
+                key={lens.id}
+                type="button"
+                aria-pressed={view === lens.id}
+                onClick={() => onViewChange(lens.id)}
+                className={pillCls(view === lens.id)}
+              >
+                {lens.label}
+              </button>
+            ))}
           </div>
           {kgDegraded && (
             <span
@@ -114,20 +142,6 @@ const CortexToolbar: FC<CortexToolbarProps> = ({
         </div>
 
         <div className="flex flex-wrap items-center gap-1.5">
-          <div className="flex items-center gap-1" role="group" aria-label="Cortex lenses">
-            {LENS_OPTIONS.map(lens => (
-              <button
-                key={lens.id}
-                type="button"
-                aria-pressed={view === lens.id}
-                onClick={() => onViewChange(lens.id)}
-                className={pillCls(view === lens.id)}
-              >
-                {lens.label}
-              </button>
-            ))}
-          </div>
-
           {view === 'dag' && (
             <div className="flex items-center gap-1 pl-1.5 border-l border-slate-800">
               <div className="flex items-center rounded overflow-hidden border border-slate-800">
@@ -221,6 +235,59 @@ const CortexToolbar: FC<CortexToolbarProps> = ({
             <RotateCcw size={10} />
             Clear Spotlight
           </button>
+        )}
+
+        {onLookupSubmit && (
+          <div className="flex flex-wrap items-center gap-1">
+            <button
+              type="button"
+              aria-expanded={showLookup}
+              onClick={() => setLookupOpen(prev => !prev)}
+              className={`inline-flex items-center gap-1 ${pillCls(showLookup)}`}
+              title="Look up an off-ring node by ID"
+            >
+              <Hash size={10} />
+              ID Lookup
+            </button>
+            {showLookup && (
+              <div className="flex items-center gap-1 pl-1 border-l border-slate-800">
+                <select
+                  value={lookupCollection}
+                  onChange={e => onLookupCollectionChange?.(e.target.value as OffRingCollection)}
+                  aria-label="Off-ring collection"
+                  className="bg-slate-950 border border-slate-800 rounded px-1.5 py-1 text-[10px] text-slate-300 focus:outline-none focus:border-sky-500/60"
+                >
+                  <option value="knowledge">Fact ID</option>
+                  <option value="lesson">Lesson ID</option>
+                  <option value="memory">Memory ID</option>
+                  <option value="event">Event ID</option>
+                </select>
+                <input
+                  value={lookupId}
+                  onChange={e => onLookupIdChange?.(e.target.value)}
+                  onKeyDown={e => {
+                    if (e.key === 'Enter') onLookupSubmit();
+                    if (e.key === 'Escape') setLookupOpen(false);
+                  }}
+                  placeholder="Lookup off-ring by ID..."
+                  aria-label="Lookup off-ring neuron ID"
+                  className="w-36 bg-slate-950 border border-slate-800 rounded px-2 py-1 text-[10px] text-slate-200 placeholder:text-slate-500 focus:outline-none focus:border-sky-500/60"
+                />
+                <button
+                  type="button"
+                  onClick={onLookupSubmit}
+                  aria-label="Look up off-ring neuron"
+                  className="p-1 rounded text-slate-400 hover:text-sky-300 hover:bg-slate-800/80 transition-colors"
+                  title="Look up"
+                >
+                  <Search size={11} />
+                </button>
+                {lookupError && (
+                  <span className="text-[10px] text-red-400 whitespace-nowrap">{lookupError}</span>
+                )}
+              </div>
+            )}
+          </div>
         )}
 
         <div className="flex items-center gap-1 ml-auto overflow-x-auto max-w-full">

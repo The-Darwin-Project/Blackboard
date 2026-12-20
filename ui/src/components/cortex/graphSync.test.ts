@@ -88,6 +88,7 @@ describe('graphMerge & graphSync pure invariants (T-13c)', () => {
       expect(svc.attrs.type).toBe('border');
       expect(svc.attrs.borderColor).toBeTruthy();
       expect(svc.attrs.borderColor).not.toBe('#000000');
+      expect(svc.attrs.size).toBeGreaterThanOrEqual(7);
 
       const evt = merged.nodes.find((n) => n.id === 'event:evt-42')!;
       expect(evt.attrs.neuronType).toBe('event');
@@ -97,10 +98,18 @@ describe('graphMerge & graphSync pure invariants (T-13c)', () => {
       expect(fix.attrs.neuronType).toBe('fix');
     });
 
-    it('suppresses useCortexGraph() memory:* neurons when includeEvents is false even with empty aliasMap', () => {
-      const topology = makeTopology([
-        { id: 'service:kargo', type: 'Service', label: 'kargo', properties: {}, heat: 0, degree: 0, community: 'C0', community_id: '0', store_origin: 'pg' },
-      ]);
+    it('suppresses event, fix, and memory:* neurons (and incident edges) when includeEvents is false even with empty aliasMap', () => {
+      const topology = makeTopology(
+        [
+          { id: 'service:kargo', type: 'Service', label: 'kargo', properties: {}, heat: 0, degree: 1, community: 'C0', community_id: '0', store_origin: 'pg' },
+          { id: 'event:evt-1', type: 'Event', label: 'evt-1', properties: {}, heat: 1, degree: 2, community: 'C0', community_id: '0', store_origin: 'pg' },
+          { id: 'fix:evt-1', type: 'Fix', label: 'Restart pod', properties: {}, heat: 0, degree: 1, community: 'C0', community_id: '0', store_origin: 'pg' },
+        ],
+        [
+          { id: 'e-svc-evt', source: 'service:kargo', target: 'event:evt-1', rel_type: 'AFFECTS', weight: 1, evidence: 'x', source_event_id: 'evt-1', store_origin: 'pg' },
+          { id: 'e-evt-fix', source: 'event:evt-1', target: 'fix:evt-1', rel_type: 'FIXED_BY', weight: 1, evidence: 'y', source_event_id: 'evt-1', store_origin: 'pg' },
+        ],
+      );
       const neurons: Neuron[] = [
         { id: 'memory:raw-1', type: 'memory', heat: 1, payload: { symptom: 'OOM' } },
         { id: 'memory:raw-2', type: 'memory', heat: 0, payload: { symptom: 'Timeout' } },
@@ -115,8 +124,12 @@ describe('graphMerge & graphSync pure invariants (T-13c)', () => {
       });
 
       expect(merged.aliasToCanonicalMap.size).toBe(0);
+      expect(merged.nodes.some((n) => n.id === 'event:evt-1')).toBe(false);
+      expect(merged.nodes.some((n) => n.id === 'fix:evt-1')).toBe(false);
       expect(merged.nodes.some((n) => n.id === 'memory:raw-1')).toBe(false);
       expect(merged.nodes.some((n) => n.id === 'memory:raw-2')).toBe(false);
+      expect(merged.edges.some((e) => e.id === 'e-svc-evt' || e.id === 'e-evt-fix')).toBe(false);
+      expect(merged.nodes.some((n) => n.id === 'service:kargo')).toBe(true);
       expect(merged.nodes.some((n) => n.id === 'lesson:les-1')).toBe(true);
     });
 
@@ -346,7 +359,7 @@ describe('graphMerge & graphSync pure invariants (T-13c)', () => {
         includeEvents: true,
       });
 
-      expect(RING.events).toBeGreaterThanOrEqual(960);
+      expect(RING.events).toBe(1140);
       expect(merged.communityLabels.C0).toBe('C0 · kargo');
       expect(merged.communityLabels.global).toBeUndefined();
 
@@ -366,7 +379,7 @@ describe('graphMerge & graphSync pure invariants (T-13c)', () => {
       // Active event ring sits cleanly outside orbiting knowledge discs
       const activePt = merged.targetPositions['evt-active-1'];
       expect(Math.hypot(activePt.x, activePt.y)).toBeCloseTo(RING.events, 3);
-      expect(Math.hypot(merged.targetPositions['service:kargo'].x, merged.targetPositions['service:kargo'].y)).toBeLessThanOrEqual(800);
+      expect(Math.hypot(merged.targetPositions['service:kargo'].x, merged.targetPositions['service:kargo'].y)).toBeLessThan(RING.events);
     });
   });
 });

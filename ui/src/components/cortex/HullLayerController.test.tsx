@@ -234,6 +234,94 @@ describe('HullLayerController (T-12)', () => {
       expect(computeLiveHulls).toHaveBeenCalledTimes(2);
       expect(ctx.fillText).toHaveBeenLastCalledWith('C0 · kargo', 100, 50);
     });
+
+    it('renders radial gradient halo, quadratic bezier hull, deterministic dust particles, and pill label on full 2D context', () => {
+      const randomSpy = vi.spyOn(Math, 'random');
+      const addColorStop = vi.fn();
+      const gradMock = { addColorStop };
+      const ctx = {
+        save: vi.fn(),
+        restore: vi.fn(),
+        setTransform: vi.fn(),
+        clearRect: vi.fn(),
+        beginPath: vi.fn(),
+        moveTo: vi.fn(),
+        lineTo: vi.fn(),
+        quadraticCurveTo: vi.fn(),
+        closePath: vi.fn(),
+        arc: vi.fn(),
+        roundRect: vi.fn(),
+        fillRect: vi.fn(),
+        measureText: vi.fn(() => ({ width: 64 })),
+        createRadialGradient: vi.fn(() => gradMock),
+        fill: vi.fn(),
+        stroke: vi.fn(),
+        fillText: vi.fn(),
+        canvas: { width: 400, height: 400 },
+      };
+
+      const sharedCanvases: Record<string, unknown> = {};
+      const on = vi.fn();
+      const off = vi.fn();
+      const killLayer = vi.fn((id: string) => { delete sharedCanvases[id]; });
+
+      vi.mocked(useSigma).mockReturnValue({
+        createCanvasContext: vi.fn((id: string) => {
+          sharedCanvases[id] = { width: 400, height: 400, getContext: vi.fn(() => ctx) };
+        }),
+        getCanvases: vi.fn(() => sharedCanvases),
+        getContainer: vi.fn().mockReturnValue({ offsetWidth: 400, offsetHeight: 400 }),
+        resize: vi.fn(),
+        graphToViewport: vi.fn((pt: { x: number; y: number }) => ({ x: pt.x, y: pt.y })),
+        on,
+        off,
+        killLayer,
+        scheduleRender: vi.fn(),
+        createWebGLContext: vi.fn(),
+      } as unknown as ReturnType<typeof useSigma>);
+
+      const hulls = [
+        {
+          id: 'C0',
+          label: 'C0 · kargo',
+          polygon: [{ x: 100, y: 100 }, { x: 200, y: 100 }, { x: 200, y: 200 }, { x: 100, y: 200 }],
+          centroid: { x: 150, y: 150 },
+          color: '#3b82f6',
+        },
+      ];
+
+      const { unmount } = render(
+        <StrictMode>
+          <HullLayerController hulls={hulls} visible={true} />
+        </StrictMode>,
+      );
+
+      const afterRenderCb = [...on.mock.calls].reverse().find((c) => c[0] === 'afterRender')![1];
+      afterRenderCb();
+
+      // Halo: radial gradient centered at centroid with 1.3x max polygon radius
+      const expectedMaxR = Math.hypot(50, 50);
+      expect(ctx.createRadialGradient).toHaveBeenCalledWith(150, 150, 0, 150, 150, expectedMaxR * 1.3);
+      expect(addColorStop).toHaveBeenCalledWith(0, 'rgba(59, 130, 246, 0.22)');
+      expect(addColorStop).toHaveBeenCalledWith(1, 'rgba(59, 130, 246, 0)');
+
+      // Smooth quadratic rounded hull boundary (1 curve per polygon edge)
+      expect(ctx.quadraticCurveTo).toHaveBeenCalledTimes(4);
+      expect(ctx.lineTo).not.toHaveBeenCalled();
+
+      // Deterministic dust particles (1 halo arc + 16 particle arcs, zero Math.random)
+      expect(ctx.arc).toHaveBeenCalledTimes(17);
+      expect(randomSpy).not.toHaveBeenCalled();
+
+      // Dark-backed rounded pill label
+      expect(ctx.measureText).toHaveBeenCalledWith('C0 · kargo');
+      expect(ctx.roundRect).toHaveBeenCalledWith(150 - (64 + 16) / 2, 150 - 9, 80, 18, 9);
+      expect(ctx.fillText).toHaveBeenCalledWith('C0 · kargo', 150, 150);
+
+      unmount();
+      expect(off).toHaveBeenCalledWith('afterRender', expect.any(Function));
+      expect(killLayer).toHaveBeenCalledWith('hulls');
+    });
   });
 
   describe('T-12b: NodeDiamondProgram and lensAnimator', () => {

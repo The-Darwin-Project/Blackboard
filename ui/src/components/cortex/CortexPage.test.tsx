@@ -59,9 +59,14 @@ vi.mock('../../hooks/useQueue', () => ({
   useActiveEvents: () => ({ data: mockState.activeEvents }),
 }));
 
+const useCognitiveTopologySpy = vi.fn();
+
 vi.mock('../../hooks/useCortexData', () => ({
   useCortexGraph: () => ({ data: mockState.graphData, isLoading: false, error: null }),
-  useCognitiveTopology: () => ({ data: mockState.topologyData, isLoading: false, error: null }),
+  useCognitiveTopology: (opts: unknown) => {
+    useCognitiveTopologySpy(opts);
+    return { data: mockState.topologyData, isLoading: false, error: null };
+  },
   usePulseStream: () => mockState.liveBatches,
   usePulseGlow: () => ({
     isGlowing: (id: string) => mockState.glowingSet.has(id),
@@ -364,5 +369,59 @@ describe('CortexPage Unified 3-Lens Cutover (T-13a / T-13b / T-13d)', () => {
     expect(getLessonById).not.toHaveBeenCalled();
     expect(getMemory).not.toHaveBeenCalled();
     expect(capturedGraphProps.current?.focusNodeId).toBeNull();
+  });
+
+  it('defaults includeEvents to false on cold start, keeps Past Events toggleable, hides duplicate floating lookup, and shows lens pills', async () => {
+    renderCortexRoute('/cortex');
+    await waitFor(() => expect(capturedGraphProps.current?.includeEvents).toBe(false));
+    expect(useCognitiveTopologySpy).toHaveBeenCalledWith({ days: 30, includeEvents: false });
+
+    const pastEventsBtn = screen.getByRole('button', { name: /Past Events/i });
+    expect(pastEventsBtn.getAttribute('aria-pressed')).toBe('false');
+
+    // Duplicate floating lookup box is gone by default; expandable ID Lookup lives in toolbar
+    expect(screen.queryByPlaceholderText('Lookup off-ring by ID...')).toBeNull();
+    expect(screen.getByRole('group', { name: /Cortex lenses/i })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /Live Orbit/i })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /Knowledge Nebulae/i })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /Causal DAG/i })).toBeInTheDocument();
+
+    // Expanding ID Lookup exposes off-ring lookup controls inside the toolbar and executes lookups
+    getKnowledgeById.mockResolvedValue({
+      id: 'fact-toolbar-1',
+      payload: { topic: 'Toolbar Fact', fact: 'Resolved via toolbar lookup', scope: 'global', source: 's', confidence: 0.9, valid_until: null, created_at: 0, updated_at: 0 },
+    });
+    fireEvent.click(screen.getByRole('button', { name: /ID Lookup/i }));
+    const lookupInput = screen.getByPlaceholderText('Lookup off-ring by ID...');
+    fireEvent.change(lookupInput, { target: { value: 'fact-toolbar-1' } });
+    fireEvent.click(screen.getByRole('button', { name: /Look up off-ring neuron/i }));
+    await waitFor(() => expect(getKnowledgeById).toHaveBeenCalledWith('fact-toolbar-1'));
+    await waitFor(() => expect(screen.getAllByText('Toolbar Fact').length).toBeGreaterThan(0));
+
+    // Past Events stays 1-click toggleable
+    fireEvent.click(pastEventsBtn);
+    await waitFor(() => expect(capturedGraphProps.current?.includeEvents).toBe(true));
+    expect(pastEventsBtn.getAttribute('aria-pressed')).toBe('true');
+    expect(useCognitiveTopologySpy).toHaveBeenLastCalledWith({ days: 30, includeEvents: true });
+  });
+
+  it('defaults includeEvents to true when initial ?focus= starts with event:', async () => {
+    getMemory.mockResolvedValue({
+      id: 'uuid-evt-1',
+      payload: { event_id: 'evt-1', service: 'kargo', symptom: 'Deep link event' },
+    });
+    renderCortexRoute('/cortex?focus=event:evt-1');
+    await waitFor(() => expect(capturedGraphProps.current?.includeEvents).toBe(true));
+    expect(useCognitiveTopologySpy).toHaveBeenCalledWith({ days: 30, includeEvents: true });
+  });
+
+  it('defaults includeEvents to true when initial ?focus= starts with memory:', async () => {
+    getMemory.mockResolvedValue({
+      id: 'uuid-mem-1',
+      payload: { event_id: 'evt-mem', service: 'kargo', symptom: 'Deep link memory' },
+    });
+    renderCortexRoute('/cortex?focus=memory:uuid-mem-1');
+    await waitFor(() => expect(capturedGraphProps.current?.includeEvents).toBe(true));
+    expect(useCognitiveTopologySpy).toHaveBeenCalledWith({ days: 30, includeEvents: true });
   });
 });

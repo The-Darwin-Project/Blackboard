@@ -268,31 +268,64 @@ def _ingest_lessons(G: nx.MultiDiGraph, lessons: list, service_re: re.Pattern):
             if not any(d.get("rel_type") == "LESSON_REF" for d in (G.get_edge_data(les_id, anc) or {}).values()):
                 G.add_edge(les_id, anc, rel_type="LESSON_REF", store_origin="qdrant")
 
-def _cluster_communities(G: nx.MultiDiGraph) -> list:
+MAX_NAMED_COMMUNITIES = 12
+MIN_NON_SERVICE_COMMUNITY_SIZE = 4
+
+def _cluster_communities(G: nx.MultiDiGraph) -> list[set[str]]:
     U = nx.Graph()
     for u, v in G.edges():
         if u != "global" and v != "global" and u != v:
             U.add_edge(u, v)
-    connected = U
     communities = []
-    if connected.number_of_nodes() > 0:
-        communities = nx.algorithms.community.louvain_communities(connected, seed=42)
-        
-    com_list = [set(c) - {"global"} for c in communities]
-    com_list.sort(key=len, reverse=True)
-    
+    if U.number_of_nodes() > 0:
+        communities = nx.algorithms.community.louvain_communities(U, seed=42)
+
+    meaningful: list[tuple[int, int, set[str]]] = []
+    for c in communities:
+        c_set = {n for n in c if n != "global" and n in G.nodes}
+        if not c_set:
+            continue
+        svc_count = sum(
+            1 for n in c_set if G.nodes[n].get("type") == "Service"
+        )
+        if svc_count >= 1 or len(c_set) >= MIN_NON_SERVICE_COMMUNITY_SIZE:
+            meaningful.append((len(c_set), svc_count, c_set))
+
+    meaningful.sort(key=lambda item: (-item[0], -item[1], min(item[2])))
+    com_list = [c_set for _, _, c_set in meaningful[:MAX_NAMED_COMMUNITIES]]
+
+    assigned: set[str] = set()
     for i, c_set in enumerate(com_list):
         for node in c_set:
-            if node in G.nodes:
-                G.nodes[node]["community"] = f"C{i}"
-                G.nodes[node]["community_id"] = str(i)
-                
+            G.nodes[node]["community"] = f"C{i}"
+            G.nodes[node]["community_id"] = str(i)
+            assigned.add(node)
+
     for node in G.nodes:
-        if "community" not in G.nodes[node] or node == "global" or G.degree(node) == 0:
+        if node not in assigned or node == "global" or G.degree(node) == 0:
             G.nodes[node]["community"] = "global"
             G.nodes[node]["community_id"] = "global"
-            
+
     return com_list
+
+def _community_label(G: nx.MultiDiGraph, index: int, c: set[str]) -> tuple[str, list[str]]:
+    cid = f"C{index}"
+    services = [
+        n for n in c
+        if n != "global" and n in G.nodes and G.nodes[n].get("type") == "Service"
+    ]
+    services.sort(key=lambda n: (-G.degree(n), n))
+    top_names: list[str] = []
+    for svc in services:
+        display = svc[8:] if svc.lower().startswith("service:") else svc
+        display = display.strip()
+        if display and display not in top_names:
+            top_names.append(display)
+        if len(top_names) >= 2:
+            break
+    if not top_names:
+        return cid, services
+    return f"{cid} · {', '.join(top_names)}", services
 
 def _serialize_topology(G: nx.MultiDiGraph, heat: dict, kg_degraded: bool, days: int, com_list: list) -> dict[str, Any]:
     nodes_out = []
@@ -323,7 +356,8 @@ def _serialize_topology(G: nx.MultiDiGraph, heat: dict, kg_degraded: bool, days:
         
     com_out = []
     for i, c in enumerate(com_list):
-        com_out.append({"id": f"C{i}", "label": f"C{i}", "node_count": len(c), "services": [n for n in c if n in G.nodes and G.nodes[n].get("type") == "Service"], "is_global": False})
+        label, services = _community_label(G, i, c)
+        com_out.append({"id": f"C{i}", "label": label, "node_count": len(c), "services": services, "is_global": False})
     
     com_out.append({"id": "global", "label": "Global / Cross-Service", "node_count": len([n for n in G.nodes if G.nodes[n].get("community_id") == "global"]), "services": ["global"], "is_global": True})
 

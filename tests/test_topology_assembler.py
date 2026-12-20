@@ -204,3 +204,115 @@ def test_topology_global_only_orphan_regression():
     assert any(c["id"] == "global" for c in communities)
     
     # We do NOT assert that `c.get("neurons", [])` exists because communities don't have a neurons list.
+
+
+def test_micro_event_fix_pairs_collapse_to_global_and_label_services():
+    from src.memory.topology_assembler import build_topology, MAX_NAMED_COMMUNITIES
+
+    entities = [
+        {"id": "service:darwin-brain", "type": "Service"},
+        {"id": "service:redis", "type": "Service"},
+    ]
+    relationships = [
+        {"from_id": "service:darwin-brain", "to_id": "service:redis", "rel_type": "DEPENDS_ON"},
+    ]
+    # Give darwin-brain higher degree than redis.
+    for i in range(6):
+        eid = f"event:hub-{i}"
+        entities.append({"id": eid, "type": "Event"})
+        relationships.append({"from_id": eid, "to_id": "service:darwin-brain", "rel_type": "AFFECTED"})
+
+    # 60 disconnected 2-node (event, fix) micro-components -> must collapse into global.
+    for i in range(60):
+        eid = f"event:evt-{i}"
+        fid = f"fix:evt-{i}"
+        entities.extend([
+            {"id": eid, "type": "Event"},
+            {"id": fid, "type": "Fix"},
+        ])
+        relationships.append({"from_id": eid, "to_id": fid, "rel_type": "RESOLVED_BY"})
+
+    # 1 connected 4-node non-service component -> must stay as named community with fallback label.
+    for i in range(4):
+        entities.append({"id": f"event:quad-{i}", "type": "Event"})
+    for i in range(3):
+        relationships.append({"from_id": f"event:quad-{i}", "to_id": f"event:quad-{i+1}", "rel_type": "RELATED_TO"})
+
+    # 1 connected 3-node non-service component -> must collapse into global (< 4 nodes, no Service).
+    for i in range(3):
+        entities.append({"id": f"event:tri-{i}", "type": "Event"})
+    relationships.extend([
+        {"from_id": "event:tri-0", "to_id": "event:tri-1", "rel_type": "RELATED_TO"},
+        {"from_id": "event:tri-1", "to_id": "event:tri-2", "rel_type": "RELATED_TO"},
+    ])
+
+    topo = build_topology({"entities": entities, "relationships": relationships}, [], [], [])
+    communities = topo["communities"]
+    com_by_id = {c["id"]: c for c in communities}
+    nodes_by_id = {n["id"]: n for n in topo["nodes"]}
+
+    assert len(communities) <= MAX_NAMED_COMMUNITIES + 1
+    assert set(com_by_id.keys()) == {"C0", "C1", "global"}
+
+    c0 = com_by_id["C0"]
+    assert c0["is_global"] is False
+    assert c0["label"] == "C0 · darwin-brain, redis"
+    assert c0["services"] == ["service:darwin-brain", "service:redis"]
+    assert nodes_by_id["service:darwin-brain"]["community"] == "C0"
+
+    c1 = com_by_id["C1"]
+    assert c1["is_global"] is False
+    assert c1["label"] == "C1"
+    assert c1["node_count"] == 4
+
+    gl = com_by_id["global"]
+    assert gl["is_global"] is True
+    assert gl["label"] == "Global / Cross-Service"
+    assert gl["node_count"] == 60 * 2 + 3
+    assert nodes_by_id["event:evt-0"]["community"] == "global"
+    assert nodes_by_id["fix:evt-0"]["community_id"] == "global"
+    assert nodes_by_id["event:tri-0"]["community"] == "global"
+
+
+def test_max_named_communities_capped_at_12_and_tail_folded_to_global():
+    from src.memory.topology_assembler import build_topology, MAX_NAMED_COMMUNITIES
+
+    entities = []
+    relationships = []
+    # 16 disjoint service communities with strictly increasing sizes.
+    for i in range(16):
+        svc = f"service:svc-{i:02d}"
+        entities.append({"id": svc, "type": "Service"})
+        for j in range(i + 1):
+            eid = f"event:s{i}-e{j}"
+            entities.append({"id": eid, "type": "Event"})
+            relationships.append({"from_id": eid, "to_id": svc, "rel_type": "AFFECTED"})
+
+    # Add 50 micro 2-node (event, fix) pairs.
+    for i in range(50):
+        entities.extend([
+            {"id": f"event:m-{i}", "type": "Event"},
+            {"id": f"fix:m-{i}", "type": "Fix"},
+        ])
+        relationships.append({"from_id": f"event:m-{i}", "to_id": f"fix:m-{i}", "rel_type": "RESOLVED_BY"})
+
+    topo = build_topology({"entities": entities, "relationships": relationships}, [], [], [])
+    communities = topo["communities"]
+    com_by_id = {c["id"]: c for c in communities}
+    nodes_by_id = {n["id"]: n for n in topo["nodes"]}
+
+    assert len(communities) == MAX_NAMED_COMMUNITIES + 1
+    assert topo["stats"]["community_count"] == 13
+    assert com_by_id["C0"]["label"] == "C0 · svc-15"
+    assert com_by_id["C11"]["label"] == "C11 · svc-04"
+    assert com_by_id["global"]["is_global"] is True
+    assert com_by_id["global"]["label"] == "Global / Cross-Service"
+
+    # Tail 4 service communities (svc-00..svc-03) + 50 micro pairs folded to global.
+    for tail_idx in range(4):
+        assert nodes_by_id[f"service:svc-{tail_idx:02d}"]["community"] == "global"
+        assert nodes_by_id[f"service:svc-{tail_idx:02d}"]["community_id"] == "global"
+    assert nodes_by_id["event:m-0"]["community"] == "global"
+    assert nodes_by_id["fix:m-49"]["community_id"] == "global"
+    expected_global_nodes = sum(i + 2 for i in range(4)) + 50 * 2
+    assert com_by_id["global"]["node_count"] == expected_global_nodes
