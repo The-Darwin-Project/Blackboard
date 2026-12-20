@@ -14,10 +14,13 @@ import time
 from typing import Any
 
 from src.state.archive_errors import DEEP_RETRY_DELAY_S
-from src.state.blackboard import BlackboardState as BB
+from src.state.archive_keys import (
+    ARCHIVE_DEAD,
+    ARCHIVE_DEEP_RETRY,
+    DEEP_ATTEMPTS,
+)
 
 logger = logging.getLogger("darwin.archive.deep_retry")
-DEEP_ATTEMPTS = "darwin:archive:deep_attempts"  # HASH id -> failed deep-retry count
 MAX_DEEP_ATTEMPTS = 12  # x DEEP_RETRY_DELAY_S (300s) ~= 1h of retries before the DLQ
 
 
@@ -39,11 +42,11 @@ async def reschedule_or_dead(redis: Any, event_id: str) -> bool:
         logger.warning("deep attempt counter for %s failed (%s)", event_id, type(exc).__name__)
         attempts = 0
     if attempts < MAX_DEEP_ATTEMPTS:
-        await redis.zadd(BB.ARCHIVE_DEEP_RETRY, {event_id: time.time() + DEEP_RETRY_DELAY_S})
+        await redis.zadd(ARCHIVE_DEEP_RETRY, {event_id: time.time() + DEEP_RETRY_DELAY_S})
         return False
     async with redis.pipeline(transaction=True) as pipe:
-        pipe.zadd(BB.ARCHIVE_DEAD, {event_id: time.time()})
-        pipe.zrem(BB.ARCHIVE_DEEP_RETRY, event_id)
+        pipe.zadd(ARCHIVE_DEAD, {event_id: time.time()})
+        pipe.zrem(ARCHIVE_DEEP_RETRY, event_id)
         pipe.hdel(DEEP_ATTEMPTS, event_id)
         await pipe.execute()
     logger.error("deep_retry for %s exhausted after %d attempts; dead-lettered", event_id, attempts)
@@ -52,5 +55,5 @@ async def reschedule_or_dead(redis: Any, event_id: str) -> bool:
 
 async def clear_deep(redis: Any, event_id: str) -> None:
     """Deep archival done (or nothing left to archive): drop the schedule and the counter."""
-    await redis.zrem(BB.ARCHIVE_DEEP_RETRY, event_id)
+    await redis.zrem(ARCHIVE_DEEP_RETRY, event_id)
     await redis.hdel(DEEP_ATTEMPTS, event_id)

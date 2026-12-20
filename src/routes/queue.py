@@ -90,9 +90,8 @@ from .tenant_http_helpers import (
     is_tenant_iam_active, resolve_active_queue_caller, resolve_d8_caller,
 )
 from ..models import ConversationTurn, EventDocument, EventEvidence, EventStatus, JenkinsPendingItem, PendingAnomaly, PendingApproval
-from ..state.archive_breaker import bulk_read_scope
 from ..state.archive_cold_tier import lookup_event
-from ..state.archive_models import ColdLookupStatus
+from ..state.archive_models import ColdLookupStatus, build_summary_json
 from ..state.archive_tenant_filter import build_tenant_filter
 from ..state.blackboard import BlackboardState
 from ..agents.headhunter_models import HeadhunterOperationError, redact_error_text
@@ -899,7 +898,7 @@ async def close_event_by_user(
 
 def _archive_external(blackboard: Any) -> bool:
     """True when darwin-archivist owns report/archive writes (strict `is True`: mocks never flip it)."""
-    return getattr(blackboard, "_archivist_worker_external", False) is True
+    return getattr(blackboard, "archive_worker_external", False) is True
 
 
 class EnforceCasualRequest(BaseModel):
@@ -1000,18 +999,24 @@ async def _closed_rows(blackboard: Any, scan_window: int, *, tenant: Any = None)
     """PG summary projection (cold reads on) merged with not-yet-archived hot closes; else hot 24h scan.
     tenant: M2 SQL prefilter superset so private/team callers never get short pages."""
     hot_ids = await blackboard.get_recently_closed_event_ids(limit=scan_window, since_seconds=86400)
-    if isinstance(blackboard, BlackboardState) and blackboard._cold_events_enabled():
+    cold_fn = getattr(blackboard, "cold_events_enabled", None)
+    if callable(cold_fn) and cold_fn() is True:
         try:
-            repo = blackboard._event_archive_repo
-            with bulk_read_scope():  # NEW-2: list 57014 must not trip the point-lookup breaker
-                rows = await repo.list_closed_summaries(limit=scan_window, tenant=tenant)
+            rows = await blackboard.list_closed_summaries(limit=scan_window, tenant=tenant)
             seen = {r.get("id") for r in rows}
-            hot = [{**_serialize_summary_row(ev, include_token_total=True), "closed_at": ev.closed_at}
-                   for eid in hot_ids if eid not in seen and (ev := await blackboard.get_event_hot(eid)) is not None]
-            return sorted(hot + rows, key=lambda r: float(r.get("closed_at") or 0), reverse=True)
+            hot = [
+                {**build_summary_json(ev), "closed_score": float(ev.closed_at or 0.0)}
+                for eid in hot_ids
+                if eid not in seen and (ev := await blackboard.get_event_hot(eid)) is not None
+            ]
+            return sorted(hot + rows, key=lambda r: float(r.get("closed_score") or r.get("closed_at") or 0), reverse=True)
         except Exception as exc:
             logger.warning("closed/list summary projection failed (%s); hot fallback", type(exc).__name__)
-    return [_serialize_summary_row(ev, include_token_total=True) for eid in hot_ids if (ev := await blackboard.get_event(eid)) is not None]
+    return [
+        {**build_summary_json(ev), "closed_score": float(ev.closed_at or 0.0)}
+        for eid in hot_ids
+        if (ev := await blackboard.get_event(eid)) is not None
+    ]
 
 
 @router.post("/admin/rebuild-deep-memory")
@@ -1029,7 +1034,7 @@ async def rebuild_deep_memory(
     """
     if _archive_external(blackboard):
         try:
-            await blackboard.redis.set(BlackboardState.ARCHIVE_REBUILD_FLAG, str(time.time()))
+            await blackboard.request_deep_memory_rebuild()
         except RedisError as exc:
             logger.warning("rebuild flag set failed (%s)", type(exc).__name__)
             raise HTTPException(status_code=503, detail="Blackboard state temporarily unavailable")

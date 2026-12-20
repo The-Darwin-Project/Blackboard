@@ -7769,7 +7769,7 @@ class Brain:
 
         Strict `is True` so MagicMock blackboards in tests never flip ownership by accident.
         """
-        return getattr(self.blackboard, "_archivist_worker_external", False) is True
+        return getattr(self.blackboard, "archive_worker_external", False) is True
 
     async def _close_and_broadcast(self, event_id: str, summary: str, close_reason: str = "resolved") -> None:
         """Close an event and broadcast the closure to UI."""

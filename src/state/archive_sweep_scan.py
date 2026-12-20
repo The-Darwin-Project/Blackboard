@@ -14,8 +14,7 @@ import json
 import math
 from typing import Any
 
-CURSOR_PREFIX = "darwin:archive:sweep_cursor:"
-CURSOR_TTL_S = 7 * 86400
+from src.state.archive_keys import CURSOR_PREFIX, CURSOR_TTL_S
 
 Row = tuple[str, float]
 

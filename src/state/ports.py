@@ -390,6 +390,30 @@ class EventRepository(Protocol):
 
     async def get_tenant_stamps(self, event_ids: list[str]) -> dict[str, dict]: ...
 
+    # --- VMER-3021 public archive facade methods ---
+
+    @property
+    def archive_worker_external(self) -> bool: ...
+
+    def cold_events_enabled(self) -> bool: ...
+
+    async def enqueue_archive(self, event_id: str, *, client: object = None) -> None: ...
+
+    async def obs_keys_for_event(self, event_id: str, name: str | None = None) -> dict[str, str]: ...
+
+    async def list_closed_summaries(
+        self,
+        *,
+        limit: int = 50,
+        before_score: float | None = None,
+        before_id: str | None = None,
+        service: str | None = None,
+        query: str | None = None,
+        tenant: ArchiveTenantFilter | None = None,
+    ) -> list[dict]: ...
+
+    async def request_deep_memory_rebuild(self) -> None: ...
+
     async def update_event_tenant(
         self,
         event_id: str,
@@ -705,7 +729,9 @@ class EventArchiveRepository(Protocol):
 
     async def get_tenant_stamps(self, event_ids: list[str]) -> dict[str, dict]: ...
 
-    async def upsert_event(self, event: EventDocument) -> bool: ...
+    async def upsert_event(
+        self, event: EventDocument, *, raw_sha1: str | None = None, raw_doc: dict | None = None,
+    ) -> bool: ...
 
     async def list_closed_summaries(
         self, *, limit: int = 50, before_score: float | None = None, before_id: str | None = None,

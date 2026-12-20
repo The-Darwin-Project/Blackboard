@@ -60,7 +60,7 @@ class TestM1ArchiveUnavailableRefusesFollowup:
         bb = await _bb(_mem_repo(available=False))
         assert (await bb.get_event_lookup("evt-archived1")).status == ColdLookupStatus.UNAVAILABLE
         assert await bb.get_event("evt-archived1") is None
-        assert not bb.__dict__.get("_archive_neg_cache")  # UNAVAILABLE never neg-cached
+        assert not bb._cold_tier._neg_cache  # UNAVAILABLE never neg-cached
 
     async def test_chat_reply_to_archived_parent_during_outage_is_503_no_new_event(self, cold_on):
         bb = await _bb(_mem_repo(available=False))

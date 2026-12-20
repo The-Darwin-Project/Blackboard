@@ -18,7 +18,7 @@ from src.state.archive_claim import claim_batch, oom_tail
 from src.state.archive_errors import FailureLedger, is_oom
 from src.state.archive_item import ARCHIVED, TRANSIENT, ArchiveItemProcessor
 from src.state.archive_outage import cold_tier_ready
-from src.state.blackboard import BlackboardState as BB
+from src.state.archive_keys import ARCHIVE_INFLIGHT, ARCHIVE_QUEUE
 
 logger = logging.getLogger("darwin.archive.consumer")
 
@@ -48,7 +48,7 @@ class ArchiveQueueConsumer:
     async def recover_inflight(self) -> int:
         """Requeue every orphaned inflight id (tail); clears _recover only on success."""
         moved = 0
-        while await self.redis.lmove(BB.ARCHIVE_INFLIGHT, BB.ARCHIVE_QUEUE, "RIGHT", "RIGHT"):
+        while await self.redis.lmove(ARCHIVE_INFLIGHT, ARCHIVE_QUEUE, "RIGHT", "RIGHT"):
             moved += 1
         self._recover = False
         return moved

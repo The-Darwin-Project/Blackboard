@@ -12,6 +12,7 @@ from typing import Any
 
 # read_only -> (max_size, acquire_s, command_s)
 PROFILES = {True: (3, 1.0, 2.0), False: (4, 5.0, 30.0)}
+PLAN_CACHE_MODE = "force_custom_plan"
 
 
 def resolve_dsn(dsn: str | None) -> str | None:

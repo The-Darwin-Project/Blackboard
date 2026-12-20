@@ -35,7 +35,7 @@ class ArchiveDatabasePool:
         self._max_size, self._acquire_timeout = max_size or mx, acquire_timeout or acq
         self._command_timeout, self._connect_timeout = command_timeout or cmd, connect_timeout
         app = "darwin-archive-ro" if read_only else "darwin-archive-rw"
-        self._settings = {"application_name": app,
+        self._settings = {"application_name": app, "plan_cache_mode": cfg.PLAN_CACHE_MODE,
                           "statement_timeout": str(int(self._command_timeout * 1000))}
         if read_only:
             self._settings["default_transaction_read_only"] = "on"

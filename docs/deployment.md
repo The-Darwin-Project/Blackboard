@@ -363,11 +363,14 @@ The `darwin-archivist` worker moves closed events from Redis into the PostgreSQL
 | `ARCHIVE_PG_USER` / `ARCHIVE_PG_PASSWORD` | Brain, worker | Credentials (Helm: `darwin.postgresSecretName`, key `password`) | `darwin` / (empty) |
 | `ARCHIVE_PG_URL` | Brain, worker | DSN that overrides `ARCHIVE_PG_*` | (unset) |
 | `ARCHIVE_SWEEP_INTERVAL_S` | worker | Sweeper tick | `300` |
+| `ARCHIVE_REBUILD_INTERVAL_S` | worker | Decoupled rebuild loop poll interval (min `1.0`) | `30.0` |
 | `ARCHIVE_REBUILD_STREAMS` / `ARCHIVE_REBUILD_PACE_S` | worker | Concurrency of the deep-memory rebuild (clamped to 2–4) and pacing between batches | `2` / `0.5` |
 | `ARCHIVIST_HEALTH_FILE` | worker | Consumer loop heartbeat (`/tmp/.archivist_healthy`); sweeper writes `/tmp/.archivist_sweeper_healthy` and startup touches `/tmp/.archivist_boot` for initial-sweep grace | `/tmp/.archivist_healthy` |
 | `ARCHIVIST_SKIP_REDIS_SELFTEST` | worker | Skips the startup check (Redis >= 7.0 plus `allow-oom` `EVAL`). Use only for tests or local dev. | `false` |
 
 The worker also receives `REDIS_*`, `QDRANT_URL`, `KG_POSTGRES_PASSWORD`/`KG_POSTGRES_URL`, GCP credentials, and `darwin.tenancyEnv` (`IAM_*`, `DARWIN_TASK_TOKEN_MODE`, `DEX_ENABLED`, and the `TRUSTED_PROXY_ENABLED` flag only). It does **not** receive `TRUSTED_PROXY_SECRET`, and it runs with `automountServiceAccountToken: false`.
+
+Note: The worker requires Redis ≥ 7.0 (`allow-oom` on both Brain and worker) and PostgreSQL ≥ 12 (`plan_cache_mode=force_custom_plan`). Deep-memory rebuild state is persisted in the Redis key `darwin:archive:rebuild_cursor`.
 
 ### Rollout (Values-First, Zero-Delta GitOps)
 
@@ -401,7 +404,7 @@ curl -s http://<brain-host>/health/archive
   - Before: record `DBSIZE`, confirm free disk is at least 2× `dump.rdb`, and test in staging.
   - After: `DBSIZE` matches, `appendonlydir/` has a manifest (`has_manifest`), and `.aof_migrated_ok` is written. `dump.rdb.pre-aof` is kept across Boot #1 (and across any failed/aborted migration) and deleted on Boot #2+ only when both `has_manifest` and `.aof_migrated_ok` are present.
   - Rollback: scale to 0, restore `dump.rdb.pre-aof` over `dump.rdb`, delete `appendonlydir/`, and deploy the previous chart.
-- **Memory pressure (≥80%).** Relief runs on each sweeper tick. It atomically unlinks the oldest closed event and report pairs that already have a TTL and are not pending, until memory is at or below 70%. An ERROR log `escalate: pressure is from non-closed keys` means nothing archived is left to free: the pressure comes from active state. Investigate the key growth, or temporarily raise or clear `redis.maxmemory`. Brain logs a FlowCollector WARNING at a ratio of 0.8 or higher. `GET /health/archive` exposes the 5 archive gauges (`archive_queue`, `archive_inflight`, `archive_pending`, `archive_dead`, `archive_deep_retry`); there is no `/flow/redis` endpoint.
+- **Memory pressure (≥80%).** Relief runs on each sweeper tick. It atomically unlinks the oldest closed event and report pairs that already have a TTL and are not pending, until memory is at or below 70%. An ERROR log `escalate: pressure is from non-closed keys` means nothing archived is left to free: the pressure comes from active state. Investigate the key growth, or temporarily raise or clear `redis.maxmemory`. Brain logs a FlowCollector WARNING at a ratio of 0.8 or higher. `GET /health/archive` exposes the 5 archive gauges (`archive_queue`, `archive_inflight`, `archive_pending`, `archive_dead`, `archive_deep_retry`); `GET /flow/redis` (gated by `require_tenant_read`) returns the full 15-key cached `FlowCollector.redis_health` payload with zero live I/O.
 - **OOM.** Archive scripts run with `allow-oom`. The worker keeps processing the list tail, and OOM or transient errors do not consume retry attempts.
 - **Dead letters.** After 5 non-transient failures an id moves to `darwin:archive:dead` (ZSET, scored by time). To retry it, fix the cause, then run `ZREM darwin:archive:dead <id>` and `HDEL darwin:archive:attempts <id>`. The next sweeper tick re-enqueues the event if it still has no TTL.
 - **Cold reads failing.** Check `GET /health/archive` (`read_enabled`, `worker_external`, `breaker_state`, sanitized `last_error`, `collected_at`, cached `worker` status, and `gauges`). `breaker_state: open` with `last_error` set means PostgreSQL is unreachable or the schema is missing (the worker has not run). Brain then serves Redis only, and the closed list falls back to a 24h Redis scan.

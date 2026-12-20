@@ -136,7 +136,7 @@ LINE_BUDGET_FILES = [
     "gemini-sidecar/spawn-env.js",
 ]
 
-# VMER-2983: closed-event PG archival modules (step-6 / T-9) -- each <= 100L + @ai-rules header.
+# VMER-2983 / VMER-3021: closed-event PG archival modules -- each <= 100L + @ai-rules header.
 ARCHIVE_BUDGET_MODULES = [
     *(f"src/state/archive_{name}.py" for name in (
         "sanitize", "models", "pool", "schema", "repo_pg", "reports_pg", "repo_memory",
@@ -145,12 +145,16 @@ ARCHIVE_BUDGET_MODULES = [
         "memory_base", "outage", "pool_config", "raw_sha1", "relief_gate", "repo_sql",
         "reports_memory", "schema_guard", "selftest", "sweep_fetch", "sweep_scan",
         "sweep_trim", "tenant_filter", "tenant_sql", "worker_status", "alert_evaluator",
+        "keys", "cold_cache", "journal_prefetch", "rebuild_cursor", "binary",
+        "ledger_buffer", "repo_pg_helpers", "status_codec",
     )),
     "src/archivist_worker.py",
+    "src/archivist_loops.py",
     "src/archivist_wiring.py",
     "src/channels/slack_followup.py",
     "src/iam/authz_chat_scope.py",
     "src/utils/followup_context.py",
+    "src/utils/followup_creation.py",
 ]
 LINE_BUDGET_FILES = [*LINE_BUDGET_FILES, *ARCHIVE_BUDGET_MODULES]
 
@@ -202,7 +206,7 @@ class TestModularityAndHeaders:
         )
 
     def test_line_budget_registry_entries_are_unique(self):
-        assert len(ARCHIVE_BUDGET_MODULES) == 42
+        assert len(ARCHIVE_BUDGET_MODULES) == 52
         assert len(LINE_BUDGET_FILES) == 112 + len(ARCHIVE_BUDGET_MODULES)
         assert len(set(LINE_BUDGET_FILES)) == len(LINE_BUDGET_FILES)
 
@@ -452,6 +456,7 @@ class TestArchiveBoundaries:
 
     @pytest.mark.parametrize("rel_path", [
         "src/state/archive_sanitize.py", "src/state/archive_models.py", "src/utils/followup_context.py",
+        "src/state/archive_binary.py", "src/state/archive_keys.py",
     ])
     def test_archive_pure_modules_have_no_infra_imports(self, rel_path: str):
         self._assert_no_imports(rel_path, self._ARCHIVE_INFRA)
@@ -486,7 +491,7 @@ class TestArchiveBoundaries:
 
     def test_archive_pure_modules_cold_import_without_agents_or_asyncpg(self):
         mods = ["src.state.archive_sanitize", "src.state.archive_models", "src.utils.followup_context",
-                "src.iam.authz_chat_scope"]
+                "src.iam.authz_chat_scope", "src.state.archive_binary", "src.state.archive_keys"]
         code = ("import importlib, sys\n"
                 f"for m in {mods!r}: importlib.import_module(m)\n"
                 "bad = [m for m in sys.modules if m.startswith(('src.agents', 'asyncpg'))]\n"

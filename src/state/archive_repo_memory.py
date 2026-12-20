@@ -16,29 +16,36 @@ from typing import Any
 
 from src.state.archive_memory_base import OutageSwitch, keyset_rows
 from src.state.archive_models import (
-    ABSENT_RESULT, UNAVAILABLE_RESULT, ColdLookupResult, ColdLookupStatus, build_summary_json,
-    dedup_turn_images, has_binary_payloads, restore_image_refs, strip_archived_binary_payloads)
+    ABSENT_RESULT, TENANT_STAMP_FIELDS, UNAVAILABLE_RESULT, ColdLookupResult, ColdLookupStatus,
+    build_summary_json, dedup_turn_images, has_binary_payloads, restore_image_refs,
+    strip_archived_binary_payloads)
 from src.state.archive_reports_memory import InMemoryReportArchiveRepository
 from src.state.archive_sanitize import sanitize_archive_payload
 from src.state.archive_tenant_filter import matches_tenant_filter
 
 __all__ = ["InMemoryEventArchiveRepository", "InMemoryReportArchiveRepository"]
-_STAMP_COLS = ("workspace_scope", "team_id", "workspace_id", "created_by_email", "source",
-               "service")
 
 
 class InMemoryEventArchiveRepository(OutageSwitch):
     def __init__(self) -> None:
         self._docs: dict[str, dict] = {}
+        self._meta: dict[str, dict] = {}
         self._raw_sha1: dict[str, str | None] = {}
-    async def upsert_event(self, event: Any, *, raw_sha1: str | None = None) -> bool:
+    async def upsert_event(self, event: Any, *, raw_sha1: str | None = None,
+                           raw_doc: dict | None = None) -> bool:
         self._check()
-        doc = sanitize_archive_payload(dedup_turn_images(event))
-        old = self._docs.get(doc["id"])
-        if old is not None and int(old.get("doc_version") or 0) >= int(doc.get("doc_version") or 0):
+        meta = sanitize_archive_payload(dedup_turn_images(event))
+        key = meta["id"]
+        old = self._meta.get(key)
+        if old is not None and (
+            int(old.get("doc_version") or 0) >= int(meta.get("doc_version") or 0)
+        ):
             return False
-        self._docs[doc["id"]] = doc
-        self._raw_sha1[doc["id"]] = raw_sha1
+        doc = meta if raw_doc is None else sanitize_archive_payload(
+            dedup_turn_images(copy.deepcopy(raw_doc)))
+        self._docs[key] = doc
+        self._meta[key] = meta
+        self._raw_sha1[key] = raw_sha1
         return True
     async def get_event(self, event_id: str) -> ColdLookupResult:
         if not self.available:
@@ -49,23 +56,23 @@ class InMemoryEventArchiveRepository(OutageSwitch):
             ColdLookupStatus.FOUND, EventDocument(**restore_image_refs(copy.deepcopy(doc))))
     async def get_doc_version(self, event_id: str) -> int | None:
         self._check()
-        return int(self._docs[event_id].get("doc_version") or 0) if event_id in self._docs else None
+        return int(self._meta[event_id].get("doc_version") or 0) if event_id in self._meta else None
     async def get_doc_versions(self, event_ids: list[str]) -> dict[str, int]:
         self._check()
-        return {e: int(self._docs[e].get("doc_version") or 0) for e in event_ids if e in self._docs}
+        return {e: int(self._meta[e].get("doc_version") or 0) for e in event_ids if e in self._meta}
     async def get_raw_sha1s(self, event_ids: list[str]) -> dict[str, str | None]:
         self._check()
-        return {e: self._raw_sha1.get(e) for e in event_ids if e in self._docs}
+        return {e: self._raw_sha1.get(e) for e in event_ids if e in self._meta}
     async def get_tenant_stamps(self, event_ids: list[str]) -> dict[str, dict]:
         self._check()
-        return {e: {c: self._docs[e].get(c) for c in _STAMP_COLS}
-                for e in event_ids if e in self._docs}
+        return {e: {c: self._meta[e].get(c) for c in TENANT_STAMP_FIELDS}
+                for e in event_ids if e in self._meta}
     async def list_closed_summaries(self, *, limit: int = 50, before_score: float | None = None,
                                     before_id: str | None = None, service: str | None = None,
                                     query: str | None = None, tenant: Any = None) -> list[dict]:
         self._check()
         rows = [(float(d.get("closed_at") or 0.0), i, build_summary_json(d))
-                for i, d in self._docs.items()
+                for i, d in self._meta.items()
                 if (service is None or d.get("service") == service)
                 and matches_tenant_filter(tenant, d)]
         if query:
@@ -76,10 +83,12 @@ class InMemoryEventArchiveRepository(OutageSwitch):
     async def prune_binary_payloads(self, *, older_than_s: float, limit: int = 100) -> int:
         self._check()
         cutoff, pruned_at = time.time() - older_than_s, datetime.now(timezone.utc).isoformat()
-        due = sorted((float(d.get("closed_at") or 0.0), i) for i, d in self._docs.items()
+        due = sorted((float(d.get("closed_at") or 0.0), i) for i, d in self._meta.items()
                      if not d.get("binary_pruned_at") and has_binary_payloads(d)
                      and float(d.get("closed_at") or 0.0) < cutoff)[:int(limit)]
         for _, event_id in due:
             self._docs[event_id] = strip_archived_binary_payloads(
                 self._docs[event_id], pruned_at=pruned_at)
+            self._meta[event_id] = strip_archived_binary_payloads(
+                self._meta[event_id], pruned_at=pruned_at)
         return len(due)

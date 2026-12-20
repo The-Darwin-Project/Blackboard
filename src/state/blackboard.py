@@ -49,7 +49,6 @@ import random
 import re
 import time
 import uuid
-from collections import OrderedDict
 from datetime import datetime
 from typing import TYPE_CHECKING, Any, Callable, List, Optional
 
@@ -59,9 +58,11 @@ from ..utils.jira_context import is_valid_jira_key
 from ..utils.vcs_approval import HEX_SHA_RE
 from ..utils.attachment_limits import enforce_event_attachment_budget, AttachmentValidationError
 from .wip_meta import ActiveEventMeta
-from .archive_models import ColdLookupResult, ColdLookupStatus
-from .archive_cold_tier import cold_lookup, is_valid_event_id, prefetch_journal_stamps
+from .archive_models import ColdLookupResult, ColdLookupStatus, TENANT_STAMP_FIELDS
+from .archive_cold_tier import ColdReadTier, cold_lookup, is_valid_event_id, prefetch_journal_stamps
 from .archive_breaker import bulk_read_scope
+from . import archive_keys as _ak
+from .archive_lua import LUA_COALESCE_ARCHIVE
 
 from .approval_ops import sweep_dangling_approvals
 from ..models import (
@@ -233,30 +234,26 @@ end
 return 1
 """
 
-    # Coalesced archive enqueue: ZADD NX on the pending ZSET (score = enqueue time.time())
-    # gates a single LPUSH onto the work queue. Shared with the archivist sweeper.
-    _LUA_COALESCE_ARCHIVE = """
-if redis.call('ZADD', KEYS[1], 'NX', ARGV[1], ARGV[2]) == 1 then
-    redis.call('LPUSH', KEYS[2], ARGV[2])
-end
-return 1
-"""
+    # Closed-event archival keyspace (canonical definitions live in src.state.archive_keys).
+    ARCHIVE_QUEUE = _ak.ARCHIVE_QUEUE
+    ARCHIVE_PENDING = _ak.ARCHIVE_PENDING
+    ARCHIVE_INFLIGHT = _ak.ARCHIVE_INFLIGHT
+    ARCHIVE_DEAD = _ak.ARCHIVE_DEAD
+    ARCHIVE_ATTEMPTS = _ak.ARCHIVE_ATTEMPTS
+    ARCHIVE_DEEP_RETRY = _ak.ARCHIVE_DEEP_RETRY
+    ARCHIVE_REBUILD_FLAG = _ak.ARCHIVE_REBUILD_FLAG
+    OBS_NAMES_SUFFIX = _ak.OBS_NAMES_SUFFIX
+    OBS_NAMES_TTL_SECONDS = _ak.OBS_NAMES_TTL_SECONDS
+    ARCHIVE_NEG_CACHE_MAX = _ak.ARCHIVE_NEG_CACHE_MAX
+    ARCHIVE_NEG_CACHE_TTL_SECONDS = _ak.ARCHIVE_NEG_CACHE_TTL_SECONDS
+    ARCH_EVENTS_KEY = _ak.ARCH_EVENTS_KEY
+    ARCH_EVENTS_RETENTION_SECONDS = _ak.ARCH_EVENTS_RETENTION_SECONDS
+    ARCH_EVENTS_MAX = _ak.ARCH_EVENTS_MAX
 
-    # Closed-event archival keyspace (consumed by the external darwin-archivist worker).
-    ARCHIVE_QUEUE = "darwin:archive:queue"              # LIST of event ids awaiting archival
-    ARCHIVE_PENDING = "darwin:archive:pending"          # ZSET id -> enqueue time.time() (coalesce gate)
-    ARCHIVE_INFLIGHT = "darwin:archive:inflight"        # LIST claimed by the worker (BLMOVE target)
-    ARCHIVE_DEAD = "darwin:archive:dead"                # ZSET id -> dead-letter time
-    ARCHIVE_ATTEMPTS = "darwin:archive:attempts"        # HASH id -> attempt count
-    ARCHIVE_DEEP_RETRY = "darwin:archive:deep_retry"    # ZSET id -> next retry time
-    ARCHIVE_REBUILD_FLAG = "darwin:archive:rebuild"     # STRING flag: index rebuild requested
-    OBS_NAMES_SUFFIX = ":obs:_names"                    # SET of obs names per event (no SCAN)
-    OBS_NAMES_TTL_SECONDS = 30 * 86400
-    ARCHIVE_NEG_CACHE_MAX = 4096
-    ARCHIVE_NEG_CACHE_TTL_SECONDS = 30.0
-    ARCH_EVENTS_KEY = "darwin:events"
-    ARCH_EVENTS_RETENTION_SECONDS = 30 * 86400
-    ARCH_EVENTS_MAX = 10000
+    # Safe class-level defaults for callers/tests using BlackboardState.__new__(BlackboardState).
+    _archivist_worker_external: bool = False
+    _event_archive_repo: Any = None
+    _cold_tier: ColdReadTier | None = None
 
     def __init__(
         self,
@@ -271,10 +268,9 @@ return 1
         self._archivist_worker_external = bool(archivist_worker_external)
         self._event_archive_repo = event_archive_repo
         self._report_archive_repo = report_archive_repo
-        # ABSENT-only negative cache for cold get_event (id -> monotonic expiry).
-        self._archive_neg_cache: OrderedDict[str, float] = OrderedDict()
+        self._cold_tier = ColdReadTier(event_archive_repo)
         self._coalesce_archive_script = self.redis.register_script(
-            self._LUA_COALESCE_ARCHIVE
+            LUA_COALESCE_ARCHIVE
         )
         self._clear_escalation_script = self.redis.register_script(
             self._LUA_CLEAR_ESCALATION
@@ -1324,6 +1320,38 @@ return 1
         )
         return event.id
 
+    @property
+    def archive_worker_external(self) -> bool:
+        """True when darwin-archivist owns archival/report writes (strict bool check)."""
+        return getattr(self, "_archivist_worker_external", False) is True
+
+    async def enqueue_archive(self, event_id: str, *, client: Any = None) -> None:
+        """Coalesce event_id onto archive pending/queue (no-op if uninitialized)."""
+        script = getattr(self, "_coalesce_archive_script", None)
+        if script is None:
+            return
+        kw: dict[str, Any] = {"client": client} if client is not None else {}
+        await script(keys=[self.ARCHIVE_PENDING, self.ARCHIVE_QUEUE],
+                     args=[time.time(), event_id], **kw)
+
+    async def request_deep_memory_rebuild(self) -> None:
+        """Set ARCHIVE_REBUILD_FLAG idempotently, preserving any active rebuild cursor."""
+        await self.redis.set(self.ARCHIVE_REBUILD_FLAG, str(time.time()))
+
+    async def list_closed_summaries(
+        self, *, limit: int = 50, before_score: float | None = None,
+        before_id: str | None = None, service: str | None = None,
+        query: str | None = None, tenant: Any = None,
+    ) -> list[dict]:
+        """List closed event summaries from the cold tier inside bulk_read_scope."""
+        tier = getattr(self, "_cold_tier", None)
+        if tier is None:
+            return []
+        return await tier.list_closed_summaries(
+            limit=limit, before_score=before_score, before_id=before_id,
+            service=service, query=query, tenant=tenant,
+        )
+
     async def _write_event_in_pipe(self, pipe: Any, key: str, event: EventDocument) -> None:
         """Sole EventDocument writer: plain SET (no EX -> TTL -1), monotonic doc_version,
         and -- when CLOSED and the external archivist owns archival -- a coalesced
@@ -1332,20 +1360,17 @@ return 1
         """
         event.doc_version = int(event.doc_version or 0) + 1
         pipe.set(key, json.dumps(event.model_dump()))
-        # getattr: some callers/tests build the state via __new__ without __init__.
-        if getattr(self, "_archivist_worker_external", False) and event.status == EventStatus.CLOSED:
-            await self._coalesce_archive_script(
-                keys=[self.ARCHIVE_PENDING, self.ARCHIVE_QUEUE],
-                args=[time.time(), event.id],
-                client=pipe,
-            )
+        if self.archive_worker_external and event.status == EventStatus.CLOSED:
+            await self.enqueue_archive(event.id, client=pipe)
 
     @staticmethod
     def _archive_read_enabled() -> bool:
-        return os.getenv("ARCHIVE_READ_ENABLED", "").strip().lower() == "true"
+        return ColdReadTier.read_enabled()
 
-    def _cold_events_enabled(self) -> bool:
-        return getattr(self, "_event_archive_repo", None) is not None and self._archive_read_enabled()
+    def cold_events_enabled(self) -> bool:
+        """True when cold event archive reads are configured and enabled."""
+        tier = getattr(self, "_cold_tier", None)
+        return tier.cold_events_enabled() if tier is not None else False
 
     async def get_event_hot(self, event_id: str) -> Optional[EventDocument]:
         """Redis-only (hot/warm) event read. Never touches the cold archive."""
@@ -1356,24 +1381,6 @@ return 1
         self._notify_stamp_listeners(event)
         return event
 
-    def _neg_cache_hit(self, event_id: str) -> bool:
-        cache = self.__dict__.setdefault("_archive_neg_cache", OrderedDict())
-        expiry = cache.get(event_id)
-        if expiry is None:
-            return False
-        if expiry <= time.monotonic():
-            cache.pop(event_id, None)
-            return False
-        cache.move_to_end(event_id)
-        return True
-
-    def _neg_cache_put(self, event_id: str) -> None:
-        cache = self.__dict__.setdefault("_archive_neg_cache", OrderedDict())
-        cache[event_id] = time.monotonic() + self.ARCHIVE_NEG_CACHE_TTL_SECONDS
-        cache.move_to_end(event_id)
-        while len(cache) > self.ARCHIVE_NEG_CACHE_MAX:
-            cache.popitem(last=False)
-
     async def get_event_lookup(self, event_id: str) -> ColdLookupResult:
         """Tri-state read (FOUND/ABSENT/UNAVAILABLE): Redis first, then opt-in cold archive."""
         return await cold_lookup(self, event_id)
@@ -1383,8 +1390,6 @@ return 1
         get_event_lookup (archive_cold_tier.lookup_event) and refuse on UNAVAILABLE."""
         result = await self.get_event_lookup(event_id)
         return result.event if result.status == ColdLookupStatus.FOUND else None
-
-    _TENANT_STAMP_FIELDS = ("workspace_scope", "team_id", "workspace_id", "created_by_email", "source", "service")
 
     async def get_tenant_stamps(self, event_ids: list[str]) -> dict[str, dict]:
         """Batch tenant stamps {id: {workspace_scope, team_id, ...}}; Redis MGET then cold.
@@ -1404,17 +1409,14 @@ return 1
                 doc = json.loads(raw)
             except (TypeError, ValueError):
                 continue
-            stamps[eid] = {f: doc.get(f) for f in self._TENANT_STAMP_FIELDS}
+            stamps[eid] = {f: doc.get(f) for f in TENANT_STAMP_FIELDS}
         missing = [i for i in ids if i not in stamps and is_valid_event_id(i)]
-        if missing and self._cold_events_enabled():
-            try:
-                cold = await self._event_archive_repo.get_tenant_stamps(missing)
-            except Exception as exc:
-                logger.warning("archive get_tenant_stamps unavailable: %s", exc)
-                cold = {}
+        tier = getattr(self, "_cold_tier", None)
+        if missing and tier is not None:
+            cold = await tier.get_tenant_stamps(missing)
             for eid, st in (cold or {}).items():
                 if eid in missing and isinstance(st, dict):
-                    stamps[eid] = {f: st.get(f) for f in self._TENANT_STAMP_FIELDS}
+                    stamps[eid] = {f: st.get(f) for f in TENANT_STAMP_FIELDS}
         return stamps
 
     async def update_event_tenant(self, event_id: str, *, workspace_scope: str, team_id: Optional[str], workspace_id: str) -> Optional[EventDocument]:
@@ -4520,7 +4522,7 @@ return 1
         now = time.time()
 
         if event_id:
-            keys_map = await self._obs_keys_for_event(event_id, name)
+            keys_map = await self.obs_keys_for_event(event_id, name)
         else:
             keys_map = await self._obs_keys_global(name)
 
@@ -4596,8 +4598,10 @@ return 1
             "max_report_series": self.OBS_MAX_REPORT_SERIES,
         }
 
-    async def _obs_keys_for_event(self, event_id: str, name: str | None = None) -> dict[str, str]:
+    async def obs_keys_for_event(self, event_id: str, name: str | None = None) -> dict[str, str]:
         """Return {obs_name: redis_key} for event-scoped observation keys."""
+        if not is_valid_event_id(event_id):
+            return {}
         prefix = f"{self.OBS_KEY_PREFIX}{event_id}{self.OBS_KEY_INFIX}"
         if name:
             return {name: f"{prefix}{name}"}
@@ -4614,6 +4618,8 @@ return 1
             obs_name = k.split(self.OBS_KEY_INFIX, 1)[1] if self.OBS_KEY_INFIX in k else k
             result[obs_name] = k
         return result
+
+    _obs_keys_for_event = obs_keys_for_event
 
     async def _obs_keys_global(self, name: str | None = None) -> dict[str, str]:
         """Return {obs_name: redis_key} from the global observation index."""
@@ -4947,7 +4953,6 @@ return 1
     HANDOFF_REPORTS_KEY = "darwin:cortex:handoff_reports"
     PROPOSALS_KEY = "darwin:cortex:proposals"
     PROPOSALS_DISMISSED_KEY = "darwin:cortex:proposals:dismissed"
-    PROPOSALS_MAX = 200
     PROPOSALS_TTL_SECONDS = 30 * 86400
 
     async def get_shadow_event_ids(self) -> list[str]:

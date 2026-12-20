@@ -40,18 +40,36 @@ from ..models import (
     FlowSnapshot,
 )
 from ..state.archive_alert_evaluator import ArchiveAlertEvaluator
-from ..state.archive_worker_status import WORKER_STATUS_KEY, parse_worker_status
+from ..state.archive_keys import ARCHIVE_GAUGE_KEYS, WORKER_STATUS_KEY
+from ..state.archive_worker_status import parse_worker_status
 from ..state.wip_meta import count_interactive_sessions, fetch_active_events_meta, is_automated_wip_event
 
 logger = logging.getLogger(__name__)
 _TEAM_KEY_RE = re.compile(r"[^a-z0-9-]+")
 _MAX_WIP_TEAMS = 256
 REDIS_MEMORY_WARN_RATIO = 0.8
-_ARCHIVE_GAUGE_KEYS = (("archive_queue", "llen", "darwin:archive:queue"),
-                       ("archive_inflight", "llen", "darwin:archive:inflight"),
-                       ("archive_pending", "zcard", "darwin:archive:pending"),
-                       ("archive_dead", "zcard", "darwin:archive:dead"),
-                       ("archive_deep_retry", "zcard", "darwin:archive:deep_retry"))
+REDIS_HEALTH_TIMEOUT_S = 5.0
+
+
+def default_redis_health() -> dict[str, Any]:
+    """Return the default 15-key Redis/archive health payload when uncollected."""
+    return {
+        "collected_at": None,
+        "used_memory": 0,
+        "maxmemory": 0,
+        "memory_ratio": -1.0,
+        "memory_pressure": False,
+        "mem_fragmentation_ratio": 0.0,
+        "blocked_clients": 0,
+        "rejected_connections": 0,
+        "rdb_last_bgsave_status": "unknown",
+        "archive_queue": 0,
+        "archive_inflight": 0,
+        "archive_pending": 0,
+        "archive_dead": 0,
+        "archive_deep_retry": 0,
+        "worker_status": None,
+    }
 
 
 async def collect_redis_health(redis) -> dict:
@@ -59,10 +77,10 @@ async def collect_redis_health(redis) -> dict:
     async with redis.pipeline(transaction=False) as pipe:
         for section in ("memory", "stats", "clients", "persistence"):
             pipe.info(section)
-        for _, op, key in _ARCHIVE_GAUGE_KEYS:
+        for _, op, key in ARCHIVE_GAUGE_KEYS:
             getattr(pipe, op)(key)
         pipe.get(WORKER_STATUS_KEY)
-        res = [None if isinstance(r, Exception) else r for r in await pipe.execute(raise_on_error=False)]
+        res = [None if isinstance(r, Exception) else r for r in await asyncio.wait_for(pipe.execute(raise_on_error=False), timeout=REDIS_HEALTH_TIMEOUT_S)]
     info: dict = {}
     for part in res[:4]:  # per-command errors degrade to defaults (e.g. INFO disabled) instead of losing all gauges
         info.update(part or {})
@@ -77,8 +95,8 @@ async def collect_redis_health(redis) -> dict:
         "rejected_connections": int(info.get("rejected_connections", 0) or 0),
         "rdb_last_bgsave_status": str(info.get("rdb_last_bgsave_status", "unknown")),
     }
-    gauge_end = 4 + len(_ARCHIVE_GAUGE_KEYS)
-    health.update({name: int(v or 0) for (name, _, _), v in zip(_ARCHIVE_GAUGE_KEYS, res[4:gauge_end])})
+    gauge_end = 4 + len(ARCHIVE_GAUGE_KEYS)
+    health.update({name: int(v or 0) for (name, _, _), v in zip(ARCHIVE_GAUGE_KEYS, res[4:gauge_end])})
     health["worker_status"] = parse_worker_status(res[gauge_end])
     return health
 
@@ -141,7 +159,7 @@ class FlowCollector:
         self._prev_reconcile_count = 0
         self._prev_error_count = 0
         self._prev_quota_throttles = 0
-        self.redis_health: dict = {}
+        self.redis_health: dict[str, Any] = default_redis_health()
 
     async def start(self) -> None:
         if self._task is not None:
@@ -182,6 +200,9 @@ class FlowCollector:
             self.redis_health = await collect_redis_health(redis)
         except asyncio.CancelledError:
             raise
+        except TimeoutError:
+            logger.warning("FlowCollector: redis health poll timed out after %.1fs; retaining stale cache", REDIS_HEALTH_TIMEOUT_S)
+            return
         except Exception as e:
             logger.debug("FlowCollector: redis health gauges unavailable (%s)", type(e).__name__)
             return
