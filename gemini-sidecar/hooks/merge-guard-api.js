@@ -120,7 +120,7 @@ const BAD_PCT_RE = /%(?![0-9A-Fa-f]{2})/;
 const ASSIGN_BAD_RE = /[?#]|\.\.|%2[ef]|%3f|%23/i;
 const NOTE_ENDPOINT_RE = /(?:^|\/)(?:issues|pulls|merge_requests|commits|discussions|epics|snippets)(?:\/[^/]+)?\/(comments|notes|discussions)(?:\/[A-Za-z0-9_-]+(?:\/(?:replies|notes)(?:\/[A-Za-z0-9_-]+)?)?)?$/i;
 const GITLAB_MR_NOTE_RE = /(?:^|\/)merge_requests(?:\/[^/]+)?\/(?:notes|discussions)(?:\/|$)/i;
-const QUICK_ACTION_MERGE_RE = /(?:^|[\r\n])[ \t\v\f\u00a0]*\/merge(?![A-Za-z0-9_-])/;
+const QUICK_ACTION_MERGE_RE = /(?:^|[\r\n])[ \t\v\f\u00a0]*\/merge(?![A-Za-z0-9_-])/i;
 const REFS_ENDPOINT_RE = /\/git\/(?:matching-)?refs(?![\w-])|\/(?:repository\/)?branches(?![\w-])/i;
 const REFS_COLLECTION_RE = /\/git\/(?:matching-)?refs\/?$|\/(?:repository\/)?branches\/?$/i;
 const REF_KEY_RE = /(?:^|[&,{?\s"'\\])(?:ref|branch|new_branch|branch_name)(?:\\*["'])*\s*(?:==?|:=?)/i;
@@ -637,8 +637,45 @@ function isNoteValUnsafe(val, rawTok, formEncoded = false, isUrlencode = false, 
   return payloadTextHasMergeQuickAction(val, formEncoded);
 }
 
-function hasUnsafeNotePayload(bin, targets, args, scan = null, opts = {}, hc = null) {
-  if (!targets.some((t) => GITLAB_MR_NOTE_RE.test(normTargetPath(t)))) return false;
+function tryJsonHasMergeQuickAction(trimmed) {
+  if (!(trimmed.startsWith('{') || trimmed.startsWith('[') || trimmed.startsWith('"'))) return false;
+  try { return jsonHasMergeQuickAction(JSON.parse(trimmed)); } catch { return false; }
+}
+
+function hasLiteralChatOpsMerge(raw) {
+  const s = String(raw || '');
+  if (!s) return false;
+  if (QUICK_ACTION_MERGE_RE.test(s) || QUICK_ACTION_MERGE_RE.test(unescapeJsonUnicode(s))) return true;
+  if (tryJsonHasMergeQuickAction(s.trim())) return true;
+  const pairs = s.includes('&') ? s.split('&') : [s];
+  for (const pair of pairs) {
+    const eq = pair.indexOf('=');
+    const v = eq >= 0 ? pair.slice(eq + 1) : pair;
+    const dec = decodePercent2(v.replace(/\+/g, ' '));
+    if (QUICK_ACTION_MERGE_RE.test(v) || QUICK_ACTION_MERGE_RE.test(dec) || tryJsonHasMergeQuickAction(dec.trim())) return true;
+  }
+  return false;
+}
+
+function hasUnsafeNotePayload(bin, targets, args, scan = null, opts = {}, hc = null, assigned = []) {
+  const isGitlabMrNote = targets.some((t) => GITLAB_MR_NOTE_RE.test(normTargetPath(t)));
+  if (!isGitlabMrNote) {
+    if (!targets.some((t) => NOTE_ENDPOINT_RE.test(normTargetPath(t)))) return false;
+    const hasAssigned = Array.isArray(assigned) && assigned.length > 0;
+    const { map } = hasAssigned ? parseAssignedEntries(assigned) : { map: new Map() };
+    const checkVal = (raw) => {
+      if (!raw) return false;
+      if (hasLiteralChatOpsMerge(raw)) return true;
+      if (hasAssigned && /[$`]/.test(raw)) {
+        const res = expandVarCandidates(raw, map);
+        if (!res.unsafe && res.vals.some(hasLiteralChatOpsMerge)) return true;
+      }
+      return false;
+    };
+    if (scan) return scan.fields.some((f) => checkVal(f.val));
+    const s = hc || scanHttpClient(bin, args, { ...opts, flagsAfterDashDash: false });
+    return s.dataVals.some((d) => checkVal(d.httpieItem ? d.httpieItem.val : d.val));
+  }
   if (scan) {
     if (scan.input || hc?.hasFileBody) return true;
     return scan.fields.some((f) => f.key === null || DYN.test(f.key) || f.dyn || f.val.startsWith('@')
@@ -690,7 +727,7 @@ function guardNonReadTargets(bin, targets, text, scan, args, assigned = [], opts
     }
   }
   const s = hc || (scan ? null : scanHttpClient(bin, args, { ...opts, flagsAfterDashDash: false }));
-  if (hasUnsafeNotePayload(bin, expandedTargets, args, scan, opts, s)) return true;
+  if (hasUnsafeNotePayload(bin, expandedTargets, args, scan, opts, s, assigned)) return true;
   if (targets.every((t) => isSafeNoteTarget(t))) return false;
   const isRefEndpoint = expandedTargets.some((t) => REFS_ENDPOINT_RE.test(normTargetPath(t)));
   if (isRefEndpoint) {

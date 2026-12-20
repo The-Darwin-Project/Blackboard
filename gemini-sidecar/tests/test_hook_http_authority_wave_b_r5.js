@@ -45,6 +45,7 @@ class HookProcessDriver {
         try { json = JSON.parse(stdout.trim()); } catch (_) { /* non-JSON hook output */ }
         resolve({ code, stdout, stderr, json, elapsed, combinedOutput: `${stdout}\n${stderr}` });
       });
+      proc.stdin.on('error', (err) => { if (err && err.code !== 'EPIPE' && err.code !== 'ERR_STREAM_DESTROYED') throw err; });
       proc.stdin.write(JSON.stringify(payloadObj));
       proc.stdin.end();
     });

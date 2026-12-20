@@ -2551,34 +2551,99 @@ function stripToolResults(str) {
 }
 
 function canonicalizePaths(cmdStr) {
+  const curCwd = process.cwd();
+  const curHome = os.homedir();
   const unquotedCmd = (() => {
     try { return maskQuotes(cmdStr, 0, true).replace(/["'\\]+/g, ''); }
     catch { return cmdStr.replace(/["'\\]+/g, ''); }
   })();
   const unquotedHasCd = /\b(cd|pushd)\b/.test(unquotedCmd);
-  const segHasEnvChdir = (seg) => {
-    const toks = seg.trim().split(/\s+/).filter(Boolean);
-    let idx = 0;
-    while (idx < toks.length && /^[A-Za-z_][A-Za-z0-9_]*=/.test(toks[idx])) idx++;
-    if (idx >= toks.length) return false;
-    const bin = toks[idx].replace(/\/+$/, '').split('/').pop();
-    if (bin !== 'env') return false;
-    for (let j = idx + 1; j < toks.length; j++) {
-      const t = toks[j];
-      if (t === '--') break;
-      if (/^-[A-Za-z]*C/.test(t) || /^--c[a-z-]*(=|$)/.test(t)) return true;
-      if (/^-[uSa]$/.test(t) || /^--(?:unset|split-string|argv0)$/.test(t)) { j++; continue; }
-      if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(t) || t.startsWith('-')) continue;
-      break;
+  const stripOuterQ = (s) => s.replace(/^["'\\]+|["'\\]+$/g, '');
+  const segFirstEnvChdirEnd = (seg, segStart) => {
+    const toks = [];
+    const tokRe = /\S+/g;
+    let tm;
+    while ((tm = tokRe.exec(seg)) !== null) {
+      toks.push({ text: tm[0], start: tm.index, end: tm.index + tm[0].length });
     }
-    return false;
+    for (let idx = 0; idx < toks.length; ) {
+      const cleanTok = stripOuterQ(toks[idx].text.replace(/^[({!]+/, ''));
+      if (!cleanTok) { idx++; continue; }
+      if (isAssign(cleanTok)) { idx++; continue; }
+      const bin = base(cleanTok).toLowerCase();
+      if (bin === 'env') {
+        let j = idx + 1;
+        while (j < toks.length) {
+          const t = stripOuterQ(toks[j].text);
+          if (t === '--') { j++; break; }
+          if (/^-[i0v]*C$/.test(t) || /^--c[a-z-]*$/.test(t)) {
+            return segStart + (j + 1 < toks.length ? toks[j + 1].end : toks[j].end);
+          }
+          if (/^-[i0v]*C.+/.test(t) || /^--c[a-z-]*=/.test(t)) {
+            return segStart + toks[j].end;
+          }
+          if (/^-[i0v]*[uSa]$/.test(t) || /^--(?:unset|split-string|argv0)$/.test(t)) {
+            j += 2;
+            continue;
+          }
+          if (/^-[i0v]*[uSa].+/.test(t) || isAssign(t) || t.startsWith('-')) {
+            j++;
+            continue;
+          }
+          break;
+        }
+        idx = j;
+        continue;
+      }
+      if (bin === 'su' || bin === 'runuser' || bin === 'eval') {
+        idx++;
+        while (idx < toks.length) {
+          const t = stripOuterQ(toks[idx].text);
+          if (!t.startsWith('-')) break;
+          if (t === '--') { idx++; break; }
+          if (bin !== 'eval' && /^(-[csgGwu]|--(?:command|session-command|shell|group|supp-group|user|whitelist-environment))$/.test(t)) idx += 2;
+          else idx++;
+        }
+        if (bin !== 'eval' && idx < toks.length) idx++;
+        continue;
+      }
+      if (!Object.prototype.hasOwnProperty.call(WRAP, bin)) return -1;
+      const spec = WRAP[bin];
+      idx++;
+      const sv = spec.shortValued || '';
+      while (idx < toks.length) {
+        const t = stripOuterQ(toks[idx].text);
+        if (!t.startsWith('-') || t.length <= 1) break;
+        idx++;
+        if (t === '--') break;
+        if (t.startsWith('--')) {
+          if (!t.includes('=') && spec.valued && spec.valued.has(t) && idx < toks.length) idx++;
+        } else {
+          const lastCh = t[t.length - 1];
+          if (sv.includes(lastCh) && !t.slice(1, -1).split('').some((c) => sv.includes(c)) && idx < toks.length) {
+            idx++;
+          }
+        }
+      }
+      idx += spec.pos || 0;
+    }
+    return -1;
   };
+  const envChdirSpans = [];
+  if (cmdStr.includes('env')) {
+    let segStart = 0;
+    for (let i = 0; i <= cmdStr.length; i++) {
+      if (i === cmdStr.length || /[;&|\n]/.test(cmdStr[i])) {
+        const chdirEnd = segFirstEnvChdirEnd(cmdStr.slice(segStart, i), segStart);
+        if (chdirEnd !== -1) envChdirSpans.push([chdirEnd, i]);
+        segStart = i + 1;
+      }
+    }
+  }
+  let spanIdx = 0;
   const offsetHasEnvChdir = (offset) => {
-    let segStart = offset;
-    while (segStart > 0 && !/[;&|\n]/.test(cmdStr[segStart - 1])) segStart--;
-    let segEnd = offset;
-    while (segEnd < cmdStr.length && !/[;&|\n]/.test(cmdStr[segEnd])) segEnd++;
-    return segHasEnvChdir(cmdStr.slice(segStart, segEnd));
+    while (spanIdx < envChdirSpans.length && offset >= envChdirSpans[spanIdx][1]) spanIdx++;
+    return spanIdx < envChdirSpans.length && offset >= envChdirSpans[spanIdx][0];
   };
   const splitBraceAware = (str) => {
     const out = [];
@@ -2605,17 +2670,17 @@ function canonicalizePaths(cmdStr) {
     let expanded = p;
     const sameWordCont = Boolean(nextChar && '"\'\\$`'.includes(nextChar));
     const trailingDotCont = sameWordCont && /(^|\/)\.\.?$/.test(p);
-    if (isTilde || isHome) expanded = expandHomePrefix(p, os.homedir());
+    if (isTilde || isHome) expanded = expandHomePrefix(p, curHome);
     else if (!isAbs && hasDotDot && !hasCdOrPushd && !p.startsWith('~') && !trailingDotCont) {
       if (!/[{}()`$*?\[]/.test(p)) {
-        expanded = path.posix.resolve(process.cwd(), expanded);
+        expanded = path.posix.resolve(curCwd, expanded);
       } else {
         const rawParts = splitBraceAware(expanded);
         const dynIdx = rawParts.findIndex((seg) => /[{}()`$*?\[]/.test(seg));
         if (dynIdx > 0) {
           const staticPfx = rawParts.slice(0, dynIdx).join('/');
           if (/(^|\/)\.\.(\/|$)/.test(staticPfx)) {
-            const resolvedPfx = path.posix.resolve(process.cwd(), staticPfx);
+            const resolvedPfx = path.posix.resolve(curCwd, staticPfx);
             const dynTail = rawParts.slice(dynIdx).join('/');
             expanded = (resolvedPfx === '/' ? '/' : `${resolvedPfx}/`) + dynTail;
           }
@@ -2658,7 +2723,12 @@ function canonicalizePaths(cmdStr) {
     if ((prefix === '"' || prefix === "'" || prefix === '`') && offset > 0 && !/[\s=<>;|&()]/.test(cmdStr[offset - 1])) return m;
     if (tok.includes('://')) return m;
     const nextChar = cmdStr[offset + m.length] || '';
-    const hasCdOrPushd = unquotedHasCd || offsetHasEnvChdir(offset);
+    const tokStart = offset + prefix.length;
+    const hasCdOrPushd = unquotedHasCd || offsetHasEnvChdir(tokStart);
+    if (/^-[i0v]*C(?:~(?:\/|\+|$)|\$HOME\/|\$\{HOME\}\/|\/|\.\.?(?:\/|$))/.test(tok)) {
+      const cIdx = tok.indexOf('C');
+      return prefix + tok.slice(0, cIdx + 1) + canonOne(tok.slice(cIdx + 1), nextChar, hasCdOrPushd);
+    }
     if (!/^(~(?:\/|\+|$)|\$HOME\/|\$\{HOME\}\/|\/|\.\.?\/)/.test(tok)) {
       let bDepth = 0;
       for (let i = 0; i < tok.length; i++) {

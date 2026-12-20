@@ -78,10 +78,15 @@ class MergeGuardR11Driver {
       const buf = Buffer.from(rawStr, 'utf8');
       const chunk1 = buf.subarray(0, splitByteOffset);
       const chunk2 = buf.subarray(splitByteOffset);
+      child.stdin.on('error', (err) => {
+        if (err && err.code !== 'EPIPE' && err.code !== 'ERR_STREAM_DESTROYED') reject(err);
+      });
       child.stdin.write(chunk1, () => {
         setTimeout(() => {
-          child.stdin.write(chunk2);
-          child.stdin.end();
+          if (!child.stdin.destroyed && child.stdin.writable) {
+            child.stdin.write(chunk2);
+            child.stdin.end();
+          }
         }, 15);
       });
     });
