@@ -397,4 +397,40 @@ describe('GraphLoader', () => {
     expect(cancelFn).toHaveBeenCalledTimes(1);
     expect(transitionRef.current).toBe(0);
   });
+
+  it('schedules reducer updates via sigma.refresh({ schedule: true }) instead of synchronous refresh()', () => {
+    const graph = new MultiGraph();
+    const refresh = vi.fn();
+    vi.mocked(useSigma).mockReturnValue({
+      getGraph: () => graph,
+      scheduleRender: vi.fn(),
+      refresh,
+      setSetting: vi.fn(),
+    } as unknown as ReturnType<typeof useSigma>);
+
+    const wsRef = { current: makeWorkingSet() };
+    const { rerender } = render(
+      <GraphLoader
+        merged={makeMerged(670, 0, 'a')}
+        workingSetRef={wsRef}
+        view="orbit"
+        neurons={[]}
+        glowingIds={new Set()}
+      />,
+    );
+
+    refresh.mockClear();
+    rerender(
+      <GraphLoader
+        merged={makeMerged(670, 0, 'a')}
+        workingSetRef={wsRef}
+        view="orbit"
+        neurons={[]}
+        glowingIds={new Set(['service:a'])}
+      />,
+    );
+
+    expect(refresh).toHaveBeenCalledTimes(1);
+    expect(refresh).toHaveBeenCalledWith({ schedule: true });
+  });
 });

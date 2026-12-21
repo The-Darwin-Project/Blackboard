@@ -183,6 +183,41 @@ describe('WebGLContextGuard & WebGL Resilience (T-16a / T-16b)', () => {
         vi.useRealTimers();
       }
     });
+
+    it('deletes lost layers from sigma.webGLContexts on kill while keeping healthy layers intact', () => {
+      const listeners = new Map<string, Set<() => void>>();
+      const mockSigma = sigmaHarness.sigmaMock as unknown as {
+        webGLContexts?: Record<string, { isContextLost: () => boolean } | null | undefined>;
+      };
+      mockSigma.webGLContexts = {
+        edges: { isContextLost: () => false },
+        nodes: { isContextLost: () => false },
+        hoverNodes: { isContextLost: () => true },
+      };
+      sigmaHarness.sigmaMock.on.mockImplementation((event: string, cb: () => void) => {
+        const set = listeners.get(event) ?? new Set<() => void>();
+        set.add(cb);
+        listeners.set(event, set);
+      });
+      sigmaHarness.sigmaMock.off.mockImplementation((event: string, cb: () => void) => {
+        listeners.get(event)?.delete(cb);
+      });
+
+      const onContextLost = vi.fn();
+      const { unmount } = render(<WebGLContextGuard onContextLost={onContextLost} />);
+
+      // Mark 'edges' lost via webglcontextlost even if isContextLost() still reports false
+      sigmaHarness.canvases.edges.dispatchEvent(new Event('webglcontextlost', { cancelable: true }));
+      for (const cb of listeners.get('kill') ?? []) cb();
+
+      expect(mockSigma.webGLContexts.edges).toBeUndefined();
+      expect(mockSigma.webGLContexts.hoverNodes).toBeUndefined();
+      expect(mockSigma.webGLContexts.nodes).toBeDefined();
+
+      unmount();
+      expect(listeners.get('kill')?.size ?? 0).toBe(0);
+      delete mockSigma.webGLContexts;
+    });
   });
 
   describe('T-16b: probeWebGLAvailability', () => {
@@ -203,6 +238,19 @@ describe('WebGLContextGuard & WebGL Resilience (T-16a / T-16b)', () => {
       expect(probeWebGLAvailability()).toBe(true);
       expect(getExtension).toHaveBeenCalledWith('WEBGL_lose_context');
       expect(loseContext).toHaveBeenCalledTimes(1);
+    });
+
+    it('returns false without calling loseContext when gl.isContextLost() is true', () => {
+      const loseContext = vi.fn();
+      const getExtension = vi.fn(() => ({ loseContext }));
+      vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue({
+        isContextLost: () => true,
+        getExtension,
+      } as unknown as RenderingContext);
+
+      expect(probeWebGLAvailability()).toBe(false);
+      expect(getExtension).not.toHaveBeenCalled();
+      expect(loseContext).not.toHaveBeenCalled();
     });
   });
 
@@ -240,9 +288,8 @@ describe('WebGLContextGuard & WebGL Resilience (T-16a / T-16b)', () => {
 
       const { container } = render(<CortexGraph {...baseProps} />);
 
-      expect(
-        screen.getByText(/WebGL unavailable.*enable hardware acceleration or close unused WebGL tabs/i),
-      ).toBeInTheDocument();
+      expect(screen.getByText('Restoring WebGL canvas…')).toBeInTheDocument();
+      expect(screen.getByRole('button', { name: /retry/i })).toBeInTheDocument();
       expect(
         container.innerHTML.includes('#080d17') || container.innerHTML.includes('rgb(8, 13, 23)'),
       ).toBe(true);
@@ -295,6 +342,214 @@ describe('WebGLContextGuard & WebGL Resilience (T-16a / T-16b)', () => {
       expect(screen.getByText(/WebGL unavailable/i)).toBeInTheDocument();
       expect(screen.getByRole('button', { name: /retry/i })).toBeInTheDocument();
       consoleErrorSpy.mockRestore();
+    });
+
+    it('shows restoring state without timers while hidden, then auto-remounts on wake', () => {
+      vi.useFakeTimers();
+      const origVis = Object.getOwnPropertyDescriptor(document, 'visibilityState');
+      let visibilityState: DocumentVisibilityState = 'visible';
+      Object.defineProperty(document, 'visibilityState', { configurable: true, get: () => visibilityState });
+      const getContextSpy = vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue({
+        getExtension: () => ({ loseContext: vi.fn() }),
+      } as unknown as RenderingContext);
+
+      try {
+        render(<CortexGraph {...baseProps} />);
+        expect(sigmaHarness.mountCount).toBe(1);
+
+        visibilityState = 'hidden';
+        getContextSpy.mockReturnValue(null);
+        act(() => { dispatchBurst(sigmaHarness.canvases); });
+
+        expect(screen.queryByTestId('sigma-container')).toBeNull();
+        expect(screen.getByText('Restoring WebGL canvas…')).toBeInTheDocument();
+        const probesWhileHidden = getContextSpy.mock.calls.length;
+
+        act(() => { vi.advanceTimersByTime(60_000); });
+        expect(getContextSpy.mock.calls.length).toBe(probesWhileHidden);
+        expect(sigmaHarness.mountCount).toBe(1);
+
+        visibilityState = 'visible';
+        getContextSpy.mockReturnValue({
+          getExtension: () => ({ loseContext: vi.fn() }),
+        } as unknown as RenderingContext);
+        act(() => { document.dispatchEvent(new Event('visibilitychange')); });
+
+        expect(screen.getByTestId('sigma-container')).toBeInTheDocument();
+        expect(sigmaHarness.mountCount).toBe(2);
+      } finally {
+        if (origVis) Object.defineProperty(document, 'visibilityState', origVis);
+        vi.useRealTimers();
+      }
+    });
+
+    it('auto-recovers WebGLErrorBoundary via resetKey and stops after MAX_REMOUNTS persistent throws', () => {
+      vi.useFakeTimers();
+      const consoleErrorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+      vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue({
+        getExtension: () => ({ loseContext: vi.fn() }),
+      } as unknown as RenderingContext);
+
+      try {
+        sigmaHarness.throwOnMount = true;
+        const { unmount } = render(<CortexGraph {...baseProps} />);
+        expect(screen.getByText('Restoring WebGL canvas…')).toBeInTheDocument();
+        expect(screen.getByRole('button', { name: /retry/i })).toBeInTheDocument();
+
+        // Transient throw heals on first backoff probe (250ms)
+        sigmaHarness.throwOnMount = false;
+        act(() => { vi.advanceTimersByTime(250); });
+        expect(screen.getByTestId('sigma-container')).toBeInTheDocument();
+        unmount();
+
+        // Persistent throws stop after MAX_REMOUNTS = 3 retries
+        sigmaHarness.throwOnMount = true;
+        const probeSpy = vi.spyOn(HTMLCanvasElement.prototype, 'getContext');
+        render(<CortexGraph {...baseProps} />);
+        const initialProbes = probeSpy.mock.calls.length;
+        act(() => { vi.advanceTimersByTime(250); });
+        act(() => { vi.advanceTimersByTime(500); });
+        act(() => { vi.advanceTimersByTime(1000); });
+        const afterCapProbes = probeSpy.mock.calls.length;
+        expect(afterCapProbes).toBeGreaterThan(initialProbes);
+        act(() => { vi.advanceTimersByTime(30_000); });
+        expect(probeSpy.mock.calls.length).toBe(afterCapProbes);
+        expect(screen.getByText(/WebGL unavailable/i)).toBeInTheDocument();
+      } finally {
+        consoleErrorSpy.mockRestore();
+        vi.useRealTimers();
+      }
+    });
+
+    it('resets remountCount after STABLE_RESET_MS so 4+ spaced sleep/wake cycles recover cleanly', () => {
+      vi.useFakeTimers();
+      vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue({
+        getExtension: () => ({ loseContext: vi.fn() }),
+      } as unknown as RenderingContext);
+
+      try {
+        render(<CortexGraph {...baseProps} />);
+        expect(sigmaHarness.mountCount).toBe(1);
+
+        for (let cycle = 1; cycle <= 5; cycle++) {
+          const before = sigmaHarness.mountCount;
+          act(() => { dispatchBurst(sigmaHarness.canvases); });
+          expect(sigmaHarness.mountCount).toBe(before + 1);
+          expect(screen.getByTestId('sigma-container')).toBeInTheDocument();
+          act(() => { vi.advanceTimersByTime(10_000); });
+        }
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it('recovers from !webglOk when window focus fires and WebGL becomes available', () => {
+      const getContextSpy = vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue(null);
+      render(<CortexGraph {...baseProps} />);
+      expect(screen.queryByTestId('sigma-container')).toBeNull();
+
+      getContextSpy.mockReturnValue({ getExtension: () => ({ loseContext: vi.fn() }) } as unknown as RenderingContext);
+      act(() => { window.dispatchEvent(new Event('focus')); });
+      expect(screen.getByTestId('sigma-container')).toBeInTheDocument();
+    });
+
+    it('cancels STABLE_RESET_MS when webglcontextlost starts inside 10s before cooldownMs completes', () => {
+      vi.useFakeTimers();
+      vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue({
+        getExtension: () => ({ loseContext: vi.fn() }),
+      } as unknown as RenderingContext);
+
+      try {
+        render(<CortexGraph {...baseProps} cooldownMs={500} />);
+        // Drive remountCount to 3 (1 -> 2 -> 3)
+        for (let i = 0; i < 3; i++) {
+          act(() => { dispatchBurst(sigmaHarness.canvases); vi.advanceTimersByTime(500); });
+        }
+        expect(screen.getByTestId('sigma-container')).toBeInTheDocument();
+
+        // Advance to 9,800ms, then start 4th loss burst (cooldown finishes at 10,300ms > 10,000ms)
+        act(() => { vi.advanceTimersByTime(9_800); });
+        act(() => { dispatchBurst(sigmaHarness.canvases); });
+        act(() => { vi.advanceTimersByTime(500); });
+
+        // Stable reset must NOT have fired at 10,000ms; 4th loss exceeds MAX_REMOUNTS = 3
+        expect(screen.queryByTestId('sigma-container')).toBeNull();
+        expect(screen.getByText(/WebGL unavailable/i)).toBeInTheDocument();
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it('changing cooldownMs mid-cooldown does not cancel pending callback or forget lostLayers', () => {
+      vi.useFakeTimers();
+      const listeners = new Map<string, Set<() => void>>();
+      const mockSigma = sigmaHarness.sigmaMock as unknown as {
+        webGLContexts?: Record<string, { isContextLost: () => boolean }>;
+      };
+      mockSigma.webGLContexts = {
+        edges: { isContextLost: () => false },
+        nodes: { isContextLost: () => false },
+      };
+      sigmaHarness.sigmaMock.on.mockImplementation((event: string, cb: () => void) => {
+        const set = listeners.get(event) ?? new Set<() => void>();
+        set.add(cb);
+        listeners.set(event, set);
+      });
+      sigmaHarness.sigmaMock.off.mockImplementation((event: string, cb: () => void) => {
+        listeners.get(event)?.delete(cb);
+      });
+
+      try {
+        const onContextLost = vi.fn();
+        const { rerender, unmount } = render(<WebGLContextGuard onContextLost={onContextLost} cooldownMs={500} />);
+        sigmaHarness.canvases.edges.dispatchEvent(new Event('webglcontextlost', { cancelable: true }));
+
+        rerender(<WebGLContextGuard onContextLost={onContextLost} cooldownMs={1000} />);
+        vi.advanceTimersByTime(500);
+        expect(onContextLost).toHaveBeenCalledTimes(1);
+
+        for (const cb of listeners.get('kill') ?? []) cb();
+        expect(mockSigma.webGLContexts.edges).toBeUndefined();
+        expect(mockSigma.webGLContexts.nodes).toBeDefined();
+        unmount();
+      } finally {
+        delete mockSigma.webGLContexts;
+        vi.useRealTimers();
+      }
+    });
+
+    it('schedules full backoff sequence starting at 250ms after an immediate wake probe fails', () => {
+      vi.useFakeTimers();
+      const origVis = Object.getOwnPropertyDescriptor(document, 'visibilityState');
+      let visibilityState: DocumentVisibilityState = 'visible';
+      Object.defineProperty(document, 'visibilityState', { configurable: true, get: () => visibilityState });
+      const getContextSpy = vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue({
+        getExtension: () => ({ loseContext: vi.fn() }),
+      } as unknown as RenderingContext);
+
+      try {
+        render(<CortexGraph {...baseProps} />);
+        visibilityState = 'hidden';
+        getContextSpy.mockReturnValue(null);
+        act(() => { dispatchBurst(sigmaHarness.canvases); });
+
+        // Wake while WebGL is still unavailable -> immediate probe(0) fails, next attempt at 250ms
+        visibilityState = 'visible';
+        getContextSpy.mockClear();
+        act(() => { document.dispatchEvent(new Event('visibilitychange')); });
+        const afterWake = getContextSpy.mock.calls.length;
+        expect(afterWake).toBeGreaterThan(0);
+
+        act(() => { vi.advanceTimersByTime(249); });
+        expect(getContextSpy.mock.calls.length).toBe(afterWake);
+
+        getContextSpy.mockReturnValue({ getExtension: () => ({ loseContext: vi.fn() }) } as unknown as RenderingContext);
+        act(() => { vi.advanceTimersByTime(1); });
+        expect(screen.getByTestId('sigma-container')).toBeInTheDocument();
+      } finally {
+        if (origVis) Object.defineProperty(document, 'visibilityState', origVis);
+        vi.useRealTimers();
+      }
     });
   });
 

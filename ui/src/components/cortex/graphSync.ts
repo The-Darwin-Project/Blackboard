@@ -3,7 +3,7 @@
 // 1. [Constraint]: Pure MultiGraph in-place diffing + WebGL probe (kept in .ts for ESLint react-refresh).
 // 2. [Pattern]: Enforces all 4 LRU working-set invariants: preserve materializedNodes & pulse edges,
 //    reconcile cold-start collisions, recount typeCounts & rebuildMerge on remount, atomic evictLru trim.
-// 3. [Gotcha]: probeWebGLAvailability immediately releases scratch context via WEBGL_lose_context.
+// 3. [Gotcha]: probeWebGLAvailability skips loseContext() on already-lost contexts to avoid noisy warnings.
 // 4. [Pattern]: precomputeHullBuckets + createCachedBucketHullComputer skip non-hull nodes and cache
 //    convex hulls across camera pan/zoom/hover frames via a fast numeric coordinate signature.
 import type { MultiGraph } from 'graphology';
@@ -31,13 +31,16 @@ export interface WorkingSetRefs {
   lastPulse: Map<string, number>;
 }
 
-/** Pre-mount WebGL capability probe; releases the scratch context immediately. */
+/** Pre-mount WebGL capability probe; releases healthy scratch contexts immediately. */
 export function probeWebGLAvailability(): boolean {
   try {
     const canvas = document.createElement('canvas');
-    const gl = canvas.getContext('webgl2') ?? canvas.getContext('webgl');
+    const gl = (canvas.getContext('webgl2')
+      ?? canvas.getContext('webgl')
+      ?? canvas.getContext('experimental-webgl')) as WebGLRenderingContext | null;
     if (!gl) return false;
-    (gl as WebGLRenderingContext).getExtension?.('WEBGL_lose_context')?.loseContext();
+    if (typeof gl.isContextLost === 'function' && gl.isContextLost()) return false;
+    gl.getExtension?.('WEBGL_lose_context')?.loseContext();
     return true;
   } catch {
     return false;
