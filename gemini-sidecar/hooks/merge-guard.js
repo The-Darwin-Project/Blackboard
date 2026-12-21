@@ -50,6 +50,9 @@
 //    GNU long options in WRAP resolve via resolveGnuLongOpt() and fail closed on unknown/ambiguous `--` prefixes;
 //    xargs/parallel set stdinArgs (gh/glab/http always guarded; git guarded unless XARGS_GIT_OK subcommand);
 //    su/script -c, `sudo -s 'cmd'` and `bash -s` are handled in analyzeTokens. `--readonly <role>` exposes ../roles.js.
+//    extractShellWrapperPayload carve-outs: non-piped shell `--version`/`--help`, POSIX `-n` noexec syntax checks
+//    (without `-i`/`-o`/`-O`/`-c`/`-s`/stdin/splittable target), and dynamic `$var` script operands statically
+//    resolved from `assigned` when quoted (`!splittable`) or literal-prefixed (`/^[^-+$`\s*?[{[]/`).
 // 10. [Contract]: Operational classification is a READ ALLOWLIST per binary (kubectl/oc/helm/argocd/kargo/tkn): anything not
 //    a known read verb/sub-verb is 'operational', value-taking flags before the verb cannot hide it, and a dynamic verb
 //    ($VERB, "$@") is guarded like a dynamic git/gh/glab subcommand. Extend the *_READ sets to unguard a new read verb.
@@ -876,6 +879,7 @@ function extractShellWrapperPayload(bin, rest, pipedStdin = false, assigned = []
     let cFlag = false;
     let sFlag = false;
     let nFlag = false;
+    let iSeen = false;
     let oSeen = false;
     let sawDashDash = false;
     const operands = [];
@@ -896,6 +900,7 @@ function extractShellWrapperPayload(bin, rest, pipedStdin = false, assigned = []
         if (/^[-+][A-Za-z]+$/.test(a)) {
           if (a.includes('c')) cFlag = true;
           if (a.includes('s')) sFlag = true;
+          if (a.includes('i')) iSeen = true;
           if (a.includes('o') || a.includes('O')) oSeen = true;
           if (a[0] === '-' && a.includes('n')) nFlag = true;
           if (a[0] === '+' && a.includes('n')) nFlag = false;
@@ -913,18 +918,24 @@ function extractShellWrapperPayload(bin, rest, pipedStdin = false, assigned = []
       return operands.length > 0 ? { kind: 'inline', script: operands[0] } : { kind: 'unseen' };
     }
     if (sFlag || operands.length === 0) return { kind: 'unseen' };
+    const isOpaqueScript = (p) => OPAQUE_FD_PATH_RE.test(p) || OPAQUE_FD_PATH_RE.test(path.posix.normalize(p));
     const scriptFile = operands[0];
-    if (OPAQUE_FD_PATH_RE.test(scriptFile) || scriptFile === '-') return { kind: 'unseen' };
-    if (nFlag && !oSeen && !pipedStdin && POSIX_NOEXEC_SHELLS.has(bin) && (sawDashDash || operands.length === 1) && !isSplittable(scriptFile)) {
+    if (isOpaqueScript(scriptFile) || scriptFile === '-') return { kind: 'unseen' };
+    if (nFlag && !iSeen && !oSeen && !pipedStdin && POSIX_NOEXEC_SHELLS.has(bin) && (sawDashDash || operands.length === 1) && !isSplittable(scriptFile)) {
       return { kind: 'file' };
     }
     if (DYN.test(scriptFile)) {
-      if (!pipedStdin && Array.isArray(assigned) && assigned.length > 0) {
+      const splittable = isSplittable(scriptFile);
+      const emptyFallback = scriptFile.replace(/\$(?:\{[A-Za-z_][A-Za-z0-9_]*\}|[A-Za-z_][A-Za-z0-9_]*)/g, '');
+      const safeEmpty = !splittable || (
+        /^[^-+$`\s*?[{[]/.test(scriptFile) && emptyFallback && emptyFallback !== '-'
+        && !emptyFallback.startsWith('-') && !emptyFallback.startsWith('+') && !DYN.test(emptyFallback) && !isOpaqueScript(emptyFallback)
+      );
+      if (safeEmpty && !pipedStdin && Array.isArray(assigned) && assigned.length > 0) {
         const { map } = parseAssignedEntries(assigned);
         const res = expandVarCandidates(scriptFile, map);
-        const splittable = isSplittable(scriptFile);
         if (!res.unsafe && res.vals.length > 0 && res.vals.every((v) => v && v !== '-' && !v.startsWith('-') && !v.startsWith('+')
-          && (!splittable || !/[\s*?[]/.test(v)) && !DYN.test(v) && !OPAQUE_FD_PATH_RE.test(v))) {
+          && (!splittable || !/[\s*?[]/.test(v)) && !DYN.test(v) && !isOpaqueScript(v))) {
           return { kind: 'file' };
         }
       }

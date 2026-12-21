@@ -136,6 +136,9 @@ describe('evt-4bcf38e0 keep-greens: benign shell inspection, syntax checks, and 
     'grep -n "GIT_ASKPASS\\|SSH_ASKPASS\\|GIT_SSH_COMMAND" pipelines/update-bundle.yaml',
     'printf "see GIT_ASKPASS\\n"',
     'export FOO="$BAR"',
+    'grep -n "export\\|env\\|for\\|GIT_CONFIG_GLOBAL" pipelines/update-bundle.yaml',
+    'env FOO=bar true',
+    'read -r line <<< "$data"',
   ];
 
   for (const cmd of keepGreens) {
@@ -163,6 +166,16 @@ describe('evt-4bcf38e0 adversarial guards: shell exec bypasses and GIT_* env mut
     'env GIT_CONFIG_GLOBAL=/tmp/evil git status',
     'export GIT_CONFIG_GLOBAL=/tmp/evil',
     'GIT_CONFIG_COUNT=1; export GIT_CONFIG_COUNT',
+    'f=x.sh bash $f -c "git merge main"',
+    'env f=x.sh bash $f -c "git merge main"',
+    'f=x.sh true; bash $f -c "git merge main"',
+    'for f in x.sh; do :; done; unset f; bash $f -c "git merge main"',
+    'bash $f -c "git merge main"; f=x.sh',
+    '(f=x.sh); bash $f -c "git merge main"',
+    'false && f=x.sh; bash $f -c "git merge main"',
+    't=foo; unset t; bash /dev/$t/stdin',
+    'bash -n -i "$f"',
+    'bash -ni "$f"',
   ];
 
   for (const cmd of guardedAllSurfaces) {
@@ -179,6 +192,20 @@ describe('evt-4bcf38e0 adversarial guards: shell exec bypasses and GIT_* env mut
     'select GIT_ASKPASS in /tmp/evil; do break; done',
     '(( GIT_CONFIG_COUNT = 1 ))',
     'printf -vGIT_ASKPASS /tmp/evil',
+    'n=GIT_CONFIG_GLOBAL; env "$n=/tmp/gc" git status',
+    'n=GIT_ASKPASS; read $n <<< /tmp/evil',
+    'a=GIT_; b=ASKPASS; read "${a}${b}" <<< /tmp/evil',
+    'mapfile -t "$n" <<< /tmp/evil',
+    'for GIT_ASKPASS in /tmp/evil; do break; done',
+    '(( GIT_CONFIG_COUNT++ ))',
+    'let "GIT_CONFIG_COUNT++"',
+    'n=GIT_ASKPASS; declare -n r=$n; r=/tmp/evil; export r',
+    'n=GIT_ASKPASS; : "${!n:=/tmp/evil}"',
+    'builtin printf -v "$r" /tmp/evil',
+    'a=GIT_; b=ASKPASS; env "${a}${b}=/tmp/evil" git status',
+    'a=GIT_; b=ASKPASS; declare -n r="${a}${b}"; r=/tmp/evil; export r',
+    'a=GIT_; b=ASKPASS; read -p ">" "${a}${b}" <<< /tmp/evil',
+    'a=GIT_; b=ASKPASS; let "${a}${b}=1"',
   ];
 
   for (const cmd of guardedReadOnlyHooks) {
