@@ -4,7 +4,8 @@
 #    (one consumer of darwin:archive:* queues -- never scale >1). Requires in-chart or external PostgreSQL (fail guard).
 # 2. [Pattern]: Brain image + `python src/archivist_worker.py`; app: darwin-archivist via darwin.archivistSelectorLabels
 #    (admitted by networkpolicy-{redis,postgres,qdrant}.yaml). D8 env via darwin.tenancyEnv (no TRUSTED_PROXY_SECRET).
-# 3. [Gotcha]: KG_POSTGRES_PASSWORD MUST precede KG_POSTGRES_URL ($(VAR) expansion only sees earlier env entries).
+# 3. [Gotcha]: Stage 1 (archive.roles.enabled=false): KG_POSTGRES_PASSWORD < KG_POSTGRES_URL ($(VAR) expansion
+#    only sees earlier env entries). Stage 2 (enabled=true): discrete KG_POSTGRES_* only (no URL, no owner secret).
 #    Liveness = progress watchdog mtime of /tmp/.archivist_healthy (touched by the worker loop), not an HTTP port.
 {{- $aw := .Values.archivistWorker | default dict }}
 {{- if $aw.enabled }}
@@ -14,6 +15,7 @@
 {{- if not (or $pg.enabled (.Values.knowledgeGraph | default dict).enabled $pg.host) }}
 {{- fail "archivistWorker.enabled=true requires postgres.enabled=true, knowledgeGraph.enabled=true, or an explicit postgres.host (darwin-archivist writes the darwin_events cold archive)" }}
 {{- end }}
+{{- include "darwin.validateArchiveRoles" . }}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -64,15 +66,9 @@ spec:
               value: "http://{{ .Release.Name }}-qdrant:{{ .Values.qdrant.port }}"
             {{- end }}
             {{- if .Values.knowledgeGraph.enabled }}
-            - name: KG_POSTGRES_PASSWORD
-              valueFrom:
-                secretKeyRef:
-                  name: {{ include "darwin.postgresSecretName" . }}
-                  key: password
-            - name: KG_POSTGRES_URL
-              value: {{ .Values.knowledgeGraph.url | default (printf "postgresql://darwin:$(KG_POSTGRES_PASSWORD)@%s-kg-postgres:5432/%s" .Release.Name .Values.knowledgeGraph.database) | quote }}
+            {{- include "darwin.archivistKgPgEnv" . | nindent 12 }}
             {{- end }}
-            {{- include "darwin.archivePgEnv" . | nindent 12 }}
+            {{- include "darwin.archivePgEnvRw" . | nindent 12 }}
             {{- include "darwin.tenancyEnv" . | nindent 12 }}
             - name: ARCHIVIST_WORKER_EXTERNAL
               value: "true"

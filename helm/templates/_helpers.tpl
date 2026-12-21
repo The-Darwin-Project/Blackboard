@@ -101,26 +101,105 @@ Usage: {{ include "darwin.tenancyEnv" . | nindent 12 }}
 {{- end }}
 
 {{/*
-Cold-archive PostgreSQL env (darwin_events DB on the shared PG16) for Brain (read-only fallback) and darwin-archivist.
-Rendered only when an in-chart or external PostgreSQL is configured.
-Usage: {{ include "darwin.archivePgEnv" . | nindent 12 }}
+Strict boolean true check: returns "true" only for boolean true or trimmed case-insensitive "true".
+Prevents --set-string flag=false from evaluating truthy in Go templates.
 */}}
-{{- define "darwin.archivePgEnv" -}}
-{{- $pg := .Values.postgres | default dict -}}
-{{- if or $pg.enabled (.Values.knowledgeGraph | default dict).enabled $pg.host -}}
+{{- define "darwin.isTrue" -}}
+{{- if eq (toString . | trim | lower) "true" -}}true{{- end -}}
+{{- end -}}
+
+{{/*
+Cold-archive PostgreSQL env (darwin_events DB on the shared PG16) for Brain (read-only) and darwin-archivist (read-write).
+When archive.roles.enabled=false (Stage 1), both use legacy owner 'darwin' + darwin.postgresSecretName.
+*/}}
+{{- define "darwin.archivePgEnvFor" -}}
+{{- $root := .root -}}
+{{- $pg := $root.Values.postgres | default dict -}}
+{{- $pgHost := trim (toString ($pg.host | default "")) -}}
+{{- $pgOn := eq (include "darwin.isTrue" $pg.enabled) "true" -}}
+{{- $kgOn := eq (include "darwin.isTrue" ($root.Values.knowledgeGraph | default dict).enabled) "true" -}}
+{{- if or $pgOn $kgOn (ne $pgHost "") -}}
+{{- $archive := $root.Values.archive | default dict -}}
+{{- $rolesRaw := get $archive "roles" -}}
+{{- if and (not (kindIs "invalid" $rolesRaw)) (not (kindIs "map" $rolesRaw)) -}}
+{{- fail "archive.roles must be a mapping" -}}
+{{- end -}}
+{{- $roles := $rolesRaw | default dict -}}
+{{- $user := "darwin" -}}
+{{- $secret := include "darwin.postgresSecretName" $root -}}
+{{- if eq (include "darwin.isTrue" $roles.enabled) "true" -}}
+{{- if eq .role "rw" -}}
+{{- $user = trim (toString (($roles.rw | default dict).user | default "")) -}}
+{{- $secret = include "darwin.archiveRwSecretName" $root -}}
+{{- else -}}
+{{- $user = trim (toString (($roles.ro | default dict).user | default "")) -}}
+{{- $secret = include "darwin.archiveRoSecretName" $root -}}
+{{- end -}}
+{{- end -}}
 - name: ARCHIVE_PG_HOST
-  value: {{ $pg.host | default (printf "%s-kg-postgres" .Release.Name) | quote }}
+  value: {{ $pgHost | default (printf "%s-kg-postgres" $root.Release.Name) | quote }}
 - name: ARCHIVE_PG_PORT
   value: "5432"
 - name: ARCHIVE_PG_DB
-  value: {{ (.Values.archive | default dict).database | default "darwin_events" | quote }}
+  value: {{ $archive.database | default "darwin_events" | quote }}
 - name: ARCHIVE_PG_USER
-  value: "darwin"
+  value: {{ $user | quote }}
 - name: ARCHIVE_PG_PASSWORD
+  valueFrom:
+    secretKeyRef:
+      name: {{ $secret }}
+      key: password
+{{- end -}}
+{{- end }}
+
+{{- define "darwin.archivePgEnvRo" -}}
+{{- include "darwin.archivePgEnvFor" (dict "root" . "role" "ro") -}}
+{{- end }}
+
+{{- define "darwin.archivePgEnvRw" -}}
+{{- include "darwin.archivePgEnvFor" (dict "root" . "role" "rw") -}}
+{{- end }}
+
+{{/*
+Knowledge Graph PostgreSQL env for darwin-archivist.
+Stage 1 (archive.roles.enabled=false): legacy KG_POSTGRES_PASSWORD < KG_POSTGRES_URL (owner 'darwin').
+Stage 2 (archive.roles.enabled=true): discrete KG_POSTGRES_{HOST,PORT,DB,USER,PASSWORD} only (no URL, no owner secret).
+*/}}
+{{- define "darwin.archivistKgPgEnv" -}}
+{{- $kg := .Values.knowledgeGraph | default dict -}}
+{{- if eq (include "darwin.isTrue" $kg.enabled) "true" -}}
+{{- $pg := .Values.postgres | default dict -}}
+{{- $archive := .Values.archive | default dict -}}
+{{- $rolesRaw := get $archive "roles" -}}
+{{- if and (not (kindIs "invalid" $rolesRaw)) (not (kindIs "map" $rolesRaw)) -}}
+{{- fail "archive.roles must be a mapping" -}}
+{{- end -}}
+{{- $roles := $rolesRaw | default dict -}}
+{{- $db := $kg.database | default "knowledge_graph" -}}
+{{- $host := (trim (toString ($pg.host | default ""))) | default (printf "%s-kg-postgres" .Release.Name) -}}
+{{- if eq (include "darwin.isTrue" $roles.enabled) "true" -}}
+- name: KG_POSTGRES_HOST
+  value: {{ $host | quote }}
+- name: KG_POSTGRES_PORT
+  value: "5432"
+- name: KG_POSTGRES_DB
+  value: {{ $db | quote }}
+- name: KG_POSTGRES_USER
+  value: {{ trim (toString (($roles.kgRw | default dict).user | default "")) | quote }}
+- name: KG_POSTGRES_PASSWORD
+  valueFrom:
+    secretKeyRef:
+      name: {{ include "darwin.kgRwSecretName" . }}
+      key: password
+{{- else -}}
+- name: KG_POSTGRES_PASSWORD
   valueFrom:
     secretKeyRef:
       name: {{ include "darwin.postgresSecretName" . }}
       key: password
+- name: KG_POSTGRES_URL
+  value: {{ $kg.url | default (printf "postgresql://darwin:$(KG_POSTGRES_PASSWORD)@%s:5432/%s" $host $db) | quote }}
+{{- end -}}
 {{- end -}}
 {{- end }}
 
@@ -259,7 +338,121 @@ Shared PostgreSQL Secret name containing 'password' key.
 Precedence: postgres.existingSecret -> knowledgeGraph.secretName -> {release}-kg-postgres.
 */}}
 {{- define "darwin.postgresSecretName" -}}
-{{- (.Values.postgres | default dict).existingSecret | default ((.Values.knowledgeGraph | default dict).secretName | default (printf "%s-kg-postgres" .Release.Name)) -}}
+{{- $pgExt := trim (toString ((.Values.postgres | default dict).existingSecret | default "")) -}}
+{{- $kgExt := trim (toString ((.Values.knowledgeGraph | default dict).secretName | default "")) -}}
+{{- $pgExt | default ($kgExt | default (printf "%s-kg-postgres" .Release.Name)) -}}
+{{- end -}}
+
+{{/*
+Least-privilege PostgreSQL role Secret names (VMER-3022).
+*/}}
+{{- define "darwin.archiveRwSecretName" -}}
+{{- $r := (((.Values.archive | default dict).roles | default dict).rw | default dict) -}}
+{{- (trim (toString ($r.existingSecret | default ""))) | default (printf "%s-archive-rw" .Release.Name) -}}
+{{- end -}}
+
+{{- define "darwin.archiveRoSecretName" -}}
+{{- $r := (((.Values.archive | default dict).roles | default dict).ro | default dict) -}}
+{{- (trim (toString ($r.existingSecret | default ""))) | default (printf "%s-archive-ro" .Release.Name) -}}
+{{- end -}}
+
+{{- define "darwin.kgRwSecretName" -}}
+{{- $r := (((.Values.archive | default dict).roles | default dict).kgRw | default dict) -}}
+{{- (trim (toString ($r.existingSecret | default ""))) | default (printf "%s-kg-rw" .Release.Name) -}}
+{{- end -}}
+
+{{/*
+Fail-closed validation for archive.roles (VMER-3022, D-1/D-3/D-5). No-op when archive.roles.enabled=false.
+Usage: {{ include "darwin.validateArchiveRoles" . }}
+*/}}
+{{- define "darwin.validateArchiveRoles" -}}
+{{- $archive := .Values.archive | default dict -}}
+{{- $rolesRaw := get $archive "roles" -}}
+{{- if and (not (kindIs "invalid" $rolesRaw)) (not (kindIs "map" $rolesRaw)) -}}
+{{- fail "archive.roles must be a mapping" -}}
+{{- end -}}
+{{- $roles := $rolesRaw | default dict -}}
+{{- if eq (include "darwin.isTrue" $roles.enabled) "true" -}}
+{{- $pg := .Values.postgres | default dict -}}
+{{- $kg := .Values.knowledgeGraph | default dict -}}
+{{- $pgHost := trim (toString ($pg.host | default "")) -}}
+{{- $pgEnabled := eq (include "darwin.isTrue" $pg.enabled) "true" -}}
+{{- $kgEnabled := eq (include "darwin.isTrue" $kg.enabled) "true" -}}
+{{- $createSecrets := eq (include "darwin.isTrue" $roles.createSecrets) "true" -}}
+{{- if not (or $pgEnabled $kgEnabled (ne $pgHost "")) -}}
+{{- fail "archive.roles.enabled=true requires postgres.enabled=true, knowledgeGraph.enabled=true, or non-empty postgres.host" -}}
+{{- end -}}
+{{- if ne (trim (toString ($kg.url | default ""))) "" -}}
+{{- fail "archive.roles.enabled=true forbids knowledgeGraph.url (D-1/D-5); use postgres.host + knowledgeGraph.database + archive.roles.kgRw.existingSecret" -}}
+{{- end -}}
+{{- $iamDb := trim (toString ($pg.iamDatabase | default "darwin_iam")) -}}
+{{- $archiveDb := trim (toString ($archive.database | default "darwin_events")) -}}
+{{- $kgDb := trim (toString ($kg.database | default "knowledge_graph")) -}}
+{{- $sysDbs := list "postgres" "template0" "template1" -}}
+{{- $seenDbs := dict -}}
+{{- range $dd := list
+  (dict "key" "postgres.iamDatabase" "val" $iamDb)
+  (dict "key" "archive.database" "val" $archiveDb)
+  (dict "key" "knowledgeGraph.database" "val" $kgDb)
+-}}
+{{- $dbLower := lower $dd.val -}}
+{{- if has $dbLower $sysDbs -}}
+{{- fail (printf "%s=%q is forbidden: cannot use system database (%s)" $dd.key $dd.val (join ", " $sysDbs)) -}}
+{{- end -}}
+{{- if hasKey $seenDbs $dbLower -}}
+{{- fail (printf "%s=%q collides with %s (databases must be distinct, case-insensitive)" $dd.key $dd.val (get $seenDbs $dbLower)) -}}
+{{- end -}}
+{{- $_ := set $seenDbs $dbLower $dd.key -}}
+{{- end -}}
+{{- $roleDefs := list
+  (dict "key" "rw" "cfg" ($roles.rw | default dict) "required" true "resolved" (trim (include "darwin.archiveRwSecretName" .)))
+  (dict "key" "ro" "cfg" ($roles.ro | default dict) "required" true "resolved" (trim (include "darwin.archiveRoSecretName" .)))
+  (dict "key" "kgRw" "cfg" ($roles.kgRw | default dict) "required" $kgEnabled "resolved" (trim (include "darwin.kgRwSecretName" .)))
+-}}
+{{- $ownerSec := trim (include "darwin.postgresSecretName" .) -}}
+{{- $seenUsers := dict -}}
+{{- $seenSecs := dict -}}
+{{- $reserved := list "darwin" "postgres" "public" -}}
+{{- range $rd := $roleDefs -}}
+{{- $user := trim (toString ($rd.cfg.user | default "")) -}}
+{{- $ext := trim (toString ($rd.cfg.existingSecret | default "")) -}}
+{{- $hasPw := and (hasKey $rd.cfg "password") (not (kindIs "invalid" (get $rd.cfg "password"))) -}}
+{{- $pwRaw := "" -}}
+{{- if $hasPw -}}
+{{- $pwRaw = toString (get $rd.cfg "password") -}}
+{{- end -}}
+{{- $pw := trim $pwRaw -}}
+{{- if and (ne $pw "") (or (not $createSecrets) (ne $ext "")) -}}
+{{- fail (printf "archive.roles.%s.password must be empty when createSecrets=false or existingSecret is set" $rd.key) -}}
+{{- end -}}
+{{- if and $createSecrets (ne $pwRaw "") (eq $pw "") -}}
+{{- fail (printf "archive.roles.%s.password must not be whitespace-only" $rd.key) -}}
+{{- end -}}
+{{- if and $rd.required (eq $ext "") (or (not $createSecrets) (ne $pgHost "")) -}}
+{{- fail (printf "archive.roles.%s.existingSecret is required when archive.roles.enabled=true with createSecrets=false or external postgres.host" $rd.key) -}}
+{{- end -}}
+{{- if not (regexMatch "^[a-zA-Z_][a-zA-Z0-9_]{0,62}$" $user) -}}
+{{- fail (printf "archive.roles.%s.user=%q is invalid: must match ^[a-zA-Z_][a-zA-Z0-9_]{0,62}$" $rd.key $user) -}}
+{{- end -}}
+{{- $uLower := lower $user -}}
+{{- if or (has $uLower $reserved) (hasPrefix "pg_" $uLower) -}}
+{{- fail (printf "archive.roles.%s.user=%q is reserved or matches owner role" $rd.key $user) -}}
+{{- end -}}
+{{- if hasKey $seenUsers $uLower -}}
+{{- fail (printf "archive.roles.%s.user=%q duplicates archive.roles.%s.user (case-insensitive)" $rd.key $user (get $seenUsers $uLower)) -}}
+{{- end -}}
+{{- $_ := set $seenUsers $uLower $rd.key -}}
+{{- if $rd.required -}}
+{{- if eq $rd.resolved $ownerSec -}}
+{{- fail (printf "archive.roles.%s resolved secret %q collides with owner postgres Secret" $rd.key $rd.resolved) -}}
+{{- end -}}
+{{- if hasKey $seenSecs $rd.resolved -}}
+{{- fail (printf "archive.roles.%s resolved secret %q duplicates archive.roles.%s" $rd.key $rd.resolved (get $seenSecs $rd.resolved)) -}}
+{{- end -}}
+{{- $_ := set $seenSecs $rd.resolved $rd.key -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
 {{- end -}}
 
 {{/*
