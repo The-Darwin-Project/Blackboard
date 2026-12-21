@@ -1,13 +1,14 @@
 # BlackBoard/src/archivist_wiring.py
 # @ai-rules:
-# 1. [Pattern]: Composition root for the darwin-archivist worker: RW ArchiveDatabasePool -> PG repos ->
-#    SchemaGuard (forced boot ensure; consumer re-runs it lazily, rate-limited) -> consumer + sweeper.
-# 2. [Constraint]: Imported lazily by src/archivist_worker.main(); NEVER import src.agents.brain (only the
-#    Archivist module). Heavy imports stay inside build() so module import is side-effect free.
-# 3. [Pattern]: Every opened resource registers its async close() in `closers` (worker closes in reverse).
+# 1. [Pattern]: Composition root for darwin-archivist: RW ArchiveDatabasePool -> PG repos ->
+#    SchemaGuard (forced boot ensure, lazy rate-limited retry) -> consumer + sweeper.
+# 2. [Constraint]: Imported lazily by src/archivist_worker.main(); NEVER import src.agents.brain
+#    (only Archivist). Heavy imports stay inside build() so module import is side-effect free.
+# 3. [Pattern]: Every opened resource registers async close() in `closers` (closed in reverse).
 """darwin-archivist dependency wiring (VMER-2983)."""
 from __future__ import annotations
 
+import logging
 import os
 
 
@@ -23,10 +24,19 @@ async def build(redis, closers: list) -> tuple:
     pool = ap.ArchiveDatabasePool(read_only=False)
     closers.append(pool.close)
     events, reports = ep.PgEventArchiveRepository(pool), rp.PgReportArchiveRepository(pool)
-    guard = sg.SchemaGuard([events.ensure_schema, reports.ensure_schema])
+    guard = sg.SchemaGuard([events.ensure_schema])
     await guard.maybe_ensure(force=True)  # not ready -> consumer re-runs it lazily
     kg_store = None
-    if os.getenv("KG_POSTGRES_URL"):
+    if "KG_POSTGRES_HOST" in os.environ:
+        if os.environ["KG_POSTGRES_HOST"].strip():
+            from src.memory.knowledge_graph import KnowledgeGraphStore
+            kg_store = KnowledgeGraphStore(url="")
+            closers.append(kg_store.close)
+        else:
+            logging.getLogger("darwin.archivist.wiring").warning(
+                "KG_POSTGRES_HOST is set but blank; disabling KnowledgeGraphStore"
+            )
+    elif os.getenv("KG_POSTGRES_URL"):
         from src.memory.knowledge_graph import KnowledgeGraphStore
         kg_store = KnowledgeGraphStore(url=os.environ["KG_POSTGRES_URL"])
         closers.append(kg_store.close)

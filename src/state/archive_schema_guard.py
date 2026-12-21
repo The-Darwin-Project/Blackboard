@@ -1,11 +1,12 @@
 # BlackBoard/src/state/archive_schema_guard.py
 # @ai-rules:
-# 1. [Pattern]: H2 -- boot ensure_schema is NOT one-shot. Until a run succeeds (`ready`), maybe_ensure()
-#    retries lazily, rate-limited to one attempt per `min_interval_s` (default 30s > the 15s breaker
-#    reset, so the attempt runs as the half-open probe). ensure_schema itself holds the PG advisory lock.
-# 2. [Pattern]: observe(exc) flags `wedged` on 42P01/3D000 anywhere in the cause chain; only a successful
-#    ensure clears it. The worker touches the liveness file only while NOT wedged, so a pod stuck on a
-#    missing table/database fails liveness instead of requeueing forever behind a green probe.
+# 1. [Pattern]: H2 -- boot ensure_schema is NOT one-shot. Until a run succeeds (`ready`),
+#    maybe_ensure() retries lazily, rate-limited to one attempt per `min_interval_s` (default
+#    30s > the 15s breaker reset, so the attempt runs as the half-open probe). ensure_schema
+#    itself holds the PG advisory lock.
+# 2. [Pattern]: observe(exc) flags `wedged` on 42P01/3D000/42501/28000/28P01 anywhere in the
+#    cause chain; only a successful ensure clears it. The worker touches the liveness file only
+#    while NOT wedged, so a pod stuck on missing schema/auth fails liveness instead of looping.
 # 3. [Constraint]: No Redis; never import src.agents.*. Ensurers are zero-arg async callables.
 from __future__ import annotations
 
@@ -13,10 +14,11 @@ import logging
 import time
 from typing import Awaitable, Callable, Iterable
 
-from src.state.archive_outage import is_missing_schema
+from src.state.archive_outage import missing_schema_sqlstate
 
 logger = logging.getLogger("darwin.archive.schema")
 Ensurer = Callable[[], Awaitable[None]]
+_AUTH_PRIV_SQLSTATES = frozenset({"42501", "28000", "28P01"})
 
 
 class SchemaGuard:
@@ -32,12 +34,17 @@ class SchemaGuard:
         self.attempts = 0
 
     def observe(self, exc: BaseException) -> bool:
-        """Record a failure; True (and wedged) when it is a missing table/database error."""
-        if not is_missing_schema(exc):
+        """Record a failure; True (and wedged) on missing-schema or auth/privilege SQLSTATE."""
+        state = missing_schema_sqlstate(exc)
+        if state is None:
             return False
         if not self.wedged:
-            logger.error("archive schema missing (%s); will re-run ensure_schema",
-                         type(exc).__name__)
+            msg = (
+                "archive auth/privilege failure (sqlstate=%s, %s); will re-run ensure_schema"
+                if state in _AUTH_PRIV_SQLSTATES
+                else "archive schema missing (sqlstate=%s, %s); will re-run ensure_schema"
+            )
+            logger.error(msg, state, type(exc).__name__)
         self.ready, self.wedged = False, True
         return True
 

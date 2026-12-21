@@ -1,5 +1,6 @@
 # BlackBoard/helm/templates/deployment.yaml
 {{- include "darwin.validateSidecars" . }}
+{{- include "darwin.validateArchiveRoles" . }}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -209,14 +210,15 @@ spec:
             - name: QDRANT_URL
               value: "http://{{ .Release.Name }}-qdrant:{{ .Values.qdrant.port }}"
             {{- end }}
-            {{- if .Values.knowledgeGraph.enabled }}
+            {{- if eq (include "darwin.isTrue" ((.Values.knowledgeGraph | default dict).enabled)) "true" }}
+            {{- $pg := .Values.postgres | default dict }}
             - name: KG_POSTGRES_PASSWORD
               valueFrom:
                 secretKeyRef:
                   name: {{ include "darwin.postgresSecretName" . }}
                   key: password
             - name: KG_POSTGRES_URL
-              value: {{ .Values.knowledgeGraph.url | default (printf "postgresql://darwin:$(KG_POSTGRES_PASSWORD)@%s-kg-postgres:5432/%s" .Release.Name .Values.knowledgeGraph.database) | quote }}
+              value: {{ .Values.knowledgeGraph.url | default (printf "postgresql://darwin:$(KG_POSTGRES_PASSWORD)@%s:5432/%s" ((trim (toString ($pg.host | default ""))) | default (printf "%s-kg-postgres" .Release.Name)) .Values.knowledgeGraph.database) | quote }}
             {{- end }}
             # Closed-event archive tiering (VMER-2983): EXTERNAL=true moves archive/report ownership to darwin-archivist
             - name: ARCHIVIST_WORKER_EXTERNAL
@@ -226,7 +228,7 @@ spec:
             {{- $workerOn := eq (toString (.Values.archivistWorker | default dict).enabled) "true" }}
             - name: ARCHIVE_READ_ENABLED
               value: {{ or $readOn $workerOn | toString | quote }}
-            {{- include "darwin.archivePgEnv" . | nindent 12 }}
+            {{- include "darwin.archivePgEnvRo" . | nindent 12 }}
             # IAM PostgreSQL 16 & Feature Gates
             - name: IAM_ENABLED
               value: {{ .Values.iam.enabled | default false | quote }}
@@ -1026,6 +1028,8 @@ spec:
               drop:
                 - ALL
         {{- end }}
+      {{- $hasBrainVols := or (and .Values.trustedCaBundle .Values.trustedCaBundle.enabled) .Values.gcp.existingSecret $ghSecret .Values.gitlab.enabled .Values.registry.enabled }}
+      {{- if $hasBrainVols }}
       volumes:
         {{- if and .Values.trustedCaBundle .Values.trustedCaBundle.enabled }}
         - name: trusted-ca-bundle
@@ -1054,6 +1058,7 @@ spec:
           secret:
             secretName: {{ .Values.registry.existingSecret | default (printf "%s-registry" .Release.Name) }}
         {{- end }}
+      {{- end }}
       
       {{- with .Values.nodeSelector }}
       nodeSelector:

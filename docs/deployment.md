@@ -348,6 +348,11 @@ The `darwin-archivist` worker moves closed events from Redis into the PostgreSQL
 | `archivistWorker.resources` | req `256Mi`/`100m`, lim `1Gi`/`1` | Worker container resources |
 | `archive.database` | `darwin_events` | Archive PostgreSQL database (`ARCHIVE_PG_DB`). The `kg-postgres` start script creates it if missing. |
 | `archive.readEnabled` | `false` | Brain `ARCHIVE_READ_ENABLED`: cold read fallback for events, reports, and the closed list |
+| `archive.roles.enabled` | `false` | Enables least-privilege PG16 roles (`darwin_archive_rw`, `darwin_archive_ro`, `darwin_kg_rw`), per-role Secrets, optional `0444` file mounts on `kg-postgres`, and discrete `KG_POSTGRES_*` env on `darwin-archivist`. Rejects `knowledgeGraph.url` when `true`. |
+| `archive.roles.createSecrets` | `false` | Opt-in dev/test generation of the 3 role Secrets (in-chart PG only; fails closed when `postgres.host` is set). Keep `false` in production with ExternalSecrets. |
+| `archive.roles.rw.{user,existingSecret,password}` | `darwin_archive_rw` / `""` / `""` | Worker `darwin_events` minimal-DML role (`SELECT, INSERT, UPDATE` on `closed_events`; `SELECT, INSERT` on `closed_reports`; zero `DELETE`). `existingSecret` (key `password`) required when `enabled=true, createSecrets=false`. |
+| `archive.roles.ro.{user,existingSecret,password}` | `darwin_archive_ro` / `""` / `""` | Brain cold-read `SELECT`-only role on `darwin_events`. `existingSecret` (key `password`) required when `enabled=true, createSecrets=false`. |
+| `archive.roles.kgRw.{user,existingSecret,password}` | `darwin_kg_rw` / `""` / `""` | Worker `knowledge_graph` DML+sequence role (`SELECT, INSERT, UPDATE` + `USAGE, SELECT`). Required when `enabled=true, createSecrets=false, knowledgeGraph.enabled=true`; plaintext `password` is rejected whenever `createSecrets=false` or `existingSecret` is set (even if KG is disabled). |
 | `redis.maxmemory` | `""` | When empty, Redis runs unbounded. When set (for example `"4608mb"`), Helm renders `--maxmemory <v> --maxmemory-policy noeviction`. Keep it at or below about 55–60% of the memory limit to leave fork headroom. |
 | `redis.persistence.enabled` | `true` | AOF (`everysec`) plus hourly RDB, migrated once from `dump.rdb` by `files/redis-aof-migrate.sh`. |
 | `redis.persistence.size` / `redis.resources` | `20Gi` / req `8Gi`/`100m`, lim `8Gi`/`6` | Memory-guaranteed `8Gi`/`8Gi` reservation (`requests.memory == limits.memory`, `Burstable` QoS due to bursty CPU limits) sized for archive headroom. The PVC is grow-only (`Prune=false`). |
@@ -360,7 +365,7 @@ The `darwin-archivist` worker moves closed events from Redis into the PostgreSQL
 | `ARCHIVIST_WORKER_EXTERNAL` | Brain, worker | When `true`, Brain skips persisting reports, deep-memory archiving, and startup backfill; the worker owns them, and rebuilds are delegated to it. | `false` |
 | `ARCHIVE_READ_ENABLED` | Brain, worker | Enables the read-only cold-read pool and breaker | `false` |
 | `ARCHIVE_PG_HOST` / `ARCHIVE_PG_PORT` / `ARCHIVE_PG_DB` | Brain, worker | Archive PostgreSQL connection (Helm: `<release>-kg-postgres`) | `localhost` / `5432` / `darwin_events` |
-| `ARCHIVE_PG_USER` / `ARCHIVE_PG_PASSWORD` | Brain, worker | Credentials (Helm: `darwin.postgresSecretName`, key `password`) | `darwin` / (empty) |
+| `ARCHIVE_PG_USER` / `ARCHIVE_PG_PASSWORD` | Brain, worker | Credentials (Stage 1 default: `darwin` from `darwin.postgresSecretName`, key `password`. Stage 2 `archive.roles.enabled=true`: Brain gets `darwin_archive_ro` via `archive.roles.ro.existingSecret`; worker gets `darwin_archive_rw` via `archive.roles.rw.existingSecret`, key `password`) | `darwin` / (empty) |
 | `ARCHIVE_PG_URL` | Brain, worker | DSN that overrides `ARCHIVE_PG_*` | (unset) |
 | `ARCHIVE_SWEEP_INTERVAL_S` | worker | Sweeper tick | `300` |
 | `ARCHIVE_REBUILD_INTERVAL_S` | worker | Decoupled rebuild loop poll interval (min `1.0`) | `30.0` |
@@ -368,13 +373,15 @@ The `darwin-archivist` worker moves closed events from Redis into the PostgreSQL
 | `ARCHIVIST_HEALTH_FILE` | worker | Consumer loop heartbeat (`/tmp/.archivist_healthy`); sweeper writes `/tmp/.archivist_sweeper_healthy` and startup touches `/tmp/.archivist_boot` for initial-sweep grace | `/tmp/.archivist_healthy` |
 | `ARCHIVIST_SKIP_REDIS_SELFTEST` | worker | Skips the startup check (Redis >= 7.0 plus `allow-oom` `EVAL`). Use only for tests or local dev. | `false` |
 
-The worker also receives `REDIS_*`, `QDRANT_URL`, `KG_POSTGRES_PASSWORD`/`KG_POSTGRES_URL`, GCP credentials, and `darwin.tenancyEnv` (`IAM_*`, `DARWIN_TASK_TOKEN_MODE`, `DEX_ENABLED`, and the `TRUSTED_PROXY_ENABLED` flag only). It does **not** receive `TRUSTED_PROXY_SECRET`, and it runs with `automountServiceAccountToken: false`.
+The worker also receives `REDIS_*`, `QDRANT_URL`, GCP credentials, and `darwin.tenancyEnv` (`IAM_*`, `DARWIN_TASK_TOKEN_MODE`, `DEX_ENABLED`, and the `TRUSTED_PROXY_ENABLED` flag only). For Knowledge Graph writes (`knowledgeGraph.enabled=true`), Stage 1 (`archive.roles.enabled=false`) emits legacy `KG_POSTGRES_PASSWORD`/`KG_POSTGRES_URL` (`darwin`); Stage 2 (`archive.roles.enabled=true`) omits `KG_POSTGRES_URL` and emits discrete `KG_POSTGRES_HOST`, `KG_POSTGRES_PORT`, `KG_POSTGRES_DB`, `KG_POSTGRES_USER` (`darwin_kg_rw`), and `KG_POSTGRES_PASSWORD` (from `archive.roles.kgRw.existingSecret`), so `darwin-archivist` holds **zero** `darwin` owner credentials (Helm fails closed if `knowledgeGraph.url` is set while `archive.roles.enabled=true`). It does **not** receive `TRUSTED_PROXY_SECRET`, and it runs with `automountServiceAccountToken: false`.
 
 Note: The worker requires Redis ≥ 7.0 (`allow-oom` on both Brain and worker) and PostgreSQL ≥ 12 (`plan_cache_mode=force_custom_plan`). Deep-memory rebuild state is persisted in the Redis key `darwin:archive:rebuild_cursor`.
 
 ### Rollout (Values-First, Zero-Delta GitOps)
 
-Chart defaults are fully gated, so upgrading the chart alone changes no behavior. Each step flips values in the `openshift-gitops` values file and nothing else; no new Secrets are needed and `docker-compose.yml` is unchanged.
+Chart defaults are fully gated, so upgrading the chart alone changes no behavior. Steps 0–4b flip values in the `openshift-gitops` values file and nothing else; no new Secrets are needed for Stage 1 defaults (`docker-compose.yml` is unchanged). Stage 2 least-privilege PG16 role isolation (`VMER-3022`) adds three role Secrets and flips `archive.roles.enabled: true` across the two independent ArgoCD Apps below.
+
+> **Stage 1 merge quiet-window caveat (`VMER-3022`):** Updating `helm/templates/postgres-init-configmap.yaml` (which embeds companion `20-`, `25-`, `30-`, `35-` init scripts alongside untouched `10-ensure-databases.sh`) mutates `checksum/init-config` on `kg-postgres` and triggers a ~15–45s `Recreate` restart on ArgoCD auto-sync. Verify `GET /queue/active` before merging.
 
 0. **Pre-apply checks.**
    - Run `oc get pvc,sc -n darwin` and confirm the Redis and `kg-postgres` PVC StorageClasses (`ocs-storagecluster-ceph-rbd`, `ocs-storagecluster-cephfs`) report `allowVolumeExpansion: true`. Without it, the `20Gi` resize cannot apply.
@@ -387,6 +394,39 @@ Chart defaults are fully gated, so upgrading the chart alone changes no behavior
    - The sweeper enqueues legacy closed keys with no TTL (500 per tick) and the worker sets 7-day TTLs.
    - Watch `darwin:archive:queue`/`pending` trend toward 0, and watch `used_memory` in `INFO memory`.
 3. **Step 4b: cap.** Once `used_memory` is at or below 70% of the target cap (about 3.2 GiB for `4608mb`), set `redis.maxmemory: "4608mb"`. Redis restarts with `noeviction`, and archive relief starts working at the 80% threshold.
+
+**Stage 2a/2b Least-Privilege PG16 Cutover (`VMER-3022`, dual-App order):** `darwin-secrets` and `darwin-blackboard` are independent automated ArgoCD Applications (`sync-wave` does not order across Apps), so never merge both in one commit:
+
+1. **Populate Vault** with distinct passwords (key `password`) for the three roles (`archive-rw`, `archive-ro`, `kg-rw`). **No trailing newline, CR, LF, or NUL bytes** are allowed: `30-ensure-least-priv-roles.sh` reads each mounted file verbatim (matching K8s `secretKeyRef`) and rejects empty, whitespace-only, or CR/LF/NUL-containing files with `[WARN]` (skipping that role without overwriting its existing hash).
+2. **Pre-flight table ownership check (before Stage 2b):** Confirm existing tables in `darwin_events` and `knowledge_graph` are owned by `darwin` so `20-`/`25-` schema init and `35-` default privileges apply cleanly:
+   ```sql
+   SELECT tablename, tableowner FROM pg_tables WHERE schemaname='public' AND tableowner <> 'darwin';
+   ```
+3. **Stage 2a (`darwin-secrets` MR — merge first):** Add `ExternalSecret` resources for `darwin-blackboard-archive-rw`, `darwin-blackboard-archive-ro`, and `darwin-blackboard-kg-rw`.
+4. **Verify Secret sync before Stage 2b:** Confirm 3/3 `SecretSynced` / `Ready`:
+   ```bash
+   oc -n darwin get externalsecret,secret darwin-blackboard-archive-rw darwin-blackboard-archive-ro darwin-blackboard-kg-rw
+   ```
+   If any Secret arrived **after** `kg-postgres` booted, run `oc rollout restart deploy/<release>-kg-postgres -n darwin` (projected optional Secret mounts are not hot-reloaded by the init scripts, and missing files log `[WARN]`).
+5. **Stage 2b (`darwin-blackboard/values.yaml` MR — merge second):** Under `archive:`, set `roles.enabled: true`, `roles.createSecrets: false`, `roles.rw.existingSecret: "darwin-blackboard-archive-rw"`, `roles.ro.existingSecret: "darwin-blackboard-archive-ro"`, and `roles.kgRw.existingSecret: "darwin-blackboard-kg-rw"`. Any transient `28P01` during concurrent `Recreate` sync self-heals on the next 30s `maybe_ensure()` once `kg-postgres` finishes `30-`/`35-`.
+
+**Password rotation restart order:** `ESO refreshInterval: 1h` does **not** hot-reload PostgreSQL roles or pod environment variables. Restart `kg-postgres` **immediately** after Vault rotation and ExternalSecret sync to minimize the window where an unplanned Brain/archivist pod restart reads the new Secret and hits `28P01` against the old PG hash. Wait for `Ready`, **then** restart Brain and archivist:
+
+```bash
+oc rollout restart deploy/<release>-kg-postgres -n darwin
+oc rollout status deploy/<release>-kg-postgres -n darwin
+oc rollout restart deploy/<release>-brain deploy/<release>-archivist -n darwin
+```
+
+**External PostgreSQL operator checklist (`postgres.host` set):** In-chart `20-`/`25-`/`30-`/`35-` init hooks do not run against external PG. Operators must manually: (1) create `darwin_events`, `knowledge_graph`, and `darwin_iam` owned by `darwin`; (2) pre-create archive/KG tables owned by `darwin` (or let `darwin` run initial DDL); (3) run `REVOKE ALL ON DATABASE ... FROM PUBLIC` on all 5 DBs (`darwin_iam`, `knowledge_graph`, `darwin_events`, `postgres`, `template1`) and `REVOKE ALL ON SCHEMA public FROM PUBLIC` inside `darwin_iam`, `darwin_events`, and `knowledge_graph`; (4) create `darwin_archive_rw`, `darwin_archive_ro`, and `darwin_kg_rw` with `LOGIN NOINHERIT NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS` and `SCRAM-SHA-256` passwords matching Vault (no trailing newlines) and revoke any inherited `pg_auth_members`; (5) apply minimal DML grants (`SELECT, INSERT, UPDATE` on `closed_events`, `SELECT, INSERT` on `closed_reports` and `darwin_events` default privileges, `SELECT`-only for `ro`, `SELECT, INSERT, UPDATE` + `USAGE, SELECT` on KG tables/sequences for `kg_rw`); and (6) rotate role passwords manually before restarting Brain/archivist.
+
+**Stage 2 → Stage 1 rollback:** Revert `archive.roles.enabled: false` in `values.yaml` (restoring `darwin` owner credentials on Brain and archivist), then disable login on the unused least-privilege roles once pods roll out:
+
+```sql
+ALTER ROLE darwin_archive_rw NOLOGIN;
+ALTER ROLE darwin_archive_ro NOLOGIN;
+ALTER ROLE darwin_kg_rw NOLOGIN;
+```
 
 **Rollback after enable:** reset **both** `archivistWorker.enabled: false` **and** `redis.maxmemory: ""`. Keep `archive.readEnabled: true` so events that were already archived and have expired from Redis stay readable. If you only disable the worker, Redis keeps the cap but nothing archives or relieves memory, and it eventually OOMs.
 
@@ -407,7 +447,7 @@ curl -s http://<brain-host>/health/archive
 - **Memory pressure (≥80%).** Relief runs on each sweeper tick. It atomically unlinks the oldest closed event and report pairs that already have a TTL and are not pending, until memory is at or below 70%. An ERROR log `escalate: pressure is from non-closed keys` means nothing archived is left to free: the pressure comes from active state. Investigate the key growth, or temporarily raise or clear `redis.maxmemory`. Brain logs a FlowCollector WARNING at a ratio of 0.8 or higher. `GET /health/archive` exposes the 5 archive gauges (`archive_queue`, `archive_inflight`, `archive_pending`, `archive_dead`, `archive_deep_retry`); `GET /flow/redis` (gated by `require_tenant_read`) returns the full 15-key cached `FlowCollector.redis_health` payload with zero live I/O.
 - **OOM.** Archive scripts run with `allow-oom`. The worker keeps processing the list tail, and OOM or transient errors do not consume retry attempts.
 - **Dead letters.** After 5 non-transient failures an id moves to `darwin:archive:dead` (ZSET, scored by time). To retry it, fix the cause, then run `ZREM darwin:archive:dead <id>` and `HDEL darwin:archive:attempts <id>`. The next sweeper tick re-enqueues the event if it still has no TTL.
-- **Cold reads failing.** Check `GET /health/archive` (`read_enabled`, `worker_external`, `breaker_state`, sanitized `last_error`, `collected_at`, cached `worker` status, and `gauges`). `breaker_state: open` with `last_error` set means PostgreSQL is unreachable or the schema is missing (the worker has not run). Brain then serves Redis only, and the closed list falls back to a 24h Redis scan.
+- **Cold reads failing.** Check `GET /health/archive` (`read_enabled`, `worker_external`, `breaker_state`, sanitized `last_error`, `collected_at`, cached `worker` status, and `gauges`). `breaker_state: open` with `last_error` set means PostgreSQL is unreachable or the schema is missing (the worker has not run). SQLSTATEs `42501`, `28000`, and `28P01` also wedge `SchemaGuard` (and are treated as transient outages — never quarantined to `darwin:archive:dead`) until credentials/grants align. Brain then serves Redis only, and the closed list falls back to a 24h Redis scan.
 - **Reports right after close.** While the worker is external, `GET /reports/{id}` can return `404` until the worker's first pass writes the report. This is expected and transient.
 - **Worker restarts.** Dual-heartbeat liveness requires `/tmp/.archivist_healthy` within `livenessMaxAgeSeconds` (300s) and either `/tmp/.archivist_sweeper_healthy` within `sweeperLivenessMaxAgeSeconds` (720s) or (while `/tmp/.archivist_sweeper_healthy` is absent during initial sweep) `/tmp/.archivist_boot` within `sweeperLivenessMaxAgeSeconds` (720s). In-flight ids are recovered from `darwin:archive:inflight` at startup. Never scale the worker above 1 replica.
 
@@ -420,7 +460,7 @@ curl -s http://<brain-host>/health/archive
 
 - `networkpolicy-redis.yaml` and `networkpolicy-postgres.yaml` admit Brain and `darwin.archivistSelectorLabels` pods. `networkpolicy-qdrant.yaml` admits Brain and archivist pods only, on `qdrant.port` and `qdrant.grpcPort`. Qdrant is unauthenticated, so this policy is its only boundary.
 - Redis disables `FLUSHALL`, `FLUSHDB`, and `DEBUG` (`--rename-command <cmd> ""`). Use `UNLINK`/`DEL` on specific keys instead.
-- **SEC-SHARED-DB-SECRET (accepted):** Brain and the worker share the existing Redis Secret and `kg-postgres` Secret. The `openshift-gitops` app file is at its line limit, and Secrets are managed out-of-band. Compensating controls:
+- **SEC-SHARED-DB-SECRET (PostgreSQL waiver resolved by `VMER-3022`; Redis Secret remains shared):** With `archive.roles.enabled: true` (Stage 2 cutover), PostgreSQL credentials are split across `darwin` (owner, Brain `darwin_iam`/`knowledge_graph`), `darwin_archive_ro` (Brain cold reads), `darwin_archive_rw` (worker `darwin_events` minimal DML), and `darwin_kg_rw` (worker `knowledge_graph` DML+SEQ), leaving `darwin-archivist` with zero `darwin` owner credentials. **The Redis Secret remains shared** between Brain and the worker (Stage 1 default `archive.roles.enabled: false` also retains the legacy shared `kg-postgres` Secret until Stage 2 cutover). Compensating controls:
   - the NetworkPolicies above
   - Redis command lockdown
   - Brain PostgreSQL sessions with `default_transaction_read_only=on` and `statement_timeout=2000`

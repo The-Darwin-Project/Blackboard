@@ -1,7 +1,8 @@
 # BlackBoard/src/memory/knowledge_graph.py
 # @ai-rules:
 # 1. [Constraint]: Uses asyncpg for Postgres. Adjacency table model (kg_entities + kg_relationships).
-# 2. [Pattern]: Lazy init via _ensure_initialized(). Creates tables on first use (idempotent DDL).
+# 2. [Pattern]: Lazy init via _ensure_initialized() with 30s fail cooldown. Verifies tables+DML
+#    via _KG_SCHEMA_READY_SQL first; owner DDL fallback uses pg_advisory_xact_lock(29830002).
 # 3. [Pattern]: All public methods fail-open (try/except, log warning, return empty). Never raises. (Note: get_full_graph validates entity_types via ValueError before failing open on DB/runtime errors).
 # 4. [Constraint]: Node identity via INSERT ON CONFLICT UPDATE on natural keys.
 # 5. [Pattern]: Parameterized queries only. Never string-interpolate user data into SQL.
@@ -34,6 +35,7 @@ import asyncio
 import logging
 import os
 import re
+import time
 from contextlib import asynccontextmanager
 from typing import Any
 
@@ -64,6 +66,14 @@ _KG_PUBLIC_SEMAPHORE = asyncio.Semaphore(2)
 
 KG_ACQUIRE_TIMEOUT_SECONDS = float(os.getenv("KG_ACQUIRE_TIMEOUT_SECONDS", "5"))
 KG_QUERY_TIMEOUT_SECONDS = float(os.getenv("KG_QUERY_TIMEOUT_SECONDS", "5"))
+_INIT_RETRY_COOLDOWN_S = 30.0
+
+
+async def _close_pool(pool: Any) -> None:
+    try:
+        await asyncio.wait_for(pool.close(), timeout=5.0)
+    except BaseException:
+        pool.terminate()
 
 
 async def _with_timeout(coro: Any) -> Any:
@@ -152,48 +162,155 @@ ALTER TABLE kg_relationships ADD COLUMN IF NOT EXISTS weight REAL DEFAULT 1.0;
 """
 
 
+_KG_SCHEMA_READY_SQL = """
+SELECT
+  (to_regclass('public.kg_entities') IS NOT NULL
+   AND to_regclass('public.kg_relationships') IS NOT NULL
+   AND to_regclass('public.kg_entities_id_seq') IS NOT NULL
+   AND to_regclass('public.kg_relationships_id_seq') IS NOT NULL
+   AND (SELECT count(*) FROM pg_attribute
+        WHERE attrelid = to_regclass('public.kg_entities')
+          AND attname = 'summary' AND NOT attisdropped) = 1
+   AND (SELECT count(*) FROM pg_attribute
+        WHERE attrelid = to_regclass('public.kg_relationships')
+          AND attname IN ('evidence', 'source_event_id', 'source_event_ids', 'weight')
+          AND NOT attisdropped) = 4
+  ) AS tables_ok,
+  (COALESCE(has_schema_privilege(current_user, 'public', 'USAGE'), FALSE)
+   AND COALESCE(has_table_privilege(
+       current_user, to_regclass('public.kg_entities'), 'SELECT'), FALSE)
+   AND COALESCE(has_table_privilege(
+       current_user, to_regclass('public.kg_entities'), 'INSERT'), FALSE)
+   AND COALESCE(has_table_privilege(
+       current_user, to_regclass('public.kg_entities'), 'UPDATE'), FALSE)
+   AND COALESCE(has_table_privilege(
+       current_user, to_regclass('public.kg_relationships'), 'SELECT'), FALSE)
+   AND COALESCE(has_table_privilege(
+       current_user, to_regclass('public.kg_relationships'), 'INSERT'), FALSE)
+   AND COALESCE(has_table_privilege(
+       current_user, to_regclass('public.kg_relationships'), 'UPDATE'), FALSE)
+   AND COALESCE(has_sequence_privilege(
+       current_user, to_regclass('public.kg_entities_id_seq'), 'USAGE'), FALSE)
+   AND COALESCE(has_sequence_privilege(
+       current_user, to_regclass('public.kg_entities_id_seq'), 'SELECT'), FALSE)
+   AND COALESCE(has_sequence_privilege(
+       current_user, to_regclass('public.kg_relationships_id_seq'), 'USAGE'), FALSE)
+   AND COALESCE(has_sequence_privilege(
+       current_user, to_regclass('public.kg_relationships_id_seq'), 'SELECT'), FALSE)
+  ) AS privs_ok
+"""
+
+
+def _resolve_kg_connect_args(url: str) -> tuple[str | None, dict[str, Any]]:
+    """Resolve asyncpg DSN or discrete KG_POSTGRES_* kwargs dynamically."""
+    if url:
+        return url, {}
+    if "KG_POSTGRES_HOST" in os.environ:
+        host = os.environ["KG_POSTGRES_HOST"].strip()
+        if not host:
+            logger.warning("KG_POSTGRES_HOST is set but blank; refusing connect")
+            return None, {}
+        user = (os.getenv("KG_POSTGRES_USER") or "").strip()
+        if not user:
+            logger.warning(
+                "KG_POSTGRES_HOST is set but KG_POSTGRES_USER is blank; refusing connect"
+            )
+            return None, {}
+        return None, {
+            "host": host,
+            "port": int(os.getenv("KG_POSTGRES_PORT") or "5432"),
+            "database": os.getenv("KG_POSTGRES_DB") or "knowledge_graph",
+            "user": user,
+            "password": os.getenv("KG_POSTGRES_PASSWORD") or "",
+        }
+    env_url = os.environ["KG_POSTGRES_URL"] if "KG_POSTGRES_URL" in os.environ else KG_POSTGRES_URL
+    return (env_url, {}) if env_url else (None, {})
+
+
 class KnowledgeGraphStore:
     """Async Postgres knowledge graph using adjacency tables."""
 
     def __init__(self, url: str = ""):
-        self._url = url or KG_POSTGRES_URL
+        self._url = url
         self._pool = None
         self._initialized = False
         self._init_lock: Any = None
+        self._last_fail_ts: float | None = None
 
     async def _ensure_initialized(self) -> bool:
         if self._initialized:
             return True
-        if not self._url:
+        if (
+            self._last_fail_ts is not None
+            and time.monotonic() - self._last_fail_ts < _INIT_RETRY_COOLDOWN_S
+        ):
             return False
         if self._init_lock is None:
             self._init_lock = asyncio.Lock()
         async with self._init_lock:
             if self._initialized:
                 return True
+            if (
+                self._last_fail_ts is not None
+                and time.monotonic() - self._last_fail_ts < _INIT_RETRY_COOLDOWN_S
+            ):
+                return False
             try:
                 import asyncpg
 
-                pool = await asyncpg.create_pool(self._url, min_size=1, max_size=4)
+                dsn, conn_kwargs = _resolve_kg_connect_args(self._url)
+                if not dsn and not conn_kwargs:
+                    return False
+                pool = await asyncpg.create_pool(
+                    dsn,
+                    min_size=1,
+                    max_size=4,
+                    timeout=KG_ACQUIRE_TIMEOUT_SECONDS,
+                    command_timeout=KG_QUERY_TIMEOUT_SECONDS,
+                    **conn_kwargs,
+                )
                 try:
                     async with _acquire(pool) as conn:
-                        await _with_timeout(conn.execute(_SCHEMA_DDL))
-                except Exception:
-                    await pool.close()
+                        row = await _with_timeout(conn.fetchrow(_KG_SCHEMA_READY_SQL))
+                        if row and row["tables_ok"]:
+                            if not row["privs_ok"]:
+                                raise asyncpg.InsufficientPrivilegeError(
+                                    "missing DML privileges on knowledge_graph tables"
+                                )
+                        else:
+                            async with conn.transaction():
+                                await conn.execute("SELECT pg_advisory_xact_lock(29830002)")
+                                row = await _with_timeout(conn.fetchrow(_KG_SCHEMA_READY_SQL))
+                                if row and row["tables_ok"]:
+                                    if not row["privs_ok"]:
+                                        raise asyncpg.InsufficientPrivilegeError(
+                                            "missing DML privileges on knowledge_graph tables"
+                                        )
+                                else:
+                                    await _with_timeout(conn.execute(_SCHEMA_DDL))
+                except BaseException:
+                    await _close_pool(pool)
                     raise
                 self._pool = pool
                 self._initialized = True
+                self._last_fail_ts = None
                 logger.info("KnowledgeGraphStore initialized (postgres)")
                 return True
             except Exception as e:
-                logger.warning("KnowledgeGraphStore init failed (non-fatal): %s", e)
+                self._last_fail_ts = time.monotonic()
+                logger.warning(
+                    "KnowledgeGraphStore init failed (non-fatal): %s (sqlstate=%s)",
+                    type(e).__name__,
+                    getattr(e, "sqlstate", None),
+                )
                 return False
 
     async def close(self) -> None:
-        if self._pool:
-            await self._pool.close()
-            self._pool = None
-            self._initialized = False
+        pool, self._pool = self._pool, None
+        self._initialized = False
+        self._last_fail_ts = None
+        if pool:
+            await _close_pool(pool)
 
     async def upsert_entities(
         self,

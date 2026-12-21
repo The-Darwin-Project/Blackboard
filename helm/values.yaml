@@ -361,6 +361,26 @@ archive:
   # readEnabled OR worker). ROLLBACK: after the worker has run, turning it off MUST set readEnabled=true
   # explicitly, or events already evicted from Redis to PG become unreachable.
   readEnabled: false
+  # Least-privilege PG16 role split (VMER-3022). kgRw lives under archive.roles so Stage 1 -> Stage 2
+  # uses a single toggle ensuring darwin-archivist holds zero 'darwin' owner credentials (D-1/D-3).
+  # - Stage 1 ConfigMap update changes checksum/init-config, triggering ~15-45s kg-postgres Recreate.
+  # - ESO Secret rotation is not hot-reloaded; manually rollout restart kg-postgres, then brain/archivist.
+  # - External postgres.host with roles.enabled=true uses port 5432 with no URL query params (sslmode/etc.).
+  roles:
+    enabled: false # Stage 1 default; flip true only after role Secrets exist (or createSecrets=true in dev)
+    createSecrets: false # Opt-in dev/test Secret generation; NEVER enable against external postgres.host
+    rw:
+      user: darwin_archive_rw
+      existingSecret: "" # Pre-created Secret with 'password' key (required when enabled=true, createSecrets=false)
+      password: "" # Used only when createSecrets=true and existingSecret is empty
+    ro:
+      user: darwin_archive_ro
+      existingSecret: ""
+      password: ""
+    kgRw:
+      user: darwin_kg_rw
+      existingSecret: "" # Required when enabled=true, createSecrets=false, and knowledgeGraph.enabled=true
+      password: ""
 # =============================================================================
 # Brain Scheduling (ReconcileScheduler)
 # =============================================================================
