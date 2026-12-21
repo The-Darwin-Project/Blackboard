@@ -701,3 +701,24 @@ class TestT5GrantsScript35:
         assert res_iso.proc.returncode == 0 and "[WARN]" in res_iso.proc.stderr
         assert any("-v ro=darwin_archive_ro" in c.args for c in res_iso.calls)
         assert any("-v kg_rw=darwin_kg_rw" in c.args for c in res_iso.calls)
+
+    def test_t5_35_revoke_db_failure_logs_real_exit_code(self, tmp_path):
+        sec_dir = _seed_role_secret_files(
+            tmp_path / "secrets",
+            {"archive-rw": "Rw!1", "archive-ro": "Ro!2", "kg-rw": "Kg!3"},
+        )
+        stub_fail = (
+            'if [[ "$STDIN_DATA" == *"bool_or"* ]]; then echo "f"; exit 0; fi; '
+            'if [[ "$STDIN_DATA" == *"THEN \'1\'"* ]]; then echo "1"; exit 0; fi; '
+            'if [[ "$STDIN_DATA" == *"REVOKE ALL ON DATABASE"* ]]; then exit 2; fi; '
+            'exit 0'
+        )
+        res = RoleInitDriver().run_script(
+            tmp_path / "revoke_rc",
+            SCRIPT_35,
+            env_overrides={"PG_ROLES_SECRET_DIR": str(sec_dir), "POSTGRESQL_USER": "darwin"},
+            stub_body=stub_fail,
+        )
+        assert res.proc.returncode == 0 and "SURVIVED_SOURCE" in res.proc.stdout
+        assert "failed (rc=2)" in res.proc.stderr
+        assert "failed (rc=0)" not in res.proc.stderr

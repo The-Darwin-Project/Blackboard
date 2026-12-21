@@ -26,12 +26,12 @@ EOF
 }
 _lp35_revoke_db() {
   local psql_user="$1" role="$2" db="$3" rc=0
-  if ! psql -X -q -v ON_ERROR_STOP=1 -U "$psql_user" -d postgres -v role="$role" -v db="$db" <<'EOF'
+  if psql -X -q -v ON_ERROR_STOP=1 -U "$psql_user" -d postgres -v role="$role" -v db="$db" <<'EOF'
 BEGIN;
 SELECT format('REVOKE ALL ON DATABASE %I FROM %I', :'db', :'role') WHERE EXISTS (SELECT 1 FROM pg_database WHERE datname = :'db') AND EXISTS (SELECT 1 FROM pg_roles WHERE rolname = :'role')\gexec
 COMMIT;
 EOF
-  then rc=$?; echo "[WARN] revoke db '$db' for '$role' failed (rc=$rc)" >&2; fi; return 0
+  then :; else rc=$?; echo "[WARN] revoke db '$db' for '$role' failed (rc=$rc)" >&2; fi; return 0
 }
 _darwin_ensure_least_priv_grants() {
   local LC_ALL=C secret_dir owner iam_db kg_db archive_db psql_user rw ro kg_rw f found=0 pub_conn rc=0 role db arch_ok=0 kg_ok=0

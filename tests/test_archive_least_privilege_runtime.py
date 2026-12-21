@@ -396,6 +396,22 @@ class TestKnowledgeGraphVerifyFirstAndDiscreteConfig:
         assert store._pool is None and store._initialized is False
 
     @pytest.mark.asyncio
+    async def test_close_pool_propagates_cancelled_error_and_swallows_exceptions(self):
+        from src.memory.knowledge_graph import _close_pool
+
+        cancelled_pool = _mock_pool_for_conn(AsyncMock())
+        cancelled_pool.close = AsyncMock(side_effect=asyncio.CancelledError())
+        with pytest.raises(asyncio.CancelledError):
+            await _close_pool(cancelled_pool)
+        cancelled_pool.terminate.assert_called_once()
+
+        for exc in (asyncio.TimeoutError(), RuntimeError("boom")):
+            err_pool = _mock_pool_for_conn(AsyncMock())
+            err_pool.close = AsyncMock(side_effect=exc)
+            await _close_pool(err_pool)
+            err_pool.terminate.assert_called_once()
+
+    @pytest.mark.asyncio
     async def test_ensure_initialized_retry_cooldown_and_reset_on_close(self, monkeypatch):
         from src.memory import knowledge_graph as kg
 

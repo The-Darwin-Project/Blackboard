@@ -72,8 +72,11 @@ _INIT_RETRY_COOLDOWN_S = 30.0
 async def _close_pool(pool: Any) -> None:
     try:
         await asyncio.wait_for(pool.close(), timeout=5.0)
+    except Exception:
+        pool.terminate()
     except BaseException:
         pool.terminate()
+        raise
 
 
 async def _with_timeout(coro: Any) -> Any:
