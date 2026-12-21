@@ -8,7 +8,7 @@
 //    unambiguous long-option prefix/case canonicalization (ubi9 curl 7.76+ & 8.x), guard merge/ref/contents endpoints.
 // 3. [Export]: isProtected(), positionals(), scanHttpClient(), isReadMethod(), hasOpaqueTarget(),
 //    isUnsafeDynamicApiTarget(), httpGuard(), ghGlabSubcmdGuard(), apiArgScan(), isGqlOpaque(),
-//    isGraphqlEndpoint(), apiShellGuard(), and evaluateApiCall().
+//    isGraphqlEndpoint(), apiShellGuard(), evaluateApiCall(), parseAssignedEntries(), and expandVarCandidates().
 'use strict';
 
 const { DYN, isSplittable, isExpanded } = require('./shell-parse.js');
@@ -976,4 +976,5 @@ module.exports = {
   isProtected, positionals, scanHttpClient, isReadMethod,
   hasOpaqueTarget, isUnsafeDynamicApiTarget, httpGuard, ghGlabSubcmdGuard,
   apiArgScan, isGqlOpaque, isGraphqlEndpoint, apiShellGuard, evaluateApiCall,
+  parseAssignedEntries, expandVarCandidates,
 };

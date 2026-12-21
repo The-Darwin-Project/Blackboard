@@ -60,7 +60,7 @@ const os = require('os');
 const fs = require('fs');
 const path = require('path');
 const {
-  UNSAFE_WS_RE, DYN, SPLIT, EXP, isExpanded, withShellMarks,
+  UNSAFE_WS_RE, DYN, SPLIT, EXP, isExpanded, isSplittable, withShellMarks,
   decodeAnsiC, decodePrintfB, scanAnsiC, matchBacktick, isWordStart, readHeredocStart, skipHeredocBodies,
   matchBrace, matchParen, bodySubstitutions, parseShell,
 } = require('./shell-parse.js');
@@ -69,6 +69,7 @@ const {
   isReadMethod,
   httpGuard, ghGlabSubcmdGuard,
   isGraphqlEndpoint, evaluateApiCall,
+  parseAssignedEntries, expandVarCandidates,
 } = require('./merge-guard-api.js');
 
 const SHELLS = new Set(['bash', 'sh', 'zsh', 'dash', 'ksh', 'ash', 'rbash', 'rksh', 'mksh', 'pdksh', 'fish', 'csh', 'tcsh']);
@@ -868,14 +869,20 @@ const SHELL_BOOL_LONG = new Set([
   '--login', '--norc', '--noprofile', '--posix', '--restricted', '--verbose',
   '--noediting', '--dump-strings', '--dump-po-strings', '--debugger', '--wordexp', '--pretty-print',
 ]);
-function extractShellWrapperPayload(bin, rest, pipedStdin = false) {
+const POSIX_NOEXEC_SHELLS = new Set(['bash', 'sh', 'zsh', 'dash', 'ksh', 'ash', 'rbash', 'rksh', 'mksh', 'pdksh']);
+function extractShellWrapperPayload(bin, rest, pipedStdin = false, assigned = []) {
   if (SHELLS.has(bin)) {
+    if (!pipedStdin && rest.length > 0 && rest.every((x) => x === '--version' || x === '--help')) return null;
     let cFlag = false;
     let sFlag = false;
+    let nFlag = false;
+    let oSeen = false;
+    let sawDashDash = false;
     const operands = [];
     for (let i = 0; i < rest.length; i++) {
       const a = rest[i];
       if (a === '--' || a === '-') {
+        if (a === '--') sawDashDash = true;
         if (a === '-' && !cFlag && i + 1 >= rest.length) return { kind: 'unseen' };
         operands.push(...rest.slice(i + 1));
         break;
@@ -889,6 +896,9 @@ function extractShellWrapperPayload(bin, rest, pipedStdin = false) {
         if (/^[-+][A-Za-z]+$/.test(a)) {
           if (a.includes('c')) cFlag = true;
           if (a.includes('s')) sFlag = true;
+          if (a.includes('o') || a.includes('O')) oSeen = true;
+          if (a[0] === '-' && a.includes('n')) nFlag = true;
+          if (a[0] === '+' && a.includes('n')) nFlag = false;
           const oCount = (a.slice(1).match(/[oO]/g) || []).length;
           if (i + oCount >= rest.length) return { kind: 'unseen' };
           i += oCount;
@@ -904,7 +914,20 @@ function extractShellWrapperPayload(bin, rest, pipedStdin = false) {
     }
     if (sFlag || operands.length === 0) return { kind: 'unseen' };
     const scriptFile = operands[0];
-    if (DYN.test(scriptFile) || OPAQUE_FD_PATH_RE.test(scriptFile)) {
+    if (OPAQUE_FD_PATH_RE.test(scriptFile) || scriptFile === '-') return { kind: 'unseen' };
+    if (nFlag && !oSeen && !pipedStdin && POSIX_NOEXEC_SHELLS.has(bin) && (sawDashDash || operands.length === 1) && !isSplittable(scriptFile)) {
+      return { kind: 'file' };
+    }
+    if (DYN.test(scriptFile)) {
+      if (!pipedStdin && Array.isArray(assigned) && assigned.length > 0) {
+        const { map } = parseAssignedEntries(assigned);
+        const res = expandVarCandidates(scriptFile, map);
+        const splittable = isSplittable(scriptFile);
+        if (!res.unsafe && res.vals.length > 0 && res.vals.every((v) => v && v !== '-' && !v.startsWith('-') && !v.startsWith('+')
+          && (!splittable || !/[\s*?[]/.test(v)) && !DYN.test(v) && !OPAQUE_FD_PATH_RE.test(v))) {
+          return { kind: 'file' };
+        }
+      }
       return { kind: 'unseen' };
     }
     return { kind: 'file' };
@@ -998,7 +1021,7 @@ function extractShellWrapperPayload(bin, rest, pipedStdin = false) {
         return null;
       }
       if (toks[0].startsWith('-') || toks[0].startsWith('+')) {
-        return extractShellWrapperPayload(shellBin ? normBin(shellBin) : 'sh', toks, pipedStdin);
+        return extractShellWrapperPayload(shellBin ? normBin(shellBin) : 'sh', toks, pipedStdin, assigned);
       }
       if (DYN.test(toks[0]) || hasOpaqueFdTail(toks[0])) return { kind: 'unseen' };
       return { kind: 'tokens', tokens: toks };
@@ -1412,7 +1435,7 @@ function walkStrippedTokens(t, redirs, depth, ctx, h) {
   const preBin = t.length ? normBin(t[0]) : '';
   const preRest = t.slice(1);
   if (!h.unwrapOnly && t.stdinArgs && ((t.extras && t.extras.length) || (t.length && (
-    t.shellJoin || /\s/.test(t[0]) || extractShellWrapperPayload(preBin, preRest)
+    t.shellJoin || /\s/.test(t[0]) || SHELLS.has(preBin) || extractShellWrapperPayload(preBin, preRest)
     || preBin === 'find' || preBin === 'eval' || preBin === 'source' || preBin === '.'
     || (h.stdinHttpPre && (preBin === 'gh' || preBin === 'glab' || HTTP_CLIENTS.has(preBin)))
   )))) {
@@ -1471,7 +1494,7 @@ function walkStrippedTokens(t, redirs, depth, ctx, h) {
     }
     return h.failVal;
   }
-  const w = extractShellWrapperPayload(bin, rest, pipedStdin);
+  const w = extractShellWrapperPayload(bin, rest, pipedStdin, allAssigned);
   if (w) {
     if (w.kind === 'unseen') return h.failVal;
     if (w.kind === 'inline') return h.onString(w.script, depth + 1, pipedStdin, allAssigned);
@@ -2328,16 +2351,18 @@ const MAX_UNWRAPPED_LINES = 512;
 const MAX_UNWRAPPED_CHARS = 131072;
 
 const UNWRAP_FAIL = Symbol('unwrap_fail');
-function collectUnwrappedNorms(str, depth = 0, out = [], state = { chars: 0, truncated: false }) {
+function collectUnwrappedNorms(str, depth = 0, out = [], state = { chars: 0, truncated: false }, inheritedAssigned = []) {
   if (depth > MAX_DEPTH || out.length >= MAX_UNWRAPPED_LINES || state.chars >= MAX_UNWRAPPED_CHARS) {
     state.truncated = true;
     return out;
   }
-  const p = withShellMarks(() => parseShell(str));
+  return withShellMarks(() => {
+  const p = parseShell(str);
   if (p.unsafe) {
     state.truncated = true;
     return out;
   }
+  const getAssigned = makeAssignedGetter(str, p.cmds, inheritedAssigned);
   const safeMask = (s) => {
     try { return canonicalizePaths(maskQuotes(stripToolResults(joinContinuationsAndValidate(s)), 0)); }
     catch { state.truncated = true; return s; }
@@ -2362,12 +2387,12 @@ function collectUnwrappedNorms(str, depth = 0, out = [], state = { chars: 0, tru
     }
     return null;
   };
-  const unwrapTokens = (tokens, d, origLen, hasRedirs, pipedStdin = false) => {
+  const unwrapTokens = (tokens, d, origLen, hasRedirs, pipedStdin = false, tokGetAssigned = getAssigned) => {
     if (d > MAX_DEPTH || out.length >= MAX_UNWRAPPED_LINES || state.chars >= MAX_UNWRAPPED_CHARS) {
       state.truncated = true;
       return null;
     }
-    const walkRes = walkShellTokens(tokens, d, { pipedStdin }, {
+    const walkRes = walkShellTokens(tokens, d, { pipedStdin, getAssigned: tokGetAssigned }, {
       initVal: null,
       failVal: UNWRAP_FAIL,
       combine: (a, b) => (a === UNWRAP_FAIL || b === UNWRAP_FAIL ? UNWRAP_FAIL : null),
@@ -2375,12 +2400,12 @@ function collectUnwrappedNorms(str, depth = 0, out = [], state = { chars: 0, tru
       unwrapOnly: true,
       evalFailClosed: false,
       findEmptyFail: false,
-      onString: (s, nd) => {
+      onString: (s, nd, _p, assigned = tokGetAssigned()) => {
         pushOut(safeMask(s));
-        collectUnwrappedNorms(s, nd, out, state);
+        collectUnwrappedNorms(s, nd, out, state, assigned);
         return null;
       },
-      onEval: (evalArgs, nd) => {
+      onEval: (evalArgs, nd, _p, assigned = tokGetAssigned()) => {
         const joined = evalArgs.join(' ');
         try {
           const preMasked = stripToolResults(joinContinuationsAndValidate(joined));
@@ -2390,10 +2415,10 @@ function collectUnwrappedNorms(str, depth = 0, out = [], state = { chars: 0, tru
           state.truncated = true;
           pushOut(joined);
         }
-        collectUnwrappedNorms(joined, nd + 1, out, state);
+        collectUnwrappedNorms(joined, nd + 1, out, state, assigned);
         return null;
       },
-      onRecurse: (toks, nd, nextCtx) => unwrapTokens(toks, nd, toks.length, Boolean(toks.redirs?.length), Boolean(nextCtx?.pipedStdin)),
+      onRecurse: (toks, nd, nextCtx) => unwrapTokens(toks, nd, toks.length, Boolean(toks.redirs?.length), Boolean(nextCtx?.pipedStdin), nextCtx?.getAssigned || tokGetAssigned),
       onEmpty: () => null,
       onConfigFile: null,
       onGhGlabApi: (bin, rest) => emitIfUnwrapped([bin, ...rest], d, origLen, hasRedirs),
@@ -2403,8 +2428,9 @@ function collectUnwrappedNorms(str, depth = 0, out = [], state = { chars: 0, tru
     return walkRes;
   };
   for (const cmd of p.cmds) unwrapTokens(cmd, depth, cmd.length, Boolean(cmd.redirs?.length), Boolean(cmd.piped || cmd.inputRedir));
-  for (const n of p.nested) collectUnwrappedNorms(n, depth + 1, out, state);
+  for (const n of p.nested) collectUnwrappedNorms(n, depth + 1, out, state, getAssigned());
   return out;
+  });
 }
 
 if (require.main === module) {
