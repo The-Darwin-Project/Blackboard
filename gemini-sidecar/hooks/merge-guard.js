@@ -1947,7 +1947,11 @@ const REDACT_LONG_FLAGS = new Set([
   '--password', '--http-password', '--http-proxy-password', '--oauth2-bearer',
   '--proxy-password', '--cookie', '--netrc-file', '--pass', '--proxy-pass',
 ]);
-const REDACT_CURL_PFX = [['--proxy-u', '--proxy-user'], ['--oa', '--oauth2-bearer'], ['--netrc-f', '--netrc-file']];
+const REDACT_CURL_PFX = [
+  ['--proxy-u', '--proxy-user'], ['--oa', '--oauth2-bearer'], ['--netrc-f', '--netrc-file'],
+  ['--pas', '--password'], ['--proxy-pa', '--proxy-password'], ['--http-pa', '--http-password'],
+  ['--http-proxy-p', '--http-proxy-password'], ['--http-u', '--http-user'], ['--http-proxy-u', '--http-proxy-user'],
+];
 const ESC_DQ_RE_STR = '(?<!\\\\)\\\\"(?:[^"\\\\]|\\\\{2,}"|\\\\+[^"\\\\])*\\\\"';
 const SHELL_WORD_RE_STR = `(?:"(?:\\\\.|[^"\\\\])*"|'(?:\\\\.|[^'\\\\])*'|${ESC_DQ_RE_STR}|\\\\.|[^\\s"'\\\\])+`;
 function consumeShellWordOrUnclosed(s, start) {

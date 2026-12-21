@@ -1,8 +1,8 @@
 // gemini-sidecar/tests/test_merge_guard_wave_b_r17_fixes.js
 // @ai-rules:
-// 1. [Constraint]: Test-only 4-Layer Farley ATDD executable specification for Wave B Rounds 17-19
-//    (PR #397 evt-17aa717f, CI job 156190293752, evt-b885cfcb, evt-a615a416: HIGH-1, MEDIUM-1,
-//    MEDIUM-2, MEDIUM-4, F-1, F-2, and Round 19 polish).
+// 1. [Constraint]: Test-only 4-Layer Farley ATDD executable specification for Wave B Rounds 17-20
+//    (PR #397 evt-17aa717f, CI job 156190293752, evt-b885cfcb, evt-a615a416, evt-e4496ac4:
+//    HIGH-1, MEDIUM-1, MEDIUM-2, MEDIUM-4, F-1, F-2, R19 polish, and R20 F-1..F-5).
 // 2. [Pattern]: Layer 1: Domain Scenarios (Given/When/Then), Layer 2: Round17FixesDsl,
 //    Layer 3: MergeGuardR17Driver, Layer 4: SUT (merge-guard.js).
 
@@ -299,6 +299,7 @@ describe('R18 F-1: Non-GitLab opaque/malformed note payloads and gh pr/issue com
     'MSG="shipped fix"; gh pr comment 5 --body "$MSG"',
     'BODY=\'{"body":"looks good, no quick action"}\'; curl -X POST https://api.github.com/repos/o/r/pulls/5/comments -d "$BODY"',
     'curl -X POST https://api.github.com/repos/o/r/issues/5/comments -d \'{"body":"see https://x.test?a=1&b=2"}\'',
+    'curl -X POST https://api.github.com/repos/o/r/issues/5/comments -d \'{"body":"100% pass & see https://x.test?a=1&b=2"}\'',
     'curl -X POST https://api.github.com/repos/o/r/pulls/5/comments --data-urlencode "body=LGTM /retest"',
     'http --ignore-stdin POST https://api.github.com/repos/o/r/issues/5/comments body="LGTM from httpie"',
     'echo ignored | http --ignore-stdin POST https://api.github.com/repos/o/r/issues/5/comments body="LGTM"',
@@ -307,6 +308,24 @@ describe('R18 F-1: Non-GitLab opaque/malformed note payloads and gh pr/issue com
   for (const cmd of f1KeepGreens) {
     it(`Given benign F-1 keep-green ${cmd}, When evaluated, Then shellNeedsGuard returns false`, () => {
       Round17FixesDsl.assertShellGuarded(cmd, false);
+    });
+  }
+
+  const r20FormJsonPolyglotGuarded = [
+    'curl -X POST -d \'{"a":"x&body=/merge&c=","d":1}\' https://gitlab.com/api/v4/projects/1/merge_requests/5/notes',
+    'curl -X POST -d \'{"a":"x&body=%2Fmerge&c=","d":1}\' https://gitlab.com/api/v4/projects/1/merge_requests/5/notes',
+    'curl -X POST -d \'["x&body=/merge&c=",1]\' https://gitlab.com/api/v4/projects/1/merge_requests/5/notes',
+    'curl -X POST --data-binary \'{"a":"x&body=/merge&c=","d":1}\' https://gitlab.com/api/v4/projects/1/merge_requests/5/notes',
+    'curl -X POST --data-raw \'{"a":"x&body=/merge&c=","d":1}\' https://gitlab.com/api/v4/projects/1/merge_requests/5/discussions',
+    'curl -X POST -d \'{"a":"x;body=/merge;c=","d":1}\' https://gitlab.com/api/v4/projects/1/merge_requests/5/notes',
+    'BODY=\'{"a":"x&body=/merge&c=","d":1}\'; curl -X POST -d "$BODY" https://api.github.com/repos/o/r/pulls/5/comments',
+    'B=\'{{M}}\'; curl --va M=/merge --expand-data "$B" https://api.github.com/repos/o/r/issues/5/comments',
+    'http --form POST https://gitlab.com/api/v4/projects/1/merge_requests/5/notes --raw \'{"a":"x&body=/merge&c=","d":1}\'',
+  ];
+
+  for (const cmd of r20FormJsonPolyglotGuarded) {
+    it(`Given R20 form/JSON polyglot ${cmd}, When evaluated by shellNeedsGuard & hasReadOnlyHttpMutation, Then both return true`, () => {
+      Round17FixesDsl.assertBothShellAndReadOnlyGuarded(cmd, true);
     });
   }
 });
@@ -330,6 +349,7 @@ describe('R18 F-2: ubi9 curl 7.76.1 prefix & case-insensitive flags and redactCm
     'curl --conf /tmp/curlrc https://example.com',
     'curl --va M=/merge --expand-data-u "body={{M}}" https://api.github.com/repos/o/r/issues/5/comments',
     'curl --va U=https://api.github.com/repos/o/r/pulls/1/merge --expand-ur "{{U}}" -X PUT',
+    'curl --upload-f /tmp/f https://api.github.com/repos/o/r/pulls/1/merge',
   ];
 
   for (const cmd of curlGuarded) {
@@ -347,6 +367,8 @@ describe('R18 F-2: ubi9 curl 7.76.1 prefix & case-insensitive flags and redactCm
     'curl --oa "$TOK" --cac /etc/ssl/cert.pem --res api.github.com:443:127.0.0.1 --max-r 2 https://api.github.com/repos/o/r/pulls/1',
     'curl --w "%{http_code}" --lim 100k --speed-l 10 --speed-t 5 --ti "2026-01-01" https://api.github.com/repos/o/r/pulls/1',
     'curl --upload-flags "$F" -I https://example.com',
+    'curl --upload-flags=x -I https://example.com',
+    'curl --UPLOAD-FLAGS "$F" -I https://example.com',
     'curl --dump-ca-embed https://example.com',
   ];
 
@@ -362,6 +384,10 @@ describe('R18 F-2: ubi9 curl 7.76.1 prefix & case-insensitive flags and redactCm
     { cmd: 'curl --oauth2 s3cr3t_o2 https://x.test', secrets: ['s3cr3t_o2'], keep: ['https://x.test'] },
     { cmd: 'curl --oauth2-b s3cr3t_o2b https://x.test', secrets: ['s3cr3t_o2b'], keep: ['https://x.test'] },
     { cmd: 'curl --netrc-f /etc/s3cr3t_netrc https://x.test', secrets: ['s3cr3t_netrc'], keep: ['https://x.test'] },
+    { cmd: 'curl --pas s3cr3t_kp https://x.test', secrets: ['s3cr3t_kp'], keep: ['https://x.test'] },
+    { cmd: 'curl --proxy-pa s3cr3t_pp https://x.test', secrets: ['s3cr3t_pp'], keep: ['https://x.test'] },
+    { cmd: 'wget --http-pass s3cr3t_hp https://x.test', secrets: ['s3cr3t_hp'], keep: ['https://x.test'] },
+    { cmd: 'wget --http-u s3cr3t_hu --http-proxy-p s3cr3t_hpp https://x.test', secrets: ['s3cr3t_hu', 's3cr3t_hpp'], keep: ['https://x.test'] },
   ];
 
   for (const tc of redactCases) {

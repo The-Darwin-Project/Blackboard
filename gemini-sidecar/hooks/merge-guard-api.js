@@ -145,7 +145,7 @@ function classifyHttpieArg(a) {
 }
 const HTTPIE_METHOD_RE = /^(GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)$/i;
 
-const CURL_EXACT_KEEP = new Set(['--form-escape', '--upload-flags', '--dump-ca-embed']);
+const CURL_EXACT_KEEP = new Set(['--form-escape', '--dump-ca-embed']);
 // Disjoint unambiguous curl 7.76+/8.x prefix ranges (full.startsWith(sub) makes entry order irrelevant).
 const CURL_PFX = [
   ['--conf', '--config'], ['--nex', '--next'], ['--ge', '--get'], ['--no-get', '--no-get'], ['--url-', '--url-query'],
@@ -629,28 +629,36 @@ function jsonStrHasQuickAction(trimmed) {
   try { return jsonHasMergeQuickAction(JSON.parse(trimmed)); } catch { return true; }
 }
 
+function formPairsHaveMergeQuickAction(s, strictPct) {
+  const pairs = /[&;]/.test(s) ? s.split(/[&;]/) : [s];
+  for (const pair of pairs) {
+    const eq = pair.indexOf('=');
+    let v = pair;
+    if (eq >= 0) {
+      const rawKey = pair.slice(0, eq);
+      if (strictPct && BAD_PCT_RE.test(rawKey)) return true;
+      const decKey = decodePercent2(rawKey.replace(/\+/g, ' '));
+      if (!strictPct || eq === 0 || /^[A-Za-z0-9_.\[\]-]+$/.test(rawKey) || /^[A-Za-z0-9_.\[\]-]+$/.test(decKey)) v = pair.slice(eq + 1);
+    }
+    if (strictPct && BAD_PCT_RE.test(v)) return true;
+    const decPair = decodePercent2(pair.replace(/\+/g, ' '));
+    const dec = decodePercent2(v.replace(/\+/g, ' '));
+    if (QUICK_ACTION_MERGE_RE.test(pair) || QUICK_ACTION_MERGE_RE.test(decPair) || QUICK_ACTION_MERGE_RE.test(v)
+      || QUICK_ACTION_MERGE_RE.test(dec) || (strictPct && jsonStrHasQuickAction(dec.trim()))) return true;
+  }
+  return false;
+}
+
 function payloadTextHasMergeQuickAction(raw, formEncoded = false, depth = 0) {
   const s = String(raw || '');
   if (depth >= 8 || s.length > MAX_VAR_EXPAND_LEN || QUICK_ACTION_MERGE_RE.test(s)) return true;
   const trimmed = s.trim();
-  if (trimmed.startsWith('{') || trimmed.startsWith('[')) return jsonStrHasQuickAction(trimmed);
+  if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
+    return jsonStrHasQuickAction(trimmed) || (formEncoded && formPairsHaveMergeQuickAction(s, false));
+  }
   if (jsonStrHasQuickAction(trimmed)) return true;
-  if (formEncoded) {
-    const pairs = s.includes('&') ? s.split('&') : [s];
-    for (const pair of pairs) {
-      const eq = pair.indexOf('=');
-      let v = pair;
-      if (eq >= 0) {
-        const rawKey = pair.slice(0, eq);
-        if (BAD_PCT_RE.test(rawKey)) return true;
-        const decKey = decodePercent2(rawKey.replace(/\+/g, ' '));
-        if (eq === 0 || /^[A-Za-z0-9_.\[\]-]+$/.test(rawKey) || /^[A-Za-z0-9_.\[\]-]+$/.test(decKey)) v = pair.slice(eq + 1);
-      }
-      if (BAD_PCT_RE.test(v)) return true;
-      const dec = decodePercent2(v.replace(/\+/g, ' '));
-      if (QUICK_ACTION_MERGE_RE.test(v) || QUICK_ACTION_MERGE_RE.test(dec) || jsonStrHasQuickAction(dec.trim())) return true;
-    }
-  } else if (depth === 0) {
+  if (formEncoded) return formPairsHaveMergeQuickAction(s, true);
+  if (depth === 0) {
     const eq = s.indexOf('=');
     if (eq > 0 && /^[A-Za-z0-9_.\[\]-]+$/.test(s.slice(0, eq))) {
       return payloadTextHasMergeQuickAction(s.slice(eq + 1), false, 1);
@@ -669,9 +677,9 @@ function hasUnsafeNotePayload(bin, targets, args, scan = null, opts = {}, hc = n
     if (isSplittable(rawTok) || isSplittable(val)) return true;
     if (forceDyn || isExpanded(rawTok) || isExpanded(val)) {
       if (isGitlab || !map) return true;
-      const res = expandVarCandidates(val, map, new Set(), 0, { memo: new Map(), steps: 0, allowBodyChars: true });
+      const res = expandVarCandidates(val, map, new Set(), 0, { memo: new Map(), steps: 0, allowBodyChars: !isExpand });
       if (res.unsafe || !res.vals.length) return true;
-      return res.vals.some((v) => !v || /[$`]/.test(v) || v.startsWith('@') || /^[^=]+=@/.test(v)
+      return res.vals.some((v) => !v || /[$`]/.test(v) || (isExpand && /\{\{/.test(v)) || v.startsWith('@') || /^[^=]+=@/.test(v)
         || (isUrlencode && /^[^=]+@/.test(v)) || payloadTextHasMergeQuickAction(v, formEncoded)
         || QUICK_ACTION_MERGE_RE.test(decodePercent2(v)));
     }
@@ -689,7 +697,7 @@ function hasUnsafeNotePayload(bin, targets, args, scan = null, opts = {}, hc = n
       if (item.op === '@' || item.op === '=@' || item.op === '==@' || !item.val || item.val.startsWith('@')) return true;
       if (checkNoteVal(item.val, d.rawTok, { formEncoded: s.isFormUrlEncoded || s.hasFormFlag })
         || (item.kind === 'query' && QUICK_ACTION_MERGE_RE.test(decodePercent2(item.val.replace(/\+/g, ' '))))) return true;
-    } else if (checkNoteVal(d.val, d.rawTok, { formEncoded: d.isRaw ? (s.isFormUrlEncoded || !/^\s*[{["]/.test(String(d.val || ''))) : d.formEncoded, isUrlencode: d.isUrlencode, isExpand: d.isExpand })) {
+    } else if (checkNoteVal(d.val, d.rawTok, { formEncoded: d.isRaw ? (s.isFormUrlEncoded || s.hasFormFlag || !/^\s*[{["]/.test(String(d.val || ''))) : d.formEncoded, isUrlencode: d.isUrlencode, isExpand: d.isExpand })) {
       return true;
     }
   }
