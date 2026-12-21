@@ -1503,7 +1503,7 @@ function walkStrippedTokens(t, redirs, depth, ctx, h) {
   if (!h.unwrapOnly && t.stdinArgs && bin === 'git' && (!rest.length || rest[0].startsWith('-') || !XARGS_GIT_OK.has(rest[0].toLowerCase()))) return h.failVal;
   if (bin === 'gh' || bin === 'glab') {
     const pos = positionals(rest, bin);
-    if (!h.unwrapOnly && ghGlabSubcmdGuard(bin, rest, pos)) return h.failVal;
+    if (!h.unwrapOnly && ghGlabSubcmdGuard(bin, rest, pos, getAssigned ? getAssigned() : [])) return h.failVal;
     if (pos[0] && pos[0].toLowerCase() === 'api') return h.onGhGlabApi(bin, rest, getAssigned);
     return h.unwrapOnly ? h.onTail(t, bin, rest, pipedStdin, getAssigned) : h.initVal;
   }
@@ -2169,10 +2169,11 @@ function redactCmd(str) {
     '$1:<redacted>',
   );
   const flagRe = /(^|\s)(--[A-Za-z0-9-]+|-(?!-)[A-Za-z0-9]*[uaUb])(=|\s+)?/g;
+  const isRedactLongFlag = (f) => { const lc = f.toLowerCase(); return REDACT_LONG_FLAGS.has(lc) || /^--(?:proxy-u|oa|netrc-f)[a-z-]*$/.test(lc); };
   let out = '', pos = 0, m;
   while ((m = flagRe.exec(s)) !== null) {
     const [full, pre, flag, sep] = m;
-    if (flag.startsWith('--') && !REDACT_LONG_FLAGS.has(flag.toLowerCase())) {
+    if (flag.startsWith('--') && !isRedactLongFlag(flag)) {
       flagRe.lastIndex = m.index + pre.length + flag.length;
       continue;
     }
@@ -2181,7 +2182,7 @@ function redactCmd(str) {
     const valEnd = consumeShellWordOrUnclosed(s, valStart);
     if (valEnd === valStart) continue;
     const valTok = s.slice(valStart, valEnd);
-    if (sep && /^\s+$/.test(sep) && (/^-[uaUb]$/.test(valTok) || REDACT_LONG_FLAGS.has(valTok.toLowerCase())) && /^\s+\S/.test(s.slice(valEnd))) {
+    if (sep && /^\s+$/.test(sep) && (/^-[uaUb]$/.test(valTok) || isRedactLongFlag(valTok)) && /^\s+\S/.test(s.slice(valEnd))) {
       flagRe.lastIndex = m.index + pre.length + flag.length;
       continue;
     }

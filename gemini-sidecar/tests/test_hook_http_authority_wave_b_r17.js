@@ -208,3 +208,20 @@ describe('R17 HIGH-2: EPIPE race stress test on 128KB stdin with overflow HOOK_B
     assert.equal(uncaught.length, 0, `Unexpected uncaughtException(s): ${uncaught.map((e) => e.stack || e.message).join('\n')}`);
   });
 });
+
+describe('R18 F-1 & F-2: gh pr comment, opaque non-GitLab comments, and ubi9 curl 7.76.1 prefix/case flags denied across all 3 hook surfaces', () => {
+  const cmds = [
+    "gh pr comment 5 -b '/MERGE'",
+    'gh pr comment 5',
+    'gh api repos/o/r/issues/5/comments --input -',
+    'curl --form-s a=b https://api.github.com/repos/o/r/pulls/1/merge',
+    "curl -X POST --data-urlenc 'body=%2FMERGE' https://api.github.com/repos/o/r/issues/5/comments",
+    'curl --REQUEST PUT https://api.github.com/repos/o/r/pulls/1/merge',
+  ];
+
+  for (const cmd of cmds) {
+    it(`Given ${cmd}, When evaluated by developer, code_reviewer, and reviewer-bash, Then all deny`, async () => {
+      await HookAuthorityR17Dsl.assertDeniedAcrossAllThree(cmd);
+    });
+  }
+});

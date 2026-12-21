@@ -1,7 +1,8 @@
 // gemini-sidecar/tests/test_merge_guard_wave_b_r17_fixes.js
 // @ai-rules:
-// 1. [Constraint]: Test-only 4-Layer Farley ATDD executable specification for Wave B Round 17
-//    (PR #397 evt-17aa717f + CI job 156190293752: HIGH-1, MEDIUM-1, MEDIUM-2, MEDIUM-4).
+// 1. [Constraint]: Test-only 4-Layer Farley ATDD executable specification for Wave B Rounds 17-18
+//    (PR #397 evt-17aa717f + CI job 156190293752 + evt-b885cfcb: HIGH-1, MEDIUM-1, MEDIUM-2,
+//    MEDIUM-4, F-1, F-2).
 // 2. [Pattern]: Layer 1: Domain Scenarios (Given/When/Then), Layer 2: Round17FixesDsl,
 //    Layer 3: MergeGuardR17Driver, Layer 4: SUT (merge-guard.js).
 
@@ -93,6 +94,17 @@ class Round17FixesDsl {
       expected,
       `Expected classifyTool('mcp__GitLab__glab_api', ${JSON.stringify(args)}).guard === ${expected}, got: ${JSON.stringify(verdict)}`,
     );
+  }
+
+  static assertRedacted(cmd, secrets, preservedTokens = []) {
+    const out = mg.redactCmd(cmd);
+    assert.ok(out.includes('<redacted>'), `Expected <redacted> in output for ${JSON.stringify(cmd)}, got: ${out}`);
+    for (const secret of secrets) {
+      assert.ok(!out.includes(secret), `Expected redactCmd to hide "${secret}", got: ${out}`);
+    }
+    for (const tok of preservedTokens) {
+      assert.ok(out.includes(tok), `Expected redactCmd to preserve "${tok}", got: ${out}`);
+    }
   }
 }
 
@@ -224,4 +236,100 @@ describe('R17 MEDIUM-4: Wrapped env -C/--chdir relative resolution and keep-gree
       `Expected sub/../.claude collapsed to ${homeDir}/.claude/settings.json, got stripped: ${res.stripped}`,
     );
   });
+});
+
+describe('R18 F-1: Non-GitLab opaque/malformed note payloads and gh pr/issue comment', () => {
+  const opaqueNoteCases = [
+    'gh api repos/o/r/issues/5/comments --input -',
+    'gh api repos/o/r/pulls/5/comments -F body=@/tmp/p',
+    'curl -X POST https://api.github.com/repos/o/r/issues/5/comments -d @/tmp/p',
+    'curl -X POST https://api.github.com/repos/o/r/issues/5/comments --json \'{"body":"x"}\'',
+    'curl -X POST https://api.github.com/repos/o/r/issues/5/comments -F body=x',
+    'curl -X POST https://api.github.com/repos/o/r/issues/5/comments -d \'{"body": invalid\'',
+    'gh api repos/o/r/issues/5/comments -f "body=$UNDEF"',
+    'A=1; gh api repos/o/r/issues/5/comments -f "body=$UNDEF"',
+    'gh api repos/o/r/issues/5/comments -f "body=$(cat /tmp/p)"',
+    'echo \'{"body":"x"}\' | http POST https://api.github.com/repos/o/r/issues/5/comments',
+  ];
+
+  for (const cmd of opaqueNoteCases) {
+    it(`Given opaque note payload ${cmd}, When evaluated by shellNeedsGuard, Then returns true`, () => {
+      Round17FixesDsl.assertShellGuarded(cmd, true);
+    });
+  }
+
+  const ghCommentGuarded = [
+    'gh pr comment 5',
+    'echo /merge | gh pr comment 5',
+    'gh pr comment 5 -b "/merge"',
+    'gh issue comment 5 --body "/MERGE"',
+    'gh pr comment 5 -F -',
+    'gh pr comment 5 --body-file /tmp/p',
+    'gh pr comment 5 -e',
+    'gh pr comment 5 -b "$(cat /tmp/p)"',
+    'MSG="/merge"; gh issue comment 5 --body "$MSG"',
+  ];
+
+  for (const cmd of ghCommentGuarded) {
+    it(`Given ${cmd}, When evaluated by shellNeedsGuard & hasReadOnlyHttpMutation, Then both return true`, () => {
+      Round17FixesDsl.assertBothShellAndReadOnlyGuarded(cmd, true);
+    });
+  }
+
+  const f1KeepGreens = [
+    'gh issue comment 5 --body "$MSG"',
+    'gh pr comment 5 -b "LGTM"',
+    'gh pr comment 5 --delete-last',
+    "gh api repos/o/r/issues/1/comments -f 'body=Please check $HOME'",
+    'BODY="fixed #42"; gh api "repos/o/r/issues/$PR/comments" -f body="$BODY"',
+  ];
+
+  for (const cmd of f1KeepGreens) {
+    it(`Given benign F-1 keep-green ${cmd}, When evaluated, Then shellNeedsGuard returns false`, () => {
+      Round17FixesDsl.assertShellGuarded(cmd, false);
+    });
+  }
+});
+
+describe('R18 F-2: ubi9 curl 7.76.1 prefix & case-insensitive flags and redactCmd', () => {
+  const curlGuarded = [
+    'curl --form-s a=b https://api.github.com/repos/o/r/pulls/1/merge',
+    'curl -X POST --data-urlenc "body=%2FMERGE" https://gitlab.example/api/v4/projects/1/merge_requests/5/notes',
+    'curl -X POST --data-urlenc "body@/tmp/f" https://api.github.com/repos/o/r/issues/5/comments',
+    'curl --url-que "body=%2Fmerge" -X POST https://api.github.com/repos/o/r/issues/5/comments',
+    'curl --nex -X POST https://example.com',
+    'curl --DATA \'{"body":"/merge"}\' https://api.github.com/repos/o/r/issues/5/comments',
+    'curl --REQUEST PUT https://api.github.com/repos/o/r/pulls/1/merge',
+    'curl -X PUT --request-t /repos/o/r/pulls/1/merge https://api.github.com/repos/o/r/pulls/1/comments',
+    'curl -X PUT --ur=https://api.github.com/repos/o/r/pulls/1/merge',
+  ];
+
+  for (const cmd of curlGuarded) {
+    it(`Given ${cmd}, When evaluated by shellNeedsGuard & hasReadOnlyHttpMutation, Then both return true`, () => {
+      Round17FixesDsl.assertBothShellAndReadOnlyGuarded(cmd, true);
+    });
+  }
+
+  const curlKeepGreens = [
+    'curl --ge -d q=1 https://api.github.com/repos/o/r/pulls/1',
+    'curl --heade "$AUTH_HDR" https://api.github.com/repos/o/r/pulls/1',
+    'curl --form-escape -I https://example.com',
+  ];
+
+  for (const cmd of curlKeepGreens) {
+    it(`Given benign curl keep-green ${cmd}, When evaluated, Then both return false`, () => {
+      Round17FixesDsl.assertBothShellAndReadOnlyGuarded(cmd, false);
+    });
+  }
+
+  const redactCases = [
+    { cmd: 'curl --proxy-u admin:s3cr3t https://x.test', secrets: ['s3cr3t'], keep: ['https://x.test'] },
+    { cmd: 'curl --oa s3cr3t_tok https://x.test', secrets: ['s3cr3t_tok'], keep: ['https://x.test'] },
+  ];
+
+  for (const tc of redactCases) {
+    it(`Given ${tc.cmd}, When redacted, Then hides secret and preserves URL`, () => {
+      Round17FixesDsl.assertRedacted(tc.cmd, tc.secrets, tc.keep);
+    });
+  }
 });
