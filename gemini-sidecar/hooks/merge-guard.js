@@ -1943,14 +1943,15 @@ function main(raw) {
 }
 
 const REDACT_LONG_FLAGS = new Set([
-  '--user', '--auth', '--proxy-user', '--http-proxy-user', '--http-user',
-  '--password', '--http-password', '--http-proxy-password', '--oauth2-bearer',
+  '--user', '--auth', '--proxy-user', '--http-proxy-user', '--http-user', '--ftp-user',
+  '--password', '--http-password', '--http-proxy-password', '--ftp-password', '--oauth2-bearer',
   '--proxy-password', '--cookie', '--netrc-file', '--pass', '--proxy-pass',
 ]);
 const REDACT_CURL_PFX = [
   ['--proxy-u', '--proxy-user'], ['--oa', '--oauth2-bearer'], ['--netrc-f', '--netrc-file'],
   ['--pas', '--password'], ['--proxy-pa', '--proxy-password'], ['--http-pa', '--http-password'],
   ['--http-proxy-p', '--http-proxy-password'], ['--http-u', '--http-user'], ['--http-proxy-u', '--http-proxy-user'],
+  ['--ftp-pass', '--ftp-password'], ['--ftp-u', '--ftp-user'],
 ];
 const ESC_DQ_RE_STR = '(?<!\\\\)\\\\"(?:[^"\\\\]|\\\\{2,}"|\\\\+[^"\\\\])*\\\\"';
 const SHELL_WORD_RE_STR = `(?:"(?:\\\\.|[^"\\\\])*"|'(?:\\\\.|[^'\\\\])*'|${ESC_DQ_RE_STR}|\\\\.|[^\\s"'\\\\])+`;

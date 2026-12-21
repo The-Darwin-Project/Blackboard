@@ -631,20 +631,19 @@ function jsonStrHasQuickAction(trimmed) {
 
 function formPairsHaveMergeQuickAction(s, strictPct) {
   const pairs = /[&;]/.test(s) ? s.split(/[&;]/) : [s];
-  for (const pair of pairs) {
-    const eq = pair.indexOf('=');
-    let v = pair;
-    if (eq >= 0) {
-      const rawKey = pair.slice(0, eq);
-      if (strictPct && BAD_PCT_RE.test(rawKey)) return true;
-      const decKey = decodePercent2(rawKey.replace(/\+/g, ' '));
-      if (!strictPct || eq === 0 || /^[A-Za-z0-9_.\[\]-]+$/.test(rawKey) || /^[A-Za-z0-9_.\[\]-]+$/.test(decKey)) v = pair.slice(eq + 1);
+  for (const rawPair of pairs) {
+    if (strictPct && BAD_PCT_RE.test(rawPair)) return true;
+    const pair = rawPair.replace(/^[ \t\r\n]+/, ''), eq = pair.indexOf('=');
+    if (!strictPct && eq < 0) continue;
+    const rhs = eq >= 0 ? pair.slice(eq + 1) : pair;
+    const decPair = decodePercent2(pair.replace(/\+/g, ' ')), dec = decodePercent2(rhs.replace(/\+/g, ' '));
+    if ((strictPct && (QUICK_ACTION_MERGE_RE.test(pair) || QUICK_ACTION_MERGE_RE.test(decPair)))
+      || QUICK_ACTION_MERGE_RE.test(rhs) || QUICK_ACTION_MERGE_RE.test(dec)) return true;
+    if (strictPct) {
+      const rk = eq >= 0 ? pair.slice(0, eq).trim() : '', dk = eq >= 0 ? decodePercent2(rk.replace(/\+/g, ' ')).trim() : '';
+      const jt = (eq <= 0 || /^[A-Za-z0-9_.\[\]-]+$/.test(rk) || /^[A-Za-z0-9_.\[\]-]+$/.test(dk)) ? dec : decPair;
+      if (jsonStrHasQuickAction(jt.trim())) return true;
     }
-    if (strictPct && BAD_PCT_RE.test(v)) return true;
-    const decPair = decodePercent2(pair.replace(/\+/g, ' '));
-    const dec = decodePercent2(v.replace(/\+/g, ' '));
-    if (QUICK_ACTION_MERGE_RE.test(pair) || QUICK_ACTION_MERGE_RE.test(decPair) || QUICK_ACTION_MERGE_RE.test(v)
-      || QUICK_ACTION_MERGE_RE.test(dec) || (strictPct && jsonStrHasQuickAction(dec.trim()))) return true;
   }
   return false;
 }
@@ -660,7 +659,7 @@ function payloadTextHasMergeQuickAction(raw, formEncoded = false, depth = 0) {
   if (formEncoded) return formPairsHaveMergeQuickAction(s, true);
   if (depth === 0) {
     const eq = s.indexOf('=');
-    if (eq > 0 && /^[A-Za-z0-9_.\[\]-]+$/.test(s.slice(0, eq))) {
+    if (eq >= 0 && /^[A-Za-z0-9_.\[\]-]*$/.test(s.slice(0, eq).trim())) {
       return payloadTextHasMergeQuickAction(s.slice(eq + 1), false, 1);
     }
   }

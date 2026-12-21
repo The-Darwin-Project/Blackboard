@@ -1,8 +1,8 @@
 // gemini-sidecar/tests/test_merge_guard_wave_b_r17_fixes.js
 // @ai-rules:
-// 1. [Constraint]: Test-only 4-Layer Farley ATDD executable specification for Wave B Rounds 17-20
-//    (PR #397 evt-17aa717f, CI job 156190293752, evt-b885cfcb, evt-a615a416, evt-e4496ac4:
-//    HIGH-1, MEDIUM-1, MEDIUM-2, MEDIUM-4, F-1, F-2, R19 polish, and R20 F-1..F-5).
+// 1. [Constraint]: Test-only 4-Layer Farley ATDD executable specification for Wave B Rounds 17-21
+//    (PR #397 evt-17aa717f, CI job 156190293752, evt-b885cfcb, evt-a615a416, evt-e4496ac4,
+//    evt-65049315: HIGH-1, MEDIUM-1, MEDIUM-2, MEDIUM-4, F-1, F-2, R19 polish, R20 F-1..F-5, R21 N-1).
 // 2. [Pattern]: Layer 1: Domain Scenarios (Given/When/Then), Layer 2: Round17FixesDsl,
 //    Layer 3: MergeGuardR17Driver, Layer 4: SUT (merge-guard.js).
 
@@ -300,6 +300,8 @@ describe('R18 F-1: Non-GitLab opaque/malformed note payloads and gh pr/issue com
     'BODY=\'{"body":"looks good, no quick action"}\'; curl -X POST https://api.github.com/repos/o/r/pulls/5/comments -d "$BODY"',
     'curl -X POST https://api.github.com/repos/o/r/issues/5/comments -d \'{"body":"see https://x.test?a=1&b=2"}\'',
     'curl -X POST https://api.github.com/repos/o/r/issues/5/comments -d \'{"body":"100% pass & see https://x.test?a=1&b=2"}\'',
+    'curl -X POST https://api.github.com/repos/o/r/issues/5/comments -d \'{"a":"x&body=/mergefoo&c=","d":1}\'',
+    'curl -X POST https://api.github.com/repos/o/r/issues/5/comments -d \'{"body":"docs: foo & /merge prose"}\'',
     'curl -X POST https://api.github.com/repos/o/r/pulls/5/comments --data-urlencode "body=LGTM /retest"',
     'http --ignore-stdin POST https://api.github.com/repos/o/r/issues/5/comments body="LGTM from httpie"',
     'echo ignored | http --ignore-stdin POST https://api.github.com/repos/o/r/issues/5/comments body="LGTM"',
@@ -325,6 +327,24 @@ describe('R18 F-1: Non-GitLab opaque/malformed note payloads and gh pr/issue com
 
   for (const cmd of r20FormJsonPolyglotGuarded) {
     it(`Given R20 form/JSON polyglot ${cmd}, When evaluated by shellNeedsGuard & hasReadOnlyHttpMutation, Then both return true`, () => {
+      Round17FixesDsl.assertBothShellAndReadOnlyGuarded(cmd, true);
+    });
+  }
+
+  const r21LeadingSpaceFormGuarded = [
+    'curl -X POST -d \'x=1& body=/merge\' https://gitlab.com/api/v4/projects/1/merge_requests/5/notes',
+    'curl -X POST -d \' body=/merge\' https://gitlab.com/api/v4/projects/1/merge_requests/5/notes',
+    'curl -X POST --data-raw \'x=1&  body=/merge\' https://gitlab.com/api/v4/projects/1/merge_requests/5/notes',
+    'curl -X POST --data-binary \'x=1;  body=/merge\' https://gitlab.com/api/v4/projects/1/merge_requests/5/notes',
+    'curl -X POST -d \'x=1&+body=%2fmerge\' https://gitlab.com/api/v4/projects/1/merge_requests/5/notes',
+    'curl -X POST -d \'x=1&%20body=+%0A/MERGE\' https://gitlab.com/api/v4/projects/1/merge_requests/5/notes',
+    'curl -X POST -d \'x=1&%62ody=/merge\' https://gitlab.com/api/v4/projects/1/merge_requests/5/notes',
+    'curl -X POST -d \'&body[]=/merge&note[note]=ok\' https://gitlab.com/api/v4/projects/1/merge_requests/5/notes',
+    'curl -X POST -d \' body={"note":"/merge"}\' https://gitlab.com/api/v4/projects/1/merge_requests/5/notes',
+  ];
+
+  for (const cmd of r21LeadingSpaceFormGuarded) {
+    it(`Given R21 leading-space form ${cmd}, When evaluated by shellNeedsGuard & hasReadOnlyHttpMutation, Then both return true`, () => {
       Round17FixesDsl.assertBothShellAndReadOnlyGuarded(cmd, true);
     });
   }
@@ -388,6 +408,8 @@ describe('R18 F-2: ubi9 curl 7.76.1 prefix & case-insensitive flags and redactCm
     { cmd: 'curl --proxy-pa s3cr3t_pp https://x.test', secrets: ['s3cr3t_pp'], keep: ['https://x.test'] },
     { cmd: 'wget --http-pass s3cr3t_hp https://x.test', secrets: ['s3cr3t_hp'], keep: ['https://x.test'] },
     { cmd: 'wget --http-u s3cr3t_hu --http-proxy-p s3cr3t_hpp https://x.test', secrets: ['s3cr3t_hu', 's3cr3t_hpp'], keep: ['https://x.test'] },
+    { cmd: 'wget --ftp-password s3cr3t_fp --ftp-user s3cr3t_fu https://x.test', secrets: ['s3cr3t_fp', 's3cr3t_fu'], keep: ['https://x.test'] },
+    { cmd: 'wget --ftp-pass s3cr3t_fp2 --ftp-u s3cr3t_fu2 https://x.test', secrets: ['s3cr3t_fp2', 's3cr3t_fu2'], keep: ['https://x.test'] },
   ];
 
   for (const tc of redactCases) {
@@ -395,4 +417,9 @@ describe('R18 F-2: ubi9 curl 7.76.1 prefix & case-insensitive flags and redactCm
       Round17FixesDsl.assertRedacted(tc.cmd, tc.secrets, tc.keep);
     });
   }
+
+  it('Given curl --ftp-pasv https://x.test, When redacted, Then preserves URL without redacting', () => {
+    const out = mg.redactCmd('curl --ftp-pasv https://x.test');
+    assert.ok(out.includes('https://x.test') && !out.includes('<redacted>'), `Expected benign --ftp-pasv URL preserved, got: ${out}`);
+  });
 });
