@@ -100,7 +100,7 @@ const HTTP_VALUED = new Set(['-H', '--header', '-d', '--data', '--data-ascii', '
   '--interface', '--unix-socket', '--limit-rate', '--range', '--speed-limit', '--speed-time', '--time-cond', '--continue-at',
   '--telnet-option', '--quote', '--config', '--proxy-user', '--tries', '--directory-prefix', '--dump-header', '--variable',
   '--expand-data', '--expand-data-ascii', '--expand-data-raw', '--expand-data-binary', '--expand-data-urlencode',
-  '--expand-json', '--expand-form', '--expand-form-string', '--expand-url', '--expand-url-query']);
+  '--expand-json', '--expand-form', '--expand-form-string', '--expand-url', '--expand-url-query', '--upload-flags']);
 
 const CURL_SHORT_VALUED = 'XdFTHoUuAebcDEwymxKCrtQYz';
 const WGET_SHORT_VALUED = 'tOoPiBUTwQaDXIRAe';
@@ -146,6 +146,7 @@ function classifyHttpieArg(a) {
 const HTTPIE_METHOD_RE = /^(GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)$/i;
 
 const CURL_EXACT_KEEP = new Set(['--form-escape', '--upload-flags', '--dump-ca-embed']);
+// Disjoint unambiguous curl 7.76+/8.x prefix ranges (full.startsWith(sub) makes entry order irrelevant).
 const CURL_PFX = [
   ['--conf', '--config'], ['--nex', '--next'], ['--ge', '--get'], ['--no-get', '--no-get'], ['--url-', '--url-query'],
   ['--ur', '--url'], ['--request-', '--request-target'], ['--js', '--json'], ['--va', '--variable'], ['--data-a', '--data-ascii'],
@@ -334,7 +335,7 @@ function scanHttpClient(bin, args, opts = {}) {
           hasFileBody = true;
           return consumeVal(hasEq, eqVal, i, isExpand).consumed ? 'consumed' : 'handled';
         }
-        if (/^--up[a-z-]*$/i.test(curlName)) {
+        if (curlName !== '--upload-flags' && /^--up[a-z-]*$/i.test(curlName)) {
           upload = true;
           hasFileBody = true;
           return consumeVal(hasEq, eqVal, i, isExpand).consumed ? 'consumed' : 'handled';
@@ -473,18 +474,19 @@ function parseAssignedEntries(assignedValues) {
   return { entries, map };
 }
 
-function expandVarCandidates(str, map, visiting = new Set(), depth = 0, state = { memo: new Map(), steps: 0 }) {
+function expandVarCandidates(str, map, visiting = new Set(), depth = 0, state = { memo: new Map(), steps: 0, allowBodyChars: false }) {
   if (depth > 64 || ++state.steps > 512 || str.length > MAX_VAR_EXPAND_LEN || str.includes('$SUBST')) return { vals: [], unsafe: true };
   if (state.memo.has(str)) return state.memo.get(str);
+  const badLit = state.allowBodyChars ? /[$`]/ : DYN;
   const m = /\$(?:\{([A-Za-z_][A-Za-z0-9_]*)\}|([A-Za-z_][A-Za-z0-9_]*))/.exec(str);
   if (!m) {
-    if (DYN.test(str)) return { vals: [], unsafe: true };
+    if (badLit.test(str)) return { vals: [], unsafe: true };
     const res = { vals: [str], unsafe: false };
     state.memo.set(str, res);
     return res;
   }
   const prefix = str.slice(0, m.index);
-  if (DYN.test(prefix)) return { vals: [], unsafe: true };
+  if (badLit.test(prefix)) return { vals: [], unsafe: true };
   const key = m[1] || m[2];
   if (visiting.has(key)) return { vals: [], unsafe: true };
   const tailRes = expandVarCandidates(str.slice(m.index + m[0].length), map, visiting, depth + 1, state);
@@ -630,7 +632,9 @@ function jsonStrHasQuickAction(trimmed) {
 function payloadTextHasMergeQuickAction(raw, formEncoded = false, depth = 0) {
   const s = String(raw || '');
   if (depth >= 8 || s.length > MAX_VAR_EXPAND_LEN || QUICK_ACTION_MERGE_RE.test(s)) return true;
-  if (jsonStrHasQuickAction(s.trim())) return true;
+  const trimmed = s.trim();
+  if (trimmed.startsWith('{') || trimmed.startsWith('[')) return jsonStrHasQuickAction(trimmed);
+  if (jsonStrHasQuickAction(trimmed)) return true;
   if (formEncoded) {
     const pairs = s.includes('&') ? s.split('&') : [s];
     for (const pair of pairs) {
@@ -659,13 +663,13 @@ function hasUnsafeNotePayload(bin, targets, args, scan = null, opts = {}, hc = n
   if (!targets.some((t) => NOTE_ENDPOINT_RE.test(normTargetPath(t)))) return false;
   const isGitlab = targets.some((t) => GITLAB_MR_NOTE_RE.test(normTargetPath(t)));
   const map = (!isGitlab && Array.isArray(assigned) && assigned.length) ? parseAssignedEntries(assigned).map : null;
-  const checkNoteVal = (val, rawTok, formEncoded, isUrlencode = false, isExpand = false, forceDyn = false) => {
+  const checkNoteVal = (val, rawTok, { formEncoded = false, isUrlencode = false, isExpand = false, forceDyn = false } = {}) => {
     if (!val || val.startsWith('@') || /^[^=]+=@/.test(val) || (isUrlencode && /^[^=]+@/.test(val))) return true;
     if (isExpand && (/\{\{/.test(val) || /\{\{/.test(rawTok))) return true;
     if (isSplittable(rawTok) || isSplittable(val)) return true;
     if (forceDyn || isExpanded(rawTok) || isExpanded(val)) {
       if (isGitlab || !map) return true;
-      const res = expandVarCandidates(val, map);
+      const res = expandVarCandidates(val, map, new Set(), 0, { memo: new Map(), steps: 0, allowBodyChars: true });
       if (res.unsafe || !res.vals.length) return true;
       return res.vals.some((v) => !v || /[$`]/.test(v) || v.startsWith('@') || /^[^=]+=@/.test(v)
         || (isUrlencode && /^[^=]+@/.test(v)) || payloadTextHasMergeQuickAction(v, formEncoded)
@@ -675,7 +679,7 @@ function hasUnsafeNotePayload(bin, targets, args, scan = null, opts = {}, hc = n
   };
   if (scan) {
     if (scan.input || hc?.hasFileBody) return true;
-    return scan.fields.some((f) => f.key === null || DYN.test(f.key) || checkNoteVal(f.val, f.val, false, false, false, Boolean(f.dyn)));
+    return scan.fields.some((f) => f.key === null || DYN.test(f.key) || checkNoteVal(f.val, f.val, { forceDyn: Boolean(f.dyn) }));
   }
   const s = hc || scanHttpClient(bin, args, { ...opts, flagsAfterDashDash: false });
   if (s.hasFileBody || (clientKind(bin) === 'httpie' && (opts.pipedStdin || opts.inputRedir) && !s.ignoreStdin)) return true;
@@ -683,9 +687,9 @@ function hasUnsafeNotePayload(bin, targets, args, scan = null, opts = {}, hc = n
     if (d.httpieItem) {
       const item = d.httpieItem;
       if (item.op === '@' || item.op === '=@' || item.op === '==@' || !item.val || item.val.startsWith('@')) return true;
-      if (checkNoteVal(item.val, d.rawTok, s.isFormUrlEncoded || s.hasFormFlag, false, false, false)
+      if (checkNoteVal(item.val, d.rawTok, { formEncoded: s.isFormUrlEncoded || s.hasFormFlag })
         || (item.kind === 'query' && QUICK_ACTION_MERGE_RE.test(decodePercent2(item.val.replace(/\+/g, ' '))))) return true;
-    } else if (checkNoteVal(d.val, d.rawTok, d.isRaw ? (s.isFormUrlEncoded || !/^\s*[{["]/.test(String(d.val || ''))) : d.formEncoded, d.isUrlencode, d.isExpand, false)) {
+    } else if (checkNoteVal(d.val, d.rawTok, { formEncoded: d.isRaw ? (s.isFormUrlEncoded || !/^\s*[{["]/.test(String(d.val || ''))) : d.formEncoded, isUrlencode: d.isUrlencode, isExpand: d.isExpand })) {
       return true;
     }
   }
@@ -804,20 +808,22 @@ function httpGuard(bin, args, assigned = [], opts = {}) {
 }
 
 function cliNoteUnsafe(bin, rest, assigned = []) {
-  const isGh = bin === 'gh';
+  const b = String(bin || '').toLowerCase();
+  const isGh = b === 'gh';
   const hasAssigned = Array.isArray(assigned) && assigned.length > 0;
   let sawSafeMsg = false;
   const isMsgUnsafe = (msg, tok) => {
     if (!msg || isSplittable(msg) || isSplittable(tok) || QUICK_ACTION_MERGE_RE.test(msg)) return true;
     if (!isGh) return isExpanded(msg) || isExpanded(tok) || msg.startsWith('@');
     if (msg.includes('$SUBST')) return true;
+    // Untracked simple $VAR in `gh pr|issue comment -b "$MSG"` is allowed by static-analysis railway (T-11u).
     if ((isExpanded(msg) || isExpanded(tok)) && hasAssigned) {
       const res = expandVarCandidates(msg, parseAssignedEntries(assigned).map);
       if (res.unsafe || res.vals.some((v) => QUICK_ACTION_MERGE_RE.test(v))) return true;
     }
     return false;
   };
-  const unsafe = walkHttpArgs(bin, rest, {
+  const unsafe = walkHttpArgs(b, rest, {
     stopAtDashDash: true,
     longValued: CLI_READ_VALUED,
     shortValued: isGh ? 'RbF' : 'RmF',
@@ -846,14 +852,15 @@ function cliNoteUnsafe(bin, rest, assigned = []) {
 }
 
 function ghGlabSubcmdGuard(bin, rest, pos, assigned = []) {
+  const b = String(bin || '').toLowerCase();
   if (DYN.test(pos[0] || '')) return true;
-  const cmds = bin === 'gh' ? GH_CMDS : GLAB_CMDS;
+  const cmds = b === 'gh' ? GH_CMDS : GLAB_CMDS;
   if (pos[0] && !cmds.has(pos[0].toLowerCase())) return true;
   if (/^(extension|extensions|ext)$/i.test(pos[0] || '') && (pos[1] || '').toLowerCase() === 'exec') return true;
-  if (bin === 'gh' && hasSubseq(pos, ['pr', 'merge'])) return true;
-  if (bin === 'glab' && (hasSubseq(pos, ['mr', 'merge']) || hasSubseq(pos, ['mr', 'accept']))) return true;
-  if (bin === 'glab' && (hasSubseq(pos, ['mr', 'note']) || hasSubseq(pos, ['mr', 'comment'])) && cliNoteUnsafe('glab', rest, assigned)) return true;
-  if (bin === 'gh' && (hasSubseq(pos, ['pr', 'comment']) || hasSubseq(pos, ['issue', 'comment'])) && cliNoteUnsafe('gh', rest, assigned)) return true;
+  if (b === 'gh' && hasSubseq(pos, ['pr', 'merge'])) return true;
+  if (b === 'glab' && (hasSubseq(pos, ['mr', 'merge']) || hasSubseq(pos, ['mr', 'accept']))) return true;
+  if (b === 'glab' && (hasSubseq(pos, ['mr', 'note']) || hasSubseq(pos, ['mr', 'comment'])) && cliNoteUnsafe('glab', rest, assigned)) return true;
+  if (b === 'gh' && (hasSubseq(pos, ['pr', 'comment']) || hasSubseq(pos, ['issue', 'comment'])) && cliNoteUnsafe('gh', rest, assigned)) return true;
   if (pos[0] && pos[0].toLowerCase() === 'api') return false;
   return DYN.test(pos[1] || '');
 }

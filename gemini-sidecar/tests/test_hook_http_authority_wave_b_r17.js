@@ -1,10 +1,11 @@
 // gemini-sidecar/tests/test_hook_http_authority_wave_b_r17.js
 // @ai-rules:
-// 1. [Constraint]: Test-only 4-Layer Farley ATDD executable specification for Wave B Round 17
-//    (PR #397 review + CI job remediation: HIGH-1 case-insensitive /merge quick actions,
-//    HIGH-2 EPIPE race on oversized stdin with overflow HOOK_BUDGET_SEC, MEDIUM-2 non-GitLab
-//    NOTE_ENDPOINT_RE ChatOps /merge, and MEDIUM-4 nested wrapper env -C relative resolution)
-//    (#375 / VMER-2728).
+// 1. [Constraint]: Test-only 4-Layer Farley ATDD executable specification for Wave B Rounds 17-19
+//    hook parity (#375 / VMER-2728): Round 17 (HIGH-1 case-insensitive /merge quick actions,
+//    HIGH-2 EPIPE race on 128KB stdin with overflow HOOK_BUDGET_SEC, MEDIUM-2 non-GitLab
+//    NOTE_ENDPOINT_RE ChatOps /merge, MEDIUM-4 nested wrapper env -C relative resolution),
+//    Round 18 (F-1 opaque non-GitLab comments & gh pr comment, F-2 ubi9 curl 7.76.1 prefix/case
+//    flags), and Round 19 polish (gh pr comment --body= / -w, curl --va / --expand-data-u).
 // 2. [Pattern]: Layer 1: Domain Scenarios (Given/When/Then), Layer 2: HookAuthorityR17Dsl,
 //    Layer 3: HookProcessDriver (validate-mutations.sh, validate-reviewer-bash.sh),
 //    Layer 4: SUT paths.
@@ -209,7 +210,7 @@ describe('R17 HIGH-2: EPIPE race stress test on 128KB stdin with overflow HOOK_B
   });
 });
 
-describe('R18 F-1 & F-2: gh pr comment, opaque non-GitLab comments, and ubi9 curl 7.76.1 prefix/case flags denied across all 3 hook surfaces', () => {
+describe('R18 & R19 F-1/F-2: gh pr comment, opaque non-GitLab comments, and ubi9 curl 7.76.1 prefix/case/expand flags denied across all 3 hook surfaces', () => {
   const cmds = [
     "gh pr comment 5 -b '/MERGE'",
     'gh pr comment 5',
@@ -217,6 +218,9 @@ describe('R18 F-1 & F-2: gh pr comment, opaque non-GitLab comments, and ubi9 cur
     'curl --form-s a=b https://api.github.com/repos/o/r/pulls/1/merge',
     "curl -X POST --data-urlenc 'body=%2FMERGE' https://api.github.com/repos/o/r/issues/5/comments",
     'curl --REQUEST PUT https://api.github.com/repos/o/r/pulls/1/merge',
+    'gh pr comment 5 --body=/MERGE',
+    'gh pr comment 5 -w',
+    "curl --va M=/merge --expand-data-u 'body={{M}}' https://api.github.com/repos/o/r/issues/5/comments",
   ];
 
   for (const cmd of cmds) {

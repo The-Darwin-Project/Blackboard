@@ -1,8 +1,8 @@
 // gemini-sidecar/tests/test_merge_guard_wave_b_r17_fixes.js
 // @ai-rules:
-// 1. [Constraint]: Test-only 4-Layer Farley ATDD executable specification for Wave B Rounds 17-18
-//    (PR #397 evt-17aa717f + CI job 156190293752 + evt-b885cfcb: HIGH-1, MEDIUM-1, MEDIUM-2,
-//    MEDIUM-4, F-1, F-2).
+// 1. [Constraint]: Test-only 4-Layer Farley ATDD executable specification for Wave B Rounds 17-19
+//    (PR #397 evt-17aa717f, CI job 156190293752, evt-b885cfcb, evt-a615a416: HIGH-1, MEDIUM-1,
+//    MEDIUM-2, MEDIUM-4, F-1, F-2, and Round 19 polish).
 // 2. [Pattern]: Layer 1: Domain Scenarios (Given/When/Then), Layer 2: Round17FixesDsl,
 //    Layer 3: MergeGuardR17Driver, Layer 4: SUT (merge-guard.js).
 
@@ -268,6 +268,14 @@ describe('R18 F-1: Non-GitLab opaque/malformed note payloads and gh pr/issue com
     'gh pr comment 5 -e',
     'gh pr comment 5 -b "$(cat /tmp/p)"',
     'MSG="/merge"; gh issue comment 5 --body "$MSG"',
+    'gh pr comment 5 --body=/merge',
+    'gh pr comment 5 -b/merge',
+    'gh pr comment 5 -b=/merge',
+    'gh pr comment 5 --body-file=/tmp/p',
+    'gh pr comment 5 -w',
+    'gh pr comment 5 --web',
+    'gh pr comment 5 --editor',
+    'gh pr comment 5 --body "LGTM" --body "/MERGE"',
   ];
 
   for (const cmd of ghCommentGuarded) {
@@ -276,12 +284,24 @@ describe('R18 F-1: Non-GitLab opaque/malformed note payloads and gh pr/issue com
     });
   }
 
+  it("Given uppercase bin GH pr comment 5 -b /merge, When evaluated by ghGlabSubcmdGuard, Then returns true", () => {
+    const api = require('../hooks/merge-guard-api.js');
+    assert.equal(api.ghGlabSubcmdGuard('GH', ['pr', 'comment', '5', '-b', '/merge'], ['pr', 'comment', '5']), true);
+  });
+
   const f1KeepGreens = [
     'gh issue comment 5 --body "$MSG"',
     'gh pr comment 5 -b "LGTM"',
     'gh pr comment 5 --delete-last',
     "gh api repos/o/r/issues/1/comments -f 'body=Please check $HOME'",
     'BODY="fixed #42"; gh api "repos/o/r/issues/$PR/comments" -f body="$BODY"',
+    'B1="all"; B2="green"; gh api repos/o/r/pulls/5/comments -X POST -f "body=$B1 $B2"',
+    'MSG="shipped fix"; gh pr comment 5 --body "$MSG"',
+    'BODY=\'{"body":"looks good, no quick action"}\'; curl -X POST https://api.github.com/repos/o/r/pulls/5/comments -d "$BODY"',
+    'curl -X POST https://api.github.com/repos/o/r/issues/5/comments -d \'{"body":"see https://x.test?a=1&b=2"}\'',
+    'curl -X POST https://api.github.com/repos/o/r/pulls/5/comments --data-urlencode "body=LGTM /retest"',
+    'http --ignore-stdin POST https://api.github.com/repos/o/r/issues/5/comments body="LGTM from httpie"',
+    'echo ignored | http --ignore-stdin POST https://api.github.com/repos/o/r/issues/5/comments body="LGTM"',
   ];
 
   for (const cmd of f1KeepGreens) {
@@ -302,6 +322,14 @@ describe('R18 F-2: ubi9 curl 7.76.1 prefix & case-insensitive flags and redactCm
     'curl --REQUEST PUT https://api.github.com/repos/o/r/pulls/1/merge',
     'curl -X PUT --request-t /repos/o/r/pulls/1/merge https://api.github.com/repos/o/r/pulls/1/comments',
     'curl -X PUT --ur=https://api.github.com/repos/o/r/pulls/1/merge',
+    'curl -X POST --data-a \'{"body":"/merge"}\' https://api.github.com/repos/o/r/issues/5/comments',
+    'curl -X POST --data-b \'{"body":"/merge"}\' https://api.github.com/repos/o/r/issues/5/comments',
+    'curl -X POST --data-r \'{"body":"/merge"}\' https://api.github.com/repos/o/r/issues/5/comments',
+    'curl -X POST --js \'{"body":"x"}\' https://api.github.com/repos/o/r/issues/5/comments',
+    'curl --up /tmp/f https://api.github.com/repos/o/r/pulls/1/merge',
+    'curl --conf /tmp/curlrc https://example.com',
+    'curl --va M=/merge --expand-data-u "body={{M}}" https://api.github.com/repos/o/r/issues/5/comments',
+    'curl --va U=https://api.github.com/repos/o/r/pulls/1/merge --expand-ur "{{U}}" -X PUT',
   ];
 
   for (const cmd of curlGuarded) {
@@ -314,6 +342,12 @@ describe('R18 F-2: ubi9 curl 7.76.1 prefix & case-insensitive flags and redactCm
     'curl --ge -d q=1 https://api.github.com/repos/o/r/pulls/1',
     'curl --heade "$AUTH_HDR" https://api.github.com/repos/o/r/pulls/1',
     'curl --form-escape -I https://example.com',
+    'curl --proxy-u "$CREDS" --cookie- "$JAR" --max-t 5 --connect-ti 3 https://api.github.com/repos/o/r/pulls/1',
+    'curl --user- "bot/pulls/1/merge" --ref "https://x.test/pulls/1/merge" --du "$HDR_OUT" https://api.github.com/repos/o/r/pulls/1',
+    'curl --oa "$TOK" --cac /etc/ssl/cert.pem --res api.github.com:443:127.0.0.1 --max-r 2 https://api.github.com/repos/o/r/pulls/1',
+    'curl --w "%{http_code}" --lim 100k --speed-l 10 --speed-t 5 --ti "2026-01-01" https://api.github.com/repos/o/r/pulls/1',
+    'curl --upload-flags "$F" -I https://example.com',
+    'curl --dump-ca-embed https://example.com',
   ];
 
   for (const cmd of curlKeepGreens) {
@@ -325,6 +359,9 @@ describe('R18 F-2: ubi9 curl 7.76.1 prefix & case-insensitive flags and redactCm
   const redactCases = [
     { cmd: 'curl --proxy-u admin:s3cr3t https://x.test', secrets: ['s3cr3t'], keep: ['https://x.test'] },
     { cmd: 'curl --oa s3cr3t_tok https://x.test', secrets: ['s3cr3t_tok'], keep: ['https://x.test'] },
+    { cmd: 'curl --oauth2 s3cr3t_o2 https://x.test', secrets: ['s3cr3t_o2'], keep: ['https://x.test'] },
+    { cmd: 'curl --oauth2-b s3cr3t_o2b https://x.test', secrets: ['s3cr3t_o2b'], keep: ['https://x.test'] },
+    { cmd: 'curl --netrc-f /etc/s3cr3t_netrc https://x.test', secrets: ['s3cr3t_netrc'], keep: ['https://x.test'] },
   ];
 
   for (const tc of redactCases) {

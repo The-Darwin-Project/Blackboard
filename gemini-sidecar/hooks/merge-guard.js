@@ -1947,6 +1947,7 @@ const REDACT_LONG_FLAGS = new Set([
   '--password', '--http-password', '--http-proxy-password', '--oauth2-bearer',
   '--proxy-password', '--cookie', '--netrc-file', '--pass', '--proxy-pass',
 ]);
+const REDACT_CURL_PFX = [['--proxy-u', '--proxy-user'], ['--oa', '--oauth2-bearer'], ['--netrc-f', '--netrc-file']];
 const ESC_DQ_RE_STR = '(?<!\\\\)\\\\"(?:[^"\\\\]|\\\\{2,}"|\\\\+[^"\\\\])*\\\\"';
 const SHELL_WORD_RE_STR = `(?:"(?:\\\\.|[^"\\\\])*"|'(?:\\\\.|[^'\\\\])*'|${ESC_DQ_RE_STR}|\\\\.|[^\\s"'\\\\])+`;
 function consumeShellWordOrUnclosed(s, start) {
@@ -2169,7 +2170,10 @@ function redactCmd(str) {
     '$1:<redacted>',
   );
   const flagRe = /(^|\s)(--[A-Za-z0-9-]+|-(?!-)[A-Za-z0-9]*[uaUb])(=|\s+)?/g;
-  const isRedactLongFlag = (f) => { const lc = f.toLowerCase(); return REDACT_LONG_FLAGS.has(lc) || /^--(?:proxy-u|oa|netrc-f)[a-z-]*$/.test(lc); };
+  const isRedactLongFlag = (f) => {
+    const lc = f.toLowerCase();
+    return REDACT_LONG_FLAGS.has(lc) || REDACT_CURL_PFX.some(([minP, full]) => lc.startsWith(minP) && full.startsWith(lc));
+  };
   let out = '', pos = 0, m;
   while ((m = flagRe.exec(s)) !== null) {
     const [full, pre, flag, sep] = m;
