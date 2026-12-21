@@ -56,6 +56,7 @@ export const GraphLoader: FC<GraphLoaderProps> = ({
   const internalWorldRef = useRef<PhysicsWorld>(createPhysicsWorld());
   const worldRef = physicsWorldRef ?? internalWorldRef;
   const prevViewRef = useRef<CortexView>(view);
+  const prevPhysicsEnabledRef = useRef<boolean>(physicsEnabled);
   const prevLayoutSigRef = useRef<string | null>(null);
   const prevNodeIdsRef = useRef<Set<string>>(new Set());
 
@@ -74,6 +75,7 @@ export const GraphLoader: FC<GraphLoaderProps> = ({
     if (!graph || typeof graph.addNode !== 'function') return;
     const hadNodes = graph.order > 0;
     const viewChanged = prevViewRef.current !== view;
+    const prevPhysicsEnabled = prevPhysicsEnabledRef.current;
     const nextLayoutSig = merged.nodes
       .filter((n) => n.attrs.ring === undefined || n.attrs.ring === 'knowledge')
       .map((n) => `${n.id}:${n.attrs.community ?? 'global'}`)
@@ -125,12 +127,14 @@ export const GraphLoader: FC<GraphLoaderProps> = ({
         } else if (typeof sigma.scheduleRender === 'function') {
           sigma.scheduleRender();
         } else {
-          sigma.refresh();
+          sigma.refresh({ schedule: true });
         }
       } else {
-        animatorRef.current?.cancel();
-        if (lensTransitionUntilRef && lensTransitionUntilRef.current !== undefined) {
-          lensTransitionUntilRef.current = 0;
+        if (!prevPhysicsEnabled) {
+          animatorRef.current?.cancel();
+          if (lensTransitionUntilRef && lensTransitionUntilRef.current !== undefined) {
+            lensTransitionUntilRef.current = 0;
+          }
         }
         for (const n of merged.nodes) {
           if (prevNodeIds.has(n.id) || !graph.hasNode(n.id)) continue;
@@ -138,12 +142,13 @@ export const GraphLoader: FC<GraphLoaderProps> = ({
           if (state) writeNodePosition(graph, n.id, state.x, state.y);
         }
         if (typeof sigma.scheduleRender === 'function') sigma.scheduleRender();
-        else sigma.refresh();
+        else sigma.refresh({ schedule: true });
       }
     } else {
-      sigma.refresh();
+      sigma.refresh({ schedule: true });
     }
     prevViewRef.current = view;
+    prevPhysicsEnabledRef.current = physicsEnabled;
     prevLayoutSigRef.current = nextLayoutSig;
     prevNodeIdsRef.current = new Set(merged.nodes.map((n) => n.id));
   }, [sigma, merged, view, workingSetRef, lensTransitionUntilRef, physicsEnabled, worldRef]);
@@ -211,7 +216,7 @@ export const GraphLoader: FC<GraphLoaderProps> = ({
       return data;
     });
 
-    sigma.refresh();
+    sigma.refresh({ schedule: true });
   }, [sigma, view, merged, neurons, glowingIds, dimmedIds, selectedNodeId, selectedEdgeId]);
 
   return <HullLayerController computeLiveHulls={computeLiveHulls} visible={view !== 'dag'} />;

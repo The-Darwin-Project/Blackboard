@@ -5,7 +5,7 @@
 // 2. [Constraint]: Ring layout (Orbit lens): executive (r=280), skills (r=460), knowledge (2-tier r=670/860 Fermat discs, global dust belt r=980-1220),
 //    events (r=1340). Zero FA2 WebWorker. @react-sigma/core/lib/style.css is imported in main.tsx before index.css.
 // 3. [Gotcha]: SIGMA_SETTINGS is a stable module constant so SigmaContainer never recreates WebGL contexts on re-render.
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef } from 'react';
 import { SigmaContainer } from '@react-sigma/core';
 import { MultiGraph } from 'graphology';
 import { NodeCircleProgram } from 'sigma/rendering';
@@ -23,10 +23,10 @@ import { PhysicsController } from './PhysicsController';
 import { PulseEffectsOverlay } from './PulseEffectsOverlay';
 import { WebGLContextGuard, WebGLErrorBoundary, WebGLFallbackCard } from './WebGLContextGuard';
 import { buildMergedGraphData, type CortexView } from './graphMerge';
-import { probeWebGLAvailability, type WorkingSetRefs } from './graphSync';
+import type { WorkingSetRefs } from './graphSync';
 import type { Neuron, PulseBatch } from './types';
+import { MAX_REMOUNTS, useWebGLRecovery } from './useWebGLRecovery';
 
-const MAX_REMOUNTS = 3;
 const SIGMA_STYLE = { width: '100%', height: '100%', background: 'transparent', position: 'relative' as const };
 const SIGMA_SETTINGS = {
   allowInvalidContainer: true,
@@ -76,9 +76,7 @@ export default function CortexGraph({
   const workingSetRef = useRef<WorkingSetRefs>({ materializedNodes: new Map(), typeCounts: new Map(), lastPulse: new Map() });
   const physicsWorldRef = useRef<PhysicsWorld>(createPhysicsWorld());
   const lensTransitionUntilRef = useRef(0);
-  const [webglOk, setWebglOk] = useState<boolean>(() => probeWebGLAvailability());
-  const [remountCount, setRemountCount] = useState(0);
-  const [remountKey, setRemountKey] = useState(0);
+  const { webglOk, remountCount, remountKey, isRecovering, crashedInBoundary, cancelStableReset, handleContextLost, handleBoundaryCrash, handleRetry } = useWebGLRecovery();
 
   useEffect(() => {
     const ws = workingSetRef.current;
@@ -95,15 +93,15 @@ export default function CortexGraph({
     [neurons, executiveHeat, topology, activeEvents, view, includeEvents, dagDirection, dagScope, dagActiveNodeId, dagSearchQuery, dagCommunityId],
   );
   const focusTarget = focusNodeId ? merged.targetPositions[focusNodeId] ?? null : null;
-  const handleContextLost = useCallback(() => { setRemountCount((c) => c + 1); setRemountKey((k) => k + 1); }, []);
-  const handleRetry = useCallback(() => { setRemountCount(0); setWebglOk(probeWebGLAvailability()); setRemountKey((k) => k + 1); }, []);
 
   return (
     <div className={`relative bg-[#080d17] ${className ?? ''}`} style={{ background: '#080d17', width: '100%', height: '100%' }}>
-      {!webglOk || remountCount > MAX_REMOUNTS ? <WebGLFallbackCard onRetry={handleRetry} /> : (
-        <WebGLErrorBoundary onRetry={handleRetry}>
+      {!webglOk || remountCount > MAX_REMOUNTS ? <WebGLFallbackCard onRetry={handleRetry} /> : isRecovering ? (
+        <WebGLFallbackCard recovering onRetry={handleRetry} />
+      ) : (
+        <WebGLErrorBoundary resetKey={remountKey} recovering={crashedInBoundary} onCrash={handleBoundaryCrash} onRetry={handleRetry}>
           <SigmaContainer key={remountKey} graph={MultiGraph} style={SIGMA_STYLE} settings={SIGMA_SETTINGS}>
-            <WebGLContextGuard onContextLost={handleContextLost} cooldownMs={cooldownMs} />
+            <WebGLContextGuard onContextLost={handleContextLost} onContextLostStart={cancelStableReset} cooldownMs={cooldownMs} />
             <GraphLoader merged={merged} workingSetRef={workingSetRef} view={view} neurons={neurons} glowingIds={glowingIds} dimmedIds={dimmedIds} selectedNodeId={focusNodeId} selectedEdgeId={selectedEdgeId} lensTransitionUntilRef={lensTransitionUntilRef} physicsEnabled={physicsEnabled} physicsWorldRef={physicsWorldRef} />
             <PhysicsController merged={merged} view={view} enabled={physicsEnabled} workingSetRef={workingSetRef} lensTransitionUntilRef={lensTransitionUntilRef} physicsWorldRef={physicsWorldRef} />
             <PulseEffectsOverlay liveBatches={liveBatches} activeEvents={activeEvents} workingSetRef={workingSetRef} aliasToCanonicalMap={merged.aliasToCanonicalMap} includeEvents={includeEvents} view={view} />
