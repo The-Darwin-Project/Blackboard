@@ -1,4 +1,4 @@
-# Graph Report - Blackboard  (2026-12-21)
+# Graph Report - Blackboard  (2026-12-22)
 
 ## Corpus Check
 - cluster-only mode — file stats not available
@@ -9,7 +9,7 @@
 - Token cost: 0 input · 0 output
 
 ## Graph Freshness
-- Built from commit: `99b17670`
+- Built from commit: `1336d1f0`
 - Run `git rev-parse HEAD` and compare to check if the graph is stale.
 - Run `graphify update .` after code changes (no API cost).
 
