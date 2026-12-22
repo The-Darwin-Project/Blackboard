@@ -166,7 +166,7 @@ sidecars:
   # Shared image for all sidecars
   image:
     repository: ghcr.io/the-darwin-project/gemini-sidecar
-    tag: "1336d1f" # Reverted: 0c17603 sidecars crashing
+    tag: "c8169bd" # Reverted: 0c17603 sidecars crashing
   resources:
     requests:
       memory: 256Mi
