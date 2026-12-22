@@ -1959,12 +1959,12 @@ class RepetitionCollapse(NamedTuple):
 # Use .get(agent_name, default) everywhere -- never bracket access -- so an
 # out-of-vocabulary agent_name degrades to the safe default instead of KeyError.
 _ROLE_MODEL_MAP = {
-    "architect": os.getenv("EPHEMERAL_MODEL_ARCHITECT", "claude-opus-5-5"),
-    "sysadmin": os.getenv("EPHEMERAL_MODEL_SYSADMIN", "claude-sonnet-5-5"),
-    "developer": os.getenv("EPHEMERAL_MODEL_DEVELOPER", "claude-sonnet-5-5"),
-    "qe": os.getenv("EPHEMERAL_MODEL_QE", "claude-sonnet-5-5"),
-    "security_analyst": os.getenv("EPHEMERAL_MODEL_SECURITY", "claude-sonnet-5-5"),
-    "code_reviewer": os.getenv("EPHEMERAL_MODEL_CODE_REVIEWER", "claude-sonnet-5-5"),
+    "architect": os.getenv("EPHEMERAL_MODEL_ARCHITECT", "claude-opus-5-6"),
+    "sysadmin": os.getenv("EPHEMERAL_MODEL_SYSADMIN", "claude-sonnet-5-6"),
+    "developer": os.getenv("EPHEMERAL_MODEL_DEVELOPER", "claude-sonnet-5-6"),
+    "qe": os.getenv("EPHEMERAL_MODEL_QE", "claude-sonnet-5-6"),
+    "security_analyst": os.getenv("EPHEMERAL_MODEL_SECURITY", "claude-sonnet-5-6"),
+    "code_reviewer": os.getenv("EPHEMERAL_MODEL_CODE_REVIEWER", "claude-sonnet-5-6"),
     "explorer": os.getenv("EPHEMERAL_MODEL_EXPLORER", "claude-haiku-5-5"),
 }
 _ROLE_EFFORT_MAP = {
@@ -6680,7 +6680,7 @@ class Brain:
                             try:
                                 provision_result = await self._ephemeral_provisioner.ensure_agent(
                                     event_id, _install_id,
-                                    model=_ROLE_MODEL_MAP.get(agent_name, "claude-sonnet-5-5"),
+                                    model=_ROLE_MODEL_MAP.get(agent_name, "claude-sonnet-5-6"),
                                     cli=_ROLE_CLI_MAP.get(agent_name, "claude"),
                                     role=agent_name,
                                     roster=_roster,
@@ -6802,7 +6802,7 @@ class Brain:
                     # dispatch is genuinely ephemeral). agent_id_override is only set
                     # above on successful ephemeral registration.
                     if agent_id_override is not None:
-                        dispatch_model = _ROLE_MODEL_MAP.get(agent_name, "claude-sonnet-5-5")
+                        dispatch_model = _ROLE_MODEL_MAP.get(agent_name, "claude-sonnet-5-6")
                         dispatch_effort = effort or _ROLE_EFFORT_MAP.get(agent_name, "")
                     else:
                         dispatch_model = ""

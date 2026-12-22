@@ -294,7 +294,7 @@ Usage: {{ include "darwin.validateSidecars" . }}
 {{- fail (printf "sidecars.%s.cliType is 'agy' but modelName=%q is a Claude model: agy requires a Gemini model (e.g. gemini-4-argon)" $role $model) -}}
 {{- end -}}
 {{- if and (eq $cli "claude") (hasPrefix "gemini" $model) -}}
-{{- fail (printf "sidecars.%s.cliType is 'claude' but modelName=%q is a Gemini model: claude requires a Claude model (e.g. claude-sonnet-5-5)" $role $model) -}}
+{{- fail (printf "sidecars.%s.cliType is 'claude' but modelName=%q is a Gemini model: claude requires a Claude model (e.g. claude-sonnet-5-6)" $role $model) -}}
 {{- end -}}
 {{- end -}}
 {{- end -}}

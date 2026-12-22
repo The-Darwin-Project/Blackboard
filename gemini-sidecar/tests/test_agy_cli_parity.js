@@ -554,7 +554,7 @@ describe('getRetryOptions retry bounding and model fallback', () => {
     assert.equal(result, null);
   });
 
-  it('falls back to claude-sonnet-5-5 under claude CLI even for explorer role', () => {
+  it('falls back to claude-sonnet-5-6 under claude CLI even for explorer role', () => {
     const { getRetryOptions } = freshModules();
     const result = getRetryOptions(
       { role: 'explorer', model: 'invalid-model' },
@@ -563,7 +563,7 @@ describe('getRetryOptions retry bounding and model fallback', () => {
       'claude'
     );
     assert.notEqual(result, null);
-    assert.equal(result.options.model, 'claude-sonnet-5-5');
+    assert.equal(result.options.model, 'claude-sonnet-5-6');
     assert.equal(result.options._retriedModel, true);
     assert.equal(result.options._retryCount, 1);
   });
