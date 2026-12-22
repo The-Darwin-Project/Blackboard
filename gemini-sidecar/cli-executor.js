@@ -61,7 +61,7 @@ function resolveModel(options, agentCli) {
   if (effectiveRole === 'explorer' && process.env.EPHEMERAL_MODEL_EXPLORER) {
     return process.env.EPHEMERAL_MODEL_EXPLORER;
   }
-  return AGENT_MODEL || (agentCli === 'claude' ? 'claude-sonnet-5-5' : 'gemini-4-argon');
+  return AGENT_MODEL || (agentCli === 'claude' ? 'claude-sonnet-5-6' : 'gemini-4-argon');
 }
 
 // Per-role native permission files (Claude Code engine-enforced deny rules).
@@ -119,7 +119,7 @@ function resolveWithUsage(resolve, usageAcc, payload) {
 
 // Fallback model per CLI for the invalid-model retry (see getRetryOptions).
 const FALLBACK_MODEL = {
-    claude: 'claude-sonnet-5-5',
+    claude: 'claude-sonnet-5-6',
     agy: 'gemini-4-argon',
 };
 

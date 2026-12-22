@@ -14,7 +14,9 @@ def _make_adapter(model_name: str) -> ClaudeAdapter:
     "model_name",
     [
         "claude-sonnet-5-5",
+        "claude-sonnet-5-6",
         "claude-opus-5-5",
+        "claude-opus-5-6",
         "claude-sonnet-5",
         "claude-opus-5",
         "claude-haiku-5",
@@ -214,7 +216,9 @@ class TestClaudeModelMaxTokensCeilings:
         "model_name",
         [
             "claude-sonnet-5-5",
+            "claude-sonnet-5-6",
             "claude-opus-5-5",
+            "claude-opus-5-6",
             "claude-5-sonnet",
         ],
     )
@@ -353,7 +357,9 @@ class TestClaude5ToolChoiceNormalization:
     _TOOLS = [{"name": "produce_execution_plan", "description": "Submit plan", "input_schema": {"type": "object"}}]
     _CLAUDE_5_MODELS = [
         "claude-sonnet-5-5",
+        "claude-sonnet-5-6",
         "claude-opus-5-5",
+        "claude-opus-5-6",
         "claude-haiku-5-5",
         "claude-5-sonnet",
         "claude-fable-5-2",
