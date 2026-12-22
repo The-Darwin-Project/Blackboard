@@ -17,7 +17,7 @@ export default function ScopeSwitcher({ className = '' }: { className?: string }
   };
 
   return (
-    <div className={`flex items-center gap-1.5 ${className}`}>
+    <div className={`flex items-center gap-1.5 flex-shrink-0 ${className}`}>
       <select
         aria-label="Workspace scope"
         value={scopeKey}
@@ -31,7 +31,7 @@ export default function ScopeSwitcher({ className = '' }: { className?: string }
         <option value="global">{isPlatformAdmin ? 'Global (All)' : 'Global Fleet (Read-Only)'}</option>
       </select>
       {isReadOnlyGlobal && (
-        <span className="rounded border border-amber-700/50 bg-amber-950/60 px-1.5 py-0.5 text-[10px] font-medium text-amber-300">
+        <span className="rounded border border-amber-700/50 bg-amber-950/60 px-1.5 py-0.5 text-[10px] font-medium text-amber-300 whitespace-nowrap">
           Read-Only
         </span>
       )}

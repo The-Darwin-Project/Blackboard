@@ -406,6 +406,7 @@ class TestCognitiveGraphBudget:
     ring-rendering guarantee (needs a live Cortex/Sigma harness) -- see file header note."""
 
     async def test_cognitive_graph_requests_limit_600_per_collection(self):
+        from unittest.mock import MagicMock
         from fastapi import FastAPI
         from fastapi.testclient import TestClient
 
@@ -416,6 +417,11 @@ class TestCognitiveGraphBudget:
         mock_archivist.list_memories = AsyncMock(return_value=[])
         mock_archivist.list_knowledge = AsyncMock(return_value=[])
 
+        mock_tracker = AsyncMock()
+        mock_tracker.get_heat = AsyncMock(return_value={
+            "tool:test": 1, "phase:test": 1, "agent:test": 1, "domain:test": 1, "thinking:test": 1, "other": 5
+        })
+
         app = FastAPI()
         app.include_router(router)
 
@@ -423,7 +429,7 @@ class TestCognitiveGraphBudget:
             return mock_archivist
 
         async def _get_pulse_tracker():
-            return None
+            return mock_tracker
 
         async def _get_brain():
             return None
@@ -435,6 +441,11 @@ class TestCognitiveGraphBudget:
             resp = test_client.get("/api/cognitive-graph")
 
         assert resp.status_code == 200
+        data = resp.json()
+        assert "executive_heat" in data
+        heat = data["executive_heat"]
+        assert heat == {"tool:test": 1, "phase:test": 1, "agent:test": 1, "domain:test": 1, "thinking:test": 1}
+        assert "other" not in heat
         for mocked in (mock_archivist.list_lessons, mock_archivist.list_memories, mock_archivist.list_knowledge):
             mocked.assert_called_once()
             call_kwargs = mocked.call_args.kwargs

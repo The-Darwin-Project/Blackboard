@@ -62,6 +62,9 @@ Each integration is disabled by default and enabled via a flag + secret referenc
 | Trusted Proxy (Generic WS / BFF) | Set `trustedProxy.existingSecret` | `trustedProxy.existingSecret` (key `secret` -- see [deployment.md](../docs/deployment.md)) |
 | ArgoCD Observer | `argocdObserver.enabled: true` | Requires `observer.enabled: true` (shared RBAC) |
 | Jenkins Observer & MCP | `jenkinsObserver.enabled: true` | `jenkinsObserver.jenkins.existingSecret` (keys `username`, `api-token`; URL via `JENKINS_URL` env var) |
+| Closed-Event Archivist Worker | `archivistWorker.enabled: true` | Uses `postgres` / `archive.roles` credentials (requires PG backend) |
+| Archive Cold Reads | `archive.readEnabled: true` | Uses `archive.roles.ro.existingSecret` when `archive.roles.enabled: true`, else shared PG Secret |
+| Archive Least-Privilege PG16 Roles | `archive.roles.enabled: true` | `archive.roles.{rw,ro,kgRw}.existingSecret` (key `password`; or opt-in `createSecrets: true` in dev) |
 
 ## Networking
 
@@ -126,6 +129,20 @@ These blocks control event lifecycle behavior (no external service required):
 | `brain.streamSdkRetryAttempts` | Stream SDK retry attempts before Brain handling | `1` |
 | `app.maxConcurrentDispatches` | Global WIP cap for local sidecar dispatches | `0` = disabled |
 | `app.agentWsMode` | Sidecar WebSocket direction | `reverse` (production) or `legacy` |
+
+## Closed-Event Archive & Least-Privilege Roles
+
+| Value | Default | Description |
+| :--- | :--- | :--- |
+| `archivistWorker.enabled` | `false` | Deploys singleton `darwin-archivist` worker (`Recreate`) and sets Brain `ARCHIVIST_WORKER_EXTERNAL=true`. |
+| `archive.readEnabled` | `false` | Enables Brain cold-read fallback against `darwin_events` (`ARCHIVE_READ_ENABLED`). |
+| `archive.roles.enabled` | `false` | Switches archive and worker KG access from shared owner credentials to least-privilege PG16 roles. Rejects `knowledgeGraph.url` when `true`. |
+| `archive.roles.createSecrets` | `false` | Opt-in dev/test Secret generation for in-chart PG only (fails closed if `postgres.host` is set). |
+| `archive.roles.rw` | `user: darwin_archive_rw`, `existingSecret: ""`, `password: ""` | Worker `darwin_events` minimal-DML role (`SELECT, INSERT, UPDATE` on `closed_events`; `SELECT, INSERT` on `closed_reports` and default table privileges; no `DELETE`). |
+| `archive.roles.ro` | `user: darwin_archive_ro`, `existingSecret: ""`, `password: ""` | Brain `darwin_events` `SELECT`-only role. |
+| `archive.roles.kgRw` | `user: darwin_kg_rw`, `existingSecret: ""`, `password: ""` | Worker `knowledge_graph` DML+sequence role (discrete `KG_POSTGRES_*` env; required when `knowledgeGraph.enabled: true`). |
+
+When `archive.roles.enabled: true` and `createSecrets: false`, supply three distinct pre-created Secrets (key `password`, **no trailing newline/CR/LF/NUL**) via `existingSecret` (e.g., `<archive-rw-secret>`, `<archive-ro-secret>`, `<kg-rw-secret>`). Plaintext `password` fields are rejected when `createSecrets: false` or `existingSecret` is set. See [deployment.md](../docs/deployment.md#closed-event-archive-darwin-archivist) for the rollout, external-PG checklist, rotation, and rollback runbooks.
 
 ## Full Values Reference
 

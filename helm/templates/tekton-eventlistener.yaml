@@ -29,6 +29,9 @@ spec:
     - name: cli
       description: Per-role CLI binary override (claude or agy)
       default: {{ .Values.ephemeralAgents.cli | quote }}
+    - name: nonce_secret_name
+      description: K8s Secret name holding single-use registration nonce for agent WS handshake
+      default: "darwin-reg-nonce-none"
   resourcetemplates:
     - apiVersion: tekton.dev/v1
       kind: TaskRun
@@ -81,6 +84,12 @@ spec:
                   value: $(tt.params.event_id)
                 - name: GITHUB_INSTALLATION_ID
                   value: $(tt.params.installation_id)
+                - name: DARWIN_REG_NONCE
+                  valueFrom:
+                    secretKeyRef:
+                      name: $(tt.params.nonce_secret_name)
+                      key: reg_nonce
+                      optional: true
                 - name: BRAIN_WS_URL
                   value: "ws://{{ .Release.Name }}-brain:8000{{ .Values.app.agentWsPath }}"
                 - name: BRAIN_HTTP_URL
@@ -287,6 +296,9 @@ spec:
     - name: cli
       description: Per-role CLI binary override (claude or agy)
       default: {{ .Values.ephemeralAgents.cli | quote }}
+    - name: nonce_secret_name
+      description: K8s Secret name holding per-role registration nonces for squad WS handshakes
+      default: "darwin-reg-nonce-none"
   resourcetemplates:
     - apiVersion: tekton.dev/v1
       kind: TaskRun
@@ -348,6 +360,12 @@ spec:
                   value: $(tt.params.event_id)
                 - name: GITHUB_INSTALLATION_ID
                   value: $(tt.params.installation_id)
+                - name: DARWIN_REG_NONCE
+                  valueFrom:
+                    secretKeyRef:
+                      name: $(tt.params.nonce_secret_name)
+                      key: reg_nonce_{{ $role }}
+                      optional: true
                 - name: BRAIN_WS_URL
                   value: "ws://{{ $.Release.Name }}-brain:8000{{ $.Values.app.agentWsPath }}"
                 - name: BRAIN_HTTP_URL
@@ -636,6 +654,40 @@ spec:
       value: $(body.model)
     - name: cli
       value: $(body.cli)
+    - name: nonce_secret_name
+      value: $(body.nonce_secret_name)
+---
+apiVersion: triggers.tekton.dev/v1beta1
+kind: TriggerBinding
+metadata:
+  name: {{ .Release.Name }}-squad-agent
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "darwin.ephemeralLabels" . | nindent 4 }}
+spec:
+  params:
+    - name: event_id
+      value: $(body.event_id)
+    - name: installation_id
+      value: $(body.installation_id)
+    - name: model
+      value: $(body.model)
+    - name: cli
+      value: $(body.cli)
+    - name: nonce_secret_name
+      value: $(body.nonce_secret_name)
+---
+apiVersion: triggers.tekton.dev/v1beta1
+kind: TriggerBinding
+metadata:
+  name: {{ .Release.Name }}-ephemeral-prune
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "darwin.ephemeralLabels" . | nindent 4 }}
+spec:
+  params:
+    - name: event_id
+      value: $(body.event_id)
 ---
 apiVersion: triggers.tekton.dev/v1beta1
 kind: EventListener
@@ -666,9 +718,9 @@ spec:
             name: "cel"
           params:
             - name: "filter"
-              value: "has(body.event_id) && body.event_id.matches('^[a-z]+-[a-f0-9]{8,}$') && (!has(body.action) || body.action == 'spawn') && has(body.roster) && body.roster == 'squad' && (!has(body.installation_id) || body.installation_id == '' || body.installation_id.matches('^[0-9]+$'))"
+              value: "has(body.event_id) && body.event_id.matches('^[a-z]+-[a-f0-9]{8,}$') && (!has(body.action) || body.action == 'spawn') && has(body.roster) && body.roster == 'squad' && (!has(body.installation_id) || body.installation_id == '' || body.installation_id.matches('^[0-9]+$')) && (!has(body.nonce_secret_name) || body.nonce_secret_name.matches('^darwin-reg-nonce-[a-z0-9-]+$'))"
       bindings:
-        - ref: {{ .Release.Name }}-ephemeral-agent
+        - ref: {{ .Release.Name }}-squad-agent
       template:
         ref: {{ .Release.Name }}-squad-agent
     - name: spawn-ephemeral-agent
@@ -677,7 +729,7 @@ spec:
             name: "cel"
           params:
             - name: "filter"
-              value: "has(body.event_id) && body.event_id.matches('^[a-z]+-[a-f0-9]{8,}$') && (!has(body.action) || body.action == 'spawn') && (!has(body.roster) || body.roster == 'single') && (!has(body.installation_id) || body.installation_id == '' || body.installation_id.matches('^[0-9]+$'))"
+              value: "has(body.event_id) && body.event_id.matches('^[a-z]+-[a-f0-9]{8,}$') && (!has(body.action) || body.action == 'spawn') && (!has(body.roster) || body.roster == 'single') && (!has(body.installation_id) || body.installation_id == '' || body.installation_id.matches('^[0-9]+$')) && (!has(body.nonce_secret_name) || body.nonce_secret_name.matches('^darwin-reg-nonce-[a-z0-9-]+$'))"
       bindings:
         - ref: {{ .Release.Name }}-ephemeral-agent
       template:
@@ -690,7 +742,7 @@ spec:
             - name: "filter"
               value: "has(body.event_id) && body.event_id.matches('^[a-z]+-[a-f0-9]{8,}$') && has(body.action) && body.action == 'cancel'"
       bindings:
-        - ref: {{ .Release.Name }}-ephemeral-agent
+        - ref: {{ .Release.Name }}-ephemeral-prune
       template:
         ref: {{ .Release.Name }}-ephemeral-prune
 {{- end }}

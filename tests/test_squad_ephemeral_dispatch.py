@@ -1,9 +1,12 @@
+# tests/test_squad_ephemeral_dispatch.py
+# @ai-rules:
+# 1. [Pattern]: Unit and async concurrency tests for squad ephemeral dispatch, AgentRegistry coexistence, and pod-wide poison latching.
 """Unit and integration tests for User-Facing Squad OnCall Dispatcher and AgentRegistry multi-agent coexistence.
 
 Covers Dave Farley ATDD Layer 4 tests T-1, T-2, T-3, T-4, T-5, T-6 from .plan.md.
 """
 
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 
 from src.agents.agent_registry import AgentRegistry
@@ -308,6 +311,46 @@ async def test_squad_spawn_inflight_guard_no_duplicate_post(registry: AgentRegis
     assert len(posts) == 1
     assert dev.role == "developer" and qe.role == "qe"
 
+
+@pytest.mark.asyncio
+async def test_squad_poison_latch_triggers_1_recycle():
+    """T-17: 4-connection squad pod with 1 poisoned result -> latch triggers 1 recycle."""
+    from src.agents.brain import Brain
+    from src.agents.pod_poison import DispatchMeta
+    bb = AsyncMock()
+    bb.get_event = AsyncMock(return_value=None)
+    brain = Brain(blackboard=bb, agents={})
+    brain._ephemeral_provisioner = AsyncMock()
+    brain._ephemeral_provisioner.terminate_agent = AsyncMock(return_value=True)
+    brain._append_and_broadcast = AsyncMock()
+    brain._emit_executive_pulse = AsyncMock()
+    brain._defer_event_safely = AsyncMock()
+    brain._active_tasks = {"evt-100": MagicMock()}
+    brain._active_event_sources = {"evt-100": "chat"}
+
+    await brain._handle_poisoned_result("evt-100", "developer", "Error: spawn EAGAIN", DispatchMeta(poisoned=True, pod_name="pod-sq", agent_id="dev-1"), parallel=False)
+    await brain._handle_poisoned_result("evt-100", "sysadmin", "Error: spawn EAGAIN", DispatchMeta(poisoned=True, pod_name="pod-sq", agent_id="sys-2"), parallel=False)
+
+    assert brain._poison_recycle_count.get("evt-100") == 1
+    assert "evt-100" not in brain._active_tasks
+    brain._ephemeral_provisioner.terminate_agent.assert_awaited_once_with("evt-100", for_recycle=True, retryable_orphan=True)
+
+@pytest.mark.asyncio
+async def test_t17b_disconnect_first_lock_contention(registry: AgentRegistry):
+    from src.agents.dispatch import dispatch_to_agent, RETRYABLE_SENTINEL
+    from src.agents.task_bridge import TaskBridge
+    from src.agents.pod_poison import DispatchMeta
+    bridge = TaskBridge()
+    meta = DispatchMeta()
+    
+    # Pre-poisoned sibling
+    await registry.register("agent-1", "dev", AsyncMock(), [], "gemini", "test", ephemeral=True, event_id="evt-100", pod_name="pod-x")
+    await registry.mark_agent_poisoned("agent-1")
+    
+    # Dispatch returns RETRYABLE_SENTINEL with 0 incremental poison strikes
+    res, sid = await dispatch_to_agent(registry, bridge, "dev", "evt-100", "task", meta_out=meta)
+    assert res == RETRYABLE_SENTINEL
+    assert meta.poisoned is True
 
 @pytest.mark.asyncio
 async def test_terminate_agent_cancels_taskrun_only_when_spawned(registry: AgentRegistry):

@@ -14,7 +14,7 @@ or None. All failure modes return None (fail-open).
 from __future__ import annotations
 
 import asyncio
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
@@ -199,3 +199,118 @@ class TestGetGraphContextServiceSkip:
         )
 
         assert result is None
+@pytest.mark.asyncio
+class TestGetGraphContextRecalledOut:
+    """T-R7: get_graph_context populates recalled_out collector."""
+
+    async def test_recalled_out_populated_focal_and_1hop(self):
+        from src.agents.graph_recall import get_graph_context
+
+        store = _make_kg_store_stub(query_result=[
+            {"entity_type": "Event", "entity_id": "event:evt-1", "properties": {"summary": "A"}, "rel_type": "AFFECTED"},
+            {"entity_type": "Fix", "entity_id": "fix:fix-1", "properties": {"description": "B"}, "rel_type": "AFFECTED"},
+            {"entity_type": "Service", "entity_id": "service:svc-1", "properties": {"name": "svc-1"}, "rel_type": "DEPENDS_ON"},
+            {"entity_type": "Event", "entity_id": "event:evt-1", "properties": {"summary": "A"}, "rel_type": "AFFECTED"},
+        ])
+
+        recalled = []
+        await get_graph_context(
+            kg_store=store,
+            service="kubevirt-plugin",
+            recalled_out=recalled
+        )
+
+        assert ("service:kubevirt-plugin", "service") in recalled
+        assert ("event:evt-1", "event") in recalled
+        assert ("fix:fix-1", "fix") in recalled
+        assert ("service:svc-1", "service") in recalled
+        assert recalled.count(("event:evt-1", "event")) == 1
+
+    async def test_pre_slice_offset_truncation(self):
+        from src.agents.graph_recall import get_graph_context
+
+        events = [{"entity_type": "Event", "entity_id": f"event:evt-{i}", "properties": {"summary": "A" * 200}, "rel_type": "AFFECTED"} for i in range(30)]
+        svcs = [
+            {"entity_type": "Service", "entity_id": "service:kubevirt-ui", "properties": {"name": "KubeVirt Console UI", "namespace": "openshift-cnv"}, "rel_type": "DEPENDS_ON"},
+            {"entity_type": "Service", "entity_id": "service:spacer", "properties": {"name": "spacer", "namespace": "n" * 1000}, "rel_type": "DEPENDS_ON"},
+            {"entity_type": "Service", "entity_id": "service:cutoff", "properties": {"name": "cutoff", "namespace": "ns"}, "rel_type": "DEPENDS_ON"},
+        ]
+        store = _make_kg_store_stub(query_result=events + svcs)
+
+        recalled = []
+        await get_graph_context(
+            kg_store=store,
+            service="focal",
+            recalled_out=recalled
+        )
+
+        assert ("service:focal", "service") in recalled
+        assert ("service:kubevirt-ui", "service") in recalled
+        assert ("service:cutoff", "service") not in recalled
+
+    async def test_recalled_out_stays_empty_on_none_result(self):
+        from src.agents.graph_recall import get_graph_context
+
+        recalled = []
+        await get_graph_context(kg_store=_make_kg_store_stub(), service="general", recalled_out=recalled)
+        assert recalled == []
+
+        recalled = []
+        await get_graph_context(kg_store=_make_kg_store_stub(query_result=[]), service="focal", recalled_out=recalled)
+        assert recalled == []
+
+        store = _make_kg_store_stub()
+        store.query_related = AsyncMock(side_effect=asyncio.TimeoutError())
+        recalled = []
+        await get_graph_context(kg_store=store, service="focal", recalled_out=recalled)
+        assert recalled == []
+
+        store = _make_kg_store_stub()
+        store.query_related = AsyncMock(side_effect=ConnectionError())
+        recalled = []
+        await get_graph_context(kg_store=store, service="focal", recalled_out=recalled)
+        assert recalled == []
+
+    async def test_sanitization_recalled_out(self):
+        from src.agents.graph_recall import get_graph_context
+        dirty_entities = [
+            {"entity_type": "Event", "entity_id": 12345, "properties": {}, "rel_type": "AFFECTED"},
+            {"entity_type": "Event", "entity_id": "   ", "properties": {}, "rel_type": "AFFECTED"},
+            {"entity_type": "Event", "entity_id": "<script>\nbad", "properties": {}, "rel_type": "AFFECTED"},
+            {"entity_type": "Event", "entity_id": "<\u200bimg src=x>clean", "properties": {}, "rel_type": "AFFECTED"}
+        ]
+        store = _make_kg_store_stub(query_result=dirty_entities)
+        recalled = []
+        await get_graph_context(
+            kg_store=store,
+            service="focal\n<script>",
+            recalled_out=recalled
+        )
+        assert ("event:12345", "event") in recalled
+        assert ("event:bad", "event") in recalled
+        assert ("event:clean", "event") in recalled
+        assert ("service:focal", "service") in recalled
+        for e, _ in recalled:
+            assert "\n" not in e
+            assert "<" not in e
+            assert "script" not in e
+            assert "img" not in e
+            assert "\u200b" not in e
+            assert "   " not in e
+
+    async def test_mid_id_truncation_boundary(self):
+        import src.agents.graph_recall as gr
+        events = [
+            {"entity_type": "Event", "entity_id": "event:fitting", "properties": {"summary": "A" * 50}, "rel_type": "AFFECTED"},
+            {"entity_type": "Event", "entity_id": "event:trunc-mid", "properties": {"summary": "B" * 50}, "rel_type": "AFFECTED"}
+        ]
+        store = _make_kg_store_stub(query_result=events)
+        recalled = []
+        with patch.object(gr, "_MAX_RESULT_CHARS", 150):
+            await gr.get_graph_context(
+                kg_store=store,
+                service="focal",
+                recalled_out=recalled
+            )
+        assert ("event:fitting", "event") in recalled
+        assert ("event:trunc-mid", "event") not in recalled

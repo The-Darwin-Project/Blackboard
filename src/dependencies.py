@@ -1,6 +1,7 @@
 # BlackBoard/src/dependencies.py
 # @ai-rules:
-# 1. [Pattern]: Module-level globals set in main.py lifespan, read via async Depends() getters.
+# 1. [Pattern]: Module-level globals set in main.py lifespan (or brain.py for flow_collector), read via async Depends()
+#    getters and sync accessors (get_flow_collector, get_infra_notify, get_archive_pool).
 # 2. [Constraint]: get_kargo_observer/get_argocd_observer are the canonical accessors for REST routes.
 #    Also set on dashboard_adapter and brain.agents.
 # 3. [Constraint]: No UI imports. This module is a FastAPI dependency injection boundary.
@@ -162,6 +163,62 @@ def set_kg_store(store: "KnowledgeGraphStore") -> None:
 
 async def get_kg_store() -> Optional["KnowledgeGraphStore"]:
     return _kg_store
+
+
+# Closed-event archive tiering (VMER-2983). Flags are read per call (pods restart on env change anyway,
+# but per-call reads keep tests/monkeypatching honest).
+def _env_flag(name: str) -> bool:
+    return os.getenv(name, "").strip().lower() == "true"
+
+
+def archivist_worker_external() -> bool:
+    """True when darwin-archivist owns persist_report + archive_event + backfill (Brain/routes skip them)."""
+    return _env_flag("ARCHIVIST_WORKER_EXTERNAL")
+
+
+def archive_read_enabled() -> bool:
+    """True when Brain may fall back to the read-only PG archive for closed-event reads."""
+    return _env_flag("ARCHIVE_READ_ENABLED")
+
+
+# Read-only ArchiveDatabasePool (set by main.py lifespan when ARCHIVE_READ_ENABLED=true).
+_archive_pool = None
+
+
+def set_archive_pool(pool) -> None:
+    global _archive_pool
+    _archive_pool = pool
+
+
+def get_archive_pool():
+    """Return the RO archive pool or None. Callers must only read cached attrs (breaker_state, last_error)."""
+    return _archive_pool
+
+
+_flow_collector = None
+_infra_notify = None
+
+
+def set_flow_collector(collector) -> None:
+    """Set the active FlowCollector instance."""
+    global _flow_collector
+    _flow_collector = collector
+
+
+def get_flow_collector():
+    """Return the active FlowCollector instance or None."""
+    return _flow_collector
+
+
+def set_infra_notify(notify) -> None:
+    """Set the #darwin-infra alert callback coroutine."""
+    global _infra_notify
+    _infra_notify = notify
+
+
+def get_infra_notify():
+    """Return the #darwin-infra alert callback coroutine or None."""
+    return _infra_notify
 
 
 # Registry + Bridge (set by main.py lifespan, read by brain.py dispatch)

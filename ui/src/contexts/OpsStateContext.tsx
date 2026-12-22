@@ -3,7 +3,7 @@
 // 1. [Pattern]: OpsControl context — user-interaction frequency state only.
 // 2. [Pattern]: selectedEventId with full sessionStorage lifecycle (hydrate/set/clear).
 // 3. [Pattern]: Agent registry 10s poll with cleanup. ephemeralAgents derived via useMemo.
-// 4. [Pattern]: WS: event_created (auto-select), event_closed (deselect + optimistic), event_status_changed, subscription_changed, domain_updated, severity_updated, kargo_*.
+// 4. [Pattern]: WS: event_created (auto-select; also when followup_from === selected), event_closed (deselect + optimistic), event_status_changed, subscription_changed, domain_updated, severity_updated, kargo_*.
 // 5. [Pattern]: useWSReconnect invalidates all queries + kargo + headhunter + aligner.
 // 6. [Constraint]: Must be wrapped by WebSocketProvider (uses useWSMessage, useWSConnection, useWSReconnect).
 // 7. [Pattern]: invalidateHeadhunter + invalidateAligner on event_created + event_closed + event_status_changed + reconnect.
@@ -215,7 +215,8 @@ export function OpsControlProvider({ children }: { children: ReactNode }) {
 
   useWSMessage((msg) => {
     if (msg.type === 'event_created' && msg.event_id) {
-      if (!selectedEventIdRef.current) {
+      // VMER-2983: a follow-up of the selected (closed) event takes over the selection.
+      if (!selectedEventIdRef.current || (msg.followup_from && msg.followup_from === selectedEventIdRef.current)) {
         selectEvent(msg.event_id as string);
       }
       invalidateActive();

@@ -42,14 +42,18 @@ async def upsert_team_member(
     _: None = Depends(require_iam_enabled),
 ) -> dict[str, Any]:
     """Upsert team member role; preserves source='idp' on >=member promo, 409 idp_managed on viewer."""
-    if len(email) > 254 or "@" not in email:
+    norm = normalize_email(email)
+    if not norm or len(norm) > 254 or "@" not in norm or norm.startswith("@") or norm.endswith("@") or any(c.isspace() for c in norm):
         raise HTTPException(status_code=400, detail="Invalid email format")
     if principal.iam_degraded:
         raise HTTPException(status_code=503, detail="iam_unavailable")
     _check_team_scope(principal, slug, requested_role=body.role)
     repo = active_repo_or_503()
-    norm = normalize_email(email)
     try:
+        if await repo.get_team(slug) is None:
+            raise HTTPException(status_code=404, detail=f"Team not found: {slug}")
+        if await repo.fetch_principal(norm) is None:
+            await repo.upsert_jit_user(email=norm, touch_last_seen=False)
         if principal.is_platform_admin is not True:
             cur = next((m for m in await repo.list_team_members(slug) if m.user_email == norm), None)
             if cur is not None and cur.role == "team_admin":

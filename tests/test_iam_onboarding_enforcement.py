@@ -22,7 +22,7 @@ from src.models import EventDocument, EventEvidence, EventInput, EventStatus
 pytestmark = pytest.mark.filterwarnings("error::RuntimeWarning")
 
 EXEMPT_ROUTES: frozenset[tuple[str, str]] = frozenset({
-    ("GET", "/health"), ("GET", "/info"), ("GET", "/config"), ("GET", "/skills/version"), ("GET", "/dex/{path:path}"), ("POST", "/dex/{path:path}"), ("OPTIONS", "/dex/{path:path}"),
+    ("GET", "/health"), ("GET", "/health/archive"), ("GET", "/info"), ("GET", "/config"), ("GET", "/skills/version"), ("GET", "/dex/{path:path}"), ("POST", "/dex/{path:path}"), ("OPTIONS", "/dex/{path:path}"),
     ("WS", "/ws"), ("GET", "/{path:path}"), ("GET", "/docs"), ("GET", "/docs/oauth2-redirect"), ("GET", "/openapi.json"), ("GET", "/redoc"), ("GET", "/reports"), ("GET", "/reports/"),
     ("GET", "/events/{event_id}/document"), ("POST", "/events/{event_id}/tamper"), ("GET", "/queue/{event_id}/turns"), ("GET", "/queue/{event_id}/approval"),
     ("POST", "/queue/{event_id}/plan-step"), ("GET", "/queue/active"), ("GET", "/queue/active/sidecar"), ("GET", "/api/journal/"), ("GET", "/api/journal/{service_name}"),
@@ -50,19 +50,19 @@ USER_GATED_ROUTES: frozenset[tuple[str, str]] = frozenset({
     ("POST", "/api/timekeeper/refine"),
     ("POST", "/queue/{event_id}/enforce-casual"), ("GET", "/shifts/current"), ("GET", "/shifts/list"), ("GET", "/shifts/{date}/{window}"),
     ("GET", "/api/timekeeper"), ("GET", "/api/timekeeper/{sched_id}"), ("GET", "/api/knowledge-graph/services"), ("GET", "/api/knowledge-graph/services/{entity_id}"),
-    ("GET", "/api/knowledge-graph/stats"), ("GET", "/queue/admin/memories"), ("GET", "/queue/admin/memories/{event_id}"), ("GET", "/queue/admin/lessons"),
+    ("GET", "/api/knowledge-graph/stats"), ("GET", "/api/knowledge-graph/graph"), ("GET", "/queue/admin/memories"), ("GET", "/queue/admin/memories/{event_id}"), ("GET", "/queue/admin/lessons"),
     ("GET", "/queue/admin/lessons/{lesson_id}"), ("GET", "/queue/admin/knowledge"), ("GET", "/queue/admin/knowledge/{knowledge_id}"),
     ("POST", "/api/observations/manage/report"), ("POST", "/feedback"), ("POST", "/jira/missions/{key}/approve"), ("POST", "/jira/missions/{key}/reanalyze"),
     ("POST", "/jira/missions/{key}/dismiss"), ("POST", "/jira/missions/{key}/retry"), ("POST", "/api/iam/join-requests"), ("POST", "/api/iam/assistance-request"),
     ("GET", "/api/iam/bindings"), ("PATCH", "/queue/{event_id}/title"), ("POST", "/queue/{event_id}/approve"), ("POST", "/queue/{event_id}/reject"),
     ("POST", "/queue/{event_id}/decision"), ("POST", "/queue/{event_id}/close"), ("POST", "/chat/"),
-    ("GET", "/incidents/list"), ("GET", "/api/observations/manage/export"), ("GET", "/api/cognitive-graph"), ("GET", "/api/pulses"),
+    ("GET", "/incidents/list"), ("GET", "/api/observations/manage/export"), ("GET", "/api/cognitive-graph"), ("GET", "/api/cognitive-graph/topology"), ("GET", "/api/pulses"),
     ("GET", "/api/cortex/activity"), ("GET", "/api/cortex/status"), ("GET", "/api/cortex/shadow"), ("GET", "/api/cortex/shadow/{event_id}"),
     ("GET", "/api/cortex/handoff-reports"), ("GET", "/api/cortex/proposals"), ("GET", "/events/"), ("GET", "/queue/waiting_approval"),
     ("GET", "/queue/closed/list"), ("GET", "/queue/aligner/pending"), ("GET", "/queue/jenkins/pending"), ("GET", "/queue/headhunter/pending"),
     ("GET", "/queue/headhunter/status"), ("GET", "/queue/{event_id}"), ("GET", "/queue/{event_id}/report"), ("GET", "/reports/list"),
     ("GET", "/reports/search"), ("GET", "/reports/{event_id}"), ("GET", "/jira/missions"), ("GET", "/api/kargo/stages"),
-    ("GET", "/api/agents"), ("GET", "/api/queue/{event_id}/observations"), ("GET", "/flow"), ("GET", "/flow/history"),
+    ("GET", "/api/agents"), ("GET", "/api/queue/{event_id}/observations"), ("GET", "/flow"), ("GET", "/flow/history"), ("GET", "/flow/redis"),
     ("GET", "/flow/{event_id}"), ("GET", "/telemetry/llm"), ("GET", "/topology/"), ("GET", "/topology/services"), ("GET", "/topology/graph"),
 })
 GATED_ROUTES = PRIVILEGE_GATED_ROUTES | USER_GATED_ROUTES
@@ -122,7 +122,7 @@ def _build_seeded_mocks(owner_email: str = "member@example.com"):
         ("get_waiting_approval", []), ("get_waiting_approval_events", ["evt-global", "evt-owned"]), ("get_closed_events", []), ("get_all_closed_event_ids", []),
         ("get_recently_closed_event_ids", []), ("get_recent_journal_entries", []), ("get_journal", []), ("get_schedule", None),
         ("get_service", None), ("get_active_events_with_status", {}), ("generate_mermaid", "graph TD"),
-        ("list_reports", []), ("search_reports", {"reports": [], "next_cursor": None, "has_more": False}), ("get_report", None),
+        ("list_reports", {"items": [], "next_cursor": None, "has_more": False}), ("search_reports", {"reports": [], "next_cursor": None, "has_more": False}), ("get_report", None),
         ("get_events_in_range", []), ("get_events_for_service", []), ("get_shadow_event_ids", []), ("get_shadow_interventions", []),
         ("get_handoff_reports", []), ("get_proposals", []), ("get_flow_metrics", {"queue_depth": 0, "active_events": 0}),
         ("get_latest_flow_snapshot", None), ("get_flow_history", []), ("get_headhunter_snapshot", []), ("get_notes", []),
@@ -394,12 +394,13 @@ class TestT9RouteInventoryAndEnforcementPerimeter:
                 monkeypatch.setenv("IAM_ENFORCE_ONBOARDING", "true")
                 assert (await client.patch("/queue/evt-owned/title", json={"title": "Anon"})).status_code == 401
                 hdr_other = _jwt_auth(monkeypatch, "other@example.com", roles=[], name="Other")
-                assert (await client.patch("/queue/evt-closed/title", headers=hdr_other, json={"title": "Closed"})).status_code == 409
+                assert (await client.patch("/queue/evt-closed/title", headers=hdr_other, json={"title": "Closed"})).status_code == 404
                 pool.is_healthy = False
                 r_503 = await client.patch("/queue/evt-owned/title", headers=hdr_other, json={"title": "Outage"})
                 assert r_503.status_code == 503 and r_503.json()["detail"] == "iam_unavailable"
                 pool.is_healthy = True
                 hdr_pa = _jwt_auth(monkeypatch, "pa@example.com", roles=[], name="PA")
+                assert (await client.patch("/queue/evt-closed/title", headers=hdr_pa, json={"title": "Closed"})).status_code == 409
                 for enf in ("false", "true"):
                     monkeypatch.setenv("IAM_ENFORCE_ONBOARDING", enf)
                     r_ok = await client.patch("/queue/evt-owned/title", headers=hdr_pa, json={"title": f"PA-{enf}"})

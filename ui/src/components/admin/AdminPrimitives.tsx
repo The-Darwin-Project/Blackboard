@@ -47,7 +47,7 @@ export function EmptyHint({ text }: { text: string }) {
 }
 
 export function AdminInput({ className = '', ...props }: InputHTMLAttributes<HTMLInputElement>) {
-  return <input {...props} className={`rounded border border-border bg-bg-primary px-2.5 py-1.5 text-xs text-text-primary focus:border-accent focus:outline-none ${className}`} />;
+  return <input {...props} className={`min-w-0 rounded border border-border bg-bg-primary px-2.5 py-1.5 text-xs text-text-primary focus:border-accent focus:outline-none ${className}`} />;
 }
 
 export function AdminSelect({ className = '', ...props }: SelectHTMLAttributes<HTMLSelectElement>) {

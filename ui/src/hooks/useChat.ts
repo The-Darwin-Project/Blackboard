@@ -2,6 +2,7 @@
 // @ai-rules:
 // 1. [Constraint]: <= 100 lines. Dual-transport chat hook (WS when connected, REST createChatEvent fallback).
 // 2. [Contract]: Preserve exact 3-arg createChatEvent call arity when image & attachments are both absent/empty.
+// 3. [Pattern]: REST `followup_created` (reply to a CLOSED event) -> onEventCreated(new id) so callers navigate.
 /**
  * Chat hook -- sends messages via WebSocket for real-time processing.
  * Falls back to HTTP POST if WebSocket is not available.
@@ -19,7 +20,7 @@ interface ChatParams {
   attachments?: TurnAttachment[];
 }
 
-export function useChat(wsSend?: (data: object) => void) {
+export function useChat(wsSend?: (data: object) => void, onEventCreated?: (eventId: string) => void) {
   const queryClient = useQueryClient();
 
   const httpMutation = useMutation({
@@ -33,8 +34,9 @@ export function useChat(wsSend?: (data: object) => void) {
         ...(hasAtts ? { attachments: params.attachments } : {}),
       });
     },
-    onSuccess: (_data, params) => {
+    onSuccess: (data, params) => {
       queryClient.invalidateQueries({ queryKey: ['activeEvents'] });
+      if (data?.status === 'followup_created' && data.event_id) onEventCreated?.(data.event_id);
       if (params.eventId) {
         queryClient.invalidateQueries({ queryKey: ['eventDocument', params.eventId] });
       }

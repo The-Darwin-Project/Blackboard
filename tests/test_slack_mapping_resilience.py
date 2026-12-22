@@ -301,3 +301,47 @@ class TestSlackMappingResilience:
         # Smart follow-up direct lookup resolves the closed event
         resolved = await bb.redis.get(key)
         assert resolved == event_id
+
+
+# =============================================================================
+# VMER-2983 step-5 (T-5): Slack follow-ups on a closed (possibly cold) thread carry
+# unified `followup_from` and a sanitized prior-context seed turn.
+# =============================================================================
+from unittest.mock import AsyncMock, MagicMock, patch  # noqa: E402
+
+from tests.archive_dsl import assert_no_injection, make_closed_parent  # noqa: E402
+
+
+def _slack_followup_channel():
+    from src.channels.slack import SlackChannel
+    channel = SlackChannel.__new__(SlackChannel)
+    bb = MagicMock()
+    bb.create_event = AsyncMock(return_value="evt-slackfu01")
+    bb.set_slack_mapping = AsyncMock()
+    channel._blackboard = bb
+    channel._brain = MagicMock()
+    channel._quiet_events = set()
+    channel._get_cached_email = MagicMock(return_value="dev@example.com")
+    return channel, bb
+
+
+class TestT5SlackClosedFollowup:
+    """Layer 1: Given a 10d-old closed Slack thread, When the user replies, Then a linked, sanitized follow-up is created."""
+
+    @pytest.mark.asyncio
+    async def test_t5_slack_followup_sets_followup_from_and_sanitizes_prior_context(self):
+        channel, bb = _slack_followup_channel()
+        parent = make_closed_parent("evt-slackclosed", source="slack")
+        with patch("src.channels.slack.spawn_event_namer_task"), \
+             patch("src.channels.slack.is_tenancy_enforced", return_value=False):
+            new_id = await channel._create_followup_event(
+                parent, "evt-slackclosed", "is it back?", "C0FOLLOW", "1700000000.000900", "U1", "Dev",
+            )
+
+        assert new_id == "evt-slackfu01"
+        kwargs = bb.create_event.await_args.kwargs
+        assert kwargs.get("followup_from") == "evt-slackclosed"
+        seed = "\n".join((t.thoughts or "") for t in kwargs["initial_turns"] if t.source == "system")
+        assert "evt-slackclosed" in seed
+        assert_no_injection(seed)
+        bb.set_slack_mapping.assert_awaited_once_with("C0FOLLOW", "1700000000.000900", "evt-slackfu01")

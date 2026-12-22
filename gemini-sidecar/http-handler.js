@@ -5,14 +5,13 @@
 // 3. [Gotcha]: huddle_message holds HTTP response in pendingHuddleReply until huddle_reply WS message or 90s timeout.
 // 4. [Gotcha]: /execute concurrency guard — rejects with 429 if state.getCurrentTask() already set.
 // 5. [Pattern]: GET /messages drains _inboundMessages (Manager proactive). GET /teammate-notes drains _teammateMessages (peer reads).
-// 6. [Pattern]: /proxy/* endpoints forward GET requests to Brain API at BRAIN_HTTP_URL || localhost:8000. Read-only, no auth.
+// 6. [Pattern]: /proxy/* endpoints forward requests to Brain API at BRAIN_HTTP_URL || localhost:8000, attaching X-Darwin-Task-Token on Brain egress when an active task token exists (never Authorization: Bearer).
 // 7. [Gotcha]: /proxy/turns returns empty response if no active task (eventId is null).
 // 8a. [Security]: POST /hooks/pre-tool-use runs the merge-approval guard (claude-guard.js) BEFORE context injection and
 //     denies via hookSpecificOutput.permissionDecision for merge-class calls it cannot approve (fail-closed).
 // 8. [Pattern]: POST /hooks/stop — if currentTask.mode === 'message', allow exit without team_send_results (skips hasResults + pending queue gates).
-// 9. [Constraint]: /proxy/plan-step is the sole mutating /proxy/* route (writes to the Brain's plan-step
-//    state) — restricted to loopback callers via isLoopbackAddress() since it has no other auth. Its only
-//    legitimate caller is blackboard-mcp.js's bb_update_plan_step, which always connects via 127.0.0.1.
+// 9. [Security]: Every route except GET /health enforces loopback-only ingress via isLoopbackAddress() at the top of
+//    handleRequest (before any route dispatch, including mutating /proxy/plan-step and /proxy/tamper).
 // 10. [Pattern]: Role resolution ("task role, else AGENT_ROLE, else default") MUST go through
 //     state.resolveRole() — do not inline `task?.role || AGENT_ROLE || x` at new call sites.
 
@@ -35,7 +34,7 @@ const {
   GITLAB_HOST,
 } = require('./credentials');
 const state = require('./state');
-const { AGENT_CLI, AGENT_MODEL, DEFAULT_WORK_DIR, PORT, BRAIN_HTTP_URL } = require('./config');
+const { AGENT_CLI, AGENT_MODEL, DEFAULT_WORK_DIR, PORT, BRAIN_HTTP_URL, EVENT_ID } = require('./config');
 const { wsSend } = require('./ws-utils');
 const { claudeMergeGuard } = require('./claude-guard');
 const { isReadOnlyRoleName } = require('./roles');
@@ -43,6 +42,17 @@ const fs = require('fs');
 const http = require('http');
 
 const BRAIN_BASE = BRAIN_HTTP_URL || 'http://localhost:8000';
+const VALID_EVENT_ID_RE = /^[A-Za-z0-9_-]{1,128}$/;
+const VALID_PATH_SEGMENT_RE = /^[A-Za-z0-9._-]+$/;
+
+function isValidPathSegment(raw) {
+  if (!raw || raw.length > 128) return false;
+  let decoded;
+  try { decoded = decodeURIComponent(raw); } catch { return false; }
+  if (decoded !== raw) return false;
+  if (decoded === '.' || decoded.includes('..') || decoded.includes('/')) return false;
+  return VALID_PATH_SEGMENT_RE.test(decoded);
+}
 
 /**
  * True if addr is a loopback address (IPv4, IPv6, or IPv4-mapped-IPv6 form).
@@ -51,10 +61,37 @@ function isLoopbackAddress(addr) {
   return addr === '127.0.0.1' || addr === '::1' || addr === '::ffff:127.0.0.1';
 }
 
-function proxyGet(brainPath) {
+function isBrainTarget(targetUrl, brainBase) {
+  try {
+    const base = new URL(brainBase);
+    if (targetUrl.origin !== base.origin) return false;
+    const basePath = base.pathname.replace(/\/+$/, '');
+    return !basePath || targetUrl.pathname === basePath || targetUrl.pathname.startsWith(`${basePath}/`);
+  } catch {
+    return false;
+  }
+}
+
+function resolveEgressHeaders(targetUrl, brainBase, options = {}, extra = {}) {
+  const headers = { ...extra };
+  if (options.attachToken !== false && isBrainTarget(targetUrl, brainBase)) {
+    const task = state.getCurrentTask();
+    const token = options.taskToken || (task?.taskId ? state.getTaskToken(task.taskId) : null);
+    if (token) headers['X-Darwin-Task-Token'] = token;
+  }
+  return headers;
+}
+
+function proxyGet(brainPath, options = {}) {
   return new Promise((resolve, reject) => {
-    const url = new URL(brainPath, BRAIN_BASE);
-    http.get(url.href, { timeout: 10000 }, (resp) => {
+    const brainBase = process.env.BRAIN_HTTP_URL || BRAIN_BASE;
+    const url = new URL(brainPath, brainBase);
+    if (!isBrainTarget(url, brainBase)) {
+      reject(new Error('Refusing proxyGet outside BRAIN_HTTP_URL'));
+      return;
+    }
+    const headers = resolveEgressHeaders(url, brainBase, options);
+    http.get(url.href, { timeout: 10000, headers }, (resp) => {
       let data = '';
       resp.on('data', c => data += c);
       resp.on('end', () => {
@@ -69,13 +106,22 @@ function proxyGet(brainPath) {
   });
 }
 
-function proxyPost(brainPath, body) {
+function proxyPost(brainPath, body, options = {}) {
   return new Promise((resolve, reject) => {
-    const url = new URL(brainPath, BRAIN_BASE);
+    const brainBase = process.env.BRAIN_HTTP_URL || BRAIN_BASE;
+    const url = new URL(brainPath, brainBase);
+    if (!isBrainTarget(url, brainBase)) {
+      reject(new Error('Refusing proxyPost outside BRAIN_HTTP_URL'));
+      return;
+    }
     const data = JSON.stringify(body);
+    const headers = resolveEgressHeaders(url, brainBase, options, {
+      'Content-Type': 'application/json',
+      'Content-Length': Buffer.byteLength(data),
+    });
     const req = http.request(url.href, {
       method: 'POST', timeout: 10000,
-      headers: { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(data) },
+      headers,
     }, (resp) => {
       let chunks = '';
       resp.on('data', c => chunks += c);
@@ -117,6 +163,12 @@ async function handleRequest(req, res) {
 
   // Health check endpoint
   if (url.pathname === '/health' && req.method === 'GET') {
+    const subreaper = process.env.DARWIN_SUBREAPER_STATUS || 'unknown';
+    if (state.isPoisoned()) {
+      res.writeHead(503, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ status: 'poisoned', reason: state.getPoisonReason(), subreaper }));
+      return;
+    }
     res.writeHead(200, { 'Content-Type': 'application/json' });
     res.end(JSON.stringify({
       status: 'healthy',
@@ -141,7 +193,16 @@ async function handleRequest(req, res) {
         ? fs.readdirSync('/secrets/remote-clusters').filter(d =>
             fs.statSync(`/secrets/remote-clusters/${d}`).isDirectory())
         : [],
+      subreaper,
     }));
+    return;
+  }
+
+  // Only GET /health is exposed off-loopback (kubelet + Brain pod-IP health probes).
+  // All other routes strictly require loopback (pod netns shared by sidecar/hooks/squad peers).
+  if (!isLoopbackAddress(req.socket?.remoteAddress)) {
+    res.writeHead(403, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ error: 'Forbidden: loopback-only endpoint' }));
     return;
   }
 
@@ -369,9 +430,22 @@ async function handleRequest(req, res) {
         res.end(JSON.stringify({ error: 'No active task connection' }));
         return;
       } else if (callbackType === 'teammate_forward') {
+        if (typeof body.event_id !== 'string' || !VALID_EVENT_ID_RE.test(body.event_id)) {
+          res.writeHead(400, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ error: 'Valid event_id is required' }));
+          return;
+        }
+        const boundEventId = process.env.EVENT_ID || EVENT_ID;
+        if (boundEventId && body.event_id !== boundEventId) {
+          res.writeHead(403, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ error: 'Forbidden: event_id mismatch' }));
+          return;
+        }
         state.pushTeammateMessage({ from: body.from || 'unknown', content });
         console.log(`[${new Date().toISOString()}] Teammate message stored (${content.length} chars, from: ${body.from || 'unknown'})`);
-        tryWake(body.from || 'unknown', content, body.event_id || '');
+        Promise.resolve(tryWake(body.from || 'unknown', content, body.event_id)).catch((err) => {
+          console.error(`[${new Date().toISOString()}] Wake failed:`, err?.message || err);
+        });
       } else if (callbackType === 'teammate_message') {
         const task = state.getCurrentTask();
         if (task?.ws) {
@@ -544,8 +618,13 @@ async function handleRequest(req, res) {
       res.end(JSON.stringify({ turns: [], total: 0, event_status: 'unknown', gap_from_turn: 0, role_last_seen_turn: 0 }));
       return;
     }
+    const since = url.searchParams.get('since');
+    if (since !== null && !/^\d+$/.test(since)) {
+      res.writeHead(400, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: 'Invalid since parameter' }));
+      return;
+    }
     try {
-      const since = url.searchParams.get('since');
       let brainPath = `/queue/${eventId}/turns?role=${state.resolveRole('', task)}`;
       if (since) brainPath += `&since=${since}`;
       const data = await proxyGet(brainPath);
@@ -560,14 +639,21 @@ async function handleRequest(req, res) {
 
   if (url.pathname === '/proxy/approval' && req.method === 'GET') {
     const task = state.getCurrentTask();
-    const eventId = url.searchParams.get('eventId') || task?.eventId;
+    const queryEventId = url.searchParams.get('eventId');
+    const eventId = queryEventId || task?.eventId;
     if (!eventId) {
       res.writeHead(400, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({ error: 'No active event or eventId parameter provided' }));
       return;
     }
+    if (!VALID_EVENT_ID_RE.test(eventId)) {
+      res.writeHead(400, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: 'Invalid eventId format' }));
+      return;
+    }
     try {
-      const data = await proxyGet(`/queue/${eventId}/approval`);
+      const attachToken = Boolean(task?.taskId && (!queryEventId || queryEventId === task.eventId));
+      const data = await proxyGet(`/queue/${eventId}/approval`, { attachToken });
       res.writeHead(200, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify(data));
     } catch (err) {
@@ -589,9 +675,14 @@ async function handleRequest(req, res) {
     return;
   }
 
-  if (url.pathname.startsWith('/proxy/journal') && req.method === 'GET') {
+  if ((url.pathname === '/proxy/journal' || url.pathname.startsWith('/proxy/journal/')) && req.method === 'GET') {
+    const service = url.pathname.replace('/proxy/journal', '').replace(/^\//, '');
+    if (service && !isValidPathSegment(service)) {
+      res.writeHead(400, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: 'Invalid service path segment' }));
+      return;
+    }
     try {
-      const service = url.pathname.replace('/proxy/journal', '').replace(/^\//, '');
       const brainPath = service ? `/api/journal/${service}` : '/api/journal/';
       const data = await proxyGet(brainPath);
       res.writeHead(200, { 'Content-Type': 'application/json' });
@@ -604,8 +695,13 @@ async function handleRequest(req, res) {
   }
 
   if (url.pathname.startsWith('/proxy/service/') && req.method === 'GET') {
+    const name = url.pathname.replace('/proxy/service/', '');
+    if (!isValidPathSegment(name)) {
+      res.writeHead(400, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: 'Invalid service name path segment' }));
+      return;
+    }
     try {
-      const name = url.pathname.replace('/proxy/service/', '');
       const data = await proxyGet(`/topology/service/${name}`);
       res.writeHead(200, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify(data));
@@ -629,11 +725,6 @@ async function handleRequest(req, res) {
   }
 
   if (url.pathname === '/proxy/plan-step' && req.method === 'POST') {
-    if (!isLoopbackAddress(req.socket.remoteAddress)) {
-      res.writeHead(403, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ error: 'Forbidden: loopback-only endpoint' }));
-      return;
-    }
     try {
       const body = await parseBody(req);
       const task = state.getCurrentTask();
@@ -656,11 +747,6 @@ async function handleRequest(req, res) {
   }
 
   if (url.pathname === '/proxy/tamper' && req.method === 'POST') {
-    if (!isLoopbackAddress(req.socket.remoteAddress)) {
-      res.writeHead(403, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ error: 'Forbidden: loopback-only endpoint' }));
-      return;
-    }
     try {
       const task = state.getCurrentTask();
       const eventId = task?.eventId;
@@ -686,4 +772,4 @@ async function handleRequest(req, res) {
   res.end(JSON.stringify({ error: 'Not found' }));
 }
 
-module.exports = { handleRequest, parseBody, isLoopbackAddress };
+module.exports = { handleRequest, parseBody, isLoopbackAddress, proxyGet, proxyPost };

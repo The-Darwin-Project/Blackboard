@@ -15,11 +15,13 @@ for the Cortex UI's Knowledge Ring integration.
 from __future__ import annotations
 
 import logging
+from typing import Optional
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Query
 
 from ..auth import require_authenticated_if_enabled
 from ..dependencies import get_kg_store
+from .tenant_http_helpers import is_tenant_iam_active, _is_break_glass
 
 logger = logging.getLogger(__name__)
 
@@ -77,3 +79,34 @@ async def get_stats(_user=Depends(require_authenticated_if_enabled)):
     if not store:
         return {"entities": {}, "relationships": {}, "last_updated": None}
     return await store.get_stats()
+
+
+@router.get("/graph")
+async def get_knowledge_graph(
+    days: int = Query(30, ge=1, le=365),
+    include_events: bool = True,
+    entity_type: Optional[str] = Query(None, pattern=r"^[A-Za-z_][A-Za-z0-9_]*$"),
+    _user=Depends(require_authenticated_if_enabled),
+):
+    from ..memory.topology_assembler import scrub_kg_graph_for_tenant
+    store = await get_kg_store()
+    if not store:
+        return {"entities": [], "relationships": [], "days": days}
+        
+    is_iam = is_tenant_iam_active()
+    is_admin = getattr(_user, "is_platform_admin", False) is True
+    is_privileged = is_admin or _is_break_glass(_user)
+    iam_degraded = getattr(_user, "iam_degraded", False) is True
+    
+    if is_iam and iam_degraded and not is_privileged:
+        return {"entities": [], "relationships": [], "days": days, "kg_degraded": False}
+        
+    try:
+        graph, kg_degraded = await store.get_full_graph_with_status(days=days, include_events=include_events, entity_types=[entity_type] if entity_type else None)
+    except ValueError as e:
+        raise HTTPException(422, str(e))
+        
+    if is_iam and not is_privileged:
+        graph = scrub_kg_graph_for_tenant(graph, allow_events=False)
+        
+    return {**graph, "days": days, "kg_degraded": kg_degraded}

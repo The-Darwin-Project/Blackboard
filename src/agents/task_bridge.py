@@ -34,6 +34,15 @@ class TaskBridge:
         logger.debug("TaskBridge: created queue for task_id=%s", task_id)
         return queue
 
+    def reserve_queue(self, task_id: str) -> asyncio.Queue | None:
+        """Atomically create and register a Queue for *task_id* if absent."""
+        if task_id in self._queues:
+            return None
+        queue: asyncio.Queue = asyncio.Queue()
+        self._queues[task_id] = queue
+        logger.debug("TaskBridge: reserved queue for task_id=%s", task_id)
+        return queue
+
     def put(self, task_id: str, message: dict) -> None:
         """Enqueue *message* for *task_id*. No-crash on unknown task_id."""
         queue = self._queues.get(task_id)
@@ -46,13 +55,13 @@ class TaskBridge:
         queue.put_nowait(message)
         logger.debug("TaskBridge: put message type=%s for task_id=%s", message.get("type"), task_id)
 
-    def put_error(self, task_id: str, error_msg: str = "Agent disconnected") -> None:
+    def put_error(self, task_id: str, error_msg: str = "Agent disconnected", *, retryable: bool = False) -> None:
         """Inject an error sentinel so the dispatch coroutine unblocks."""
         queue = self._queues.get(task_id)
         if queue is None:
             logger.debug("TaskBridge: put_error skipped -- task_id=%s already cleaned up", task_id)
             return
-        queue.put_nowait({"type": ERROR_SENTINEL_TYPE, "message": error_msg})
+        queue.put_nowait({"type": ERROR_SENTINEL_TYPE, "message": error_msg, "retryable": bool(retryable)})
         logger.debug("TaskBridge: injected error sentinel for task_id=%s", task_id)
 
     def delete_queue(self, task_id: str) -> None:

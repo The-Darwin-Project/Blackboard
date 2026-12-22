@@ -1,4 +1,17 @@
-{{- if or .Values.postgres.enabled .Values.knowledgeGraph.enabled }}
+# BlackBoard/helm/templates/kg-postgres.yaml
+# @ai-rules:
+# 1. [Security]: defaultMode 0444 on pg-roles-secrets is safe ONLY while kg-postgres stays
+#    single-container (no fsGroup; supports uid=26 and arbitrary OCP UIDs). Never mount on sidecars.
+# 2. [Gotcha]: Every pg-roles-secrets source uses optional: true so missing role Secrets warn
+#    non-fatally and keep darwin_iam UP (D-6).
+{{- $pg := .Values.postgres | default dict }}
+{{- $kg := .Values.knowledgeGraph | default dict }}
+{{- $pgOn := eq (include "darwin.isTrue" $pg.enabled) "true" }}
+{{- $kgOn := eq (include "darwin.isTrue" $kg.enabled) "true" }}
+{{- if or $pgOn $kgOn }}
+{{- include "darwin.validateArchiveRoles" . }}
+{{- $roles := (.Values.archive | default dict).roles | default dict }}
+{{- $rolesOn := eq (include "darwin.isTrue" $roles.enabled) "true" }}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -37,6 +50,8 @@ spec:
               value: {{ .Values.knowledgeGraph.database }}
             - name: IAM_PG_DB
               value: {{ .Values.postgres.iamDatabase | default "darwin_iam" | quote }}
+            - name: ARCHIVE_PG_DB
+              value: {{ (.Values.archive | default dict).database | default "darwin_events" | quote }}
             - name: POSTGRESQL_USER
               value: darwin
             - name: POSTGRESQL_PASSWORD
@@ -44,6 +59,18 @@ spec:
                 secretKeyRef:
                   name: {{ include "darwin.postgresSecretName" . }}
                   key: password
+            {{- if $rolesOn }}
+            - name: PG_ROLES_SECRET_DIR
+              value: "/var/run/secrets/darwin-pg-roles"
+            - name: ARCHIVE_RW_USER
+              value: {{ trim (toString (($roles.rw | default dict).user | default "")) | quote }}
+            - name: ARCHIVE_RO_USER
+              value: {{ trim (toString (($roles.ro | default dict).user | default "")) | quote }}
+            {{- if $kgOn }}
+            - name: KG_RW_USER
+              value: {{ trim (toString (($roles.kgRw | default dict).user | default "")) | quote }}
+            {{- end }}
+            {{- end }}
           resources:
             {{- toYaml .Values.knowledgeGraph.resources | nindent 12 }}
           volumeMounts:
@@ -52,6 +79,11 @@ spec:
             - name: postgres-start
               mountPath: /opt/app-root/src/postgresql-start
               readOnly: true
+            {{- if $rolesOn }}
+            - name: pg-roles-secrets
+              mountPath: /var/run/secrets/darwin-pg-roles
+              readOnly: true
+            {{- end }}
           livenessProbe:
             tcpSocket:
               port: 5432
@@ -73,6 +105,35 @@ spec:
           configMap:
             name: {{ .Release.Name }}-postgres-start
             defaultMode: 0755
+        {{- if $rolesOn }}
+        # defaultMode 0444 (292) is safe ONLY while kg-postgres stays single-container
+        # (no fsGroup; supports uid=26 and arbitrary OCP UIDs). Never mount on future sidecars.
+        # Every source is optional=true so missing role Secrets warn non-fatally (D-6).
+        - name: pg-roles-secrets
+          projected:
+            defaultMode: 0444
+            sources:
+              - secret:
+                  name: {{ include "darwin.archiveRwSecretName" . }}
+                  optional: true
+                  items:
+                    - key: password
+                      path: archive-rw/password
+              - secret:
+                  name: {{ include "darwin.archiveRoSecretName" . }}
+                  optional: true
+                  items:
+                    - key: password
+                      path: archive-ro/password
+              {{- if $kgOn }}
+              - secret:
+                  name: {{ include "darwin.kgRwSecretName" . }}
+                  optional: true
+                  items:
+                    - key: password
+                      path: kg-rw/password
+              {{- end }}
+        {{- end }}
 ---
 apiVersion: v1
 kind: Service

@@ -175,10 +175,21 @@ class TestOrphanRequeue:
         assert "evt-orphan-1" not in brain._orphan_requeue_count
 
     @pytest.mark.asyncio
+    async def test_t18_cancel_active_task_clears_poison_dicts_only(self):
+        brain = _make_brain()
+        brain._poison_recycle_count = {"evt-cleanup": 1}
+        brain._ephemeral_provisioner = AsyncMock()
+        
+        await brain.cancel_active_task("evt-cleanup", reason="Interrupted")
+        assert "evt-cleanup" not in brain._poison_recycle_count
+        brain._ephemeral_provisioner.clear_event_tracking.assert_not_awaited()
+
+    @pytest.mark.asyncio
     async def test_count_cleared_on_close(self):
         """_orphan_requeue_count is cleaned up in _close_and_broadcast."""
         brain = _make_brain()
         brain._orphan_requeue_count["evt-cleanup"] = 2
+        brain._ephemeral_provisioner = AsyncMock()
 
         event = _make_blank_event(event_id="evt-cleanup")
         event.conversation = [ConversationTurn(turn=1, actor="brain", action="triage")]
@@ -187,6 +198,7 @@ class TestOrphanRequeue:
         await brain._close_and_broadcast("evt-cleanup", "test close")
 
         assert "evt-cleanup" not in brain._orphan_requeue_count
+        brain._ephemeral_provisioner.clear_event_tracking.assert_awaited_once_with("evt-cleanup")
 
     @pytest.mark.asyncio
     async def test_count_cleared_on_successful_recovery(self):

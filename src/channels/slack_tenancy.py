@@ -2,6 +2,7 @@
 # @ai-rules:
 # 1. [Constraint]: <= 100L; G-1 team Slack channel routing, G-4 channel-first intake, Home/prompt/thread/approval RBAC.
 # 2. [Pattern]: Resolves PrincipalContext when is_tenancy_enforced() (IAM && auth); 0 I/O when off.
+# 3. [Security]: parent_event (follow-up) stamps delegate to slack_followup (D-5 clamp).
 """Slack multi-tenant principal resolution, channel routing (G-1/G-4), and RBAC helpers."""
 from __future__ import annotations
 from dataclasses import replace
@@ -12,6 +13,7 @@ from ..iam.authz_tenancy import LEGACY_UNOWNED_OWNER, TenantStamp, can_mutate_te
 from ..iam.binding_resolver import resolve_team_by_slack_channel, resolve_team_slack_channel
 from ..iam.models import IAMForbiddenError, PrincipalContext, TeamRole, normalize_email
 from ..iam.runtime import get_iam_cache, is_tenancy_enforced
+from .slack_followup import resolve_slack_followup_stamp
 logger = logging.getLogger("darwin.slack.tenancy")
 async def resolve_slack_principal(slack_channel: Any, user_id: str, client: Any = None) -> PrincipalContext:
     """Resolve a Slack user into PrincipalContext (stateless if tenancy off; degraded + SlackAccessGate roles on outage)."""
@@ -46,12 +48,9 @@ async def filter_slack_events_for_user(principal: PrincipalContext | None, event
     return [ev for ev in events if can_view_tenant_item(principal, ev)]
 async def resolve_slack_intake_stamp(principal: PrincipalContext, *, channel_id: str | None = None, channel_type: str | None = None, parent_event: Any = None, infra_channel: str | None = None) -> TenantStamp:
     """Resolve G-4 channel-first TenantStamp for Slack event creation."""
-    owner = normalize_email(getattr(principal, "email", None))
     if parent_event is not None:
-        ps = infer_tenant_stamp(parent_event)
-        allowed = can_view_tenant_item(principal, parent_event) if getattr(principal, "iam_degraded", False) and ps.workspace_scope == "private" else (bool(getattr(principal, "is_platform_admin", False) is True or getattr(principal, "break_glass_eligible", False)) if getattr(principal, "iam_degraded", False) else can_mutate_tenant_item(principal, parent_event, min_team_role="member"))
-        if not allowed: raise IAMForbiddenError("Not authorized to follow up on this event")
-        return TenantStamp(ps.workspace_scope, ps.team_id, ps.workspace_id, owner or ps.created_by_email)
+        return resolve_slack_followup_stamp(principal, parent_event)  # D-5 clamp, same as chat/WS
+    owner = normalize_email(getattr(principal, "email", None))
     if channel_type in ("im", "modal") or (channel_id or "").startswith("D"):
         return TenantStamp("private", None, canonical_workspace_id("private", owner_email=owner or LEGACY_UNOWNED_OWNER), owner)
     if bound_team := await resolve_team_by_slack_channel(channel_id):

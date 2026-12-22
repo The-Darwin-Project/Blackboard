@@ -17,7 +17,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Protocol, runtime_checkable
 
 if TYPE_CHECKING:
-    from typing import List, Optional
+    from typing import Callable, List, Optional
 
     from ..models import (
         ApprovalCommitResult,
@@ -38,6 +38,8 @@ if TYPE_CHECKING:
         Snapshot,
         TopologySnapshot,
     )
+    from .archive_models import ColdLookupResult
+    from .archive_tenant_filter import ArchiveTenantFilter
     from .wip_meta import ActiveEventMeta
 
 
@@ -288,7 +290,9 @@ class EscalationRepository(Protocol):
 
     async def list_reports(
         self, limit: int = 50, offset: int = 0, service: Optional[str] = None,
-    ) -> list[dict]: ...
+        cursor: Optional[str] = None, *, predicate: Optional[Callable[[dict], bool]] = None,
+        tenant: ArchiveTenantFilter | None = None,
+    ) -> dict: ...
 
     async def search_reports(
         self,
@@ -302,6 +306,8 @@ class EscalationRepository(Protocol):
         domain: Optional[str] = None,
         severity: Optional[str] = None,
         q: Optional[str] = None,
+        predicate: Optional[Callable[[dict], bool]] = None,
+        tenant: ArchiveTenantFilter | None = None,
     ) -> dict: ...
 
     async def get_report(self, event_id: str) -> Optional[dict]: ...
@@ -344,7 +350,7 @@ class CortexRepository(Protocol):
 class EventRepository(Protocol):
     """Port for the core event lifecycle: creation, conversation, queue, and closure.
 
-    77 methods. The largest domain — all WATCH/MULTI operations on EventDocument stay here.
+    79 methods. The largest domain — all WATCH/MULTI operations on EventDocument stay here.
     Cross-domain: close_event interacts with Topology (get_service),
     Observations (cleanup), and Reports (persist_report) — resolved
     at BlackboardState facade level.
@@ -369,9 +375,44 @@ class EventRepository(Protocol):
         workspace_scope: Optional[str] = None,
         team_id: Optional[str] = None,
         workspace_id: Optional[str] = None,
+        followup_from: Optional[str] = None,
     ) -> str: ...
 
     async def get_event(self, event_id: str) -> Optional[EventDocument]: ...
+
+    async def get_event_lookup(self, event_id: str) -> ColdLookupResult:
+        """Tri-state read (FOUND/ABSENT/UNAVAILABLE); follow-up creators refuse on UNAVAILABLE."""
+        ...
+
+    # --- VMER-2983 hot-only + batch tenant reads (never touch the PG cold tier) ---
+
+    async def get_event_hot(self, event_id: str) -> Optional[EventDocument]: ...
+
+    async def get_tenant_stamps(self, event_ids: list[str]) -> dict[str, dict]: ...
+
+    # --- VMER-3021 public archive facade methods ---
+
+    @property
+    def archive_worker_external(self) -> bool: ...
+
+    def cold_events_enabled(self) -> bool: ...
+
+    async def enqueue_archive(self, event_id: str, *, client: object = None) -> None: ...
+
+    async def obs_keys_for_event(self, event_id: str, name: str | None = None) -> dict[str, str]: ...
+
+    async def list_closed_summaries(
+        self,
+        *,
+        limit: int = 50,
+        before_score: float | None = None,
+        before_id: str | None = None,
+        service: str | None = None,
+        query: str | None = None,
+        tenant: ArchiveTenantFilter | None = None,
+    ) -> list[dict]: ...
+
+    async def request_deep_memory_rebuild(self) -> None: ...
 
     async def update_event_tenant(
         self,
@@ -669,3 +710,49 @@ class EventRepository(Protocol):
     async def append_to_conversation(
         self, conversation_id: str, message: ConversationMessage,
     ) -> None: ...
+
+
+@runtime_checkable
+class EventArchiveRepository(Protocol):
+    """VMER-2983 driven port: PostgreSQL cold tier for closed EventDocuments.
+
+    Reads return a 3-state ColdLookupResult (FOUND / ABSENT / UNAVAILABLE) so PG
+    outages never poison the Blackboard negative-miss cache. Upserts are guarded by
+    doc_version (stale writes return False).
+    """
+
+    async def get_event(self, event_id: str) -> ColdLookupResult: ...
+
+    async def get_doc_version(self, event_id: str) -> int | None: ...
+
+    async def get_doc_versions(self, event_ids: list[str]) -> dict[str, int]: ...
+
+    async def get_tenant_stamps(self, event_ids: list[str]) -> dict[str, dict]: ...
+
+    async def upsert_event(
+        self, event: EventDocument, *, raw_sha1: str | None = None, raw_doc: dict | None = None,
+    ) -> bool: ...
+
+    async def list_closed_summaries(
+        self, *, limit: int = 50, before_score: float | None = None, before_id: str | None = None,
+        service: str | None = None, query: str | None = None,
+        tenant: ArchiveTenantFilter | None = None,
+    ) -> list[dict]: ...
+
+    async def prune_binary_payloads(self, *, older_than_s: float, limit: int = 100) -> int: ...
+
+
+@runtime_checkable
+class ReportArchiveRepository(Protocol):
+    """VMER-2983 driven port: PostgreSQL cold tier for closed-event markdown reports."""
+
+    async def insert_report_if_absent(self, report: dict) -> bool: ...
+
+    async def get_report(self, report_id: str) -> dict | None: ...
+
+    async def has_report(self, report_id: str) -> bool: ...
+
+    async def list_report_meta(
+        self, *, limit: int = 50, before_score: float | None = None, before_id: str | None = None,
+        service: str | None = None, tenant: ArchiveTenantFilter | None = None,
+    ) -> list[dict]: ...

@@ -28,6 +28,7 @@ KG_PATHS = [
     "/api/knowledge-graph/services",
     "/api/knowledge-graph/stats",
     "/api/knowledge-graph/services/service:darwin-brain",
+    "/api/knowledge-graph/graph",
 ]
 
 
@@ -74,5 +75,5 @@ class TestAuthGateEnabled:
         )
         assert result.returncode == 0, result.stderr
         parsed = eval(result.stdout.strip().splitlines()[-1])
-        assert parsed["unauthed"] == [401, 401, 401]
-        assert parsed["authed"] == [200, 200, 404]
+        assert parsed["unauthed"] == [401, 401, 401, 401]
+        assert parsed["authed"] == [200, 200, 404, 200]

@@ -3,15 +3,21 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   ApiError,
   approveEvent,
+  createChatEvent,
+  getReports,
+  getCognitiveTopology,
   headhunterItemAction,
   setOnUnauthorized,
+  setScopeHeaderGetter,
   setTokenGetter,
   submitApprovalDecision,
 } from './client';
+import type { ReportMeta, ReportSearchResponse, CognitiveTopologyResponse } from './types';
 
 describe('api/client fetchApi & approveEvent / submitApprovalDecision (H9, T-18)', () => {
   afterEach(() => {
     setTokenGetter(() => null);
+    setScopeHeaderGetter(null);
     setOnUnauthorized(null);
     vi.restoreAllMocks();
   });
@@ -270,5 +276,192 @@ describe('api/client headhunterItemAction (C1-1, C2-T1)', () => {
       is_issue: true,
     });
     expect(sentBody).not.toHaveProperty('project_path');
+  });
+});
+
+describe('api/client getReports (M-12)', () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it('unwraps {items, next_cursor, has_more} envelope and returns ReportMeta[]', async () => {
+    const items: ReportMeta[] = [
+      {
+        event_id: 'evt-rep-1',
+        service: 'darwin-store',
+        source: 'aligner',
+        domain: 'complicated',
+        severity: 'warning',
+        turns: 4,
+        reason: 'OOMKilled',
+        closed_at: '2026-12-14T12:00:00Z',
+        indexed_at: 1765713600,
+      },
+    ];
+    const envelope: ReportSearchResponse = {
+      items,
+      next_cursor: '1765713600:evt-rep-1',
+      has_more: true,
+    };
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(
+      new Response(JSON.stringify(envelope), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      }),
+    );
+
+    const result = await getReports(25, 10, 'darwin-store');
+
+    expect(fetchSpy).toHaveBeenCalledWith(
+      '/reports/list?limit=25&offset=10&service=darwin-store',
+      expect.objectContaining({
+        headers: expect.objectContaining({ 'Content-Type': 'application/json' }),
+      }),
+    );
+    expect(result).toEqual(items);
+  });
+
+  it('uses default limit/offset and omits service when omitted', async () => {
+    const envelope: ReportSearchResponse = {
+      items: [],
+      next_cursor: null,
+      has_more: false,
+    };
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(
+      new Response(JSON.stringify(envelope), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      }),
+    );
+
+    const result = await getReports();
+
+    expect(fetchSpy).toHaveBeenCalledWith(
+      '/reports/list?limit=50&offset=0',
+      expect.anything(),
+    );
+    expect(result).toEqual([]);
+  });
+});
+
+describe('api/client createChatEvent scope header override', () => {
+  afterEach(() => {
+    setTokenGetter(() => null);
+    setScopeHeaderGetter(null);
+    vi.restoreAllMocks();
+  });
+
+  it('overrides X-Darwin-Scope from global to private while preserving Authorization when creating a chat event', async () => {
+    setTokenGetter(() => 'secret-jwt');
+    setScopeHeaderGetter(() => ({ 'X-Darwin-Scope': 'global', 'X-Darwin-Team': 'stale-team' }));
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(
+      new Response(JSON.stringify({ event_id: 'evt-chat-1', status: 'created' }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      }),
+    );
+
+    await createChatEvent('Hello from global view', 'general');
+
+    expect(fetchSpy).toHaveBeenCalledWith(
+      '/chat/',
+      expect.objectContaining({
+        method: 'POST',
+        headers: expect.objectContaining({
+          'Content-Type': 'application/json',
+          Authorization: 'Bearer secret-jwt',
+          'X-Darwin-Scope': 'private',
+        }),
+      }),
+    );
+  });
+
+  it('preserves Authorization, X-Darwin-Scope=team, and X-Darwin-Team when creating a chat event in team scope', async () => {
+    setTokenGetter(() => 'secret-jwt');
+    setScopeHeaderGetter(() => ({ 'X-Darwin-Scope': 'team', 'X-Darwin-Team': 'alpha' }));
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(
+      new Response(JSON.stringify({ event_id: 'evt-chat-2', status: 'created' }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      }),
+    );
+
+    await createChatEvent('Hello from team view', 'general');
+
+    expect(fetchSpy).toHaveBeenCalledWith(
+      '/chat/',
+      expect.objectContaining({
+        method: 'POST',
+        headers: expect.objectContaining({
+          'Content-Type': 'application/json',
+          Authorization: 'Bearer secret-jwt',
+          'X-Darwin-Scope': 'team',
+          'X-Darwin-Team': 'alpha',
+        }),
+      }),
+    );
+  });
+});
+
+describe('api/client getCognitiveTopology (T-15a)', () => {
+  afterEach(() => {
+    setTokenGetter(() => null);
+    vi.restoreAllMocks();
+  });
+
+  const mockTopology: CognitiveTopologyResponse = {
+    nodes: [], edges: [], communities: [],
+    stats: { node_count: 0, edge_count: 0, community_count: 0, kg_degraded: false, cache_hit: false },
+    kg_degraded: false, days: 30, generated_at: 123
+  };
+
+  it('T-15a.1: default getCognitiveTopology calls /api/cognitive-graph/topology without query params', async () => {
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(
+      new Response(JSON.stringify(mockTopology), { status: 200, headers: { 'Content-Type': 'application/json' } })
+    );
+    
+    await getCognitiveTopology();
+    expect(fetchSpy).toHaveBeenCalledWith('/api/cognitive-graph/topology', expect.objectContaining({
+      headers: expect.objectContaining({ 'Content-Type': 'application/json' })
+    }));
+  });
+
+  it('T-15a.2: getCognitiveTopology appends days and include_events query params', async () => {
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(
+      new Response(JSON.stringify(mockTopology), { status: 200, headers: { 'Content-Type': 'application/json' } })
+    );
+    
+    await getCognitiveTopology({ days: 90, includeEvents: false });
+    expect(fetchSpy).toHaveBeenCalledWith('/api/cognitive-graph/topology?days=90&include_events=false', expect.objectContaining({
+      headers: expect.objectContaining({ 'Content-Type': 'application/json' })
+    }));
+  });
+
+  it('T-15a.3: propagates Authorization header and AbortSignal', async () => {
+    setTokenGetter(() => 'secret-jwt');
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(
+      new Response(JSON.stringify(mockTopology), { status: 200, headers: { 'Content-Type': 'application/json' } })
+    );
+    const controller = new AbortController();
+    await getCognitiveTopology({ signal: controller.signal });
+    expect(fetchSpy).toHaveBeenCalledWith('/api/cognitive-graph/topology', expect.objectContaining({
+      headers: expect.objectContaining({ Authorization: 'Bearer secret-jwt', 'Content-Type': 'application/json' }),
+      signal: controller.signal
+    }));
+  });
+
+  it('T-15a.4: throws ApiError on error', async () => {
+    vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(
+      new Response(JSON.stringify({ detail: 'Not Found' }), { status: 404, headers: { 'Content-Type': 'application/json' } })
+    );
+    
+    let caught: unknown;
+    try {
+      await getCognitiveTopology();
+    } catch (e) {
+      caught = e;
+    }
+    expect(caught).toBeInstanceOf(ApiError);
+    expect((caught as ApiError).status).toBe(404);
   });
 });

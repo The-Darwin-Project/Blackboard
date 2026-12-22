@@ -32,6 +32,7 @@ import type {
   ObservationsResponse,
   ReportFull,
   ReportMeta,
+  ReportSearchResponse,
   Service,
   TopologyResponse,
   TurnAttachment,
@@ -291,8 +292,10 @@ export async function createChatEvent(
     ...(options?.image ? { image: options.image } : {}),
     ...(options?.attachments?.length ? { attachments: options.attachments } : {}),
   };
+  const curScope = _getScopeHeaders?.() ?? {};
   return fetchApi<ChatEventResponse>('/chat/', {
     method: 'POST',
+    ...(curScope['X-Darwin-Scope'] === 'global' ? { headers: { 'X-Darwin-Scope': 'private' } } : {}),
     body: JSON.stringify(request),
   });
 }
@@ -310,7 +313,8 @@ export async function getReports(
   params.append('limit', limit.toString());
   params.append('offset', offset.toString());
   if (service) params.append('service', service);
-  return fetchApi<ReportMeta[]>(`/reports/list?${params.toString()}`);
+  const res = await fetchApi<ReportSearchResponse>(`/reports/list?${params.toString()}`);
+  return res.items;
 }
 
 export async function getReport(eventId: string): Promise<ReportFull> {
@@ -848,9 +852,21 @@ export async function getCurrentShift(): Promise<ShiftCurrentStatus> {
 // -- Cortex (Cognitive Recall Graph) -----------------------------------------
 
 import type { CognitiveGraphResponse, PulseBatch } from '../components/cortex/types';
+import type { CognitiveTopologyResponse } from './types';
 
 export async function getCognitiveGraph(): Promise<CognitiveGraphResponse> {
   return fetchApi<CognitiveGraphResponse>('/api/cognitive-graph');
+}
+
+export async function getCognitiveTopology(params?: { days?: number; includeEvents?: boolean; signal?: AbortSignal }): Promise<CognitiveTopologyResponse> {
+  const qs = new URLSearchParams();
+  if (params?.days !== undefined) qs.set('days', String(params.days));
+  if (params?.includeEvents !== undefined) qs.set('include_events', String(params.includeEvents));
+  const qsStr = qs.toString();
+  return fetchApi<CognitiveTopologyResponse>(
+    qsStr ? `/api/cognitive-graph/topology?${qsStr}` : '/api/cognitive-graph/topology',
+    params?.signal ? { signal: params.signal } : {}
+  );
 }
 
 export async function getRecentPulses(sinceSeconds: number): Promise<PulseBatch[]> {
@@ -868,24 +884,6 @@ export async function getCortexActivity(eventId?: string): Promise<PulseBatch[]>
   const params = eventId ? `?event_id=${encodeURIComponent(eventId)}` : '';
   const resp = await fetchApi<{ batches: PulseBatch[]; count: number }>(`/api/cortex/activity${params}`);
   return resp.batches;
-}
-
-// =============================================================================
-// Knowledge Graph API (Postgres KG service entities)
-// =============================================================================
-
-import type { KGServiceEntity, KGServiceDetail, KGStats } from './types';
-
-export async function getKGServices(): Promise<KGServiceEntity[]> {
-  return fetchApi<KGServiceEntity[]>('/api/knowledge-graph/services');
-}
-
-export async function getKGServiceDetail(entityId: string): Promise<KGServiceDetail> {
-  return fetchApi<KGServiceDetail>(`/api/knowledge-graph/services/${encodeURIComponent(entityId)}`);
-}
-
-export async function getKGStats(): Promise<KGStats> {
-  return fetchApi<KGStats>('/api/knowledge-graph/stats');
 }
 
 // =============================================================================

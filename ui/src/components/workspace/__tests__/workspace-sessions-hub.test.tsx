@@ -9,6 +9,7 @@ import WorkspaceSessionsHub from '../WorkspaceSessionsHub';
 import * as queueHook from '../../../hooks/useQueue';
 import * as OpsStateContext from '../../../contexts/OpsStateContext';
 import * as AuthContext from '../../../contexts/AuthContext';
+import * as WorkspaceScopeContext from '../../../contexts/WorkspaceScopeContext';
 
 describe('WorkspaceSessionsHub (Left Sidebar)', () => {
   const mockEvents = [
@@ -949,6 +950,48 @@ describe('WorkspaceSessionsHub (Left Sidebar)', () => {
       fireEvent.change(select, { target: { value: 'org/issue-repo' } });
       expect(screen.getByText(/gh-issue-svc/i)).toBeInTheDocument();
       expect(screen.queryByText(/gl-mr-svc/i)).not.toBeInTheDocument();
+    });
+  });
+
+  describe('IAM enabled scope switcher deduplication', () => {
+    it('does not render a duplicate ScopeSwitcher or legacy toggle when iamEnabled=true', () => {
+      vi.spyOn(WorkspaceScopeContext, 'useWorkspaceScope').mockReturnValue({
+        iamEnabled: true,
+        isPlatformAdmin: false,
+        scope: 'private',
+        teamSlug: null,
+        scopeKey: 'private',
+        queryScopeKey: 'private',
+        isReadOnlyGlobal: false,
+        availableTeams: ['alpha'],
+        setScopeSelection: vi.fn(),
+      });
+
+      render(<WorkspaceSessionsHub isOpen={true} onNewTask={vi.fn()} />);
+
+      expect(screen.queryByRole('combobox', { name: /Workspace scope/i })).toBeNull();
+      expect(screen.queryByRole('button', { name: /My Tasks/i })).toBeNull();
+      expect(screen.queryByRole('button', { name: /Global/i })).toBeNull();
+      expect(screen.queryByLabelText(/filter by project/i)).toBeNull();
+    });
+
+    it('renders the project filter in team scope when iamEnabled=true without a duplicate ScopeSwitcher', () => {
+      vi.spyOn(WorkspaceScopeContext, 'useWorkspaceScope').mockReturnValue({
+        iamEnabled: true,
+        isPlatformAdmin: false,
+        scope: 'team',
+        teamSlug: 'alpha',
+        scopeKey: 'team:alpha',
+        queryScopeKey: 'team:alpha',
+        isReadOnlyGlobal: false,
+        availableTeams: ['alpha'],
+        setScopeSelection: vi.fn(),
+      });
+
+      render(<WorkspaceSessionsHub isOpen={true} onNewTask={vi.fn()} />);
+
+      expect(screen.queryByRole('combobox', { name: /Workspace scope/i })).toBeNull();
+      expect(screen.getByLabelText(/filter by project/i)).toBeInTheDocument();
     });
   });
 });

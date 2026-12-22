@@ -1,6 +1,8 @@
 # BlackBoard/src/agents/archivist.py
 # @ai-rules:
-# 1. [Constraint]: archive_event() is fire-and-forget via asyncio.create_task(). MUST NOT block event closure.
+# 1. [Constraint]: archive_event() never raises and returns a bool ack (True = upserted or enforced-private skip;
+#    False = adapters/Qdrant unavailable -> darwin-archivist deep_retry). Brain-side calls stay fire-and-forget.
+#    Payload closed_at = event.closed_at (fallback time.time()) so rebuilds keep the real close time.
 # 2. [Pattern]: Claude primary for archive (structured tool_use) and lesson extraction. Gemini fallback for event summary. Gemini for embeddings.
 # 3. [Gotcha]: embed_content with output_dimensionality=768 (gemini-embedding-2 native is 3072). Qdrant collections must match 768.
 # 4. [Pattern]: All errors caught and logged. Failure falls back to existing append_journal().
@@ -52,12 +54,14 @@ as fallback for event summary, and gemini-embedding-2 for vectors (truncated to 
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
 import logging
 import os
 import re
 import time
 import uuid
+from collections.abc import Sequence
 from datetime import datetime
 from typing import TYPE_CHECKING, Any
 
@@ -150,6 +154,42 @@ def _sanitize_lesson_text(text: str) -> str:
     for name, behavior in _TOOL_TO_BEHAVIOR.items():
         text = re.sub(rf"\b{re.escape(name)}\b", behavior, text)
     return text
+
+
+async def resolve_lesson_source_team_id(
+    blackboard: Any,
+    event_references: Sequence[str] | None,
+    *,
+    event_cache: dict[str, Any] | None = None,
+) -> str | None:
+    """Return team_id when all event_references resolve to a single team, else None."""
+    if not blackboard or not event_references:
+        return None
+    refs = list(dict.fromkeys(str(eid).strip() for eid in event_references if eid and str(eid).strip()))
+    if not refs:
+        return None
+    teams: set[str] = set()
+    for eid in refs:
+        if event_cache is not None and eid in event_cache:
+            event = event_cache[eid]
+        else:
+            try:
+                res = blackboard.get_event(eid)
+                event = await res if inspect.isawaitable(res) else res
+            except Exception as exc:
+                logger.debug("resolve_lesson_source_team_id lookup failed for %s: %s", eid, exc)
+                return None
+            if event_cache is not None:
+                event_cache[eid] = event
+        if event is None:
+            return None
+        stamp = infer_tenant_stamp(event)
+        if stamp.workspace_scope != "team" or not stamp.team_id:
+            return None
+        teams.add(stamp.team_id)
+        if len(teams) > 1:
+            return None
+    return next(iter(teams)) if len(teams) == 1 else None
 
 
 SUMMARIZE_PROMPT = """Summarize this operational event conversation into a structured JSON object for similarity search.
@@ -381,20 +421,24 @@ class Archivist:
             raise RuntimeError("Archivist not initialized")
         return await self._embed(text)
 
-    async def archive_event(self, event: EventDocument) -> None:
+    async def archive_event(self, event: EventDocument) -> bool:
         """
-        Summarize and vectorize a closed event using Claude. Fire-and-forget.
+        Summarize and vectorize a closed event using Claude.
 
-        Called from Brain._close_and_broadcast(). Must NEVER raise --
-        all errors are caught and logged. Uses structured tool_use output
-        for consistent schema and authorization boundary enforcement.
+        Must NEVER raise -- all errors are caught and logged. Uses structured
+        tool_use output for consistent schema and authorization boundary enforcement.
+
+        Returns an ack for the darwin-archivist worker (VMER-2983): True when the
+        Qdrant point was upserted or the event was intentionally skipped (enforced
+        private scope); False when adapters/Qdrant are unavailable or any step
+        fails, so the worker schedules a deep_retry.
         """
         try:
             if is_tenancy_enforced() and infer_tenant_stamp(event).workspace_scope == "private":
                 logger.debug("Archivist skipping private event %s", getattr(event, "id", "?"))
-                return
+                return True
             if not await self._ensure_initialized():
-                return
+                return False
 
             conv_lines = []
             for turn in event.conversation:
@@ -422,8 +466,7 @@ class Archivist:
             adapter = await self._get_claude_adapter()
             if not adapter:
                 logger.warning(f"Claude adapter unavailable for archive, falling back to Gemini for {event.id}")
-                await self._archive_event_fallback(event, conversation_text, duration)
-                return
+                return await self._archive_event_fallback(event, conversation_text, duration)
 
             from .llm import PROVIDER_VERTEX_CLAUDE, QuotaExhaustedError, record_token_usage
             claude_timeout = float(os.getenv("CLAUDE_TIMEOUT_SEC", "120"))
@@ -441,8 +484,7 @@ class Archivist:
                 )
             except (asyncio.TimeoutError, QuotaExhaustedError) as exc:
                 logger.warning(f"Claude archive unavailable ({type(exc).__name__}) for {event.id}, falling back to Gemini")
-                await self._archive_event_fallback(event, conversation_text, duration)
-                return
+                return await self._archive_event_fallback(event, conversation_text, duration)
             record_token_usage("archivist", response.usage, event.id, provider=PROVIDER_VERTEX_CLAUDE, team_id=getattr(event, "team_id", None))
 
             if response.function_call and response.function_call.args is not None:
@@ -481,7 +523,7 @@ class Archivist:
 
             point_id = str(uuid.uuid5(uuid.NAMESPACE_URL, f"darwin:{event.id}"))
             stamp = infer_tenant_stamp(event)
-            summary.update({"event_id": event.id, "closed_at": time.time(), "workspace_scope": stamp.workspace_scope, "team_id": stamp.team_id, "workspace_id": stamp.workspace_id, "created_by_email": stamp.created_by_email})
+            summary.update({"event_id": event.id, "closed_at": getattr(event, "closed_at", None) or time.time(), "workspace_scope": stamp.workspace_scope, "team_id": stamp.team_id, "workspace_id": stamp.workspace_id, "created_by_email": stamp.created_by_email})
 
             await self._vector_store.upsert(
                 collection=COLLECTION_NAME,
@@ -510,16 +552,18 @@ class Archivist:
             )
 
             await self._extract_and_store_graph(summary, event.service, event.id)
+            return True
 
         except Exception as e:
             logger.warning(f"Archivist failed for event {event.id} (non-fatal): {e}")
+            return False
 
-    async def _archive_event_fallback(self, event: EventDocument, conversation_text: str, duration: int) -> None:
-        """Fallback to Gemini (SUMMARIZE_PROMPT) when Claude is unavailable."""
+    async def _archive_event_fallback(self, event: EventDocument, conversation_text: str, duration: int) -> bool:
+        """Fallback to Gemini (SUMMARIZE_PROMPT) when Claude is unavailable. Returns the archive ack."""
         adapter = await self._get_adapter()
         if not adapter:
             logger.warning(f"Both Claude and Gemini unavailable for {event.id}")
-            return
+            return False
 
         response = await adapter.generate(
             system_prompt=SUMMARIZE_PROMPT,
@@ -577,7 +621,7 @@ class Archivist:
 
         point_id = str(uuid.uuid5(uuid.NAMESPACE_URL, f"darwin:{event.id}"))
         stamp = infer_tenant_stamp(event)
-        summary.update({"event_id": event.id, "closed_at": time.time(), "workspace_scope": stamp.workspace_scope, "team_id": stamp.team_id, "workspace_id": stamp.workspace_id, "created_by_email": stamp.created_by_email})
+        summary.update({"event_id": event.id, "closed_at": getattr(event, "closed_at", None) or time.time(), "workspace_scope": stamp.workspace_scope, "team_id": stamp.team_id, "workspace_id": stamp.workspace_id, "created_by_email": stamp.created_by_email})
 
         await self._vector_store.upsert(
             collection=COLLECTION_NAME,
@@ -602,6 +646,7 @@ class Archivist:
         logger.info(f"Archived event {event.id} (Gemini fallback) -> Qdrant")
 
         await self._extract_and_store_graph(summary, event.service, event.id)
+        return True
 
     async def _extract_and_store_graph(
         self, summary: dict, service: str | None, event_id: str,
@@ -663,6 +708,23 @@ class Archivist:
             logger.warning("Knowledge graph backfill failed (non-fatal): %s", e)
             return 0
 
+    async def has_archived(self, event_id: str) -> bool:
+        """Cheap uuid5 existence probe (no payload/vector) used by the archive worker to dedup.
+
+        Returns False on any failure so the caller falls through to archive_event().
+        """
+        try:
+            if not await self._ensure_initialized() or self._vector_store is None:
+                return False
+            point_id = str(uuid.uuid5(uuid.NAMESPACE_URL, f"darwin:{event_id}"))
+            points = await self._vector_store.get_points(
+                COLLECTION_NAME, [point_id], with_payload=False, with_vector=False,
+            )
+            return bool(points)
+        except Exception as e:
+            logger.debug(f"has_archived probe failed for {event_id}: {e}")
+            return False
+
     async def backfill_archives(self, blackboard) -> int:
         """Scan Redis for closed events missing from Qdrant. Returns count backfilled."""
         try:
@@ -674,7 +736,9 @@ class Archivist:
                 return 0
 
             point_ids = [str(uuid.uuid5(uuid.NAMESPACE_URL, f"darwin:{eid}")) for eid in event_ids]
-            existing = await self._vector_store.get_points(COLLECTION_NAME, point_ids)
+            existing = await self._vector_store.get_points(
+                COLLECTION_NAME, point_ids, with_payload=False, with_vector=False,
+            )
             existing_ids = {p.get("id") for p in existing}
 
             missing = [
@@ -841,6 +905,7 @@ class Archivist:
         channel: str = "external",
         verification_count: int = 0,
         related_lesson_ids: list[str] | None = None,
+        source_team_id: str | None = None,
     ) -> str | None:
         """Store a lesson in darwin_lessons with similarity-merge gate.
 
@@ -892,6 +957,7 @@ class Archivist:
                     new_count = existing.get("verification_count", 0) + 1
 
                     merged_kw = [_sanitize_lesson_text(k) for k in merged_kw]
+                    existing_team_id = existing.get("source_team_id") or None
                     merged_payload = {
                         **existing,
                         "title": _sanitize_lesson_text(existing.get("title", "")),
@@ -901,6 +967,7 @@ class Archivist:
                         "keywords": merged_kw,
                         "event_references": merged_refs,
                         "verification_count": new_count,
+                        "source_team_id": existing_team_id or source_team_id or None,
                         "updated_at": time.time(),
                     }
 
@@ -934,6 +1001,7 @@ class Archivist:
                 "channel": channel,
                 "verification_count": verification_count,
                 "related_lesson_ids": related_lesson_ids or [],
+                "source_team_id": source_team_id,
                 "created_at": time.time(),
             }
             await self._vector_store.upsert(

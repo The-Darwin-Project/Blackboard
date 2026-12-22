@@ -13,7 +13,9 @@
 #    ASGI close() before accept() is treated as a rejected handshake -> browser gets HTTP 403 / code 1006, never 4001.
 # 10. [Pattern]: _handle_user_message uses auth.can_append_message for ownership checks. Structured [Audit]
 #     logs emitted at call site, not inside auth.py.
-# 11. [Pattern]: WS error envelope schema: {"type": "error", "kind": "auth_rejected"|"iam_unavailable"|"onboarding_required"|"rate_limited"|"invalid_payload"|"invalid_option"|"invalid_image"|"image_too_large"|"payload_too_large"|"stale_approval"|"not_waiting"|"sha_drift"|"sha_unresolvable"|"closed"|"error", "event_id": str, "message": str}.
+# 11. [Pattern]: WS error envelope schema: {"type": "error", "kind": "auth_rejected"|"iam_unavailable"|"onboarding_required"|"rate_limited"|"invalid_payload"|"invalid_option"|"invalid_image"|"image_too_large"|"payload_too_large"|"stale_approval"|"not_waiting"|"sha_drift"|"sha_unresolvable"|"closed"|"archive_unavailable"|"error", "event_id": str, "message": str}.
+# 12. [Pattern]: user_message on a CLOSED event never appends (D-5): after the mutate gate, _create_ws_followup seeds a
+#     linked follow-up (followup_from, sanitized context) and replies {"type": "event_created", "followup_from": parent}.
 """Dashboard WebSocket adapter -- manages UI client connections and broadcast."""
 from __future__ import annotations
 
@@ -34,12 +36,15 @@ from ..auth import (
 from ..iam import binding_resolver as _binding_resolver
 from ..iam.authz_identity import has_stateless_admin, has_stateless_approver, resolve_principal_from_user
 from ..iam.authz_onboarding import classify_onboarding, is_onboarding_enforced
-from ..iam.authz_tenancy import TEAM_SLUG_RE, can_mutate_tenant_item, can_view_tenant_item, resolve_interactive_scope
+from ..iam.authz_chat_scope import resolve_chat_stamp, resolve_followup_stamp
+from ..iam.authz_tenancy import TEAM_SLUG_RE, can_mutate_tenant_item, can_view_tenant_item
 from ..iam.models import IAMForbiddenError, PrincipalContext
 from ..iam.runtime import get_iam_pool, is_iam_enabled
 from .ws_tenancy import BoundedEventStampCache, WSClientSession, extract_event_id_from_frame, filter_ws_frame_for_client
 from ..agents.event_namer import spawn_event_namer_task
-from ..models import ConversationTurn, EventEvidence, TurnAttachment
+from ..models import ConversationTurn, EventEvidence, EventStatus, TurnAttachment
+from ..state.archive_cold_tier import lookup_event
+from ..state.archive_models import ColdLookupStatus
 from ..utils.attachments import (
     AttachmentValidationError,
     synthesize_attachment_seed_text,
@@ -47,6 +52,7 @@ from ..utils.attachments import (
     validate_turn_attachments,
 )
 from ..utils.attachment_limits import enforce_event_attachment_budget
+from ..utils.followup_creation import create_followup_event
 from ..utils.prompt_sanitize import fallback_title
 from ..utils.vcs_approval import check_approval_sha_drift, resolve_live_head_sha
 
@@ -466,9 +472,10 @@ class DashboardWSAdapter:
         if self._auth_enabled and is_iam_enabled():
             if getattr(user, "iam_degraded", False) is True: await self._ws_err(ws, "iam_unavailable", "", "IAM service temporarily unavailable"); return
             session, raw_scope, raw_team = self._sessions.get(ws), data.get("scope"), data.get("team_id")
-            req_scope = raw_scope if isinstance(raw_scope, str) and raw_scope.strip() else (session.active_scope if session else None)
+            explicit_scope = raw_scope.strip().lower() if isinstance(raw_scope, str) and raw_scope.strip() else None
+            req_scope = explicit_scope or (session.active_scope if session else None)
             req_team = raw_team if isinstance(raw_team, str) and raw_team.strip() else (session.active_team if session else None)
-            try: stamp = resolve_interactive_scope(user, requested_scope=req_scope, requested_team=req_team)
+            try: stamp = resolve_chat_stamp(user, req_scope, req_team)
             except IAMForbiddenError as exc: await self._ws_err(ws, "auth_rejected", "", str(exc)); return
         raw_msg = data.get("message")
         message = raw_msg if isinstance(raw_msg, str) else str(raw_msg or "")
@@ -575,6 +582,23 @@ class DashboardWSAdapter:
         })
         logger.info("WS chat event created: %s", event_id)
 
+    async def _create_ws_followup(self, ws: WebSocket, parent: Any, message: str, user, atts: list[TurnAttachment], image: str | None) -> None:
+        """D-5: a reply to a CLOSED event seeds a linked follow-up (caller already passed the mutate gate)."""
+        try:
+            new_id, reason = await create_followup_event(
+                blackboard=self._blackboard, parent=parent, message=message, user=user,
+                iam_active=(self._auth_enabled and is_iam_enabled()),
+                display_name=prompt_display_name(user), atts=atts, image=image,
+                brain=self._brain, spawn_namer=spawn_event_namer_task,
+                resolve_stamp=resolve_followup_stamp,
+            )
+        except IAMForbiddenError:
+            logger.warning("[Audit] Denied WS follow-up: event_id=%s caller_email=%s", parent.id, user.email)
+            await self._ws_err(ws, "auth_rejected", parent.id, "Not authorized to follow up on this event")
+            return
+        logger.info("[Audit] WS follow-up created: event_id=%s followup_from=%s caller_email=%s", new_id, parent.id, user.email)
+        await ws.send_json({"type": "event_created", "event_id": new_id, "followup_from": parent.id, "service": parent.service, "reason": reason})
+
     async def _handle_user_message(self, ws: WebSocket, data: dict, user) -> None:
         event_id = data.get("event_id", "")
         if self._auth_enabled:
@@ -621,7 +645,10 @@ class DashboardWSAdapter:
             if cached_stamp is not None and not can_mutate_tenant_item(user, cached_stamp, min_team_role="member"):
                 logger.warning("[Audit] Denied WS append (cached stamp): event_id=%s caller_email=%s workspace_id=%s", event_id, user.email, cached_stamp.workspace_id)
                 await self._ws_err(ws, "auth_rejected", event_id, "Not authorized to post to this event"); return
-        event = await self._blackboard.get_event(event_id)
+        lookup = await lookup_event(self._blackboard, event_id)
+        if lookup.status == ColdLookupStatus.UNAVAILABLE:  # M1: never orphan-create during PG outage
+            await self._ws_err(ws, "archive_unavailable", event_id, "Event archive temporarily unavailable"); return
+        event = lookup.event
         if not event:
             await self._ws_err(ws, "not_found", event_id, f"Event {event_id} not found"); return
         if self._auth_enabled and is_iam_enabled():
@@ -639,7 +666,9 @@ class DashboardWSAdapter:
                 "event_id": event_id, "message": "Not authorized to post to this event",
             })
             return
-        
+        if event.status == EventStatus.CLOSED:
+            await self._create_ws_followup(ws, event, message, user, scrubbed_atts, first_image); return
+
         try:
             enforce_event_attachment_budget(event.conversation, scrubbed_atts, legacy_image=first_image)
         except AttachmentValidationError as exc:
@@ -690,7 +719,10 @@ class DashboardWSAdapter:
         )
         if live_user is None:
             return
-        event = await self._blackboard.get_event(event_id)
+        lookup = await lookup_event(self._blackboard, event_id)
+        if lookup.status == ColdLookupStatus.UNAVAILABLE:  # M1: never orphan-create during PG outage
+            await self._ws_err(ws, "archive_unavailable", event_id, "Event archive temporarily unavailable"); return
+        event = lookup.event
         if not event:
             return
 
@@ -949,7 +981,7 @@ class DashboardWSAdapter:
             if getattr(live_user, "iam_degraded", False) is True: await self._ws_err(ws, "iam_unavailable", "", "IAM service temporarily unavailable"); return
             if raw_scope == "team":
                 is_pa = getattr(live_user, "is_platform_admin", False) is True
-                if not (raw_team and TEAM_SLUG_RE.match(raw_team) and (is_pa or (hasattr(live_user, "has_team_role") and live_user.has_team_role(raw_team, "viewer")))):
+                if not (raw_team and TEAM_SLUG_RE.fullmatch(raw_team) and (is_pa or (hasattr(live_user, "has_team_role") and live_user.has_team_role(raw_team, "viewer")))):
                     await self._ws_err(ws, "auth_rejected", "", f"Not authorized for team: {raw_team}"); return
         if (session := self._sessions.get(ws)) is not None:
             session.principal, session.active_scope, session.active_team = live_user, raw_scope, (raw_team if raw_scope == "team" else None)

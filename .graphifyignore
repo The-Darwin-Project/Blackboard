@@ -89,3 +89,33 @@ gemini-sidecar/agents/**
 
 # Non-code prompt skills (excluded from graphify corpus)
 src/agents/brain_skills/**
+src/agents/headhunter_skills/*.md
+src/agents/jarvis_instructions.py
+
+# Cursor IDE prompt rules (markdown-only, unused by --code-only)
+.cursor/rules/**
+
+# Non-architectural docs & UI test helpers (VMER-3027)
+AGENTS.md
+docs/agents.md
+docs/architecture.md
+ui/src/testUtils/**
+ui/src/testSetup.ts
+
+# UI dev-only mock fixtures & dev harness (VMER-2725 PR 3)
+ui/src/components/ops/MockConversationFeed.tsx
+ui/src/components/ops/mockData.ts
+ui/src/components/cortex/mockCortexData.ts
+ui/src/components/cortex/CortexDevPage.tsx
+
+# Non-architectural shell wrappers, static prose/SVG/shader chrome & ANSI util (VMER-2725 PR 4)
+gemini-sidecar/*.sh
+gemini-sidecar/git-credential-darwin
+ui/src/components/GuidePage.tsx
+ui/src/components/LoginPage.tsx
+ui/src/components/SourceIcon.tsx
+ui/src/constants/colors.ts
+ui/src/components/cortex/BrainCore.tsx
+ui/src/components/cortex/CortexHeartbeat.tsx
+ui/src/components/cortex/NodeDiamondProgram.ts
+ui/src/utils/stripAnsi.ts

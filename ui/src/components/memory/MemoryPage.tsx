@@ -1,19 +1,21 @@
 // BlackBoard/ui/src/components/memory/MemoryPage.tsx
 // @ai-rules:
 // 1. [Pattern]: Sub-nav with Memories | Lessons | Facts | Graph | Field Notes | Extract tabs.
-// 2. [Pattern]: URL hash or state-based sub-navigation within the Memory tab.
-// 3. [Pattern]: Graph tab surfaces the Postgres knowledge graph (existing KG REST API) as a
-//    Memory sub-view -- distinct from Cortex's live ring, which stays capped at 15 service nodes.
-import { useState } from 'react';
+// 2. [Pattern]: ?tab=memories|lessons|facts|field-notes|extract URL query param sync via useSearchParams (defaults to 'memories').
+// 3. [Pattern]: Graph tab and legacy /memory?tab=graph bookmarks bridge directly to /cortex?view=nebulae
+//    (unified Sigma 3-lens Knowledge Nebulae view; legacy GraphView.tsx retired in VMER-2725 PR 4).
+import { Navigate, useNavigate, useSearchParams } from 'react-router-dom';
 import { Database, BookOpen, FileText, Sparkles, Download, Library, Network } from 'lucide-react';
 import MemoriesView from './MemoriesView';
 import LessonsView from './LessonsView';
 import KnowledgeView from './KnowledgeView';
-import GraphView from './GraphView';
 import ExtractWizard from './ExtractWizard';
 import NotebookPanel from '../notebook/NotebookPanel';
 
-type SubView = 'memories' | 'lessons' | 'facts' | 'graph' | 'field-notes' | 'extract';
+type MemoryTab = 'memories' | 'lessons' | 'facts' | 'field-notes' | 'extract';
+type SubView = MemoryTab | 'graph';
+
+const VALID_TABS = new Set<MemoryTab>(['memories', 'lessons', 'facts', 'field-notes', 'extract']);
 
 const SUB_TABS: { id: SubView; label: string; icon: typeof Database }[] = [
   { id: 'memories', label: 'Memories', icon: Database },
@@ -25,7 +27,25 @@ const SUB_TABS: { id: SubView; label: string; icon: typeof Database }[] = [
 ];
 
 export default function MemoryPage() {
-  const [active, setActive] = useState<SubView>('memories');
+  const [searchParams, setSearchParams] = useSearchParams();
+  const navigate = useNavigate();
+  const tabParam = searchParams.get('tab');
+
+  if (tabParam === 'graph') {
+    return <Navigate to="/cortex?view=nebulae" replace />;
+  }
+
+  const active: MemoryTab = tabParam && VALID_TABS.has(tabParam as MemoryTab)
+    ? (tabParam as MemoryTab)
+    : 'memories';
+
+  const handleTabClick = (id: SubView) => {
+    if (id === 'graph') {
+      navigate('/cortex?view=nebulae');
+      return;
+    }
+    setSearchParams({ tab: id });
+  };
 
   return (
     <div className="h-full flex flex-col overflow-hidden">
@@ -34,7 +54,11 @@ export default function MemoryPage() {
           {SUB_TABS.map(tab => {
             const Icon = tab.icon;
             return (
-              <button key={tab.id} onClick={() => setActive(tab.id)}
+              <button
+                key={tab.id}
+                type="button"
+                aria-current={active === tab.id ? 'page' : undefined}
+                onClick={() => handleTabClick(tab.id)}
                 className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded text-xs font-medium transition-colors ${
                   active === tab.id
                     ? 'bg-accent/20 text-accent'
@@ -56,7 +80,6 @@ export default function MemoryPage() {
         {active === 'memories' && <MemoriesView />}
         {active === 'lessons' && <LessonsView />}
         {active === 'facts' && <KnowledgeView />}
-        {active === 'graph' && <GraphView />}
         {active === 'field-notes' && <NotebookPanel />}
         {active === 'extract' && <ExtractWizard />}
       </div>

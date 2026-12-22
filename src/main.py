@@ -29,7 +29,7 @@ from pathlib import Path
 from fastapi import Depends, FastAPI, Request, WebSocket
 from fastapi.staticfiles import StaticFiles
 
-from .dependencies import set_agents, set_archivist, set_blackboard, set_brain, set_argocd_observer, set_kargo_observer, set_kg_store, set_pulse_tracker, set_registry_and_bridge
+from .dependencies import set_agents, set_archivist, set_blackboard, set_brain, set_argocd_observer, set_infra_notify, set_kargo_observer, set_kg_store, set_pulse_tracker, set_registry_and_bridge
 from .models import HealthResponse
 from .routes import (
     chat_router,
@@ -63,7 +63,10 @@ from .iam.authz_onboarding import is_onboarding_enforced
 from .iam.authz_tenant_deps import require_tenant_read
 from .iam.lifespan import init_iam_lifespan, shutdown_iam_lifespan
 from .iam.models import PrincipalContext
-from .iam.runtime import get_iam_notifier, is_iam_enabled, set_iam_notifier
+from .iam.runtime import (
+    get_iam_notifier, get_task_token_port, is_iam_enabled, set_iam_notifier, set_task_token_port,
+)
+from .adapters.task_token_redis import TaskTokenRedisAdapter
 from .oidc_prewarm import OIDCKeyPrewarmMiddleware
 from .state.blackboard import BlackboardState
 from .state.redis_client import RedisClient, close_redis
@@ -122,9 +125,29 @@ async def lifespan(app: FastAPI):
             "Redis state store is required for Darwin Blackboard operation."
         ) from e
     
+    # Closed-event archive tiering (VMER-2983): RO PG pool is lazy-connect (zero I/O here);
+    # ARCHIVIST_WORKER_EXTERNAL moves report/archive/backfill ownership to darwin-archivist.
+    from .dependencies import archive_read_enabled, archivist_worker_external, set_archive_pool
+    worker_external = archivist_worker_external()
+    archive_pool = event_archive_repo = report_archive_repo = None
+    if archive_read_enabled():
+        from .state.archive_pool import ArchiveDatabasePool
+        from .state.archive_repo_pg import PgEventArchiveRepository
+        from .state.archive_reports_pg import PgReportArchiveRepository
+        archive_pool = ArchiveDatabasePool(read_only=True)
+        event_archive_repo = PgEventArchiveRepository(archive_pool)
+        report_archive_repo = PgReportArchiveRepository(archive_pool)
+        set_archive_pool(archive_pool)
+        logger.info("Archive cold-read enabled (RO PG pool, lazy connect)")
+
     # Initialize Blackboard state
     if redis:
-        blackboard = BlackboardState(redis)
+        blackboard = BlackboardState(
+            redis,
+            archivist_worker_external=worker_external,
+            event_archive_repo=event_archive_repo,
+            report_archive_repo=report_archive_repo,
+        )
         set_blackboard(blackboard)
         logger.info("Blackboard state initialized")
         
@@ -219,6 +242,9 @@ async def lifespan(app: FastAPI):
         app.state.agent_registry = agent_registry
         app.state.task_bridge = task_bridge
         set_registry_and_bridge(agent_registry, task_bridge)
+        task_token_port = TaskTokenRedisAdapter(redis)
+        set_task_token_port(task_token_port)
+        app.state.task_token_port = task_token_port
         logger.info("AgentRegistry + TaskBridge initialized")
 
         el_url = os.getenv("TEKTON_EVENTLISTENER_URL", "")
@@ -234,6 +260,15 @@ async def lifespan(app: FastAPI):
             except Exception:
                 logger.warning("SpawnHealthAdapter unavailable — provisioner will use blind wait", exc_info=True)
 
+            nonce_secret_port = None
+            try:
+                from .adapters.k8s_nonce_secret import K8sNonceSecretAdapter
+                nonce_secret_port = K8sNonceSecretAdapter(
+                    namespace=os.getenv("POD_NAMESPACE", "darwin"),
+                )
+            except Exception:
+                logger.warning("K8sNonceSecretAdapter unavailable — registration nonces will not use K8s Secrets", exc_info=True)
+
             provisioner = EphemeralProvisioner(
                 registry=agent_registry,
                 event_listener_url=el_url,
@@ -241,6 +276,8 @@ async def lifespan(app: FastAPI):
                 deadline_sec=float(os.getenv("EPHEMERAL_SPAWN_DEADLINE_SEC", "300")),
                 poll_interval_sec=float(os.getenv("EPHEMERAL_POLL_INTERVAL_SEC", "10")),
                 stall_timeout_sec=float(os.getenv("EPHEMERAL_STALL_TIMEOUT_SEC", "60")),
+                token_port=task_token_port,
+                nonce_secret_port=nonce_secret_port,
             )
             agent_registry.set_ephemeral_registered_callback(provisioner.on_ephemeral_registered)
             brain.set_ephemeral_provisioner(provisioner)
@@ -333,6 +370,7 @@ async def lifespan(app: FastAPI):
             brain.register_channel(slack.broadcast_handler)
             await slack.start()
             app.state.slack = slack
+            set_infra_notify(slack.post_infra_alert)
             if is_iam_enabled() and is_auth_enabled():
                 from .channels.slack_iam_notifier import SlackIamNotifier
                 set_iam_notifier(SlackIamNotifier(slack, redis))
@@ -517,12 +555,16 @@ async def lifespan(app: FastAPI):
             logger.info("JenkinsObserver disabled (JENKINS_OBSERVER_ENABLED=false)")
     
         # === BACKFILL MISSED ARCHIVES (non-blocking, fire-and-forget) ===
+        # Skipped when darwin-archivist owns archival (its sweeper/rebuilder converge instead).
         async def _backfill_on_startup():
             await asyncio.sleep(10)
             await archivist.backfill_archives(blackboard)
             await archivist.backfill_knowledge_graph(blackboard)
 
-        asyncio.create_task(_backfill_on_startup())
+        if worker_external:
+            logger.info("Archive backfill delegated to darwin-archivist (ARCHIVIST_WORKER_EXTERNAL=true)")
+        else:
+            asyncio.create_task(_backfill_on_startup())
 
     logger.info("Darwin Blackboard ready")
     
@@ -552,6 +594,9 @@ async def lifespan(app: FastAPI):
     if (notifier := get_iam_notifier()) is not None and hasattr(notifier, "close"):
         await notifier.close()
     set_iam_notifier(None)
+    set_infra_notify(None)
+    set_task_token_port(None)
+    app.state.task_token_port = None
 
     # Stop Slack channel
     if hasattr(app.state, "slack"):
@@ -619,6 +664,12 @@ async def lifespan(app: FastAPI):
             await kg_store.close()
         except Exception as e:
             logger.warning("Failed to close KnowledgeGraphStore: %s", e)
+    if archive_pool is not None:
+        try:
+            await archive_pool.close()
+        except Exception as e:
+            logger.warning("Failed to close archive PG pool: %s", e)
+        set_archive_pool(None)
 
     await close_redis()
     logger.info("Redis connection closed")
@@ -656,6 +707,42 @@ async def health_check() -> HealthResponse:
         )
     
     return HealthResponse(status="brain_online")
+
+
+@app.get("/health/archive", tags=["health"])
+async def archive_health_check() -> dict:
+    """Cold-archive status from cached pool/FlowCollector attributes only (zero I/O; never probes PG)."""
+    from .dependencies import archive_read_enabled, archivist_worker_external, get_archive_pool, get_flow_collector
+    from .state.archive_worker_status import sanitize_error_name
+
+    pool = get_archive_pool()
+    fc = get_flow_collector()
+    rh = (getattr(fc, "redis_health", None) or {}) if fc is not None else {}
+    gauges = {
+        key: int(rh.get(key, 0) or 0)
+        for key in ("archive_queue", "archive_inflight", "archive_pending", "archive_dead", "archive_deep_retry")
+    }
+    raw_worker = rh.get("worker_status")
+    worker = None
+    if isinstance(raw_worker, dict):
+        worker = {
+            k: raw_worker.get(k)
+            for k in (
+                "updated_at", "consumer_ts", "sweeper_ts", "breaker_state",
+                "last_error", "schema_wedged", "schema_attempts",
+            )
+        }
+        worker["last_error"] = sanitize_error_name(worker.get("last_error"))
+    raw_ts = rh.get("collected_at")
+    return {
+        "read_enabled": archive_read_enabled(),
+        "worker_external": archivist_worker_external(),
+        "breaker_state": pool.breaker_state if pool is not None else "disabled",
+        "last_error": sanitize_error_name(pool.last_error) if pool is not None else None,
+        "collected_at": raw_ts if isinstance(raw_ts, (int, float)) and not isinstance(raw_ts, bool) else None,
+        "gauges": gauges,
+        "worker": worker,
+    }
 
 
 # =============================================================================
@@ -720,9 +807,16 @@ async def agent_ws_endpoint(websocket: WebSocket):
         await websocket.close(code=1013, reason="Registry not initialized")
         return
     from .dependencies import _blackboard
+    from .agents.agent_session_store import AgentSessionStore
     brain = getattr(app.state, 'brain', None)
     on_wake = brain.handle_wake_task if brain else None
-    await agent_websocket_handler(websocket, registry, bridge, blackboard=_blackboard, on_wake=on_wake)
+    session_store = AgentSessionStore(_blackboard.redis) if _blackboard else None
+    token_port = get_task_token_port() or getattr(app.state, "task_token_port", None)
+    await agent_websocket_handler(
+        websocket, registry, bridge,
+        blackboard=_blackboard, on_wake=on_wake, session_store=session_store,
+        token_port=token_port,
+    )
 
 
 # =============================================================================

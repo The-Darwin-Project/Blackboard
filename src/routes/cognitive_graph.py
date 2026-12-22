@@ -26,12 +26,14 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from pydantic import BaseModel, Field
 from typing import Optional
 
-from ..auth import UserContext, require_authenticated_if_enabled
-from ..dependencies import get_archivist, get_blackboard, get_brain, get_pulse_tracker
+from ..auth import UserContext, is_auth_enabled, require_authenticated_if_enabled
+
+from ..dependencies import get_archivist, get_blackboard, get_brain, get_kg_store, get_pulse_tracker
 from ..iam.authz_privilege import require_platform_admin_if_enabled
-from ..iam.authz_tenant_deps import require_tenant_read
+from ..iam.authz_tenant_deps import require_tenant_read, extract_requested_scope
+from ..memory.topology_assembler import TopologyCache, build_topology
 from ..iam.models import PrincipalContext
-from .tenant_http_helpers import assert_can_view_item_or_403, filter_items_for_request, is_tenant_iam_active
+from .tenant_http_helpers import assert_can_view_item_or_403, filter_items_for_request, is_tenant_iam_active, _is_break_glass, authorized_team_slugs
 
 logger = logging.getLogger(__name__)
 
@@ -51,6 +53,9 @@ async def get_cognitive_graph(
 
     pulse_tracker = await get_pulse_tracker()
     heat = await pulse_tracker.get_heat() if pulse_tracker else {}
+
+    executive_heat = {k: v for k, v in heat.items() if k.startswith(("tool:", "phase:", "agent:", "domain:", "thinking:"))}
+
 
     lessons = await archivist.list_lessons(limit=600)
     memories = await archivist.list_memories(limit=600)
@@ -121,7 +126,7 @@ async def get_cognitive_graph(
     except Exception:
         logger.warning("Failed to load skill neurons for graph", exc_info=True)
 
-    return {"neurons": neurons, "total": len(neurons)}
+    return {"neurons": neurons, "total": len(neurons), "executive_heat": executive_heat}
 
 
 async def _filter_pulse_batches(request: Request, caller: object, batches: list) -> list:
@@ -139,6 +144,105 @@ async def _filter_pulse_batches(request: Request, caller: object, batches: list)
         if (ev := ev_cache[bid]) is not None and filter_items_for_request(request, caller, [ev]): visible.append(b)
     return visible
 
+
+
+_topo_cache = TopologyCache()
+
+@router.get("/cognitive-graph/topology")
+async def get_cognitive_graph_topology(
+    request: Request,
+    days: int = Query(30, ge=1, le=365),
+    include_events: bool = True,
+    _user=Depends(require_authenticated_if_enabled),
+):
+    from ..memory.topology_assembler import scrub_kg_graph_for_tenant
+    
+    is_iam = is_tenant_iam_active()
+    auth_enabled = is_auth_enabled()
+    has_email = bool(getattr(_user, "email", None))
+    is_admin = getattr(_user, "is_platform_admin", False) is True
+    break_glass = getattr(_user, "break_glass_eligible", False) is True
+    iam_degraded = getattr(_user, "iam_degraded", False) is True
+    is_privileged = is_admin or _is_break_glass(_user)
+
+    if is_iam:
+        scope, team_id = extract_requested_scope(request)
+        scope = scope if scope in ("private", "team", "global") else ""
+        auth_slugs = authorized_team_slugs(_user)
+        safe_team_id = team_id if (auth_slugs is None or team_id in auth_slugs) else ""
+        team_slugs = tuple(sorted(getattr(m, "team_slug", str(m)) for m in (getattr(_user, "team_memberships", ()) or ())))
+        tenant_key = ((getattr(_user, "email", "") or "").strip().lower(), scope, safe_team_id, team_slugs, is_admin, iam_degraded, break_glass)
+    else:
+        tenant_key = "public"
+
+    auth_scope = "authenticated" if (auth_enabled and has_email) else "public"
+    cache_key = (auth_scope, tenant_key, days, include_events)
+
+    try:
+        archivist = await get_archivist()
+    except RuntimeError:
+        raise HTTPException(503, "Archivist not available")
+
+    async def _load():
+        pulse_tracker = await get_pulse_tracker()
+        heat = await pulse_tracker.get_heat() if pulse_tracker else {}
+
+        lessons = await archivist.list_lessons(limit=600)
+        memories = await archivist.list_memories(limit=600)
+        knowledge = await archivist.list_knowledge(limit=600) if hasattr(archivist, "list_knowledge") else []
+
+        if is_iam and not is_privileged:
+            if iam_degraded:
+                memories = []
+                lessons = []
+                knowledge = []
+            else:
+                memories = [p for p in memories if filter_items_for_request(request, _user, [p.get("payload") or {}])]
+                lessons = [
+                    p for p in lessons
+                    if not (p.get("payload") or {}).get("source_team_id")
+                    or (auth_slugs is None or (p.get("payload") or {}).get("source_team_id") in auth_slugs)
+                ]
+
+        kg_degraded = False
+        kg_graph = None
+
+        if auth_enabled and has_email and not (is_iam and iam_degraded and not is_privileged):
+            try:
+                store = await get_kg_store()
+                if store:
+                    kg_graph, pg_degraded = await store.get_full_graph_with_status(days=days, include_events=include_events)
+                    if pg_degraded:
+                        kg_degraded = True
+                else:
+                    kg_degraded = True
+            except Exception:
+                kg_degraded = True
+        else:
+            kg_degraded = True
+
+        if kg_graph and is_iam and not is_privileged:
+            visible_event_ids = set()
+            for mem in memories:
+                p = mem.get("payload", {})
+                eid = p.get("event_id")
+                if eid: visible_event_ids.add(str(eid))
+            kg_graph = scrub_kg_graph_for_tenant(kg_graph, visible_event_ids=visible_event_ids, allow_events=True)
+
+        import asyncio
+        return await asyncio.to_thread(
+            build_topology,
+            kg_graph or {"entities": [], "relationships": []},
+            memories,
+            knowledge,
+            lessons,
+            heat=heat,
+            kg_degraded=kg_degraded,
+            days=days,
+            include_events=include_events
+        )
+
+    return await _topo_cache.get_or_build(cache_key, loader=_load, cache_degraded=not auth_enabled)
 
 @router.get("/pulses")
 async def get_pulses(

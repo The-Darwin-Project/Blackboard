@@ -11,7 +11,7 @@ global:
 # =============================================================================
 image:
   repository: ghcr.io/the-darwin-project/blackboard
-  tag: "3942f4f" # Updated by CI to commit SHA
+  tag: "35a1a17" # Updated by CI to commit SHA
   pullPolicy: IfNotPresent
 replicaCount: 1
 # =============================================================================
@@ -26,15 +26,20 @@ redis:
     tag: "7-alpine"
   password: "" # Override via secret or ArgoCD app parameters
   persistence:
-    enabled: true # Enables RDB snapshots to PVC -- survives pod restarts
+    enabled: true # AOF (everysec) + hourly RDB on PVC; first AOF start migrates dump.rdb (docs/deployment.md)
     storageClassName: "" # Override via ArgoCD app parameters
-    size: 8Gi
+    size: 20Gi # VMER-2983: 7d warm tier + RDB headroom (Ceph allowVolumeExpansion=true; grow-only)
+  # VMER-2983 two-stage rollout: Step 1/4a keep "" (no cap) while darwin-archivist drains legacy no-TTL keys;
+  # Step 4b sets "4608mb" (renders --maxmemory-policy noeviction) once INFO memory <= 70%. Rollback: "".
+  # Keep maxmemory <= ~55-60% of resources.limits.memory (4608mb = 56% of 8Gi): AOF rewrite / BGSAVE fork
+  # copy-on-write needs the headroom or the pod OOMKills (5120mb = 62.5% is over the guidance).
+  maxmemory: ""
   resources:
     requests:
-      memory: 256Mi
+      memory: 8Gi
       cpu: 100m
     limits:
-      memory: 6Gi
+      memory: 8Gi
       cpu: 6
 # =============================================================================
 # Qdrant Vector DB (Deep Memory) -- standalone Deployment + Service
@@ -74,6 +79,7 @@ postgres:
 iam:
   enabled: true
   enforceOnboarding: false
+  taskTokenMode: audit # "off" | "audit" | "enforce" -- D8 execution-plane task-token verification mode
   requireVerifiedEmail: null # null = auto: false ONLY for single-connector OpenShift Dex; true for all other/multi/external connectors
   allowUnverifiedEmail: false
   treatMissingGroupsAsEmpty: false
@@ -93,14 +99,14 @@ knowledgeGraph:
     tag: "latest"
   persistence:
     storageClassName: "" # Override via ArgoCD
-    size: 8Gi
+    size: 20Gi # VMER-2983: hosts darwin_events cold archive + knowledge_graph + darwin_iam (grow-only)
   resources:
     requests:
-      memory: 256Mi
-      cpu: 100m
+      memory: 4Gi
+      cpu: 250m
     limits:
-      memory: 1Gi
-      cpu: 500m
+      memory: 4Gi
+      cpu: "2"
   database: knowledge_graph
   secretName: "" # External Secret name containing 'password' key. If empty, defaults to {release}-kg-postgres.
   # Connection URL built from these (or override with knowledgeGraph.url)
@@ -160,7 +166,7 @@ sidecars:
   # Shared image for all sidecars
   image:
     repository: ghcr.io/the-darwin-project/gemini-sidecar
-    tag: "33b0a66" # Reverted: 0c17603 sidecars crashing
+    tag: "99b1767" # Reverted: 0c17603 sidecars crashing
   resources:
     requests:
       memory: 256Mi
@@ -262,11 +268,11 @@ route:
 networkPolicy:
   brain:
     enabled: true
-    # Required at render time whenever trustedProxy.existingSecret is set (unless sameNamespaceTrustedProxy=true)
+    # Required at render time whenever trustedProxy.existingSecret is set (list the release namespace if BFF is co-located, or set sameNamespaceTrustedProxy=true)
     allowedNamespaces: [] # e.g. ["bff-namespace"]
+    sameNamespaceTrustedProxy: false
     # Required at render time when ingress.enabled=true
     ingressNamespaceLabels: {}
-    sameNamespaceTrustedProxy: false
 # =============================================================================
 # Ingress Configuration (vanilla Kubernetes -- alternative to OpenShift Route)
 # =============================================================================
@@ -330,6 +336,51 @@ archivist:
   lessonRecallMaxExperience: 1 # Max experience-channel lessons in final recall set
   knowledgeDedupThreshold: 0.85 # Cosine similarity above which knowledge facts are flagged as near-duplicates (logged, not merged)
   knowledgeDedupLimit: 5 # Number of nearest-neighbor candidates to check for knowledge dedup
+# =============================================================================
+# darwin-archivist Worker (VMER-2983) -- dedicated closed-event archival Deployment
+# =============================================================================
+# Step 4a: enabled=true (Brain gets ARCHIVIST_WORKER_EXTERNAL=true). Rollback: enabled=false AND redis.maxmemory="".
+archivistWorker:
+  enabled: false
+  tpmLimit: "" # Optional worker-only LLM_TPM_LIMIT override (empty = inherit gcp.tpmLimit from ConfigMap)
+  livenessMaxAgeSeconds: 300 # Progress watchdog: max age of /tmp/.archivist_healthy before liveness fails
+  sweeperLivenessMaxAgeSeconds: 720 # Progress watchdog: max age of /tmp/.archivist_sweeper_healthy (or /tmp/.archivist_boot) before liveness fails
+  resources:
+    requests:
+      memory: 256Mi
+      cpu: 100m
+    limits:
+      memory: 1Gi
+      cpu: "1"
+# =============================================================================
+# Closed-Event Cold Archive (PostgreSQL darwin_events DB -- NOT the Qdrant darwin_events collection)
+# =============================================================================
+archive:
+  database: darwin_events # PG database ensured by helm/files/10-ensure-databases.sh (ARCHIVE_PG_DB)
+  # Brain cold-read fallback (ARCHIVE_READ_ENABLED). archivistWorker.enabled=true IMPLIES reads (Brain env is
+  # readEnabled OR worker). ROLLBACK: after the worker has run, turning it off MUST set readEnabled=true
+  # explicitly, or events already evicted from Redis to PG become unreachable.
+  readEnabled: false
+  # Least-privilege PG16 role split (VMER-3022). kgRw lives under archive.roles so Stage 1 -> Stage 2
+  # uses a single toggle ensuring darwin-archivist holds zero 'darwin' owner credentials (D-1/D-3).
+  # - Stage 1 ConfigMap update changes checksum/init-config, triggering ~15-45s kg-postgres Recreate.
+  # - ESO Secret rotation is not hot-reloaded; manually rollout restart kg-postgres, then brain/archivist.
+  # - External postgres.host with roles.enabled=true uses port 5432 with no URL query params (sslmode/etc.).
+  roles:
+    enabled: false # Stage 1 default; flip true only after role Secrets exist (or createSecrets=true in dev)
+    createSecrets: false # Opt-in dev/test Secret generation; NEVER enable against external postgres.host
+    rw:
+      user: darwin_archive_rw
+      existingSecret: "" # Pre-created Secret with 'password' key (required when enabled=true, createSecrets=false)
+      password: "" # Used only when createSecrets=true and existingSecret is empty
+    ro:
+      user: darwin_archive_ro
+      existingSecret: ""
+      password: ""
+    kgRw:
+      user: darwin_kg_rw
+      existingSecret: "" # Required when enabled=true, createSecrets=false, and knowledgeGraph.enabled=true
+      password: ""
 # =============================================================================
 # Brain Scheduling (ReconcileScheduler)
 # =============================================================================

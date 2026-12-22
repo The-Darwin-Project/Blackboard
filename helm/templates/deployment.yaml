@@ -1,5 +1,6 @@
 # BlackBoard/helm/templates/deployment.yaml
 {{- include "darwin.validateSidecars" . }}
+{{- include "darwin.validateArchiveRoles" . }}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -209,20 +210,36 @@ spec:
             - name: QDRANT_URL
               value: "http://{{ .Release.Name }}-qdrant:{{ .Values.qdrant.port }}"
             {{- end }}
-            {{- if .Values.knowledgeGraph.enabled }}
+            {{- if eq (include "darwin.isTrue" ((.Values.knowledgeGraph | default dict).enabled)) "true" }}
+            {{- $pg := .Values.postgres | default dict }}
             - name: KG_POSTGRES_PASSWORD
               valueFrom:
                 secretKeyRef:
                   name: {{ include "darwin.postgresSecretName" . }}
                   key: password
             - name: KG_POSTGRES_URL
-              value: {{ .Values.knowledgeGraph.url | default (printf "postgresql://darwin:$(KG_POSTGRES_PASSWORD)@%s-kg-postgres:5432/%s" .Release.Name .Values.knowledgeGraph.database) | quote }}
+              value: {{ .Values.knowledgeGraph.url | default (printf "postgresql://darwin:$(KG_POSTGRES_PASSWORD)@%s:5432/%s" ((trim (toString ($pg.host | default ""))) | default (printf "%s-kg-postgres" .Release.Name)) .Values.knowledgeGraph.database) | quote }}
             {{- end }}
+            # Closed-event archive tiering (VMER-2983): EXTERNAL=true moves archive/report ownership to darwin-archivist
+            - name: ARCHIVIST_WORKER_EXTERNAL
+              value: {{ (.Values.archivistWorker | default dict).enabled | default false | quote }}
+            # Worker implies reads (review H1): archivist evicts closed events from Redis -> PG read path required.
+            {{- $readOn := eq (toString (.Values.archive | default dict).readEnabled) "true" }}
+            {{- $workerOn := eq (toString (.Values.archivistWorker | default dict).enabled) "true" }}
+            - name: ARCHIVE_READ_ENABLED
+              value: {{ or $readOn $workerOn | toString | quote }}
+            {{- include "darwin.archivePgEnvRo" . | nindent 12 }}
             # IAM PostgreSQL 16 & Feature Gates
             - name: IAM_ENABLED
               value: {{ .Values.iam.enabled | default false | quote }}
             - name: IAM_ENFORCE_ONBOARDING
               value: {{ .Values.iam.enforceOnboarding | default false | quote }}
+            {{- $ttMode := (((.Values.iam | default dict).taskTokenMode | default "audit") | toString | trim | lower) }}
+            {{- if not (has $ttMode (list "off" "audit" "enforce")) }}
+            {{- fail (printf "iam.taskTokenMode must be one of off, audit, enforce (got %q)" $ttMode) }}
+            {{- end }}
+            - name: DARWIN_TASK_TOKEN_MODE
+              value: {{ $ttMode | quote }}
             - name: IAM_OCP_GROUP_SYNC_ENABLED
               value: {{ (.Values.iam.ocpGroupSync | default dict).enabled | default false | quote }}
             - name: IAM_BOOTSTRAP_TEAMS
@@ -1011,6 +1028,8 @@ spec:
               drop:
                 - ALL
         {{- end }}
+      {{- $hasBrainVols := or (and .Values.trustedCaBundle .Values.trustedCaBundle.enabled) .Values.gcp.existingSecret $ghSecret .Values.gitlab.enabled .Values.registry.enabled }}
+      {{- if $hasBrainVols }}
       volumes:
         {{- if and .Values.trustedCaBundle .Values.trustedCaBundle.enabled }}
         - name: trusted-ca-bundle
@@ -1039,6 +1058,7 @@ spec:
           secret:
             secretName: {{ .Values.registry.existingSecret | default (printf "%s-registry" .Release.Name) }}
         {{- end }}
+      {{- end }}
       
       {{- with .Values.nodeSelector }}
       nodeSelector:

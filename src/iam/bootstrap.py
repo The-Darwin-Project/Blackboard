@@ -34,7 +34,7 @@ def parse_bootstrap_teams(raw: str) -> list[tuple[str, str, tuple[str, ...]]]:
                 if not isinstance(it, dict) or not str(it.get("slug", "")).strip():
                     continue
                 slug = str(it["slug"]).strip()
-                if not TEAM_SLUG_RE.match(slug): logger.warning("Skipping invalid bootstrap team slug: %r", slug); continue
+                if not TEAM_SLUG_RE.fullmatch(slug): logger.warning("Skipping invalid bootstrap team slug: %r", slug); continue
                 name = str(it.get("name") or slug).strip()
                 raw_groups = it.get("idp_groups")
                 if raw_groups is not None and not isinstance(raw_groups, (list, tuple)):
@@ -49,7 +49,7 @@ def parse_bootstrap_teams(raw: str) -> list[tuple[str, str, tuple[str, ...]]]:
         parts = [p.strip() for p in item.split(":", 2)]
         slug = parts[0]
         if not slug: continue
-        if not TEAM_SLUG_RE.match(slug): logger.warning("Skipping invalid bootstrap team slug: %r", slug); continue
+        if not TEAM_SLUG_RE.fullmatch(slug): logger.warning("Skipping invalid bootstrap team slug: %r", slug); continue
         name = parts[1] if len(parts) > 1 and parts[1] else slug
         groups = tuple(g.strip() for g in parts[2].replace(";", "|").split("|") if g.strip()) if len(parts) > 2 else ()
         out.append((slug, name, groups))

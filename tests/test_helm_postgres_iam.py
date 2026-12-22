@@ -260,6 +260,25 @@ class TestHelmPostgresDecouplingAndSecrets:
         assert "DEX_LOGIN_DISCLAIMER" not in empty_env
         assert "DARWIN_ONBOARDING_HMAC_SECRET" not in empty_env
 
+    def test_kg_postgres_pdb_renders_and_matches_selector(self):
+        """Given default or postgres.enabled=true vs both disabled, kg-postgres PDB renders iff enabled and matches Deployment selector."""
+        driver = HelmProtocolDriver()
+        for overrides in [(), ("knowledgeGraph.enabled=false", "postgres.enabled=true"), ("redis.enabled=false",)]:
+            dsl = HelmDSL(driver.render(*overrides))
+            pdb = dsl.find("PodDisruptionBudget", "darwin-brain-kg-postgres")
+            assert pdb is not None, f"Expected kg-postgres PDB for overrides={overrides}"
+            assert pdb["apiVersion"] == "policy/v1"
+            assert pdb["spec"]["minAvailable"] == 1
+            pg_dep = dsl.find("Deployment", "darwin-brain-kg-postgres")
+            assert pg_dep is not None
+            match_labels = pdb["spec"]["selector"]["matchLabels"]
+            assert match_labels == pg_dep["spec"]["selector"]["matchLabels"]
+            pod_labels = pg_dep["spec"]["template"]["metadata"]["labels"]
+            assert all(pod_labels.get(k) == v for k, v in match_labels.items())
+
+        disabled_docs = driver.render("knowledgeGraph.enabled=false", "postgres.enabled=false", "iam.enabled=false")
+        assert HelmDSL(disabled_docs).find("PodDisruptionBudget", "darwin-brain-kg-postgres") is None
+
 
 class TestInitScriptAndCompose:
     """Layer 1: T-3 — 10-ensure-databases.sh safe under bash -eu source and Compose :ro,z mount."""
@@ -311,3 +330,22 @@ class TestInitScriptAndCompose:
         assert proc_bad_id.returncode == 0
         assert "SURVIVED_SOURCE" in proc_bad_id.stdout
         assert "WARN" in proc_bad_id.stderr
+
+    def test_t3_ensure_databases_runs_separate_psql_per_database(self, tmp_path):
+        driver = ShellInitDriver()
+        proc, args_log, stdin_log = driver.run_sourced(
+            tmp_path / "per_db",
+            env_overrides={"POSTGRESQL_USER": "darwin"},
+            psql_exit=0,
+        )
+        assert proc.returncode == 0 and "SURVIVED_SOURCE" in proc.stdout
+        calls = [line for line in args_log.read_text().splitlines() if line.strip()]
+        assert len(calls) == 3, f"Expected 3 separate psql calls, got {len(calls)}: {calls}"
+        for line in calls:
+            assert "-d postgres" in line
+            assert "-v owner=darwin" in line
+            assert "-v db=" in line
+        joined = "\n".join(calls)
+        for db_name in ("darwin_iam", "knowledge_graph", "darwin_events"):
+            assert f"-v db={db_name}" in joined
+        assert "\\gexec" in stdin_log.read_text()

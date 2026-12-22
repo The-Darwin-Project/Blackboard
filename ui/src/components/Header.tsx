@@ -31,12 +31,12 @@ export default function Header({ tabs, activeTab, onSelectTab }: HeaderProps) {
 
   return (
     <header className="flex-shrink-0 bg-bg-secondary border-b border-border px-4 py-1.5 flex items-center gap-4">
-      <div className="flex items-center gap-2.5 cursor-pointer" onClick={() => navigate('/')}>
+      <div className="flex items-center gap-2.5 cursor-pointer flex-shrink-0" onClick={() => navigate('/')}>
         <img src="/darwin.svg" alt="Darwin" className="w-7 h-7 rounded-lg shadow-sm" />
         <span className="text-sm font-semibold text-text-primary hidden lg:block tracking-tight">Darwin</span>
       </div>
 
-      <nav className="flex items-center gap-0.5 overflow-x-auto">
+      <nav className="flex items-center gap-0.5 overflow-x-auto min-w-0 flex-1">
         {tabs.map((tab) => (
           <button
             key={tab.id}
@@ -52,13 +52,13 @@ export default function Header({ tabs, activeTab, onSelectTab }: HeaderProps) {
         ))}
       </nav>
 
-      <div className="ml-auto flex items-center gap-2">
+      <div className="ml-auto flex items-center gap-2 flex-shrink-0">
         <ScopeSwitcher />
         {iamEnabled && (
           <button
             type="button"
             onClick={() => setShowProfile(true)}
-            className="flex items-center gap-1.5 px-2.5 py-1 rounded bg-bg-tertiary border border-border hover:border-accent/40 text-text-secondary hover:text-text-primary text-xs font-medium transition-colors"
+            className="flex items-center gap-1.5 px-2.5 py-1 rounded bg-bg-tertiary border border-border hover:border-accent/40 text-text-secondary hover:text-text-primary text-xs font-medium transition-colors whitespace-nowrap"
             title="Profile & Preferences"
           >
             <User size={13} className="text-accent" />
@@ -68,7 +68,7 @@ export default function Header({ tabs, activeTab, onSelectTab }: HeaderProps) {
         {showAdminLink && (
           <Link
             to="/admin"
-            className="flex items-center gap-1.5 px-2.5 py-1 rounded bg-bg-tertiary border border-border hover:border-accent/40 text-text-secondary hover:text-text-primary text-xs font-medium transition-colors"
+            className="flex items-center gap-1.5 px-2.5 py-1 rounded bg-bg-tertiary border border-border hover:border-accent/40 text-text-secondary hover:text-text-primary text-xs font-medium transition-colors whitespace-nowrap"
             title="IAM & Access Administration"
           >
             <Shield size={13} className="text-accent" />
@@ -77,7 +77,7 @@ export default function Header({ tabs, activeTab, onSelectTab }: HeaderProps) {
         )}
         <button
           onClick={() => navigate('/workspace')}
-          className="flex items-center gap-1.5 px-2.5 py-1 rounded bg-accent/15 border border-accent/30 hover:bg-accent/25 text-accent text-xs font-medium transition-colors"
+          className="flex items-center gap-1.5 px-2.5 py-1 rounded bg-accent/15 border border-accent/30 hover:bg-accent/25 text-accent text-xs font-medium transition-colors whitespace-nowrap"
           title="Switch to Agent Workspace (Pair Programming Mode)"
         >
           <Zap size={13} className="text-accent" />

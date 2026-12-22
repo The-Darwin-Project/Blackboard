@@ -6,7 +6,8 @@
 // 4. [Pattern]: useMemoriesScroll (useInfiniteQuery) replaces the old full-collection useMemories.
 //    Service filter is server-side (Qdrant indexed); q is a substring match on each fetched page.
 import { useState, useMemo, Fragment } from 'react';
-import { CheckCircle, ChevronDown, ChevronRight, Send, Search, Loader2 } from 'lucide-react';
+import { Link } from 'react-router-dom';
+import { CheckCircle, ChevronDown, ChevronRight, Send, Search, Loader2, Network } from 'lucide-react';
 import { useMemoriesScroll, useCorrectMemory } from '../../hooks/useMemory';
 import { useDebouncedValue } from '../../hooks/useDebouncedValue';
 
@@ -158,10 +159,18 @@ export default function MemoriesView() {
                         </div>
 
                         {!form ? (
-                          <button onClick={(e) => { e.stopPropagation(); startCorrection(eid, String(p.root_cause || ''), String(p.fix_action || '')); }}
-                            className="px-3 py-1.5 rounded text-xs font-medium bg-accent/20 text-accent hover:bg-accent/30 transition-colors">
-                            Correct Memory
-                          </button>
+                          <div className="flex items-center gap-2">
+                            <button onClick={(e) => { e.stopPropagation(); startCorrection(eid, String(p.root_cause || ''), String(p.fix_action || '')); }}
+                              className="px-3 py-1.5 rounded text-xs font-medium bg-accent/20 text-accent hover:bg-accent/30 transition-colors">
+                              Correct Memory
+                            </button>
+                            <Link
+                              to={`/cortex?view=nebulae&focus=${encodeURIComponent(typeof p.event_id === 'string' && p.event_id ? `event:${p.event_id}` : `memory:${m.id}`)}`}
+                              onClick={(e) => e.stopPropagation()}
+                              className="inline-flex items-center gap-1 px-3 py-1.5 rounded text-xs font-medium text-text-secondary bg-bg-tertiary hover:text-accent hover:bg-accent/10 transition-colors">
+                              <Network size={12} /> View in Cortex
+                            </Link>
+                          </div>
                         ) : (
                           <div className="space-y-2 border-t border-border pt-3 mt-2" onClick={e => e.stopPropagation()}>
                             <div>

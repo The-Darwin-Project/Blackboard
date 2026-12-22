@@ -3,12 +3,13 @@
 # 1. [Pattern]: Flow observability endpoints (/flow, /flow/history, /flow/{event_id}) extracted from main.py.
 # 2. [Gotcha]: Reads dependencies._blackboard / dependencies.get_brain() at call time (via `from .. import dependencies`)
 #    so tests patching dependencies._blackboard / dependencies._brain observe overrides cleanly.
-# 3. [Constraint]: Static route /flow/history MUST stay registered before /flow/{event_id}.
+# 3. [Constraint]: Static routes /flow/history and /flow/redis MUST stay registered before /flow/{event_id}.
 """Flow observability routes (leading indicators and value-stream timing)."""
 from __future__ import annotations
 
 import logging
 import os
+from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 
@@ -16,6 +17,7 @@ from .. import dependencies
 from ..iam.authz_tenant_deps import require_tenant_read
 from ..iam.models import PrincipalContext
 from ..models import FlowMetricsResponse, FlowSnapshot
+from ..observers.flow_collector import default_redis_health
 from ..state.wip_meta import count_interactive_sessions, fetch_active_events_meta
 from .tenant_http_helpers import assert_can_view_item_or_403, authorized_team_slugs
 
@@ -210,6 +212,18 @@ async def get_flow_history(
     snapshots, allowed = await blackboard.get_flow_history(range_seconds=range_seconds), authorized_team_slugs(caller)
     if allowed is None: return snapshots
     return [s.model_copy(update={"wip_by_team": {k: v for k, v in s.wip_by_team.items() if k in allowed}}) if getattr(s, "wip_by_team", None) else s for s in snapshots]
+
+
+@router.get("/flow/redis")
+async def get_flow_redis(
+    _caller: PrincipalContext = Depends(require_tenant_read),
+) -> dict[str, Any]:
+    """Cached zero-I/O Redis and archive health telemetry from FlowCollector."""
+    collector = dependencies.get_flow_collector()
+    cached = getattr(collector, "redis_health", None) if collector is not None else None
+    if isinstance(cached, dict) and cached:
+        return dict(cached)
+    return default_redis_health()
 
 
 @router.get("/flow/{event_id}")

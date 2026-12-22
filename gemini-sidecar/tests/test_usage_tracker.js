@@ -210,7 +210,7 @@ describe('T-15: multi-spawn failover, requestFindings, ws-client, and ws-server 
         setTimeout(() => {
           if (idx === 0) {
             // 1 assistant token frame + non-JSON final stdout so resolveResult invokes requestFindings()
-            child.stdout.emit('data', Buffer.from(claudeLines[1] + '\nPlain summary without JSON result\n'));
+            child.stdout.emit('data', Buffer.from(claudeLines[1] + '\n{"session_id":"s-usage"}\nPlain summary without JSON result\n'));
           } else {
             // requestFindings spawn emits terminal result usage (60 tokens)
             child.stdout.emit('data', Buffer.from(JSON.stringify({

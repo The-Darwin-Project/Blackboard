@@ -25,11 +25,16 @@ export default function AdminTeamsTab({ isPlatformAdmin, enabled }: { isPlatform
 
   const onCreate = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!slug.trim() || !name.trim()) return;
+    const cleanSlug = slug.trim().toLowerCase();
+    if (!cleanSlug || !name.trim()) return;
+    if (!/^[a-z0-9][a-z0-9_-]*$/.test(cleanSlug)) {
+      setErr('Team slug must start with a lowercase letter or digit and use only a-z, 0-9, -, _.');
+      return;
+    }
     setBusy(true); setErr(null);
     try {
       const idp_groups = idpGroups.split(',').map(s => s.trim()).filter(Boolean);
-      await createIamTeam({ slug: slug.trim(), name: name.trim(), description: description.trim(), idp_groups });
+      await createIamTeam({ slug: cleanSlug, name: name.trim(), description: description.trim(), idp_groups });
       setSlug(''); setName(''); setDescription(''); setIdpGroups(''); setShowCreate(false);
       await invalidate('teams');
     } catch (error) { setErr(extractIamError(error)); } finally { setBusy(false); }
@@ -52,14 +57,12 @@ export default function AdminTeamsTab({ isPlatformAdmin, enabled }: { isPlatform
         <AdminBtn variant="primary" onClick={() => setShowCreate(v => !v)}>{showCreate ? 'Cancel' : '+ New Team'}</AdminBtn>
       ) : null}>
         {showCreate && isPlatformAdmin && (
-          <form onSubmit={onCreate} className="grid grid-cols-1 md:grid-cols-4 gap-2 rounded border border-border bg-bg-primary p-3">
-            <AdminInput placeholder="slug (e.g. ci-release)" value={slug} onChange={e => setSlug(e.target.value)} required />
-            <AdminInput placeholder="Display name" value={name} onChange={e => setName(e.target.value)} required />
-            <AdminInput placeholder="Description" value={description} onChange={e => setDescription(e.target.value)} />
-            <div className="flex gap-2">
-              <AdminInput className="flex-1" placeholder="IdP groups (comma-sep)" value={idpGroups} onChange={e => setIdpGroups(e.target.value)} />
-              <AdminBtn type="submit" variant="primary" disabled={busy}>Create</AdminBtn>
-            </div>
+          <form onSubmit={onCreate} className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-[1fr_1fr_1fr_1.3fr_auto] gap-2 rounded border border-border bg-bg-primary p-3">
+            <AdminInput className="w-full" placeholder="slug (lowercase, e.g. ci-release)" value={slug} onChange={e => setSlug(e.target.value.toLowerCase())} required />
+            <AdminInput className="w-full" placeholder="Display name" value={name} onChange={e => setName(e.target.value)} required />
+            <AdminInput className="w-full" placeholder="Description" value={description} onChange={e => setDescription(e.target.value)} />
+            <AdminInput className="w-full" placeholder="IdP groups (comma-sep)" value={idpGroups} onChange={e => setIdpGroups(e.target.value)} />
+            <AdminBtn type="submit" variant="primary" disabled={busy} className="shrink-0 sm:col-span-2 sm:justify-self-end lg:col-span-1 lg:justify-self-auto">Create</AdminBtn>
           </form>
         )}
         {isLoading ? <EmptyHint text="Loading teams..." /> : teams.length === 0 ? <EmptyHint text="No teams found." /> : (

@@ -10,14 +10,14 @@
 //      - evictLru(graph, neuronType, typeCounts, lastPulseRef, materializedNodesRef, budget?): string | null
 //      - rebuildMerge(graph, materializedNodesRef, typeCounts, budget?): void
 //      - seedLastPulse(lastPulseRef, nodeId, timestamp?): void
-//    Also assumes exported constants `KNOWLEDGE_RING = { min: 560, max: 720 }` and a default
+//    Also assumes exported constants `KNOWLEDGE_RING = { min: 980, max: 1220 }` and a default
 //    per-type budget of 600 (overridable via the `budget` param for fast, focused tests).
 //    If the executor's actual signatures differ (e.g. a single options-object param, or
 //    eviction folded into materializeNeuron itself), this file's assertions on call shape will
 //    fail first and cleanly -- that mismatch is the intended reconciliation signal, not a bug
 //    in either artifact.
-// 3. [Constraint]: Radius checks use `Math.sqrt(x**2 + y**2)` against the RING band from the
-//    plan (560-720) rather than snapshotting exact x/y, since placement angle is randomized.
+// 3. [Constraint]: Radius checks use `Math.sqrt(x**2 + y**2)` against the outer dust-belt RING band
+//    (980-1220) rather than snapshotting exact x/y, since placement angle is randomized.
 import { describe, expect, it } from 'vitest';
 import { MultiGraph } from 'graphology';
 import {
@@ -30,8 +30,8 @@ import {
 } from './cortex-pulse-handler';
 import type { Pulse } from './types';
 
-const RING_MIN = KNOWLEDGE_RING?.min ?? 560;
-const RING_MAX = KNOWLEDGE_RING?.max ?? 720;
+const RING_MIN = KNOWLEDGE_RING?.min ?? 980;
+const RING_MAX = KNOWLEDGE_RING?.max ?? 1220;
 
 function radiusOf(attrs: { x: number; y: number }): number {
   return Math.sqrt(attrs.x ** 2 + attrs.y ** 2);
@@ -52,7 +52,7 @@ function makePulse(overrides: Partial<Pulse> = {}): Pulse {
 // =========================================================================
 
 describe('materializeNeuron (T-14)', () => {
-  it('adds a missing knowledge-ring node with neuronType attr inside the 560-720 radius band', () => {
+  it('adds a missing knowledge-ring node with neuronType attr inside the 980-1220 radius band', () => {
     const graph = new MultiGraph();
     const materializedNodesRef = new Map<string, KnowledgeNodeAttributes>();
     const typeCounts = new Map<string, number>();

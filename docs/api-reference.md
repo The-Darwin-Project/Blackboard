@@ -12,9 +12,12 @@ All endpoints are served by the FastAPI Brain server on port 8000.
 
 ```text
 GET /health              # {"status": "brain_online"}
+GET /health/archive      # Unauthenticated (EXEMPT_ROUTES) zero-I/O cached archive PG pool state, collected_at, cached worker status, and 5 archive gauges
 GET /info                # API information and available endpoints
 GET /api/agents          # Connected agents (AgentRegistry visibility)
 ```
+
+* `GET /health/archive`: Unauthenticated (`EXEMPT_ROUTES`), zero-I/O diagnostic endpoint returning cached archive PG pool state (`read_enabled`, `worker_external`, `breaker_state`, sanitized class-only `last_error`), `collected_at` (last successful `FlowCollector` Redis health poll timestamp or `null`), cached `worker` status (from `FlowCollector.redis_health` polling `darwin:archive:worker_status`), and `gauges` (`archive_queue`, `archive_inflight`, `archive_pending`, `archive_dead`, `archive_deep_retry`).
 
 ## WebSocket
 
@@ -177,7 +180,7 @@ PATCH /api/iam/me/preferences
 ```
 
 * **Onboarding Enforcement & Error Semantics (`IAM_ENFORCE_ONBOARDING=true`)**:
-  * `EXEMPT_ROUTES`: probes/config/proxy/SPA (`/health`, `/info`, `/config`, `/skills/version`, `/dex/*`, `WS /ws`, `GET /{path:path}`), `12` M2M sidecar/automated routes (incl. `GET /queue/active`, `/events/{id}/document`, `/queue/{id}/turns`, `/queue/{id}/approval`, `POST /queue/{id}/plan-step`, `WS /agent/ws`), `7` IAM wizard/admin-probe routes (`/auth/me`, `/api/iam/me`, `/api/iam/teams`, `/api/iam/me/requests`, `POST /api/iam/onboarding`, `/api/iam/inbox/count`, `/api/iam/health`), and PR 3-deferred Ops GETs.
+  * `EXEMPT_ROUTES`: probes/config/proxy/SPA (`/health`, `/health/archive`, `/info`, `/config`, `/skills/version`, `/dex/*`, `WS /ws`, `GET /{path:path}`), `12` M2M sidecar/automated routes (incl. `GET /queue/active`, `/events/{id}/document`, `/queue/{id}/turns`, `/queue/{id}/approval`, `POST /queue/{id}/plan-step`, `WS /agent/ws`), `7` IAM wizard/admin-probe routes (`/auth/me`, `/api/iam/me`, `/api/iam/teams`, `/api/iam/me/requests`, `POST /api/iam/onboarding`, `/api/iam/inbox/count`, `/api/iam/health`), and PR 3-deferred Ops GETs.
   * `ALWAYS_ONBOARDED_ROUTES`: `PATCH /api/iam/me/preferences` requires both `onboarding_completed_at` and `ai_governance_ack_at` (`403 onboarding_required`) even when `IAM_ENFORCE_ONBOARDING=false`.
   * `GATED_ROUTES`: all user/admin mutations (`POST /chat/`, `POST /feedback` which returns `401` for anonymous callers when auth is enabled, `POST /jira/missions/{key}/*`, `POST /api/observations/manage/report`, `/api/timekeeper*`, `/api/notebook/*`, `/queue/{id}/{title,approve,reject,decision,close,enforce-casual}`, `/queue/admin/*`, `/queue/headhunter/*`, and authenticated `/shifts/*`, `/api/knowledge-graph/*`, `GET /queue/admin/*`) return `403 {"detail": "onboarding_required"}` until onboarded (or `503 iam_unavailable` when PG16 is down without stateless break-glass).
   * REST `POST /api/iam/join-requests/{id}/decision` and `POST /api/iam/assistance-requests/{id}/resolve` restrict roles to `JOIN_ROLES` (`viewer` | `member` | `maintainer`, rejecting `team_admin` with `400`) and return `400 Bad Request` on `already_decided`.
@@ -206,11 +209,13 @@ Persisted event reports with 90-day TTL. The Reports UI is a React SPA served at
 
 ```text
 GET  /reports/list                    # All persisted report metadata (paginated)
-     ?limit=50&offset=0
+     ?limit=50&offset=0               # offset is ignored when cursor is provided
+     ?cursor={score}:{event_id}       # Keyset pagination cursor (400 if malformed)
      ?service=darwin-store
+     -> {"items": [...], "next_cursor": "{score}:{event_id}|null", "has_more": bool}
 
 GET  /reports/search                  # Compound cursor pagination with facet filters
-     ?cursor={score}:{event_id}       # Keyset pagination cursor
+     ?cursor={score}:{event_id}       # Keyset pagination cursor (400 if malformed)
      ?limit=50
      ?start_time=1714000000           # Unix epoch (ZSET indexed_at)
      ?end_time=1714100000
@@ -219,6 +224,7 @@ GET  /reports/search                  # Compound cursor pagination with facet fi
      ?domain=complicated
      ?severity=warning
      ?q=OOMKilled                     # Substring search on event_id, service, reason
+     -> {"items": [...], "next_cursor": "{score}:{event_id}|null", "has_more": bool}
 
 GET  /reports/{event_id}              # Full markdown report content
 ```
@@ -291,6 +297,7 @@ Read-only endpoints for the Cortex UI and JARVIS memory views. Return HTTP 503 w
 
 ```text
 GET /api/cognitive-graph              # Qdrant neurons (lessons + memories) with Redis heat counters
+GET /api/cognitive-graph/topology     # Unified Cortex topology (KG + Qdrant neurons + heat); ?days=30 (1..365), ?include_events=true; auth-checked (require_authenticated_if_enabled) & tenant-scrubbed
 GET /api/pulses                       # Pulse log history (?event_id=, ?since=, ?limit=)
 GET /api/cortex/status                # Live adapter status (UI hydration on mount)
 GET /api/cortex/activity              # Recent Cortex activity stream
@@ -306,6 +313,7 @@ POST /api/cortex/proposals/dismiss    # Dismiss proposals by timestamps {timesta
 ```text
 GET /flow                             # Queue depth, active events, automated WIP (excludes chat, slack, jarvis), wip_by_team, agent utilization, token totals, per-pool TPM metrics (vertex_gemini, vertex_claude, enmaas, peak_pool_utilization_pct)
 GET /flow/history                     # FlowSnapshot time-series (60s intervals, Redis sorted set; includes automated WIP and per-pool TPM metrics)
+GET /flow/redis                       # Cached zero-I/O Redis and archive health telemetry from FlowCollector (require_tenant_read)
 GET /flow/{event_id}                  # Value stream breakdown (queue_wait, routing, execution, total_lead_time)
 ```
 
@@ -377,12 +385,13 @@ DELETE /queue/admin/knowledge/{id}    # Delete a knowledge fact
 
 ## Knowledge Graph
 
-Read-only endpoints backing the Memory page's Graph tab. Dex-gated; return empty results (`[]` / `null`) when the graph store or Dex is unavailable, rather than erroring.
+Read-only endpoints backing the Memory page's Graph tab. Mounted when `is_auth_enabled()` and enforced with `require_authenticated_if_enabled`; return empty results (`[]` / `null` / empty `entities`+`relationships`) when the graph store or IAM is unavailable/degraded rather than erroring.
 
 ```text
 GET /api/knowledge-graph/services         # All entities with relationship counts
 GET /api/knowledge-graph/services/{id}    # Single entity + its relationships
 GET /api/knowledge-graph/stats            # Entity/relationship counts by type, last_updated
+GET /api/knowledge-graph/graph            # Full KG subgraph (?days=30 [1..365], ?include_events=true, ?entity_type=^[A-Za-z_][A-Za-z0-9_]*$); tenant-scrubbed for non-privileged callers -> {entities, relationships, days, kg_degraded} (kg_degraded omitted when KG store is unconfigured)
 ```
 
 ## Diagnostics

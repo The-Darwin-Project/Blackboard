@@ -394,6 +394,10 @@ export interface EventDocument {
   team_id?: string | null;
   workspace_id?: string | null;
   approval_requested_sha?: string | null;
+  closed_at?: number | null;
+  doc_version?: number | null;
+  followup_from?: string | null;
+  binary_pruned_at?: string | null;
 }
 
 export interface LlmTelemetryPoolStats {
@@ -453,6 +457,7 @@ export interface ChatEventRequest {
 export interface ChatEventResponse {
   event_id: string;
   status: string;
+  followup_from?: string | null;
 }
 
 // =============================================================================
@@ -1096,35 +1101,57 @@ export interface KnowledgeScrollResponse {
 }
 
 // =============================================================================
-// Knowledge Graph (Postgres KG service entities)
+// Cognitive Topology (Bridged PG KG + Qdrant Recall Graph)
 // =============================================================================
 
-export interface KGServiceEntity {
-  entity_id: string;
-  properties: Record<string, string>;
-  last_seen: string;
-  relationship_count: number;
+export interface TopologyNode {
+  id: string;
+  type: string;
+  label: string;
+  properties: Record<string, unknown>;
+  heat: number;
+  degree: number;
+  community: string;
+  community_id: string;
+  qdrant_alias?: string;
+  store_origin?: string;
 }
 
-export interface KGRelationship {
+export interface TopologyEdge {
+  id: string;
+  source: string;
+  target: string;
   rel_type: string;
-  entity_type: string;
-  entity_id: string;
-  direction: 'outgoing' | 'incoming';
-  properties?: Record<string, string>;
+  weight: number;
+  evidence: string;
+  source_event_id: string;
+  store_origin: string;
 }
 
-export interface KGServiceDetail {
-  entity_id: string;
-  properties: Record<string, string>;
-  last_seen: string;
-  relationships: KGRelationship[];
+export interface TopologyCommunity {
+  id: string;
+  label: string;
+  node_count: number;
+  services: string[];
+  is_global: boolean;
 }
 
-export interface KGStats {
-  entities: Record<string, number>;
-  relationships: Record<string, number>;
-  last_updated: string | null;
+export interface TopologyStats {
+  node_count: number;
+  edge_count: number;
+  community_count: number;
+  kg_degraded: boolean;
+  cache_hit: boolean;
+}
+
+export interface CognitiveTopologyResponse {
+  nodes: TopologyNode[];
+  edges: TopologyEdge[];
+  communities: TopologyCommunity[];
+  stats: TopologyStats;
+  kg_degraded: boolean;
+  days: number;
+  generated_at: number;
 }
 
 export function getAgentFromEventType(eventType: EventType): Agent {

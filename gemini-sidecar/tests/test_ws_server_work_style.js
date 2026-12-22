@@ -46,3 +46,126 @@ describe('ws-server work style (R2-4)', () => {
     assert.equal(state.resolveWorkStyle(), 'autonomous');
   });
 });
+
+describe('T-15: ws-server poisoned and output fallback handling', () => {
+  it('result.status === "failed" with poisoned: true sends output: stderr and poisoned: true', async () => {
+    let observed = null;
+    const root = require('path').resolve(__dirname, '..');
+    
+    // override the cli-executor mock for this test
+    const id = require.resolve(require('path').join(root, 'cli-executor.js'));
+    const oldExports = require.cache[id].exports;
+    require.cache[id].exports = {
+      ...oldExports,
+      executeCLIStreaming: async () => ({ status: 'failed', output: '', stderr: 'fatal err', poisoned: true })
+    };
+    
+    const wsId = require.resolve(require('path').join(root, 'ws-server.js'));
+    delete require.cache[wsId];
+    const { setupWSServer } = require(wsId);
+    
+    const wss = new (require('events').EventEmitter)();
+    setupWSServer(wss);
+    
+    try {
+      const ws = new (require('events').EventEmitter)();
+      ws.readyState = 1;
+      ws.send = (data) => { observed = JSON.parse(data); };
+      wss.emit('connection', ws);
+      ws.emit('message', JSON.stringify({ type: 'task', event_id: 'e1', prompt: 'p', role: 'developer' }));
+      
+      for (let i = 0; i < 50 && observed === null; i++) await new Promise(r => setTimeout(r, 10));
+      
+      const assert = require('node:assert/strict');
+      assert.ok(observed);
+      assert.equal(observed.type, 'result');
+      assert.equal(observed.status, 'failed');
+      assert.equal(observed.poisoned, true);
+      assert.equal(observed.output, 'fatal err');
+    } finally {
+      require.cache[id].exports = oldExports;
+      delete require.cache[wsId];
+    }
+  });
+
+  it('result.status === "success" with poisoned: false leaves output empty and poisoned: false', async () => {
+    let observed = null;
+    const root = require('path').resolve(__dirname, '..');
+    
+    const id = require.resolve(require('path').join(root, 'cli-executor.js'));
+    const oldExports = require.cache[id].exports;
+    require.cache[id].exports = {
+      ...oldExports,
+      executeCLIStreaming: async () => ({ status: 'success', output: '', stderr: 'non-fatal stderr', poisoned: false })
+    };
+    
+    const wsId = require.resolve(require('path').join(root, 'ws-server.js'));
+    delete require.cache[wsId];
+    const { setupWSServer } = require(wsId);
+    
+    const wss = new (require('events').EventEmitter)();
+    setupWSServer(wss);
+    
+    try {
+      const ws = new (require('events').EventEmitter)();
+      ws.readyState = 1;
+      ws.send = (data) => { observed = JSON.parse(data); };
+      wss.emit('connection', ws);
+      ws.emit('message', JSON.stringify({ type: 'task', event_id: 'e1', prompt: 'p', role: 'developer' }));
+      
+      for (let i = 0; i < 50 && observed === null; i++) await new Promise(r => setTimeout(r, 10));
+      
+      const assert = require('node:assert/strict');
+      assert.ok(observed);
+      assert.equal(observed.type, 'result');
+      assert.equal(observed.status, 'success');
+      assert.equal(observed.poisoned, false);
+      assert.equal(observed.output, '');
+    } finally {
+      require.cache[id].exports = oldExports;
+      delete require.cache[wsId];
+    }
+  });
+
+  it('executeCLIStreaming rejects after state.markPoisoned sends type: error, poisoned: true', async () => {
+    let observed = null;
+    const root = require('path').resolve(__dirname, '..');
+    const state = require(require('path').join(root, 'state.js'));
+    
+    const id = require.resolve(require('path').join(root, 'cli-executor.js'));
+    const oldExports = require.cache[id].exports;
+    require.cache[id].exports = {
+      ...oldExports,
+      executeCLIStreaming: async () => {
+        state.markPoisoned('eagain');
+        throw new Error('spawn EAGAIN');
+      }
+    };
+    
+    const wsId = require.resolve(require('path').join(root, 'ws-server.js'));
+    delete require.cache[wsId];
+    const { setupWSServer } = require(wsId);
+    
+    const wss = new (require('events').EventEmitter)();
+    setupWSServer(wss);
+    
+    try {
+      const ws = new (require('events').EventEmitter)();
+      ws.readyState = 1;
+      ws.send = (data) => { observed = JSON.parse(data); };
+      wss.emit('connection', ws);
+      ws.emit('message', JSON.stringify({ type: 'task', event_id: 'e1', prompt: 'p', role: 'developer' }));
+      
+      for (let i = 0; i < 50 && observed === null; i++) await new Promise(r => setTimeout(r, 10));
+      
+      const assert = require('node:assert/strict');
+      assert.ok(observed);
+      assert.equal(observed.type, 'error');
+      assert.equal(observed.poisoned, true);
+    } finally {
+      require.cache[id].exports = oldExports;
+      delete require.cache[wsId];
+      if (state.resetForTests) state.resetForTests();
+    }
+  });
+});

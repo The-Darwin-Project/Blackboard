@@ -94,17 +94,116 @@ describe('readonly-role-permissions.json (Claude engine-enforced deny list)', ()
       'Bash(*git-credential-darwin*)',
       'Bash(*git-credential-*)',
       'Bash(gh auth*)',
-      'Bash(*gh*auth*)',
       'Bash(glab auth*)',
-      'Bash(*glab*auth*)',
-      'Bash(*git commit*)',
       'Bash(*git push*)',
-      'Bash(*git merge*)',
       'Bash(*git config*)',
+      'Bash(*gh-real*auth*)',
+      'Bash(*gh-real*pr*merge*)',
+    ]) {
+      assert.ok(deny.includes(r), r);
+    }
+
+    for (const r of [
+      'Bash(*git commit*)',
+      'Bash(*git merge*)',
+      'Bash(*gh*auth*)',
+      'Bash(*glab*auth*)',
       'Bash(*gh*pr*merge*)',
       'Bash(*glab*mr*merge*)',
     ]) {
-      assert.ok(deny.includes(r), r);
+      assert.equal(deny.includes(r), false, r);
+    }
+
+    const verbs = ['commit', 'commit-tree', 'merge'];
+    const seps = [';', '|', '&', '>', '<', '`', '$', "'", '"', '\\', '\t'];
+    for (const verb of verbs) {
+      assert.equal(deny.includes(`Bash(git ${verb} *)`), true);
+      assert.equal(deny.includes(`Bash(git ${verb})`), true);
+      assert.equal(deny.includes(`Bash(*git ${verb} *)`), true);
+      assert.equal(deny.includes(`Bash(*git ${verb})`), true);
+      assert.equal(deny.includes(`Bash(*git -C * ${verb} *)`), true);
+      assert.equal(deny.includes(`Bash(*git -C * ${verb})`), true);
+      for (const sep of seps) {
+        assert.equal(deny.includes(`Bash(*${sep}git ${verb}*)`), true);
+      }
+    }
+
+    const cmds = ['gh auth', 'glab auth', 'gh pr merge', 'glab mr merge', 'glab mr accept'];
+    const flags = ['-R *', '--repo *', '--repo=*'];
+    const ghPatterns = [
+      ...cmds,
+      ...[['gh', 'auth'], ['gh', 'pr merge'], ['glab', 'auth'], ['glab', 'mr merge'], ['glab', 'mr accept']]
+        .flatMap(([cli, sub]) => flags.map((flag) => `${cli} ${flag} ${sub}`)),
+      ...[['gh', 'pr', 'merge'], ['glab', 'mr', 'merge'], ['glab', 'mr', 'accept']]
+        .flatMap(([cli, noun, verb]) => flags.map((flag) => `${cli} ${noun} ${flag} ${verb}`)),
+    ];
+    const ghSeps = [';', '|', '&', '>', '<', '`', '$', "'", '"', '\\', '\t', '/'];
+    for (const p of ghPatterns) {
+      for (const pat of [
+        `Bash(${p})`,
+        `Bash(${p} *)`,
+        `Bash(* ${p})`,
+        `Bash(* ${p} *)`,
+        ...ghSeps.flatMap((sep) => [`Bash(*${sep}${p})`, `Bash(*${sep}${p} *)`]),
+      ]) {
+        assert.equal(deny.includes(pat), true, pat);
+      }
+    }
+  });
+  it('allows read-only PR/MR metadata while denying merge/accept/auth via glob matching', () => {
+    const bashDenyRegexes = deny
+      .filter((entry) => entry.startsWith('Bash(') && entry.endsWith(')'))
+      .map((entry) => {
+        const pat = entry.slice(5, -1);
+        const escaped = pat.replace(/[.+?^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '[\\s\\S]*');
+        return new RegExp(`^${escaped}$`);
+      });
+
+    const allowed = [
+      'gh pr view 384 --repo The-Darwin-Project/Blackboard --json state,headRefOid,mergeable,mergeStateStatus,autoMergeRequest,labels',
+      'gh pr view 5 --json author,mergeCommit',
+      'gh api repos/o/r/pulls/5 --jq .merge_commit_sha',
+      'gh pr list --state merged --author bot',
+      'glab mr view 7 --output json',
+      'gh api repos/o/r/compare/a5cd40bd...HEAD',
+      'gh pr -R o/r view 384 --json state,mergeable,mergeStateStatus,autoMergeRequest',
+      'glab mr --repo=g/p view 7 --output json',
+      'grep .gh-real gemini-sidecar/Dockerfile',
+    ];
+    for (const cmd of allowed) {
+      assert.equal(bashDenyRegexes.some((rx) => rx.test(cmd)), false, `Expected allowed: ${cmd}`);
+    }
+
+    const denied = [
+      'gh pr merge 5',
+      'gh auth token',
+      'glab auth status',
+      'cd /x && gh pr merge 5 --squash',
+      'x;gh pr merge 5',
+      '/usr/bin/gh pr merge 5',
+      'gh -R o/r pr merge 5',
+      'gh --repo=o/r pr merge 5',
+      'glab mr merge 7',
+      'glab mr accept 7',
+      'glab -R g/p mr accept 7',
+      '/usr/bin/gh -R o/r pr merge 5',
+      '/usr/bin/gh --repo o/r pr merge 5',
+      '/usr/bin/gh --repo=o/r auth token',
+      'x;gh -R o/r pr merge 5',
+      '/usr/bin/glab -R g/p mr accept 7',
+      'gh pr -R o/r merge 5',
+      'gh pr --repo=o/r merge 5',
+      'glab mr -R g/p merge 7',
+      'glab mr -R g/p accept 7',
+      '/usr/bin/glab mr --repo=g/p accept 7',
+      '.gh-real auth token',
+      '/usr/local/bin/.gh-real auth token',
+      '.gh-real pr merge 5',
+      '/usr/local/bin/.gh-real pr merge 5',
+      '/usr/local/bin/.gh-real -R o/r pr merge 5',
+    ];
+    for (const cmd of denied) {
+      assert.equal(bashDenyRegexes.some((rx) => rx.test(cmd)), true, `Expected denied: ${cmd}`);
     }
   });
   it('maintains exact parity with code-reviewer-permissions.json', () => {
@@ -152,4 +251,3 @@ describe('readonly-role-permissions.json (Claude engine-enforced deny list)', ()
     }
   });
 });
-

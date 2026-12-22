@@ -75,12 +75,12 @@ class AuthzCacheSubscriber:
     async def _listen_loop(self) -> None:
         backoff = 1.0
         while not self._stopped:
-            client, owned, pubsub = self._redis, False, None
+            client, owned, pubsub, failed = self._redis, False, None, False
             try:
-                kwargs = getattr(getattr(self._redis, "connection_pool", None), "connection_kwargs", None)
+                pool = getattr(self._redis, "connection_pool", None); kwargs = getattr(pool, "connection_kwargs", None)
                 if isinstance(kwargs, dict) and "Fake" not in type(self._redis).__name__:
                     import redis.asyncio as aioredis
-                    client, owned = aioredis.Redis(**{**kwargs, "socket_timeout": None, "socket_keepalive": True}), True
+                    client, owned = aioredis.Redis(connection_pool=aioredis.ConnectionPool(connection_class=pool.connection_class, **{"decode_responses": False, **kwargs, "socket_timeout": None, "socket_keepalive": True}), auto_close_connection_pool=True), True
                 pubsub = client.pubsub(); await pubsub.subscribe(IAM_INVALIDATE_CHANNEL); backoff = 1.0
                 while not self._stopped:
                     msg = await pubsub.get_message(ignore_subscribe_messages=True, timeout=5.0)
@@ -89,9 +89,9 @@ class AuthzCacheSubscriber:
                         self._on_global() if d.get("type") == "global" else (self._on_user(str(d["email"])) if d.get("email") else None)
             except asyncio.CancelledError: raise
             except (RedisError, OSError, TimeoutError, Exception) as exc:
-                logger.warning("IAM cache pubsub error: %s", exc); await asyncio.sleep(backoff); backoff = min(backoff * 2.0, 30.0)
+                logger.warning("IAM cache pubsub error (%s, retry in %.1fs): %s", type(exc).__name__, backoff, exc); failed = True
             finally:
-                for res in (pubsub, client if owned else None):
-                    if res is not None:
-                        try: await res.aclose()
-                        except Exception: pass
+                for res in [r for r in (pubsub, client if owned else None) if r is not None]:
+                    try: await res.aclose()
+                    except Exception: pass
+            if failed and not self._stopped: await asyncio.sleep(backoff); backoff = min(backoff * 2.0, 30.0)

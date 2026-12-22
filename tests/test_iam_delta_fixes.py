@@ -410,6 +410,15 @@ async def test_f5_pubsub_resets_backoff_on_subscribe_and_delivers_callbacks():
     assert global_events == [1]
 
 
+def test_f5_requirements_pins_redis_below_8_2_0():
+    req_lines = [
+        ln.strip()
+        for ln in (REPO_ROOT / "requirements.txt").read_text().splitlines()
+        if ln.strip() and not ln.strip().startswith("#")
+    ]
+    assert "redis[hiredis]>=5.2.0,<8.2.0" in req_lines
+
+
 # ---------------------------------------------------------------------------
 # F8 + F12 + F13: JWT require exp, >= expiry boundary, micro-cache metadata preservation
 # ---------------------------------------------------------------------------
@@ -599,3 +608,57 @@ async def test_f1_f7_f11_f14_pg16_integration():
         assert members["member@redhat.com"].role == "maintainer"
     finally:
         await pool.close()
+
+
+@pytest.mark.asyncio
+async def test_m5_pubsub_real_pool_auto_close_and_finally_closes_before_backoff():
+    """M-5: Real-pool AuthzCacheSubscriber passes auto_close_connection_pool=True and closes pubsub/client before backoff sleep."""
+    from types import SimpleNamespace
+
+    import redis.asyncio as aioredis
+
+    events: list[str] = []
+    captured_redis_kwargs: list[dict] = []
+
+    class _DummyRealRedis:
+        connection_pool = SimpleNamespace(
+            connection_class=object,
+            connection_kwargs={"host": "127.0.0.1", "port": 6379},
+        )
+
+    class _FakeOwnedPubSub:
+        async def subscribe(self, _channel):
+            events.append("subscribe_err")
+            raise OSError("transient subscribe failure")
+
+        async def aclose(self):
+            events.append("pubsub.aclose")
+
+    class _FakeOwnedClient:
+        def pubsub(self):
+            return _FakeOwnedPubSub()
+
+        async def aclose(self):
+            events.append("client.aclose")
+
+    def _fake_redis(**kw):
+        captured_redis_kwargs.append(kw)
+        return _FakeOwnedClient()
+
+    sub = AuthzCacheSubscriber(_DummyRealRedis(), lambda _e: None, lambda: None)
+
+    async def _fake_sleep(_delay):
+        events.append("sleep")
+        sub._stopped = True
+
+    with patch.object(aioredis, "ConnectionPool", return_value=MagicMock()), \
+         patch.object(aioredis, "Redis", side_effect=_fake_redis), \
+         patch("src.iam.cache_pubsub.asyncio.sleep", side_effect=_fake_sleep):
+        await sub._listen_loop()
+
+    assert captured_redis_kwargs and captured_redis_kwargs[0].get("auto_close_connection_pool") is True, (
+        f"Owned aioredis.Redis must pass auto_close_connection_pool=True, got {captured_redis_kwargs}"
+    )
+    assert "pubsub.aclose" in events and "client.aclose" in events and "sleep" in events
+    assert events.index("pubsub.aclose") < events.index("sleep"), f"pubsub.aclose must run before sleep: {events}"
+    assert events.index("client.aclose") < events.index("sleep"), f"client.aclose must run before sleep: {events}"

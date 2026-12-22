@@ -4,8 +4,9 @@
 # 2. [Pattern]: Enabled by default when networkPolicy.brain.enabled != false.
 {{- $np := ((.Values.networkPolicy | default dict).brain | default dict) }}
 {{- if ne (toString (get $np "enabled")) "false" }}
-{{- if and (ne (((.Values.trustedProxy | default dict).existingSecret) | default "") "") (empty (get $np "allowedNamespaces")) (not (get $np "sameNamespaceTrustedProxy")) }}
-{{- fail "networkPolicy.brain.allowedNamespaces must list the TrustedProxy/BFF namespace when trustedProxy.existingSecret is set (or set networkPolicy.brain.sameNamespaceTrustedProxy=true / enabled=false)" -}}
+{{- $sameNsProxy := eq (toString (get $np "sameNamespaceTrustedProxy")) "true" }}
+{{- if and (ne (((.Values.trustedProxy | default dict).existingSecret) | default "") "") (not $sameNsProxy) (empty (get $np "allowedNamespaces")) }}
+{{- fail "networkPolicy.brain.allowedNamespaces must list the TrustedProxy/BFF namespace (or the release namespace if co-located) when trustedProxy.existingSecret is set (or set networkPolicy.brain.enabled=false, or networkPolicy.brain.sameNamespaceTrustedProxy=true)" -}}
 {{- end }}
 {{- if and (.Values.ingress | default dict).enabled (empty (get $np "ingressNamespaceLabels")) }}
 {{- fail "networkPolicy.brain.ingressNamespaceLabels must be set when ingress.enabled=true (or set networkPolicy.brain.enabled=false)" -}}
@@ -45,6 +46,9 @@ spec:
         - namespaceSelector:
             matchLabels:
               {{- toYaml (get $np "ingressNamespaceLabels") | nindent 14 }}
+        {{- end }}
+        {{- if $sameNsProxy }}
+        - podSelector: {}
         {{- end }}
         {{- range (get $np "allowedNamespaces" | default list) }}
         - namespaceSelector:

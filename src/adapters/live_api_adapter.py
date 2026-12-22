@@ -84,6 +84,7 @@ import time
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, Callable, Coroutine
 
+from ..agents.archivist import resolve_lesson_source_team_id
 from ..agents.jarvis_instructions import (
     HANDOFF_REPORT_PROMPT,
     SESSION_REPORT_PROMPT,
@@ -110,6 +111,7 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 SHADOW_KEY_PREFIX = "darwin:cortex:shadow:"
+_PROPOSALS_TTL_S = 30 * 86400  # darwin:cortex:proposals (+ :dismissed) idle retention
 _DEFER_DELAY_RE = re.compile(r"Deferring event for (\d+)s:")
 SHADOW_INDEX_KEY = "darwin:cortex:shadow:_index"
 
@@ -1539,6 +1541,10 @@ class LiveAPIAdapter:
                 except Exception:
                     pass
             await redis.rpush(key, entry)
+            # Bounded retention: newest 200 proposals, 30d idle TTL on list + dismissed set.
+            await redis.ltrim(key, -200, -1)
+            await redis.expire(key, _PROPOSALS_TTL_S)
+            await redis.expire(f"{key}:dismissed", _PROPOSALS_TTL_S)
             logger.info(
                 "Enhancement proposal stored: %s (severity=%s, event=%s)",
                 title, severity, event_id,
@@ -2090,17 +2096,23 @@ class LiveAPIAdapter:
                 corrections = result.get("corrections", [])
 
                 stored = 0
+                event_cache: dict[str, Any] = {}
                 for lesson in lessons:
                     if not lesson.get("title") or not lesson.get("pattern"):
                         continue
+                    refs = lesson.get("event_references", [])
+                    source_team_id = await resolve_lesson_source_team_id(
+                        self._blackboard, refs, event_cache=event_cache,
+                    )
                     lid = await self._archivist.store_lesson(
                         title=lesson.get("title", ""),
                         pattern=lesson.get("pattern", ""),
                         anti_pattern=lesson.get("anti_pattern", ""),
                         fix_action=lesson.get("fix_action", ""),
                         keywords=lesson.get("keywords", []),
-                        event_references=lesson.get("event_references", []),
+                        event_references=refs,
                         channel="experience",
+                        source_team_id=source_team_id,
                     )
                     if lid:
                         stored += 1

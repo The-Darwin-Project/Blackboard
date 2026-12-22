@@ -12,9 +12,9 @@ from typing import Any, Literal, Optional
 from src.auth import UserContext
 
 TeamRole = Literal["viewer", "member", "maintainer", "team_admin"]
-MembershipSource = Literal["idp", "manual", "join_request", "bootstrap"]
+MembershipSource = Literal["idp", "manual", "join_request", "bootstrap", "task_token"]
 AdminSource = Literal["manual", "idp", "bootstrap"]
-ResolutionMode = Literal["l1", "db", "degraded", "stateless"]
+ResolutionMode = Literal["l1", "db", "degraded", "stateless", "task_token"]
 WorkspaceScope = Literal["private", "team", "global"]
 ResourceType = Literal["service", "gitlab_repo", "github_repo", "kargo_project", "argocd_app", "ci_job", "jira_project"]
 

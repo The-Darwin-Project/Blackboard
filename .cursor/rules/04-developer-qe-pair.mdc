@@ -43,6 +43,7 @@ Agents communicate with the Brain via `team_huddle`:
 3. **Shared workspace.** Both Dev and QE mount the shared squad workspace volume at `/data/workspace`. QE sees Dev's code changes in real-time.
 4. **Huddles go to Brain.** `team_huddle` sends to Brain (not a Manager). Brain replies via `reply_to_agent`. The intermediate phase uses `reply_to_agent` and `message_agent` tools only when huddle turns are present.
 5. **Agent rules describe WHAT, not HOW.** Rules files describe the agent's role and capabilities. No literal CLI commands, polling loops, or coordination protocols.
+6. **Squad Isolation & Clean Eviction (`VMER-2507`):** Split `TriggerBinding` (`squad-agent`) injects per-role `DARWIN_REG_NONCE` (`reg_nonce_architect`, `reg_nonce_developer`, `reg_nonce_sysadmin`, `reg_nonce_qe`, 600s `GETDEL`), `register_ack` returns `reconnect_token` (3015s), and `spawn-env.js` (`stripTaskTokens`) strips `DARWIN_TASK_TOKEN`/`DARWIN_REG_NONCE`/`DARWIN_RECONNECT_TOKEN` from child CLI env (preserving `DARWIN_RUN_TOKEN`). `/callback` `teammate_forward` validates `body.event_id === EVENT_ID` (HTTP 403 on mismatch); sidecar HTTP routes are loopback-only except `GET /health`. On `4001`/`4003` close, each squad role writes only `/data/workspace/.idle-<role>` and exits `0` (never `.terminate`).
 
 ## Code Contract
 
@@ -53,6 +54,8 @@ brain.py:
   - intermediate tool gate: {reply_to_agent, message_agent, wait_for_agent, respond_to_jarvis} (fail-closed)
   - _active_agent_for_event: one agent per event (Phase A)
   - on_huddle callback in _run_agent_task appends ConversationTurn(action="huddle")
+  - AgentSessionStore (src/agents/agent_session_store.py): Redis-backed session affinity bound to (event_id, team_id, workspace_scope)
+  - Task token revocation on result frame, dispatch finally, consume_wake_task finally, cancel_active_task, _close_and_broadcast, and queue force-close
 
 ## Code Contract
 

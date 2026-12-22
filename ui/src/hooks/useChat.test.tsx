@@ -127,3 +127,45 @@ describe('useChat attachment & image parity (T-3)', () => {
     );
   });
 });
+
+// VMER-2983 step-5 (T-5): replying to a CLOSED event over REST returns `followup_created` with
+// `followup_from`; useChat must surface the new event id via its onEventCreated callback so the
+// caller can navigate() to the linked follow-up.
+describe('useChat REST follow-up navigation (T-5)', () => {
+  it('invokes onEventCreated with the new follow-up id when the server spawns a follow-up', async () => {
+    mockCreateChatEvent.mockResolvedValue({
+      event_id: 'evt-new',
+      status: 'followup_created',
+      followup_from: 'evt-old',
+    } as unknown as Awaited<ReturnType<typeof createChatEvent>>);
+    const onEventCreated = vi.fn();
+    const useChatWithNav = useChat as unknown as (
+      wsSend?: (data: object) => void,
+      onEventCreated?: (eventId: string) => void,
+    ) => ReturnType<typeof useChat>;
+    const { result } = renderHook(() => useChatWithNav(undefined, onEventCreated), { wrapper });
+
+    act(() => {
+      result.current.sendMessage('is it back?', 'general', undefined, 'evt-old');
+    });
+
+    await waitFor(() => expect(onEventCreated).toHaveBeenCalledWith('evt-new'));
+  });
+
+  it('does not navigate on a plain append to an active event (guard)', async () => {
+    mockCreateChatEvent.mockResolvedValue({ event_id: 'evt-active01', status: 'appended' });
+    const onEventCreated = vi.fn();
+    const useChatWithNav = useChat as unknown as (
+      wsSend?: (data: object) => void,
+      onEventCreated?: (eventId: string) => void,
+    ) => ReturnType<typeof useChat>;
+    const { result } = renderHook(() => useChatWithNav(undefined, onEventCreated), { wrapper });
+
+    act(() => {
+      result.current.sendMessage('reply', 'general', undefined, 'evt-active01');
+    });
+
+    await waitFor(() => expect(mockCreateChatEvent).toHaveBeenCalledTimes(1));
+    expect(onEventCreated).not.toHaveBeenCalled();
+  });
+});
