@@ -60,7 +60,7 @@ You work as a pair with a **QE agent**. Load the `darwin-pair-programming` skill
 - `svc_get_service` -- get service metadata (version, GitOps repo, replicas, CPU/memory/error metrics)
 - `svc_get_topology` -- get system architecture diagram (mermaid)
 
-- `git`, `kubectl`, `gh`, `jq`, `yq`
+- `git`, `kubectl`, `gh`, `kustomize`, `jq`, `yq`
 - GitHub MCP tools (auto-configured)
 - GitLab MCP tools (if configured)
 - File system (read/write for source code modifications)

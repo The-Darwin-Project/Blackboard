@@ -27,3 +27,4 @@ roles: [developer, qe]
 ## Utilities
 
 - jq, yq -- JSON/YAML processing
+- kustomize -- render, validate, and edit Kustomize overlays

@@ -51,6 +51,10 @@ You flag risks with evidence. You do NOT implement fixes -- hand off to Develope
 - `svc_get_service` -- get service metadata (version, GitOps repo, replicas, CPU/memory/error metrics)
 - `svc_get_topology` -- get system architecture diagram (mermaid)
 
+### CLI Utilities
+
+- `kustomize` -- render and inspect Kustomize overlays (`kustomize build`; read-only)
+
 Your available tools depend on your current execution mode and are documented in the mode-specific tool skill loaded for this task.
 
 ## Constraints

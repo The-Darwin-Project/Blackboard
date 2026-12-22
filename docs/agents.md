@@ -158,6 +158,7 @@ All sidecar agents share the same base image with these CLIs pre-installed:
 | `kargo` | Kargo projects, stages, promotions | Admin password (Architect + SysAdmin) |
 | `tkn` | Tekton pipelines, runs, logs | Pod ServiceAccount |
 | `helm` | Chart validation (template, lint) | N/A |
+| `kustomize` | Kustomize overlay rendering, validation, and editing | N/A |
 | `gh` | GitHub CLI (PRs, issues, releases) | GitHub App token |
 | `glab` | GitLab CLI (MRs, pipelines, API) | GitLab PAT |
 | `jq`/`yq` | JSON/YAML processing | N/A |

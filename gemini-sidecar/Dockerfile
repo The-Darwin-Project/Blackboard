@@ -55,6 +55,18 @@ RUN \
     curl -sL https://get.helm.sh/helm-$(curl -sL https://api.github.com/repos/helm/helm/releases/latest \
       | grep '"tag_name"' | cut -d'"' -f4)-linux-amd64.tar.gz \
       | tar -xz --strip-components=1 -C /usr/local/bin/ linux-amd64/helm && \
+    # kustomize -- Kustomize CLI (render, validate, and edit Kustomize overlays)
+    KUSTOMIZE_URL=$(curl -fsIL -o /dev/null -w '%{url_effective}' https://github.com/kubernetes-sigs/kustomize/releases/latest) && \
+    KUSTOMIZE_VERSION=$(echo "${KUSTOMIZE_URL}" | sed -E -n 's#.*/tag/kustomize(/|%2[Ff])(v[0-9][^/]*)$#\2#p') && \
+    test -n "${KUSTOMIZE_VERSION}" && \
+    curl -fsSL "https://github.com/kubernetes-sigs/kustomize/releases/download/kustomize%2F${KUSTOMIZE_VERSION}/kustomize_${KUSTOMIZE_VERSION}_linux_amd64.tar.gz" \
+      -o "/tmp/kustomize_${KUSTOMIZE_VERSION}_linux_amd64.tar.gz" && \
+    curl -fsSL "https://github.com/kubernetes-sigs/kustomize/releases/download/kustomize%2F${KUSTOMIZE_VERSION}/checksums.txt" \
+      -o /tmp/kustomize_checksums.txt && \
+    (cd /tmp && grep "kustomize_${KUSTOMIZE_VERSION}_linux_amd64.tar.gz$" kustomize_checksums.txt | sha256sum -c) && \
+    tar -xz -C /usr/local/bin/ -f "/tmp/kustomize_${KUSTOMIZE_VERSION}_linux_amd64.tar.gz" kustomize && \
+    chmod 0755 /usr/local/bin/kustomize && \
+    rm -f "/tmp/kustomize_${KUSTOMIZE_VERSION}_linux_amd64.tar.gz" /tmp/kustomize_checksums.txt && \
     # jq -- JSON processor (parsing kubectl output, API responses)
     curl -sL https://github.com/jqlang/jq/releases/latest/download/jq-linux-amd64 \
       -o /usr/local/bin/jq && chmod +x /usr/local/bin/jq && \
@@ -90,7 +102,7 @@ RUN \
     rm -f /tmp/flux_${FLUX_VERSION}_linux_amd64.tar.gz /tmp/flux_checksums.txt && \
     # Verify all CLIs installed
     oc version --client && argocd version --client && kargo version && tkn version && \
-    helm version --short && jq --version && yq --version && \
+    helm version --short && kustomize version && jq --version && yq --version && \
     .gh-real --version && github-mcp-server --help | head -1 && \
     glab --version && flux --version
 

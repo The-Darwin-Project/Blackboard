@@ -24,3 +24,4 @@ roles: [qe]
 ## Cluster (Read-Only)
 
 - kubectl -- deployment status, pod health, service endpoints (read-only)
+- kustomize -- render and validate Kustomize overlays (`kustomize build`)

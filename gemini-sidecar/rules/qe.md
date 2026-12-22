@@ -63,6 +63,10 @@ You work as a pair with a **Developer agent**. Load the `darwin-pair-programming
 - `svc_get_service` -- get service metadata (version, GitOps repo, replicas, CPU/memory/error metrics)
 - `svc_get_topology` -- get system architecture diagram (mermaid)
 
+### CLI Utilities
+
+- `kustomize` -- render and validate Kustomize overlays (`kustomize build`)
+
 Your available tools depend on your current execution mode and are documented in the mode-specific tool skill loaded for this task.
 
 ## Skills

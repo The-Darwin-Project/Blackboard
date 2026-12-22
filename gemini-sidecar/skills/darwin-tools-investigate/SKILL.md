@@ -25,6 +25,7 @@ roles: [sysadmin, developer, architect, security_analyst]
 
 - git (clone, pull, log, diff, blame) -- repository access
 - File system reading and writing (explore cloned repos, read configs, write local prototypes)
+- kustomize -- render and inspect Kustomize overlays (`kustomize build`, read-only)
 
 ## APIs
 
