@@ -446,7 +446,7 @@ function parseAssignedEntries(assignedValues) {
     if (!name) return;
     const prev = map.get(name) || [];
     const next = isAppend
-      ? [...prev, ...(prev.length ? prev.map((p) => (p.length + val.length > MAX_VAR_EXPAND_LEN ? '$SUBST' : p + val)) : [val])]
+      ? [...prev, val, ...prev.map((p) => (p.length + val.length > MAX_VAR_EXPAND_LEN ? '$SUBST' : p + val))]
       : [...prev, val];
     const dedup = [];
     for (const c of next) {

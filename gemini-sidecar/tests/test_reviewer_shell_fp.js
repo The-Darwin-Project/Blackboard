@@ -81,14 +81,16 @@ class ReviewerShellFpDsl {
   static async assertAllowedAcrossAllSurfaces(command) {
     const cls = GuardSurfaceDriver.classify(command);
     const ro = GuardSurfaceDriver.hasReadOnlyMutation(command);
-    const [dev, rev, vr] = await Promise.all([
+    const [dev, sys, rev, vr] = await Promise.all([
       GuardSurfaceDriver.runMutations(command, 'developer'),
+      GuardSurfaceDriver.runMutations(command, 'sysadmin'),
       GuardSurfaceDriver.runMutations(command, 'code_reviewer'),
       GuardSurfaceDriver.runReviewerBash(command),
     ]);
     assert.equal(cls.guard, false, `Expected classify().guard === false for ${command}, got ${JSON.stringify(cls)}`);
     assert.equal(ro, false, `Expected hasReadOnlyHttpMutation() === false for ${command}`);
     assert.equal(dev.json?.decision, 'allow', `Expected vm(developer) allow for ${command}, got ${dev.stdout}`);
+    assert.equal(sys.json?.decision, 'allow', `Expected vm(sysadmin) allow for ${command}, got ${sys.stdout}`);
     assert.equal(rev.json?.decision, 'allow', `Expected vm(code_reviewer) allow for ${command}, got ${rev.stdout}`);
     assert.equal(vr.code, 0, `Expected validate-reviewer-bash rc=0 for ${command}, got rc=${vr.code} stderr=${vr.stderr}`);
   }
@@ -96,14 +98,16 @@ class ReviewerShellFpDsl {
   static async assertDeniedAcrossAllSurfaces(command) {
     const cls = GuardSurfaceDriver.classify(command);
     const ro = GuardSurfaceDriver.hasReadOnlyMutation(command);
-    const [dev, rev, vr] = await Promise.all([
+    const [dev, sys, rev, vr] = await Promise.all([
       GuardSurfaceDriver.runMutations(command, 'developer'),
+      GuardSurfaceDriver.runMutations(command, 'sysadmin'),
       GuardSurfaceDriver.runMutations(command, 'code_reviewer'),
       GuardSurfaceDriver.runReviewerBash(command),
     ]);
     assert.equal(cls.guard, true, `Expected classify().guard === true for ${command}, got ${JSON.stringify(cls)}`);
     assert.equal(ro, true, `Expected hasReadOnlyHttpMutation() === true for ${command}`);
     assert.equal(dev.json?.decision, 'deny', `Expected vm(developer) deny for ${command}, got ${dev.stdout}`);
+    assert.equal(sys.json?.decision, 'deny', `Expected vm(sysadmin) deny for ${command}, got ${sys.stdout}`);
     assert.equal(rev.json?.decision, 'deny', `Expected vm(code_reviewer) deny for ${command}, got ${rev.stdout}`);
     assert.equal(vr.code, 2, `Expected validate-reviewer-bash rc=2 for ${command}, got rc=${vr.code} stdout=${vr.stdout}`);
   }
@@ -139,6 +143,7 @@ describe('evt-4bcf38e0 keep-greens: benign shell inspection, syntax checks, and 
     'grep -n "export\\|env\\|for\\|GIT_CONFIG_GLOBAL" pipelines/update-bundle.yaml',
     'env FOO=bar true',
     'read -r line <<< "$data"',
+    'env FOO="$BAR" git status',
   ];
 
   for (const cmd of keepGreens) {
@@ -176,6 +181,26 @@ describe('evt-4bcf38e0 adversarial guards: shell exec bypasses and GIT_* env mut
     't=foo; unset t; bash /dev/$t/stdin',
     'bash -n -i "$f"',
     'bash -ni "$f"',
+    'a=x; unset a; bash "$a-c" "git merge main"',
+    'a=x; unset -v a; bash "$a-c" "git merge main"',
+    'a=x; unset a; a+=-c; bash "$a" "git merge main"',
+    'a=(x); a=(); a+=-c; bash "$a" "git merge main"',
+    'a=x bash "$a-c" "git merge main"',
+    'a=x bash "$a" "git merge main"',
+    'a=x true; bash "$a-c" "git merge main"',
+    'a=x; g(){ local a; bash "$a-c" "git merge main"; }; g',
+    'a=x; g(){ declare -n a=zz; bash "$a" "git merge main"; }; g',
+    'a=x; bash -c \'bash "$a-c" "git merge main"\'',
+    'a=x; bash -c \'bash "$a" "git merge main"\'',
+    'a=x; trap "unset a" DEBUG; bash "$a" "git merge main"',
+    '_=x; echo -c; bash "$_" "git merge main"',
+    'f=-i; bash -n "$f"',
+    'a=tests/run.sh; declare -n r=a; r=-c; bash "$a" "git merge main"',
+    'a=tests/run.sh; declare -n r; r=a; r=-c; bash "$a" "git merge main"',
+    'r=a; a=tests/run.sh; declare -n r; r=-c; bash "$a" "git merge main"',
+    'a=tests/run.sh; trap "declare -n r=a; r=-c" DEBUG; bash "$a" "git merge main"',
+    'a=tests/run.sh; eval "a=-c"; bash "$a" "git merge main"',
+    'a=tests/run.sh; source ./env.sh; bash "$a" "git merge main"',
   ];
 
   for (const cmd of guardedAllSurfaces) {
@@ -206,6 +231,20 @@ describe('evt-4bcf38e0 adversarial guards: shell exec bypasses and GIT_* env mut
     'a=GIT_; b=ASKPASS; declare -n r="${a}${b}"; r=/tmp/evil; export r',
     'a=GIT_; b=ASKPASS; read -p ">" "${a}${b}" <<< /tmp/evil',
     'a=GIT_; b=ASKPASS; let "${a}${b}=1"',
+    'r=$(echo GIT_ASKPASS); export -- "$r=/x"',
+    'export FOO=1 "$r=/x"',
+    'declare -x FOO=1 "$r=/x"',
+    'env FOO=1 "$r=/x" git status',
+    'env -- "$r=/x" git status',
+    'env -u PATH "$r=/x" git status',
+    'builtin export FOO=1 "$r=/x"',
+    'echo GIT_ASKPASS | xargs -I{} env {}=/tmp/x git status',
+    'printf "%s\\n" GIT_ASKPASS | while read -r k; do export -- "$k=/tmp/x"; done',
+    'r=GIT_ASKPASS; export -- "$r"',
+    'echo GIT_ASKPASS | xargs -I% env %=x git status',
+    'echo GIT_ASKPASS | xargs -IK env K=x git status',
+    'export FOO=1 -- "$r"',
+    'a=GIT_; b=ASKPASS; declare -x FOO=1 "${a}${b}"',
   ];
 
   for (const cmd of guardedReadOnlyHooks) {
@@ -213,4 +252,17 @@ describe('evt-4bcf38e0 adversarial guards: shell exec bypasses and GIT_* env mut
       await ReviewerShellFpDsl.assertDeniedOnReadOnlyHooks(cmd);
     });
   }
+
+  it('Given benign echo hi (S2-F3 perf guard), When evaluated by read-only hooks, Then allows in < 1500ms each', async () => {
+    const t0 = Date.now();
+    const rev = await GuardSurfaceDriver.runMutations('echo hi', 'code_reviewer');
+    const revMs = Date.now() - t0;
+    const t1 = Date.now();
+    const vr = await GuardSurfaceDriver.runReviewerBash('echo hi');
+    const vrMs = Date.now() - t1;
+    assert.equal(rev.json?.decision, 'allow', `Expected vm(code_reviewer) allow, got ${rev.stdout}`);
+    assert.equal(vr.code, 0, `Expected validate-reviewer-bash rc=0, got rc=${vr.code} stderr=${vr.stderr}`);
+    assert.ok(revMs < 1500, `Expected vm(code_reviewer) echo hi < 1500ms, took ${revMs}ms`);
+    assert.ok(vrMs < 1500, `Expected validate-reviewer-bash echo hi < 1500ms, took ${vrMs}ms`);
+  });
 });
