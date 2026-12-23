@@ -4,7 +4,7 @@
 // 1. [Pattern]: Classifier helper for validate-mutations.sh. Reads the PreToolUse JSON on stdin and prints
 //    ONE line: `OK|||<tool>|||<guard 0|1|2>|||<readok 0|1>|||<shell command>` or `__MALFORMED__`.
 //    Modes: `--hook` emits `\0`-delimited `OK|||<tool>|||<guard>|||<readok>|||<cmd>\0[raw\0resolved\0]` (or `__MALFORMED__\0`);
-//    `--normalize [--flatten-newlines]` emits `OK\0<stripped>\0<norm>\0<mut>\0` (exits 0=OK, 1=error, 2=NUL, 3=truncated);
+//    `--normalize [--flatten-newlines] [--git-lit-ok]` emits `OK\0<stripped>\0<norm>\0<mut>[\0<gitLitOk>]\0` (exits 0=OK, 1=error, 2=NUL, 3=truncated);
 //    `--redact [--] <cmd>|stdin` prints redacted shell text; `--json`, `--verdict`, and `--readonly <role>` share engines.
 //    guard=1  -> category 'git_merge': the call can merge / write to a default branch. Needs approved === true AND
 //                approved_mr_sha === live HEAD, for ANY role.
@@ -49,7 +49,11 @@
 //    WRAP covers sudo/doas/env(-S payloads)/xargs/parallel/ionice/taskset/chrt/flock(pre+post-lock -c)/chroot/nsenter/unshare/watch/busybox/coproc;
 //    GNU long options in WRAP resolve via resolveGnuLongOpt() and fail closed on unknown/ambiguous `--` prefixes;
 //    xargs/parallel set stdinArgs (gh/glab/http always guarded; git guarded unless XARGS_GIT_OK subcommand);
-//    su/script -c, `sudo -s 'cmd'` and `bash -s` are handled in analyzeTokens. `--readonly <role>` exposes ../roles.js.
+//    su/script -c, `sudo -s 'cmd'`, and `bash -s` are handled in analyzeTokens. Non-piped, non-stdinArgs shell `--version`/`--help`
+//    and POSIX `-n -- <single-non-splittable-operand>` noexec checks (without `-i`/`-o`/`-O`/long opts/stdin/stdinArgs) handle reviewer syntax checks;
+//    dynamic script execution fails closed. `--normalize --git-lit-ok` emits a 5th field (`1`/`0`) exempting pure read-only search/print
+//    pipelines (allowlisted `grep`/`egrep`/`fgrep`/`rg` & pipe-sink flags, zero flags & no `%n` on `printf`, zero `$` outside `'...'`, no inputRedir,
+//    redirs limited to `/dev/null` or `>&1`/`>&2`) from bare-name `GIT_*` denial in `.sh` hooks. `--readonly <role>` exposes ../roles.js.
 // 10. [Contract]: Operational classification is a READ ALLOWLIST per binary (kubectl/oc/helm/argocd/kargo/tkn): anything not
 //    a known read verb/sub-verb is 'operational', value-taking flags before the verb cannot hide it, and a dynamic verb
 //    ($VERB, "$@") is guarded like a dynamic git/gh/glab subcommand. Extend the *_READ sets to unguard a new read verb.
@@ -60,7 +64,7 @@ const os = require('os');
 const fs = require('fs');
 const path = require('path');
 const {
-  UNSAFE_WS_RE, DYN, SPLIT, EXP, isExpanded, withShellMarks,
+  UNSAFE_WS_RE, DYN, SPLIT, EXP, isExpanded, isSplittable, withShellMarks,
   decodeAnsiC, decodePrintfB, scanAnsiC, matchBacktick, isWordStart, readHeredocStart, skipHeredocBodies,
   matchBrace, matchParen, bodySubstitutions, parseShell,
 } = require('./shell-parse.js');
@@ -592,8 +596,11 @@ const GIT_BUILTINS = new Set(['status', 'log', 'diff', 'commit', 'add', 'checkou
 // `GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=alias.m GIT_CONFIG_VALUE_0=merge git m x`, `echo '[alias] m=merge' >> .git/config`.
 const CONFIG_ENV_RE = /^GIT_CONFIG(_[A-Z0-9_]*)?$/i; // GIT_CONFIG_COUNT/KEY_n/VALUE_n/PARAMETERS/GLOBAL/SYSTEM/NOSYSTEM
 const HTTP_CFG_ENV_RE = /^(WGETRC|CURL_HOME|HTTPIE_CONFIG_DIR)$/i;
-const GIT_ENV_RE = /^(HOME|XDG_CONFIG_HOME|GIT_DIR|GIT_COMMON_DIR|GIT_WORK_TREE|GIT_EXEC_PATH|GIT_TEMPLATE_DIR|GIT_SSH|GIT_SSH_COMMAND|GIT_EXTERNAL_DIFF|GIT_PAGER|GIT_SEQUENCE_EDITOR|GIT_EDITOR|GIT_ASKPASS|SSH_ASKPASS|PATH)$/i; // redirect config/programs for a git call
-const ASSIGN_ONLY_ENV_RE = /^(HOME|XDG_CONFIG_HOME|GIT_DIR|GIT_COMMON_DIR|GIT_WORK_TREE|GIT_EXEC_PATH|GIT_TEMPLATE_DIR|GIT_SSH|GIT_SSH_COMMAND|GIT_EXTERNAL_DIFF|GIT_PAGER|GIT_SEQUENCE_EDITOR|GIT_EDITOR|GIT_ASKPASS|SSH_ASKPASS)$/i; // (PATH is too common to flag alone)
+const ASSIGN_ONLY_ENV_NAMES = 'HOME|XDG_CONFIG_HOME|GIT_DIR|GIT_COMMON_DIR|GIT_WORK_TREE|GIT_EXEC_PATH|GIT_TEMPLATE_DIR|GIT_SSH|GIT_SSH_COMMAND|GIT_EXTERNAL_DIFF|GIT_PAGER|GIT_SEQUENCE_EDITOR|GIT_EDITOR|GIT_ASKPASS|SSH_ASKPASS';
+const ASSIGN_ONLY_ENV_RE = new RegExp(`^(${ASSIGN_ONLY_ENV_NAMES})$`, 'i'); // (PATH is too common to flag alone)
+// .sh hooks intentionally omit HOME/XDG_CONFIG_HOME/GIT_DIR/GIT_COMMON_DIR/GIT_WORK_TREE/PATH from bare-name
+// BLOCK_PATTERN because read-only commands legitimately reference $HOME/$PATH in paths/args while configEnvGuard guards assignments.
+const GIT_ENV_RE = new RegExp(`^(${ASSIGN_ONLY_ENV_NAMES}|PATH)$`, 'i'); // redirect config/programs for a git call
 const GIT_CFG_DANGEROUS_RE = /^(alias\.|include\.|includeif\.|credential\.|core\.|init\.|uploadpack\.|receivepack\.|remote\.|push\.|branch\..*\.merge|diff\.|difftool\.|merge\.|mergetool\.|gpg\.|fsmonitor\.|filter\.|pager\.|sequence\.|protocol\.|url\.)/i;
 const GITCFG_PATH_RE = /(\.git\/config(\.worktree)?|\.gitconfig|\.config\/git\/config|\/etc\/gitconfig|gitdir\/config)(?![\w.-])/i;
 // Programs that write to the file operands they are given.
@@ -850,7 +857,13 @@ function combineCategories(c1, c2) {
   return null;
 }
 
-const OPAQUE_FD_PATH_RE = /^(\/dev\/(stdin|fd\/)|\/proc\/[^/]+\/fd\/)/;
+const OPAQUE_FD_PATH_RE = /^(\/dev\/(stdin|fd\/)|\/proc\/[^/]+\/fd\/)/i;
+const POSIX_NOEXEC_SHELLS = new Set(['sh', 'bash', 'dash', 'ksh', 'ash', 'mksh', 'pdksh', 'zsh', 'rbash', 'rksh']);
+
+function isOpaqueScript(p) {
+  return OPAQUE_FD_PATH_RE.test(p) || OPAQUE_FD_PATH_RE.test(path.posix.normalize(p));
+}
+
 function resolveGnuLongOpt(optName, knownSet) {
   if (knownSet.has(optName)) return optName;
   if (!optName.startsWith('--') || optName.length < 3) return null;
@@ -868,14 +881,21 @@ const SHELL_BOOL_LONG = new Set([
   '--login', '--norc', '--noprofile', '--posix', '--restricted', '--verbose',
   '--noediting', '--dump-strings', '--dump-po-strings', '--debugger', '--wordexp', '--pretty-print',
 ]);
-function extractShellWrapperPayload(bin, rest, pipedStdin = false) {
+function extractShellWrapperPayload(bin, rest, pipedStdin = false, stdinArgs = false) {
   if (SHELLS.has(bin)) {
+    if (!pipedStdin && !stdinArgs && rest.length > 0 && rest.every((x) => x === '--version' || x === '--help')) return null;
     let cFlag = false;
     let sFlag = false;
+    let nFlag = false;
+    let iSeen = false;
+    let oSeen = false;
+    let longSeen = false;
+    let sawDashDash = false;
     const operands = [];
     for (let i = 0; i < rest.length; i++) {
       const a = rest[i];
       if (a === '--' || a === '-') {
+        if (a === '--') sawDashDash = true;
         if (a === '-' && !cFlag && i + 1 >= rest.length) return { kind: 'unseen' };
         operands.push(...rest.slice(i + 1));
         break;
@@ -883,12 +903,16 @@ function extractShellWrapperPayload(bin, rest, pipedStdin = false) {
       if (a.startsWith('-') || a.startsWith('+')) {
         if (DYN.test(a)) return { kind: 'unseen' };
         if (a.startsWith('--')) {
-          if (SHELL_BOOL_LONG.has(a)) continue;
+          if (SHELL_BOOL_LONG.has(a)) { longSeen = true; continue; }
           return { kind: 'unseen' };
         }
         if (/^[-+][A-Za-z]+$/.test(a)) {
           if (a.includes('c')) cFlag = true;
           if (a.includes('s')) sFlag = true;
+          if (a.includes('i')) iSeen = true;
+          if (a.includes('o') || a.includes('O')) oSeen = true;
+          if (a[0] === '-' && a.includes('n')) nFlag = true;
+          if (a[0] === '+' && a.includes('n')) nFlag = false;
           const oCount = (a.slice(1).match(/[oO]/g) || []).length;
           if (i + oCount >= rest.length) return { kind: 'unseen' };
           i += oCount;
@@ -904,10 +928,13 @@ function extractShellWrapperPayload(bin, rest, pipedStdin = false) {
     }
     if (sFlag || operands.length === 0) return { kind: 'unseen' };
     const scriptFile = operands[0];
-    if (DYN.test(scriptFile) || OPAQUE_FD_PATH_RE.test(scriptFile)) {
-      return { kind: 'unseen' };
+    if (isOpaqueScript(scriptFile) || scriptFile === '-') return { kind: 'unseen' };
+    if (!DYN.test(scriptFile)) return { kind: 'file' };
+    if (nFlag && sawDashDash && !iSeen && !oSeen && !longSeen && !pipedStdin
+      && POSIX_NOEXEC_SHELLS.has(bin) && operands.length === 1 && !isSplittable(scriptFile)) {
+      return { kind: 'file' };
     }
-    return { kind: 'file' };
+    return { kind: 'unseen' };
   }
   if (bin === 'su' || bin === 'runuser' || bin === 'script') {
     if (bin === 'script') {
@@ -1412,7 +1439,7 @@ function walkStrippedTokens(t, redirs, depth, ctx, h) {
   const preBin = t.length ? normBin(t[0]) : '';
   const preRest = t.slice(1);
   if (!h.unwrapOnly && t.stdinArgs && ((t.extras && t.extras.length) || (t.length && (
-    t.shellJoin || /\s/.test(t[0]) || extractShellWrapperPayload(preBin, preRest)
+    t.shellJoin || /\s/.test(t[0]) || extractShellWrapperPayload(preBin, preRest, pipedStdin, true)
     || preBin === 'find' || preBin === 'eval' || preBin === 'source' || preBin === '.'
     || (h.stdinHttpPre && (preBin === 'gh' || preBin === 'glab' || HTTP_CLIENTS.has(preBin)))
   )))) {
@@ -1471,7 +1498,7 @@ function walkStrippedTokens(t, redirs, depth, ctx, h) {
     }
     return h.failVal;
   }
-  const w = extractShellWrapperPayload(bin, rest, pipedStdin);
+  const w = extractShellWrapperPayload(bin, rest, pipedStdin, Boolean(t.stdinArgs));
   if (w) {
     if (w.kind === 'unseen') return h.failVal;
     if (w.kind === 'inline') return h.onString(w.script, depth + 1, pipedStdin, allAssigned);
@@ -2329,11 +2356,12 @@ const MAX_UNWRAPPED_CHARS = 131072;
 
 const UNWRAP_FAIL = Symbol('unwrap_fail');
 function collectUnwrappedNorms(str, depth = 0, out = [], state = { chars: 0, truncated: false }) {
+  if (SPLIT.cur === null) return withShellMarks(() => collectUnwrappedNorms(str, depth, out, state));
   if (depth > MAX_DEPTH || out.length >= MAX_UNWRAPPED_LINES || state.chars >= MAX_UNWRAPPED_CHARS) {
     state.truncated = true;
     return out;
   }
-  const p = withShellMarks(() => parseShell(str));
+  const p = parseShell(str);
   if (p.unsafe) {
     state.truncated = true;
     return out;
@@ -2402,7 +2430,9 @@ function collectUnwrappedNorms(str, depth = 0, out = [], state = { chars: 0, tru
     if (walkRes === UNWRAP_FAIL) state.truncated = true;
     return walkRes;
   };
-  for (const cmd of p.cmds) unwrapTokens(cmd, depth, cmd.length, Boolean(cmd.redirs?.length), Boolean(cmd.piped || cmd.inputRedir));
+  for (const cmd of p.cmds) {
+    unwrapTokens(cmd, depth, cmd.length, Boolean(cmd.redirs?.length), Boolean(cmd.piped || cmd.inputRedir));
+  }
   for (const n of p.nested) collectUnwrappedNorms(n, depth + 1, out, state);
   return out;
 }
@@ -2427,14 +2457,15 @@ if (require.main === module) {
     });
 
   } else if (process.argv[2] === '--normalize') {
-    let flatten = process.argv.includes('--flatten-newlines');
+    const flatten = process.argv.includes('--flatten-newlines');
+    const wantGitLitOk = process.argv.includes('--git-lit-ok');
     const chunks = [];
     process.stdin.on('data', (c) => chunks.push(c));
     process.stdin.on('end', () => {
       const rawBuf = Buffer.concat(chunks);
       if (rawBuf.includes(0)) process.exit(2);
       const raw = rawBuf.toString('utf8');
-      let stripped, norm, mut, truncated = false;
+      let stripped, norm, mut, gitLitOk = '0', truncated = false;
       try {
         const joined = joinContinuationsAndValidate(raw);
         stripped = canonicalizePaths(stripToolResults(joined));
@@ -2444,6 +2475,7 @@ if (require.main === module) {
         truncated = unwrapState.truncated;
         if (unwrapped.length) norm = `${norm}\n${unwrapped.join('\n')}`;
         mut = truncated ? '1' : ((hasReadOnlyHttpMutation(raw) || hasReadOnlyHttpMutation(stripped)) ? '1' : '0');
+        gitLitOk = (wantGitLitOk && !truncated && mut === '0' && isPureReadOnlySearchPrintCmd(joined) && isPureReadOnlySearchPrintCmd(stripped)) ? '1' : '0';
       } catch (e) {
         if (e && e.message === 'NUL') process.exit(2);
         process.exit(1);
@@ -2454,7 +2486,7 @@ if (require.main === module) {
       }
       if (stripped.includes('\0') || norm.includes('\0')) process.exit(2);
       if (truncated) process.exit(3);
-      process.stdout.write("OK\0" + stripped + "\0" + norm + "\0" + mut + "\0", () => process.exit(0));
+      process.stdout.write("OK\0" + stripped + "\0" + norm + "\0" + mut + (wantGitLitOk ? "\0" + gitLitOk : "") + "\0", () => process.exit(0));
     });
   } else if (process.argv[2] === '--readonly') {
     // node merge-guard.js --readonly <role>  =>  1 | 0 (shared predicate, ../roles.js)
@@ -3030,6 +3062,160 @@ function hasReadOnlyHttpMutation(str, depth = 0, inheritedPiped = false, inherit
   } catch {
     return true;
   }
+}
+
+// Default-deny GIT_* exemption for `.sh` hooks: bare-name `GIT_*` denial stays active
+// unless `--normalize --git-lit-ok` emits `gitLitOk = '1'` for pure read-only search/print
+// pipelines (`grep`/`egrep`/`fgrep`/`rg` with allowlisted flags, `echo`, `printf` without
+// flags or `%n`, optional pipe into `head`/`tail`/`wc`/`cat`/`sort`/`uniq`/`cut` with
+// allowlisted flags, zero `$` outside `'...'`, no `inputRedir`, and `c.redirs` limited to
+// `/dev/null` or `>&1`/`>&2`).
+const PURE_LIT_SEARCH_BINS = new Set(['grep', 'egrep', 'fgrep', 'rg', 'echo', 'printf']);
+const PURE_LIT_PIPE_SINKS = new Set(['head', 'tail', 'wc', 'cat', 'sort', 'uniq', 'cut']);
+
+function hasUnsafeReadOnlyLitSyntax(str) {
+  if (!str || str.length > 8192 || str.includes('\0') || str.includes('\r')) return true;
+  let quote = null;
+  let atCmdStart = true;
+  for (let i = 0; i < str.length; i++) {
+    const ch = str[i];
+    if (quote === "'") {
+      if (ch === "'") quote = null;
+      continue;
+    }
+    if (quote === '"') {
+      if (ch === '"') { quote = null; continue; }
+      if (ch === '`' || ch === '$') return true;
+      if (ch === '\\') {
+        const nxt = str[i + 1];
+        if (nxt !== '"' && nxt !== '\\' && nxt !== '|' && nxt !== 'n' && nxt !== 't') return true;
+        i++;
+        continue;
+      }
+      continue;
+    }
+    if (ch === '#' && (i === 0 || ' \t\n;|'.includes(str[i - 1]))) {
+      while (i < str.length && str[i] !== '\n') i++;
+      atCmdStart = true;
+      continue;
+    }
+    if (ch === ' ' || ch === '\t') continue;
+    if (ch === ';' || ch === '\n') { atCmdStart = true; continue; }
+    if (ch === '|') {
+      if (str[i + 1] === '|' || str[i + 1] === '&') return true;
+      atCmdStart = true;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      if (atCmdStart) return true;
+      quote = ch;
+      continue;
+    }
+    if (ch === '>') {
+      const m = str.slice(i).match(/^>(?:\s*\/dev\/null(?=$|[\s;|])|&[12](?=$|[\s;|]))/);
+      if (!m) return true;
+      i += m[0].length - 1;
+      atCmdStart = false;
+      continue;
+    }
+    if ('$`\\~(){}<&'.includes(ch)) return true;
+    atCmdStart = false;
+  }
+  return quote !== null;
+}
+
+function isSafePrintfArgs(args) {
+  const rest = args[0] === '--' ? args.slice(1) : args;
+  if (!rest.length || (args[0] !== '--' && rest[0].startsWith('-'))) return false;
+  return !/%[-+ #'0-9.*Lhjlqtz]*n/.test(rest[0].replace(/%%/g, ''));
+}
+
+function isSafeSearchArgs(bin, args) {
+  const isRg = bin === 'rg';
+  const boolShort = isRg ? /^-[acFhiIlnoqrsSuvVwxy]+$/ : /^-[EFGHhIilnoqrsUvVwxyZ]+$/;
+  const valShort = isRg ? /^-[acFhiIlnoqrsSuvVwxy]*[ABCemgtT](.*)$/ : /^-[EFGHhIilnoqrsUvVwxyZ]*[ABCem](.*)$/;
+  const boolLong = /^--(?:line-number|ignore-case|fixed-strings|extended-regexp|basic-regexp|perl-regexp|files-with-matches|files-without-match|count|only-matching|quiet|silent|no-messages|recursive|word-regexp|line-regexp|with-filename|no-filename|text|hidden|no-ignore|smart-case|case-sensitive|vimgrep|column|heading|no-heading|color(?:=(?:always|never|auto))?)$/;
+  const valLongEq = /^--(?:regexp|include|exclude|exclude-dir|max-count|after-context|before-context|context|glob|iglob|type|type-not|max-depth|max-filesize)=.+$/;
+  const valLong = /^--(?:regexp|include|exclude|exclude-dir|max-count|after-context|before-context|context|glob|iglob|type|type-not|max-depth|max-filesize)$/;
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i];
+    if (a === '--') return true;
+    if (!a.startsWith('-') || a === '-') continue;
+    if (boolShort.test(a)) continue;
+    const vm = a.match(valShort);
+    if (vm) {
+      if (!vm[1] && ++i >= args.length) return false;
+      continue;
+    }
+    if (boolLong.test(a) || valLongEq.test(a)) continue;
+    if (valLong.test(a)) {
+      if (++i >= args.length) return false;
+      continue;
+    }
+    return false;
+  }
+  return true;
+}
+
+function isSafeLitPipeSinkArgs(bin, args) {
+  if (bin === 'cat') return args.every((a) => /^-[AbeEnstTuv]+$/.test(a));
+  if (bin === 'wc') return args.every((a) => /^-[clmwL]+$/.test(a));
+  if (bin === 'uniq') return args.every((a) => /^-[cdiu]+$/.test(a));
+  if (bin === 'head' || bin === 'tail') {
+    for (let i = 0; i < args.length; i++) {
+      const a = args[i];
+      if (/^-[0-9]+$|^-[qv]+$|^-[nc][+]?[0-9]+[bkmGT]?$/.test(a)) continue;
+      if ((a === '-n' || a === '-c') && i + 1 < args.length && /^[+]?[0-9]+[bkmGT]?$/.test(args[++i])) continue;
+      return false;
+    }
+    return true;
+  }
+  if (bin === 'sort') {
+    for (let i = 0; i < args.length; i++) {
+      const a = args[i];
+      if (/^-(?:[bcdfghiMmnrsuVz]+|k[0-9][0-9.,bdfghMnrV]*)$/.test(a)) continue;
+      if (a === '-k' && i + 1 < args.length && /^[0-9][0-9.,bdfghMnrV]*$/.test(args[++i])) continue;
+      return false;
+    }
+    return true;
+  }
+  if (bin === 'cut') {
+    for (let i = 0; i < args.length; i++) {
+      const a = args[i];
+      if (/^-(?:[ns]+|[bcf][0-9,-]+|d.)$/.test(a)) continue;
+      if ((a === '-b' || a === '-c' || a === '-f') && i + 1 < args.length && /^[0-9,-]+$/.test(args[++i])) continue;
+      if (a === '-d' && i + 1 < args.length && args[++i].length === 1 && !DYN.test(args[i])) continue;
+      return false;
+    }
+    return true;
+  }
+  return false;
+}
+
+function isPureReadOnlySearchPrintCmd(str) {
+  if (hasUnsafeReadOnlyLitSyntax(str)) return false;
+  const check = () => {
+    const p = parseShell(str);
+    if (p.unsafe || p.nested.length > 0 || p.cmds.length === 0) return false;
+    for (const c of p.cmds) {
+      if (!c.length || c.inputRedir) return false;
+      if (!(c.redirs || []).every((r) => r === '/dev/null' || /^&[12]$/.test(r))) return false;
+      const bin = c[0];
+      if (isExpanded(bin) || isSplittable(bin) || !/^[a-z]+$/.test(bin)) return false;
+      if (!PURE_LIT_SEARCH_BINS.has(bin)) {
+        if (!c.piped || !PURE_LIT_PIPE_SINKS.has(bin) || !isSafeLitPipeSinkArgs(bin, c.slice(1))) return false;
+        continue;
+      }
+      if (bin === 'echo') continue;
+      if (bin === 'printf') {
+        if (!isSafePrintfArgs(c.slice(1))) return false;
+        continue;
+      }
+      if (!isSafeSearchArgs(bin, c.slice(1))) return false;
+    }
+    return true;
+  };
+  return SPLIT.cur !== null ? check() : withShellMarks(check);
 }
 
 function _hasReadOnlyHttpMutation(str, depth, inheritedPiped = false, inheritedAssigned = []) {
