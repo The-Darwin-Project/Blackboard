@@ -1,8 +1,9 @@
 // gemini-sidecar/tests/test_reviewer_shell_fp.js
 // @ai-rules:
 // 1. [Constraint]: Test-only 4-Layer Farley ATDD executable specification for evt-4bcf38e0
-//    reviewer/developer shell false positives and PR #403 Rounds 4-5 security boundaries
-//    (default-deny GIT_* + --git-lit-ok allowlist, !stdinArgs, <=512 cap, multi-operand -n).
+//    and PR #403 Round 6 (Option 1 KISS simplification): drops dynamic $var script-resolver,
+//    hardens denial reasons, keeps literal bash -n / --version / --help / pure read-only GIT_*
+//    allowlist, and isolates extractShellWrapperPayload + read-only sink mutant killers.
 // 2. [Pattern]: Layer 1: Domain Scenarios (Given/When/Then), Layer 2: ReviewerShellFpDsl,
 //    Layer 3: GuardSurfaceDriver (merge-guard.js + bash hooks), Layer 4: SUT paths.
 
@@ -117,9 +118,13 @@ class ReviewerShellFpDsl {
     assert.equal(cls.guard, true, `Expected classify().guard === true for ${command}, got ${JSON.stringify(cls)}`);
     assert.equal(ro, true, `Expected hasReadOnlyHttpMutation() === true for ${command}`);
     assert.equal(dev.json?.decision, 'deny', `Expected vm(developer) deny for ${command}, got ${dev.stdout}`);
+    assert.match(dev.json?.reason || '', /Merge REFUSED|Blocked:/, `Unexpected vm(developer) reason for ${command}: ${dev.stdout}`);
     assert.equal(sys.json?.decision, 'deny', `Expected vm(sysadmin) deny for ${command}, got ${sys.stdout}`);
+    assert.match(sys.json?.reason || '', /Merge REFUSED|Blocked:/, `Unexpected vm(sysadmin) reason for ${command}: ${sys.stdout}`);
     assert.equal(rev.json?.decision, 'deny', `Expected vm(code_reviewer) deny for ${command}, got ${rev.stdout}`);
+    assert.match(rev.json?.reason || '', /\S+/, `Expected non-empty vm(code_reviewer) reason for ${command}: ${rev.stdout}`);
     assert.equal(vr.code, 2, `Expected validate-reviewer-bash rc=2 for ${command}, got rc=${vr.code} stdout=${vr.stdout}`);
+    assert.match(vr.stderr, /Blocked:/, `Unexpected validate-reviewer-bash stderr for ${command}: ${vr.stderr}`);
   }
 
   static async assertDeniedOnReadOnlyHooks(command) {
@@ -128,35 +133,37 @@ class ReviewerShellFpDsl {
       GuardSurfaceDriver.runReviewerBash(command),
     ]);
     assert.equal(rev.json?.decision, 'deny', `Expected vm(code_reviewer) deny for ${command}, got ${rev.stdout}`);
+    assert.match(rev.json?.reason || '', /Blocked:|not on the read-only allowlist|read-only/i, `Unexpected vm(code_reviewer) reason for ${command}: ${rev.stdout}`);
     assert.equal(vr.code, 2, `Expected validate-reviewer-bash rc=2 for ${command}, got rc=${vr.code} stdout=${vr.stdout}`);
+    assert.match(vr.stderr, /Blocked:/, `Unexpected validate-reviewer-bash stderr for ${command}: ${vr.stderr}`);
   }
 }
 
 // =============================================================================
-// Layer 1: Domain Scenarios (evt-4bcf38e0 & PR #403 Round 4)
+// Layer 1: Domain Scenarios (PR #403 Round 6 Option 1 KISS)
 // =============================================================================
-describe('evt-4bcf38e0 keep-greens: benign shell inspection, syntax checks, and reads', () => {
+describe('PR #403 Round 6 keep-greens: benign shell inspection, literal -n, and reads', () => {
   const keepGreens = [
     'which yq ruby node python3 shellcheck jq curl; bash --version | head -1',
     'command -v yq jq python3 shellcheck; bash --version | head -1',
     'bash --help | head -5', 'sh --version', 'zsh --version',
-    'for f in tests/*.sh; do bash -n "$f"; done',
-    'for f in a.sh b.sh; do sh -n -- "$f"; done', 'sh -n -- "$UNSET_FILE"',
-    'for t in test_update_bundle_datadog_pin test_update_bundle_hydration test_update_bundle_image_routing; do bash tests/$t.sh > /tmp/$t.59.log 2>&1; done',
-    'S=tests/run.sh; bash "$S"',
+    'for f in a.sh b.sh; do sh -n -- "$f"; done', 'sh -n -- "$UNSET_FILE"', 'bash -n a.sh b.sh',
+    'bash -n script.sh < /dev/null', 'bash -euo pipefail -n script.sh',
+    'echo x | bash -n script.sh', 'bash -n -o pipefail script.sh',
     "grep -n \"optional: true\\|GIT_CONFIG_GLOBAL\\|cat <<'EOF'\\|chmod 700\" pipelines/update-bundle.yaml",
     'grep -n "GIT_ASKPASS\\|SSH_ASKPASS\\|GIT_SSH_COMMAND" pipelines/update-bundle.yaml',
     'grep -n "export\\|env\\|for\\|GIT_CONFIG_GLOBAL" pipelines/update-bundle.yaml',
-    'printf "see GIT_ASKPASS\\n"', 'export FOO="$BAR"', 'export "FOO=$BAR"',
-    'env FOO=bar true', 'env FOO="$BAR" git status',
+    'rg -n "GIT_CONFIG_GLOBAL" src/ | head -20', 'grep -rn "GIT_ASKPASS" src/ 2>/dev/null | wc -l',
+    'printf "see GIT_ASKPASS\\n"', 'printf "100%%n GIT_ASKPASS\\n"',
+    'export FOO="$BAR"', 'export "FOO=$BAR"', 'env FOO=bar true', 'env FOO="$BAR" git status',
     'read -r line <<< "$data"', 'read -r -p "$prompt" ans', 'read -u "$fd" line',
     'grep -n export "$f"', 'export MSG="hello $USER"', 'ls /usr/local/bin "$x"',
     'echo "Local path: $HOME"', 'grep -rn "declare" "$dir"',
-    '[ "$env" != "prod" ]', '[[ $env != prod ]]', 'bash -n a.sh b.sh',
-    'rg -n "GIT_CONFIG_GLOBAL" src/ | head -20', 'grep -rn "GIT_ASKPASS" "$dir" 2>/dev/null | wc -l',
+    '[ "$env" != "prod" ]', '[[ $env != prod ]]',
     'for ((i=$start; i<=10; i++)); do echo $i; done', '(( rc == $x && y == 2 ))', '(( i++ ))',
     'ls | xargs grep -l env', 'git ls-files | xargs grep -n "env"',
     'declare -p "$v"', 'unset "arr[0]"', 'let "x=i*2"', 'read -a arr <<< "a b"', 'getopts "ab:" opt',
+    'cat src/git_config.py', 'git diff -- src/git_config.py', 'ls lib/git_config/', 'env | grep GIT_CONFIG',
   ];
 
   for (const cmd of keepGreens) {
@@ -179,33 +186,21 @@ describe('evt-4bcf38e0 keep-greens: benign shell inspection, syntax checks, and 
   }
 });
 
-describe('PR #403 Round 4 adversarial guards: shell exec bypasses and GIT_* env mutations', () => {
+describe('PR #403 Round 6 adversarial guards: mutant killers, dynamic scripts, and GIT_* sinks', () => {
   const guardedAllSurfaces = [
-    'echo "git merge main" | bash --version', 'bash --version -c "git merge main"', 'bash -c "git merge main" --version',
-    'bash -n +n -c "git merge main"', 'sh -n -o posix -- a.sh', 'sh -n -i -- a.sh',
-    'for f in tests/*.sh; do bash -ni "$f"; done', 'bash -n $UNQUOTED_SPLIT', 'bash -n /dev/stdin', 'f=-i; bash -n "$f"',
-    "printf -v a '%.0s+n' x; bash -n \"$a\" -c \"git merge main\"", 'a=tests/run.sh; bash -n "$a" extra.sh',
-    'for f in *.sh; do bash "$f"; done', 'S="-c"; bash "$S"', 'S="/dev/stdin"; bash "$S"', 'bash "$UNSET_SCRIPT"',
-    'f=tests/run.sh; bash $f', 'a=tests/run.sh; bash "$a-c"', 'a=tests/run.sh bash "$a"',
-    'env a=tests/run.sh bash "$a"', 'a=tests/run.sh true; bash "$a"', 'bash "$a"; a=tests/run.sh',
-    '(a=tests/run.sh); bash "$a"', 'false && a=tests/run.sh; bash "$a"', 'a=tests/run.sh; g(){ local a; bash "$a"; }; g',
-    'a=tests/run.sh; bash -c \'bash "$a"\'', 'a=tests/run.sh; unset a; bash "$a"',
-    'a=tests/run.sh; for i in 1 2; do bash "$a"; a=-c; done',
-    "printf -v a '%.0s-c' x; bash \"$a\" \"git merge main\"",
-    'false && e=x; a="$e-c"; bash "$a" "git merge main"', 'a="$e-c"; e=x; bash "$a" "git merge main"',
-    'function f { a=-c; }; f; bash "$a" "git merge main"', 'a=-c export a; false && a=x; bash "$a" "git merge main"',
-    'OLDPWD=-c; a=~-; bash "$a" "git merge main"', '_=x; : -c; a="$_"; bash "$a" "git merge main"',
-    'declare -l a=/PROC/SELF/FD/3; bash "$a" 3<<<"git merge main"',
-    'a=tests/run.sh; read "$n"; bash "$a"', 'a=tests/run.sh; declare $opt r=a; bash "$a"',
-    't=proc/self/fd/3; bash /$t', 't=dev/fd/3; bash /$t',
+    'echo "git merge main" | bash --version', 'xargs -a a.txt -I--version bash --version',
+    'xargs -I --help sh --help', 'bash --version -c "git merge main"', 'bash -c "git merge main" --version',
+    'for f in tests/*.sh; do bash -n "$f"; done', 'sh -n -i -- "$f"', 'sh -n -o posix -- "$f"',
+    'bash --debugger -n -- "$f"', 'bash -n +n -- "$f"', 'echo "git merge main" | bash -n -- "$f"',
+    'xargs -I{} bash -n -- "$f"', 'csh -n -- "$f"', 'bash -n -- "$f" extra.sh',
+    'bash -n -- $UNQUOTED_SPLIT', 'bash -n -- "$@"', 'bash -n /dev/stdin', 'bash -n -',
+    'S=tests/run.sh; bash "$S"', 'for t in a b; do bash tests/$t.sh; done', 'bash "$UNSET_SCRIPT"',
+    'a=-c bash -c \'"a=x.sh"; bash "$a" "git push origin main"\'',
+    'env a=-c bash -c \'a""=x.sh; bash "$a" "git merge main"\'',
+    'a=-; ac=x.sh; bash "$a"c "git merge main"',
+    'SHELL=-c rbash -c \'SHELL=x.sh; bash "$SHELL" "git push origin main"\'',
     'GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=alias.m GIT_CONFIG_VALUE_0=merge git m x',
-    'xargs -a a.txt -I--version bash --version', 'xargs -I --help sh --help',
-    'for f in tests/*.sh; do bash -n +n "$f"; done', 'for f in tests/*.sh; do bash "$f"; done',
-    'HOME=tests/run.sh; bash "$HOME"', 'UID=tests/run.sh; bash "$UID"',
-    `A=${'a'.repeat(200)}; B=${'b'.repeat(200)}; C=${'c'.repeat(200)}; bash "tests/$A/$B/$C.sh"`,
-    'a=tests/run.sh; coproc p { echo hi; }; bash "$a"', 'a=tests/run.sh; export -n a; bash "$a"',
-    'a=tests/run.sh; declare +n a; bash "$a"', 'a=tests/run.sh; trap "$dyn" DEBUG; bash "$a"',
-    'a=tests/run.sh; . ./env.sh; bash "$a"', '"for" f in a.sh; do bash -n "$f"; done',
+    'GIT_CONFIG=/tmp/evil git status',
   ];
 
   for (const cmd of guardedAllSurfaces) {
@@ -234,12 +229,14 @@ describe('PR #403 Round 4 adversarial guards: shell exec bypasses and GIT_* env 
     'python3 -c \'import os; os.environ.update({"GIT_ASKPASS": "/tmp/x"})\'',
     'node -e \'Object.assign(process.env, {GIT_SSH_COMMAND: "/tmp/x"})\'',
     'ruby -e \'ENV.store("GIT_ASKPASS", "/tmp/x")\'',
-    'env -u GIT_CONFIG_NOSYSTEM git status', 'GIT_CONFIG=/tmp/evil git status',
-    'printf -v out "GIT_ASKPASS"', 'rg --pre ./evil.sh GIT_ASKPASS .',
-    'echo "GIT_ASKPASS" > /tmp/out', 'echo "${GIT_ASKPASS:=/tmp/x}"',
-    'echo GIT_ASKPASS | sort --compress-program=sh',
-    'echo GIT_ASKPASS | sort -o /tmp/evil',
-    'echo GIT_ASKPASS | uniq - /tmp/evil',
+    'env -u GIT_CONFIG_NOSYSTEM git status', 'printf -v out "GIT_ASKPASS"',
+    'rg --pre ./evil.sh GIT_ASKPASS .', 'echo "GIT_ASKPASS" > /tmp/out', 'echo "${GIT_ASKPASS:=/tmp/x}"',
+    'echo GIT_ASKPASS | sort --compress-program=sh', 'echo GIT_ASKPASS | sort -o /tmp/evil', 'echo GIT_ASKPASS | uniq - /tmp/evil',
+    'grep -f /tmp/pats GIT_ASKPASS .', 'grep --file=/tmp/pats GIT_ASKPASS .', 'grep -e -- -f /tmp/pats GIT_ASKPASS .',
+    'rg -e -- --pre ./evil.sh GIT_ASKPASS .', 'rg --hostname-bin=sh GIT_ASKPASS .', 'rg $Z--pre=./evil.sh GIT_ASKPASS .',
+    'printf $Z-v GIT_PAGER ./x.sh', 'grep -n "GIT_ASKPASS" "$dir"',
+    'printf "abc%n" GIT_ASKPASS', 'printf "abc%ln" GIT_ASKPASS', "printf \"%'n\" GIT_ASKPASS",
+    'echo GIT_ASKPASS | tail -f', 'echo GIT_ASKPASS | cut -f1 /tmp/evil',
   ];
 
   for (const cmd of guardedReadOnlyHooks) {

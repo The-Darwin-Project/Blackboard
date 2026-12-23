@@ -258,7 +258,7 @@ BLOCK_PATTERN+="|\\b(git-credential-[a-zA-Z0-9_-]+)\\b|([^[:space:]]*/)?git-cred
 BLOCK_PATTERN+="|(^|[^[:alnum:]_])(\\.?gh(-real)?|glab)([[:space:]]+-[^[:space:]]+([[:space:]]+[^[:space:]]+)?)*[[:space:]]+auth\\b"
 # Git alias and config injection bypasses
 BLOCK_PATTERN+='|\bgit\s+.*(-c\s*(alias\b|credential\b|include\b|includeIf\b|core\.|init\.|uploadpack\b|receivepack\b|remote\.|push\.|branch\.[^[:space:]]*\.merge|diff\.|difftool\.|merge\.|mergetool\.|gpg\.|fsmonitor\.|filter\.|pager\.|sequence\.|protocol\.|url\.)|--config-env\b|--exec-path([=\s]|$)|--(upload|receive)-pack([=\s]|$)|--exec([=\s]|$)|\bclone\b[^;&|\`]*[[:space:]](-[A-Za-z0-9]*[cu]|--config([=\s]|$)|--template([=\s]|$))|\bsend-pack\b)'
-[ "$GIT_LIT_OK" != "1" ] && BLOCK_PATTERN+='|(^|[^[:alnum:]_]|-v)(GIT_CONFIG_|(GIT_CONFIG|GIT_TEMPLATE_DIR|GIT_SSH(_COMMAND)?|GIT_EXEC_PATH|GIT_EXTERNAL_DIFF|GIT_PAGER|GIT_SEQUENCE_EDITOR|GIT_EDITOR|GIT_ASKPASS|SSH_ASKPASS)($|[^[:alnum:]_]))'
+[ "$GIT_LIT_OK" != "1" ] && BLOCK_PATTERN+='|(^|[^[:alnum:]_]|-v)(GIT_CONFIG_|(GIT_TEMPLATE_DIR|GIT_SSH(_COMMAND)?|GIT_EXEC_PATH|GIT_EXTERNAL_DIFF|GIT_PAGER|GIT_SEQUENCE_EDITOR|GIT_EDITOR|GIT_ASKPASS|SSH_ASKPASS)($|[^[:alnum:]_]))'
 # Config and hook file redirection/writes or copy/moves
 BLOCK_PATTERN+='|((>>?|>[[:space:]]*[|])|\btee([[:space:]]+-[a-zA-Z]+)*)[[:space:]]*[^[:space:]]*(\.git/config|\.gitconfig|\.git/hooks|\.(bashrc|profile|bash_profile|zshrc)(\b|$)|\.curlrc|\.wgetrc|\.config/curl\b|('"${_HOME_GROUP}"'/\.(claude|gemini)(\b|/)))|\b(cp|mv|install|ln)\b.*(\.git/config|\.gitconfig|\.git/hooks|\.(bashrc|profile|bash_profile|zshrc)(\b|$)|\.curlrc|\.wgetrc|\.config/curl\b|('"${_HOME_GROUP}"'/\.(claude|gemini)(\b|/)))'
 # Raw reverse-shell pseudo-devices
