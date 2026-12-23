@@ -8,7 +8,7 @@
 //    unambiguous long-option prefix/case canonicalization (ubi9 curl 7.76+ & 8.x), guard merge/ref/contents endpoints.
 // 3. [Export]: isProtected(), positionals(), scanHttpClient(), isReadMethod(), hasOpaqueTarget(),
 //    isUnsafeDynamicApiTarget(), httpGuard(), ghGlabSubcmdGuard(), apiArgScan(), isGqlOpaque(),
-//    isGraphqlEndpoint(), apiShellGuard(), evaluateApiCall(), parseAssignedEntries(), and expandVarCandidates().
+//    isGraphqlEndpoint(), apiShellGuard(), and evaluateApiCall().
 'use strict';
 
 const { DYN, isSplittable, isExpanded } = require('./shell-parse.js');
@@ -446,7 +446,7 @@ function parseAssignedEntries(assignedValues) {
     if (!name) return;
     const prev = map.get(name) || [];
     const next = isAppend
-      ? [...prev, val, ...prev.map((p) => (p.length + val.length > MAX_VAR_EXPAND_LEN ? '$SUBST' : p + val))]
+      ? [...prev, ...(prev.length ? prev.map((p) => (p.length + val.length > MAX_VAR_EXPAND_LEN ? '$SUBST' : p + val)) : [val])]
       : [...prev, val];
     const dedup = [];
     for (const c of next) {
@@ -976,5 +976,4 @@ module.exports = {
   isProtected, positionals, scanHttpClient, isReadMethod,
   hasOpaqueTarget, isUnsafeDynamicApiTarget, httpGuard, ghGlabSubcmdGuard,
   apiArgScan, isGqlOpaque, isGraphqlEndpoint, apiShellGuard, evaluateApiCall,
-  parseAssignedEntries, expandVarCandidates,
 };
