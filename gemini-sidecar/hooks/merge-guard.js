@@ -4,7 +4,7 @@
 // 1. [Pattern]: Classifier helper for validate-mutations.sh. Reads the PreToolUse JSON on stdin and prints
 //    ONE line: `OK|||<tool>|||<guard 0|1|2>|||<readok 0|1>|||<shell command>` or `__MALFORMED__`.
 //    Modes: `--hook` emits `\0`-delimited `OK|||<tool>|||<guard>|||<readok>|||<cmd>\0[raw\0resolved\0]` (or `__MALFORMED__\0`);
-//    `--normalize [--flatten-newlines]` emits `OK\0<stripped>\0<norm>\0<mut>\0` (exits 0=OK, 1=error, 2=NUL, 3=truncated);
+//    `--normalize [--flatten-newlines] [--git-lit-ok]` emits `OK\0<stripped>\0<norm>\0<mut>[\0<gitLitOk>]\0` (exits 0=OK, 1=error, 2=NUL, 3=truncated);
 //    `--redact [--] <cmd>|stdin` prints redacted shell text; `--json`, `--verdict`, and `--readonly <role>` share engines.
 //    guard=1  -> category 'git_merge': the call can merge / write to a default branch. Needs approved === true AND
 //                approved_mr_sha === live HEAD, for ANY role.
@@ -49,10 +49,11 @@
 //    WRAP covers sudo/doas/env(-S payloads)/xargs/parallel/ionice/taskset/chrt/flock(pre+post-lock -c)/chroot/nsenter/unshare/watch/busybox/coproc;
 //    GNU long options in WRAP resolve via resolveGnuLongOpt() and fail closed on unknown/ambiguous `--` prefixes;
 //    xargs/parallel set stdinArgs (gh/glab/http always guarded; git guarded unless XARGS_GIT_OK subcommand);
-//    su/script -c, `sudo -s 'cmd'`, and `bash -s` are handled in analyzeTokens. Non-piped shell `--version`/`--help`,
-//    POSIX `-n` noexec checks (`--` single operand or resolved `.sh` literal/glob without `-i`/`-o`/`-O`/`-c`/`-s`/stdin),
-//    strict whole-command pure-literal script variable resolution (`VAR=lit` / `for VAR in lit...`), and token-level
-//    readOnlyGitBuiltinGuard inside hasReadOnlyHttpMutation handle reviewer shell checks. `--readonly <role>` exposes ../roles.js.
+//    su/script -c, `sudo -s 'cmd'`, and `bash -s` are handled in analyzeTokens. Non-piped, non-stdinArgs shell `--version`/`--help`,
+//    POSIX `-n` noexec checks (multi-operand literal or single `--`/resolved `.sh` literal/glob without `-i`/`-o`/`-O`/`-c`/`-s`/stdin/stdinArgs),
+//    and strict whole-command <=512-char pure-literal script variable resolution (`VAR=lit` / `for VAR in lit...`) handle reviewer shell checks.
+//    `--normalize --git-lit-ok` emits a 5th field (`1`/`0`) exempting pure read-only search/print pipelines from bare-name `GIT_*` denial in `.sh` hooks.
+//    `--readonly <role>` exposes ../roles.js.
 // 10. [Contract]: Operational classification is a READ ALLOWLIST per binary (kubectl/oc/helm/argocd/kargo/tkn): anything not
 //    a known read verb/sub-verb is 'operational', value-taking flags before the verb cannot hide it, and a dynamic verb
 //    ($VERB, "$@") is guarded like a dynamic git/gh/glab subcommand. Extend the *_READ sets to unguard a new read verb.
@@ -595,8 +596,8 @@ const GIT_BUILTINS = new Set(['status', 'log', 'diff', 'commit', 'add', 'checkou
 // `GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=alias.m GIT_CONFIG_VALUE_0=merge git m x`, `echo '[alias] m=merge' >> .git/config`.
 const CONFIG_ENV_RE = /^GIT_CONFIG(_[A-Z0-9_]*)?$/i; // GIT_CONFIG_COUNT/KEY_n/VALUE_n/PARAMETERS/GLOBAL/SYSTEM/NOSYSTEM
 const HTTP_CFG_ENV_RE = /^(WGETRC|CURL_HOME|HTTPIE_CONFIG_DIR)$/i;
-const GIT_ENV_RE = /^(HOME|XDG_CONFIG_HOME|GIT_DIR|GIT_COMMON_DIR|GIT_WORK_TREE|GIT_EXEC_PATH|GIT_TEMPLATE_DIR|GIT_SSH|GIT_SSH_COMMAND|GIT_EXTERNAL_DIFF|GIT_PAGER|GIT_SEQUENCE_EDITOR|GIT_EDITOR|GIT_ASKPASS|SSH_ASKPASS|PATH)$/i; // redirect config/programs for a git call
 const ASSIGN_ONLY_ENV_RE = /^(HOME|XDG_CONFIG_HOME|GIT_DIR|GIT_COMMON_DIR|GIT_WORK_TREE|GIT_EXEC_PATH|GIT_TEMPLATE_DIR|GIT_SSH|GIT_SSH_COMMAND|GIT_EXTERNAL_DIFF|GIT_PAGER|GIT_SEQUENCE_EDITOR|GIT_EDITOR|GIT_ASKPASS|SSH_ASKPASS)$/i; // (PATH is too common to flag alone)
+const GIT_ENV_RE = new RegExp(`^(${ASSIGN_ONLY_ENV_RE.source.slice(2, -2)}|PATH)$`, 'i'); // redirect config/programs for a git call
 const GIT_CFG_DANGEROUS_RE = /^(alias\.|include\.|includeif\.|credential\.|core\.|init\.|uploadpack\.|receivepack\.|remote\.|push\.|branch\..*\.merge|diff\.|difftool\.|merge\.|mergetool\.|gpg\.|fsmonitor\.|filter\.|pager\.|sequence\.|protocol\.|url\.)/i;
 const GITCFG_PATH_RE = /(\.git\/config(\.worktree)?|\.gitconfig|\.config\/git\/config|\/etc\/gitconfig|gitdir\/config)(?![\w.-])/i;
 // Programs that write to the file operands they are given.
@@ -855,7 +856,11 @@ function combineCategories(c1, c2) {
 
 const OPAQUE_FD_PATH_RE = /^(\/dev\/(stdin|fd\/)|\/proc\/[^/]+\/fd\/)/i;
 const POSIX_NOEXEC_SHELLS = new Set(['sh', 'bash', 'dash', 'ksh', 'ash', 'mksh', 'pdksh', 'zsh', 'rbash', 'rksh']);
-const UNSAFE_SCRIPT_VAR_RE = /^(_|HOME|PWD|OLDPWD|PATH|CDPATH|IFS|ENV|BASH_ENV|SHELLOPTS|BASHOPTS|GLOBIGNORE|FIGNORE|EXECIGNORE|HOSTFILE|INPUTRC|REPLY|OPTARG|OPTIND|RANDOM|SRANDOM|SECONDS|LINENO|BASH[A-Za-z0-9_]*|FUNCNAME|PIPESTATUS|MAPFILE|EPOCH[A-Za-z0-9_]*|HISTCMD|COMP_[A-Za-z0-9_]*|DIRSTACK|GROUPS|OSTYPE|HOSTTYPE|MACHTYPE)$/;
+// Whole-command pure-literal script grammar: only accepts flat commands composed of standalone
+// VAR=literal assignments, `for VAR in literal...; do ...; done`, and shell/echo/true/: calls
+// with zero subshells, pipelines, input redirections, unsafe runtime vars, or globbing on exec.
+// Any construct outside this grammar returns null so dynamic script paths fail closed.
+const UNSAFE_SCRIPT_VAR_RE = /^(_|UID|EUID|PPID|BASHPID|SHLVL|HOME|PWD|OLDPWD|PATH|CDPATH|IFS|ENV|BASH_ENV|SHELLOPTS|BASHOPTS|GLOBIGNORE|FIGNORE|EXECIGNORE|HOSTFILE|INPUTRC|REPLY|OPTARG|OPTIND|RANDOM|SRANDOM|SECONDS|LINENO|BASH[A-Za-z0-9_]*|FUNCNAME|PIPESTATUS|MAPFILE|EPOCH[A-Za-z0-9_]*|HISTCMD|COMP_[A-Za-z0-9_]*|DIRSTACK|GROUPS|OSTYPE|HOSTTYPE|MACHTYPE)$/;
 const SIMPLE_VAR_RE = /^\$(?:\{[A-Za-z_][A-Za-z0-9_]*\}|[A-Za-z_][A-Za-z0-9_]*)$/;
 const SIMPLE_VAR_PREFIX_RE = /^\$(?:\{[A-Za-z_][A-Za-z0-9_]*\}|[A-Za-z_][A-Za-z0-9_]*)/;
 const SIMPLE_VAR_GLOBAL_RE = /\$(?:\{([A-Za-z_][A-Za-z0-9_]*)\}|([A-Za-z_][A-Za-z0-9_]*))/g;
@@ -884,6 +889,7 @@ function hasDisallowedLiteralGrammarSyntax(str) {
       wordStart = true;
       continue;
     }
+    if ((ch === '"' || ch === "'") && /^(["'])(?:for|do|done)\1(?=$|[\s;])/.test(str.slice(i))) return true;
     if (ch === "'") { quote = "'"; wordStart = false; continue; }
     if (ch === '"') { quote = '"'; wordStart = false; continue; }
     if (ch === ' ' || ch === '\t' || ch === '\r' || ch === ';' || ch === '\n') { wordStart = true; continue; }
@@ -1014,7 +1020,11 @@ function resolveSafeLiteralScript(scriptFile, splittable, allowShGlob, entries, 
     const vRe = new RegExp(`\\$(?:\\{${v}\\}|${v}(?![A-Za-z0-9_]))`, 'g');
     const next = [];
     for (const p of paths) {
-      for (const val of vals) next.push(p.replace(vRe, () => val));
+      for (const val of vals) {
+        const replaced = p.replace(vRe, () => val);
+        if (replaced.length > 512) return false;
+        next.push(replaced);
+      }
     }
     paths = next;
     if (paths.length > 32) return false;
@@ -1039,9 +1049,9 @@ const SHELL_BOOL_LONG = new Set([
   '--login', '--norc', '--noprofile', '--posix', '--restricted', '--verbose',
   '--noediting', '--dump-strings', '--dump-po-strings', '--debugger', '--wordexp', '--pretty-print',
 ]);
-function extractShellWrapperPayload(bin, rest, pipedStdin = false, litCtx = null) {
+function extractShellWrapperPayload(bin, rest, pipedStdin = false, litCtx = null, stdinArgs = false) {
   if (SHELLS.has(bin)) {
-    if (!pipedStdin && rest.length > 0 && rest.every((x) => x === '--version' || x === '--help')) return null;
+    if (!pipedStdin && !stdinArgs && rest.length > 0 && rest.every((x) => x === '--version' || x === '--help')) return null;
     let cFlag = false;
     let sFlag = false;
     let nFlag = false;
@@ -1088,9 +1098,14 @@ function extractShellWrapperPayload(bin, rest, pipedStdin = false, litCtx = null
     if (isOpaqueScript(scriptFile) || scriptFile === '-') return { kind: 'unseen' };
     const splittable = isSplittable(scriptFile);
     if (nFlag) {
-      if (!iSeen && !oSeen && !pipedStdin && POSIX_NOEXEC_SHELLS.has(bin) && operands.length === 1 && !splittable) {
-        if (sawDashDash || !DYN.test(scriptFile)) return { kind: 'file' };
-        if (litCtx && resolveSafeLiteralScript(scriptFile, false, true, litCtx.getEnv(), litCtx.cmdIdx)) return { kind: 'file' };
+      if (!iSeen && !oSeen && !pipedStdin && !stdinArgs && POSIX_NOEXEC_SHELLS.has(bin)) {
+        if (operands.every((op) => op && op !== '-' && !isOpaqueScript(op) && !isSplittable(op) && !DYN.test(op))) {
+          return { kind: 'file' };
+        }
+        if (operands.length === 1 && !splittable) {
+          if (sawDashDash) return { kind: 'file' };
+          if (litCtx && resolveSafeLiteralScript(scriptFile, false, true, litCtx.getEnv(), litCtx.cmdIdx)) return { kind: 'file' };
+        }
       }
       return { kind: 'unseen' };
     }
@@ -1664,7 +1679,7 @@ function walkStrippedTokens(t, redirs, depth, ctx, h) {
     }
     return h.failVal;
   }
-  const w = extractShellWrapperPayload(bin, rest, pipedStdin, !t.stdinArgs ? litCtx : null);
+  const w = extractShellWrapperPayload(bin, rest, pipedStdin, !t.stdinArgs ? litCtx : null, Boolean(t.stdinArgs));
   if (w) {
     if (w.kind === 'unseen') return h.failVal;
     if (w.kind === 'inline') return h.onString(w.script, depth + 1, pipedStdin, allAssigned);
@@ -2626,14 +2641,15 @@ if (require.main === module) {
     });
 
   } else if (process.argv[2] === '--normalize') {
-    let flatten = process.argv.includes('--flatten-newlines');
+    const flatten = process.argv.includes('--flatten-newlines');
+    const wantGitLitOk = process.argv.includes('--git-lit-ok');
     const chunks = [];
     process.stdin.on('data', (c) => chunks.push(c));
     process.stdin.on('end', () => {
       const rawBuf = Buffer.concat(chunks);
       if (rawBuf.includes(0)) process.exit(2);
       const raw = rawBuf.toString('utf8');
-      let stripped, norm, mut, truncated = false;
+      let stripped, norm, mut, gitLitOk = '0', truncated = false;
       try {
         const joined = joinContinuationsAndValidate(raw);
         stripped = canonicalizePaths(stripToolResults(joined));
@@ -2643,6 +2659,7 @@ if (require.main === module) {
         truncated = unwrapState.truncated;
         if (unwrapped.length) norm = `${norm}\n${unwrapped.join('\n')}`;
         mut = truncated ? '1' : ((hasReadOnlyHttpMutation(raw) || hasReadOnlyHttpMutation(stripped)) ? '1' : '0');
+        gitLitOk = (wantGitLitOk && !truncated && mut === '0' && isPureReadOnlyGitLiteralCmd(joined) && isPureReadOnlyGitLiteralCmd(stripped)) ? '1' : '0';
       } catch (e) {
         if (e && e.message === 'NUL') process.exit(2);
         process.exit(1);
@@ -2653,7 +2670,7 @@ if (require.main === module) {
       }
       if (stripped.includes('\0') || norm.includes('\0')) process.exit(2);
       if (truncated) process.exit(3);
-      process.stdout.write("OK\0" + stripped + "\0" + norm + "\0" + mut + "\0", () => process.exit(0));
+      process.stdout.write("OK\0" + stripped + "\0" + norm + "\0" + mut + (wantGitLitOk ? "\0" + gitLitOk : "") + "\0", () => process.exit(0));
     });
   } else if (process.argv[2] === '--readonly') {
     // node merge-guard.js --readonly <role>  =>  1 | 0 (shared predicate, ../roles.js)
@@ -3231,99 +3248,152 @@ function hasReadOnlyHttpMutation(str, depth = 0, inheritedPiped = false, inherit
   }
 }
 
-const RO_GIT_VARS_SRC = 'GIT_CONFIG_[A-Za-z0-9_]*|GIT_TEMPLATE_DIR|GIT_SSH(?:_COMMAND)?|GIT_EXEC_PATH|GIT_EXTERNAL_DIFF|GIT_PAGER|GIT_SEQUENCE_EDITOR|GIT_EDITOR|GIT_ASKPASS|SSH_ASKPASS';
-const RO_GIT_ENV_RE = new RegExp(`^(?:${RO_GIT_VARS_SRC})$`, 'i');
-const RO_GIT_ENV_INLINE_RE = new RegExp(`\\b(?:${RO_GIT_VARS_SRC})\\b`, 'i');
-const RO_DEFAULT_EXPAND_RE = new RegExp(`\\$\\{(?:![^}]*|(?:${RO_GIT_VARS_SRC})(?:\\[[^\\]]*\\])?):?=`, 'i');
+// Default-deny GIT_* exemption for `.sh` hooks: bare-name `GIT_*` denial stays active
+// unless `--normalize --git-lit-ok` emits `gitLitOk = '1'` for pure read-only search/print
+// pipelines (`grep`/`egrep`/`fgrep`/`rg`/`echo`/`printf` without flags, optional pipe into
+// `head`/`tail`/`wc`/`cat`/`sort`/`uniq`/`cut`, zero subshells/substitutions/assignments/redirects
+// beyond `/dev/null` or `>&1`/`>&2`).
+const PURE_LIT_SEARCH_BINS = new Set(['grep', 'egrep', 'fgrep', 'rg', 'echo', 'printf']);
+const PURE_LIT_PIPE_SINKS = new Set(['head', 'tail', 'wc', 'cat', 'sort', 'uniq', 'cut']);
+const PURE_LIT_VAR_RE = /^\$(?:\{([A-Za-z_][A-Za-z0-9_]*)\}|([A-Za-z_][A-Za-z0-9_]*))/;
 
-function readOnlyGitBuiltinGuard(bin, rest, depth, getAssigned) {
-  if (ENV_BUILTINS.has(bin) || bin === 'unset') {
-    let isNameref = false;
-    let stopFlags = false;
-    for (let i = 0; i < rest.length; i++) {
-      const a = rest[i];
-      if (!stopFlags && a === '--') { stopFlags = true; continue; }
-      if (!stopFlags && /^[-+][A-Za-z0-9]/.test(a)) {
-        if (DYN.test(a)) return true;
-        if ((bin === 'declare' || bin === 'typeset' || bin === 'local') && /^[-+][A-Za-z]*n/.test(a)) isNameref = true;
+function hasUnsafeReadOnlyLitSyntax(str) {
+  if (!str || str.length > 8192 || str.includes('\0') || str.includes('\r')) return true;
+  const badVar = (vn) => (
+    UNSAFE_SCRIPT_VAR_RE.test(vn) || CONFIG_ENV_RE.test(vn) || HTTP_CFG_ENV_RE.test(vn) || GIT_ENV_RE.test(vn)
+  );
+  let quote = null;
+  let atCmdStart = true;
+  for (let i = 0; i < str.length; i++) {
+    const ch = str[i];
+    if (quote === "'") {
+      if (ch === "'") quote = null;
+      continue;
+    }
+    if (quote === '"') {
+      if (ch === '"') { quote = null; continue; }
+      if (ch === '`') return true;
+      if (ch === '\\') {
+        const nxt = str[i + 1];
+        if (nxt !== '"' && nxt !== '\\' && nxt !== '|' && nxt !== 'n' && nxt !== 't') return true;
+        i++;
         continue;
       }
-      if (!stopFlags && (a.startsWith('-') || a.startsWith('+')) && DYN.test(a)) return true;
-      const eq = a.indexOf('=');
-      const lhs = eq >= 0 ? a.slice(0, eq) : a;
-      if (DYN.test(lhs) || RO_GIT_ENV_RE.test(lhs.replace(/\[.*/, '').replace(/\+$/, ''))) return true;
-      if (isNameref) {
-        if (eq >= 0) {
-          const rhs = a.slice(eq + 1);
-          if (DYN.test(rhs) || RO_GIT_ENV_RE.test(rhs.replace(/\[.*/, ''))) return true;
-        } else {
-          const name = lhs.replace(/\[.*/, '').replace(/\+$/, '');
-          const vals = getAssigned().filter((x) => assignName(x) === name);
-          if (vals.some((x) => {
-            const xi = x.indexOf('=');
-            const xv = xi >= 0 ? x.slice(xi + 1) : '';
-            return DYN.test(xv) || RO_GIT_ENV_INLINE_RE.test(xv);
-          })) return true;
-        }
+      if (ch === '$') {
+        const m = str.slice(i).match(PURE_LIT_VAR_RE);
+        if (!m || badVar(m[1] || m[2])) return true;
+        i += m[0].length - 1;
       }
+      continue;
     }
-    return false;
-  }
-  if (bin === 'read' || bin === 'mapfile' || bin === 'readarray') {
-    const isRead = bin === 'read';
-    const valuedShort = isRead ? 'dinNptu' : 'dnOsuCc';
-    let i = 0;
-    for (; i < rest.length; i++) {
-      const a = rest[i];
-      if (a === '--') { i++; break; }
-      if (!a.startsWith('-') || a === '-') break;
-      if (DYN.test(a)) return true;
-      const chs = a.slice(1);
-      for (let j = 0; j < chs.length; j++) {
-        const ch = chs[j];
-        if (!valuedShort.includes(ch)) continue;
-        const attached = chs.slice(j + 1);
-        const val = attached || rest[++i];
-        if (isRead && ch === 'a') {
-          if (!val || DYN.test(val) || RO_GIT_ENV_RE.test(val.replace(/\[.*/, ''))) return true;
-        } else if (!isRead && ch === 'C') {
-          if (!val || hasReadOnlyHttpMutation(val, depth + 1)) return true;
-        }
-        break;
+    if (ch === '#' && (i === 0 || ' \t\n;|'.includes(str[i - 1]))) {
+      while (i < str.length && str[i] !== '\n') i++;
+      atCmdStart = true;
+      continue;
+    }
+    if (ch === ' ' || ch === '\t') continue;
+    if (ch === ';' || ch === '\n') { atCmdStart = true; continue; }
+    if (ch === '|') {
+      if (str[i + 1] === '|' || str[i + 1] === '&') return true;
+      atCmdStart = true;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      if (atCmdStart) return true;
+      quote = ch;
+      continue;
+    }
+    if (ch === '$') {
+      if (str[i + 1] === "'" || str[i + 1] === '"') return true;
+      const m = str.slice(i).match(PURE_LIT_VAR_RE);
+      if (!m || badVar(m[1] || m[2])) return true;
+      i += m[0].length - 1;
+      atCmdStart = false;
+      continue;
+    }
+    if (ch === '>') {
+      const m = str.slice(i).match(/^>(?:\s*\/dev\/null(?=$|[\s;|])|&[12](?=$|[\s;|]))/);
+      if (!m) return true;
+      i += m[0].length - 1;
+      atCmdStart = false;
+      continue;
+    }
+    if (ch === '&') {
+      if (i > 0 && str[i - 1] === '>' && (str[i + 1] === '1' || str[i + 1] === '2') && !/[0-9&]/.test(str[i + 2] || '')) {
+        i++;
+        atCmdStart = false;
+        continue;
       }
+      return true;
     }
-    for (; i < rest.length; i++) {
-      const a = rest[i];
-      if (DYN.test(a) || RO_GIT_ENV_RE.test(a.replace(/\[.*/, ''))) return true;
+    if ('`\\~(){}<'.includes(ch)) return true;
+    atCmdStart = false;
+  }
+  return quote !== null;
+}
+
+function isSafeLitPipeSinkArgs(bin, args) {
+  if (bin === 'cat') return args.every((a) => /^-[AbeEnstTuv]+$/.test(a));
+  if (bin === 'wc') return args.every((a) => /^-[clmwL]+$/.test(a));
+  if (bin === 'uniq') return args.every((a) => /^-[cdiu]+$/.test(a));
+  if (bin === 'head' || bin === 'tail') {
+    for (let i = 0; i < args.length; i++) {
+      const a = args[i];
+      if (/^-[0-9]+$|^-[qv]+$|^-[nc][+]?[0-9]+[bkmGT]?$/.test(a)) continue;
+      if ((a === '-n' || a === '-c') && i + 1 < args.length && /^[+]?[0-9]+[bkmGT]?$/.test(args[++i])) continue;
+      return false;
     }
-    return false;
+    return true;
   }
-  if (bin === 'printf') {
-    for (let i = 0; i < rest.length; i++) {
-      const a = rest[i];
-      if (a === '--' || !a.startsWith('-')) break;
-      if (DYN.test(a)) return true;
-      if (a === '-v') {
-        const tgt = rest[++i];
-        if (!tgt || DYN.test(tgt) || RO_GIT_ENV_RE.test(tgt.replace(/\[.*/, ''))) return true;
-      } else if (a.startsWith('-v')) {
-        const tgt = a.slice(2);
-        if (DYN.test(tgt) || RO_GIT_ENV_RE.test(tgt.replace(/\[.*/, ''))) return true;
-      }
+  if (bin === 'sort') {
+    for (let i = 0; i < args.length; i++) {
+      const a = args[i];
+      if (/^-(?:[bcdfghiMmnrsuVz]+|k[0-9][0-9.,bdfghMnrV]*)$/.test(a)) continue;
+      if (a === '-k' && i + 1 < args.length && /^[0-9][0-9.,bdfghMnrV]*$/.test(args[++i])) continue;
+      return false;
     }
-    return false;
+    return true;
   }
-  if (bin === 'getopts') {
-    const pos = rest.filter((a) => a !== '--');
-    return pos.length >= 2 && (DYN.test(pos[1]) || RO_GIT_ENV_RE.test(pos[1].replace(/\[.*/, '')));
-  }
-  if (bin === 'for' || bin === 'select') {
-    return rest.length > 0 && (DYN.test(rest[0]) || RO_GIT_ENV_RE.test(rest[0].replace(/\[.*/, '')));
-  }
-  if (bin === 'let') {
-    return rest.some((a) => DYN.test(a) || RO_GIT_ENV_INLINE_RE.test(a));
+  if (bin === 'cut') {
+    for (let i = 0; i < args.length; i++) {
+      const a = args[i];
+      if (/^-(?:[ns]+|[bcf][0-9,-]+|d.)$/.test(a)) continue;
+      if ((a === '-b' || a === '-c' || a === '-f') && i + 1 < args.length && /^[0-9,-]+$/.test(args[++i])) continue;
+      if (a === '-d' && i + 1 < args.length && args[++i].length === 1 && !DYN.test(args[i])) continue;
+      return false;
+    }
+    return true;
   }
   return false;
+}
+
+function isPureReadOnlyGitLiteralCmd(str) {
+  if (hasUnsafeReadOnlyLitSyntax(str)) return false;
+  const check = () => {
+    const p = parseShell(str);
+    if (p.unsafe || p.nested.length > 0 || p.cmds.length === 0) return false;
+    for (const c of p.cmds) {
+      if (!c.length || c.inputRedir) return false;
+      if (!(c.redirs || []).every((r) => r === '/dev/null' || /^&[12]$/.test(r))) return false;
+      const bin = c[0];
+      if (isExpanded(bin) || isSplittable(bin) || !/^[a-z]+$/.test(bin)) return false;
+      if (!PURE_LIT_SEARCH_BINS.has(bin)) {
+        if (!c.piped || !PURE_LIT_PIPE_SINKS.has(bin) || !isSafeLitPipeSinkArgs(bin, c.slice(1))) return false;
+        continue;
+      }
+      for (let i = 1; i < c.length; i++) {
+        const a = c[i];
+        if (a === '--') break;
+        if (!a.startsWith('-')) continue;
+        if (bin === 'printf') return false;
+        if (DYN.test(a)) return false;
+        if ((bin === 'grep' || bin === 'egrep' || bin === 'fgrep' || bin === 'rg') && /^-[A-Za-z0-9]*f|^--file($|=)/.test(a)) return false;
+        if (bin === 'rg' && /^--pre($|=|-glob)|^--search-zip$|^-[A-Za-z0-9]*z/.test(a)) return false;
+      }
+    }
+    return true;
+  };
+  return SPLIT.cur !== null ? check() : withShellMarks(check);
 }
 
 function _hasReadOnlyHttpMutation(str, depth, inheritedPiped = false, inheritedAssigned = []) {
@@ -3339,16 +3409,13 @@ function _hasReadOnlyHttpMutation(str, depth, inheritedPiped = false, inheritedA
   const hasHttpBin = cmdsHaveHttpBin(parsed.cmds);
 
   for (let idx = 0; idx < parsed.cmds.length; idx++) {
-    const cmd = parsed.cmds[idx];
-    if ([...cmd, ...(cmd.redirs || [])].some((tk) => isExpanded(tk) && RO_DEFAULT_EXPAND_RE.test(tk))) return true;
-    const pipedStdin = Boolean(inheritedPiped || cmd.piped || cmd.inputRedir);
-    if (httpMutationInTokens(cmd, hasHttpBin, depth, pipedStdin, getAssigned, { getEnv: getLitEnv, cmdIdx: idx })) return true;
+    const pipedStdin = Boolean(inheritedPiped || parsed.cmds[idx].piped || parsed.cmds[idx].inputRedir);
+    if (httpMutationInTokens(parsed.cmds[idx], hasHttpBin, depth, pipedStdin, getAssigned, { getEnv: getLitEnv, cmdIdx: idx })) return true;
   }
   return false;
 }
 
 function httpMutationInTokens(cmd, hasHttpBin, depth, pipedStdin = false, getAssigned = () => [], litCtx = null) {
-  const isCmdLookup = cmd.some((tk, i) => i > 0 && /^-[pVv]*[vV]/.test(tk) && normBin(cmd[i - 1]) === 'command');
   return walkShellTokens(cmd, depth, { pipedStdin, hasHttpBin, getAssigned, litCtx }, {
     initVal: false,
     failVal: true,
@@ -3359,11 +3426,7 @@ function httpMutationInTokens(cmd, hasHttpBin, depth, pipedStdin = false, getAss
     findEmptyFail: true,
     onString: (s, d, pStdin, assigned) => hasReadOnlyHttpMutation(s, d, pStdin, assigned),
     onRecurse: (toks, d, nextCtx) => httpMutationInTokens(toks, nextCtx.hasHttpBin, d, nextCtx.pipedStdin, nextCtx.getAssigned, null),
-    onEmpty: (assigns, _redirs, curHttpBin) => (
-      configEnvGuard(assigns, '', curHttpBin)
-      || assigns.some((a) => RO_GIT_ENV_RE.test(assignName(a)))
-      || Boolean(cmd.some((tk) => normBin(tk) === 'xargs' || normBin(tk) === 'parallel') && cmd.some((tk) => normBin(tk) === 'env'))
-    ),
+    onEmpty: (assigns, _redirs, curHttpBin) => configEnvGuard(assigns, '', curHttpBin),
     onConfigFile: null,
     onGhGlabApi: (bin, rest) => {
       const res = evaluateApiCall(bin, rest, [], { hasApiPrefix: true });
@@ -3372,10 +3435,6 @@ function httpMutationInTokens(cmd, hasHttpBin, depth, pipedStdin = false, getAss
       return !res.read;
     },
     onTail: (t, bin, rest, pStdin) => {
-      if ((t.assigns || []).some((a) => RO_GIT_ENV_RE.test(assignName(a)))) return true;
-      if (t.length && t[0].includes('=') && DYN.test(t[0].slice(0, t[0].indexOf('=')))) return true;
-      if (t.stdinArgs && (bin.includes('=') || ENV_BUILTINS.has(bin) || bin === 'unset' || cmd.some((tk) => normBin(tk) === 'env'))) return true;
-      if (!isCmdLookup && readOnlyGitBuiltinGuard(bin, rest, depth, getAssigned)) return true;
       if (bin === 'git') {
         const gf = scanGitGlobalFlags(rest);
         if (gf.dangerous) return true;

@@ -293,12 +293,13 @@ NORM_CMD=""
 STRIPPED_CMD=""
 COLLAPSED_CMD=""
 HTTP_MUT="0"
+GIT_LIT_OK="0"
 if [ -n "$CHECK_CMD" ] && ( is_readonly_role "$ROLE" || { [ "$ROLE_N" = "developer" ] && [ "$WORK_STYLE_N" = "atdd_green" ]; } ); then
     t=$(tmo 2) || deny_budget
-    exec 3< <(printf '%s' "$COMMAND" | timeout -k 1 "$t" node "$HOOK_DIR/merge-guard.js" --normalize --flatten-newlines 2>/dev/null)
+    exec 3< <(printf '%s' "$COMMAND" | timeout -k 1 "$t" node "$HOOK_DIR/merge-guard.js" --normalize --flatten-newlines --git-lit-ok 2>/dev/null)
     _NORM_PID=$!
     _NORM_OK=0
-    if IFS= read -r -d '' _S <&3 && IFS= read -r -d '' STRIPPED_CMD <&3 && IFS= read -r -d '' NORM_CMD <&3 && IFS= read -r -d '' HTTP_MUT <&3 && [ "$_S" = "OK" ]; then
+    if IFS= read -r -d '' _S <&3 && IFS= read -r -d '' STRIPPED_CMD <&3 && IFS= read -r -d '' NORM_CMD <&3 && IFS= read -r -d '' HTTP_MUT <&3 && IFS= read -r -d '' GIT_LIT_OK <&3 && [ "$_S" = "OK" ]; then
         _NORM_OK=1
     fi
     exec 3<&-
@@ -458,9 +459,8 @@ BLOCK_PATTERN+="|${STATEMENT_ANCHOR}[[:space:]]*([A-Za-z_][A-Za-z0-9_]*=${_V}[[:
 BLOCK_PATTERN+="|\\b(git-credential-[a-zA-Z0-9_-]+)\\b|([^[:space:]]*/)?git-credential-darwin\\b"
 BLOCK_PATTERN+="|(^|[^[:alnum:]_])(\\.?gh(-real)?|glab)([[:space:]]+-[^[:space:]]+([[:space:]]+[^[:space:]]+)?)*[[:space:]]+auth\\b"
 # Git alias and config injection bypasses
-_GIT_ENV_NAMES='(GIT_CONFIG_[A-Za-z0-9_]*|GIT_TEMPLATE_DIR|GIT_SSH(_COMMAND)?|GIT_EXEC_PATH|GIT_EXTERNAL_DIFF|GIT_PAGER|GIT_SEQUENCE_EDITOR|GIT_EDITOR|GIT_ASKPASS|SSH_ASKPASS)'
 BLOCK_PATTERN+='|\bgit\s+.*(-c\s*(alias\b|credential\b|include\b|includeIf\b|core\.|init\.|uploadpack\b|receivepack\b|remote\.|push\.|branch\.[^[:space:]]*\.merge|diff\.|difftool\.|merge\.|mergetool\.|gpg\.|fsmonitor\.|filter\.|pager\.|sequence\.|protocol\.|url\.)|--config-env\b|--exec-path([=\s]|$)|--(upload|receive)-pack([=\s]|$)|--exec([=\s]|$)|\bclone\b[^;&|\`]*[[:space:]](-[A-Za-z0-9]*[cu]|--config([=\s]|$)|--template([=\s]|$))|\bsend-pack\b)'
-BLOCK_PATTERN+="|\\b${_GIT_ENV_NAMES}(\\[[^]]*\\])?[[:space:]]*(:|\\+)?=|\\({2}[^)]*(\\b${_GIT_ENV_NAMES}\\b|(\\\$|\`)[^)]*=)|(\\[['\"]?|\\{['\"]?|\\.)${_GIT_ENV_NAMES}['\"]?(\\]|\\})?[[:space:]]*=|\\b(putenv|setenv|setdefault)\\b[^;&|]*\\b${_GIT_ENV_NAMES}\\b"
+[ "$GIT_LIT_OK" != "1" ] && BLOCK_PATTERN+='|(^|[^[:alnum:]_]|-v)(GIT_CONFIG_|(GIT_CONFIG|GIT_TEMPLATE_DIR|GIT_SSH(_COMMAND)?|GIT_EXEC_PATH|GIT_EXTERNAL_DIFF|GIT_PAGER|GIT_SEQUENCE_EDITOR|GIT_EDITOR|GIT_ASKPASS|SSH_ASKPASS)($|[^[:alnum:]_]))'
 # Config and hook file redirection/writes or copy/moves
 BLOCK_PATTERN+='|((>>?|>[[:space:]]*[|])|\btee([[:space:]]+-[a-zA-Z]+)*)[[:space:]]*[^[:space:]]*(\.git/config|\.gitconfig|\.git/hooks|\.(bashrc|profile|bash_profile|zshrc)(\b|$)|\.curlrc|\.wgetrc|\.config/curl\b|('"${_HOME_GROUP}"'/\.(claude|gemini)(\b|/)))|\b(cp|mv|install|ln)\b.*(\.git/config|\.gitconfig|\.git/hooks|\.(bashrc|profile|bash_profile|zshrc)(\b|$)|\.curlrc|\.wgetrc|\.config/curl\b|('"${_HOME_GROUP}"'/\.(claude|gemini)(\b|/)))'
 # K8s/OCP/Helm/ArgoCD/Tekton/Kargo mutations below are DEFENCE IN DEPTH, deliberately kept (not dead code): the primary gate is the

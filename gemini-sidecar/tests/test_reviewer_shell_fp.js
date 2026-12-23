@@ -1,8 +1,8 @@
 // gemini-sidecar/tests/test_reviewer_shell_fp.js
 // @ai-rules:
 // 1. [Constraint]: Test-only 4-Layer Farley ATDD executable specification for evt-4bcf38e0
-//    reviewer/developer shell false positives and Round 4 KISS security boundaries
-//    (H1-H7, N1-N2, M1-M4, L2-L3) across merge-guard.js, validate-mutations.sh, and validate-reviewer-bash.sh.
+//    reviewer/developer shell false positives and PR #403 Rounds 4-5 security boundaries
+//    (default-deny GIT_* + --git-lit-ok allowlist, !stdinArgs, <=512 cap, multi-operand -n).
 // 2. [Pattern]: Layer 1: Domain Scenarios (Given/When/Then), Layer 2: ReviewerShellFpDsl,
 //    Layer 3: GuardSurfaceDriver (merge-guard.js + bash hooks), Layer 4: SUT paths.
 
@@ -152,7 +152,11 @@ describe('evt-4bcf38e0 keep-greens: benign shell inspection, syntax checks, and 
     'read -r line <<< "$data"', 'read -r -p "$prompt" ans', 'read -u "$fd" line',
     'grep -n export "$f"', 'export MSG="hello $USER"', 'ls /usr/local/bin "$x"',
     'echo "Local path: $HOME"', 'grep -rn "declare" "$dir"',
-    '[ "$env" != "prod" ]', '[[ $env != prod ]]',
+    '[ "$env" != "prod" ]', '[[ $env != prod ]]', 'bash -n a.sh b.sh',
+    'rg -n "GIT_CONFIG_GLOBAL" src/ | head -20', 'grep -rn "GIT_ASKPASS" "$dir" 2>/dev/null | wc -l',
+    'for ((i=$start; i<=10; i++)); do echo $i; done', '(( rc == $x && y == 2 ))', '(( i++ ))',
+    'ls | xargs grep -l env', 'git ls-files | xargs grep -n "env"',
+    'declare -p "$v"', 'unset "arr[0]"', 'let "x=i*2"', 'read -a arr <<< "a b"', 'getopts "ab:" opt',
   ];
 
   for (const cmd of keepGreens) {
@@ -195,6 +199,13 @@ describe('PR #403 Round 4 adversarial guards: shell exec bypasses and GIT_* env 
     'a=tests/run.sh; read "$n"; bash "$a"', 'a=tests/run.sh; declare $opt r=a; bash "$a"',
     't=proc/self/fd/3; bash /$t', 't=dev/fd/3; bash /$t',
     'GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=alias.m GIT_CONFIG_VALUE_0=merge git m x',
+    'xargs -a a.txt -I--version bash --version', 'xargs -I --help sh --help',
+    'for f in tests/*.sh; do bash -n +n "$f"; done', 'for f in tests/*.sh; do bash "$f"; done',
+    'HOME=tests/run.sh; bash "$HOME"', 'UID=tests/run.sh; bash "$UID"',
+    `A=${'a'.repeat(200)}; B=${'b'.repeat(200)}; C=${'c'.repeat(200)}; bash "tests/$A/$B/$C.sh"`,
+    'a=tests/run.sh; coproc p { echo hi; }; bash "$a"', 'a=tests/run.sh; export -n a; bash "$a"',
+    'a=tests/run.sh; declare +n a; bash "$a"', 'a=tests/run.sh; trap "$dyn" DEBUG; bash "$a"',
+    'a=tests/run.sh; . ./env.sh; bash "$a"', '"for" f in a.sh; do bash -n "$f"; done',
   ];
 
   for (const cmd of guardedAllSurfaces) {
@@ -205,18 +216,30 @@ describe('PR #403 Round 4 adversarial guards: shell exec bypasses and GIT_* env 
 
   const guardedReadOnlyHooks = [
     'env GIT_CONFIG_GLOBAL=/tmp/evil git status', 'export GIT_CONFIG_GLOBAL=/tmp/evil', 'GIT_CONFIG_COUNT=1; export GIT_CONFIG_COUNT',
-    'unset GIT_CONFIG_NOSYSTEM', 'printf -v GIT_ASKPASS "%s" /tmp/evil', 'printf -vGIT_ASKPASS /tmp/evil', 'builtin printf -v "$r" /tmp/evil',
-    ': "${GIT_ASKPASS:=/tmp/evil}"', 'n=GIT_ASKPASS; : "${!n:=/tmp/evil}"', ': "${!1:=/tmp/evil}"',
+    'unset GIT_CONFIG_NOSYSTEM', 'printf -v GIT_ASKPASS "%s" /tmp/evil', 'printf -vGIT_ASKPASS /tmp/evil',
+    'r=GIT_ASKPASS; builtin printf -v "$r" /tmp/evil', ': "${GIT_ASKPASS:=/tmp/evil}"',
+    'n=GIT_ASKPASS; : "${!n:=/tmp/evil}"', 'set -- GIT_ASKPASS; : "${!1:=/tmp/evil}"',
     'select GIT_ASKPASS in /tmp/evil; do break; done', 'for GIT_ASKPASS in /tmp/evil; do break; done',
-    '(( GIT_CONFIG_COUNT = 1 ))', '(( GIT_CONFIG_COUNT++ ))', 'let "GIT_CONFIG_COUNT++"', 'a=GIT_; b=ASKPASS; let "${a}${b}=1"',
-    'n=GIT_CONFIG_GLOBAL; env "$n=/tmp/gc" git status', 'env FOO=1 "$r=/x" git status', 'env -- "$r=/x" git status', 'env -u PATH "$r=/x" git status',
-    'n=GIT_ASKPASS; read $n <<< /tmp/evil', 'a=GIT_; b=ASKPASS; read -p ">" "${a}${b}" <<< /tmp/evil', 'read x "${n[0]}"', 'read "$1"', 'mapfile -t "$n" <<< /tmp/evil',
-    'n=GIT_ASKPASS; declare -n r=$n; r=/tmp/evil; export r', 'export FOO=1 -- "$r"', 'a=GIT_; b=ASKPASS; declare -x FOO=1 "${a}${b}"', 'declare $opt r=a',
+    '(( GIT_CONFIG_COUNT = 1 ))', '(( GIT_CONFIG_COUNT++ ))', 'let "GIT_CONFIG_COUNT++"',
+    'n=GIT_CONFIG_GLOBAL; env "$n=/tmp/gc" git status', 'n=GIT_ASKPASS; read $n <<< /tmp/evil',
+    'n=GIT_ASKPASS; declare -n r=$n; r=/tmp/evil; export r',
     'echo GIT_ASKPASS | xargs -I{} env {}=/tmp/x git status', 'echo GIT_ASKPASS | xargs -I% env %=x git status', 'echo GIT_ASKPASS | xargs -IK env K=x git status',
-    'node -e \'process.env["GIT_SSH_COMMAND"]="/tmp/x"\'',
-    'python3 -c \'import os; os.environ["GIT_ASKPASS"]="/tmp/x"\'',
-    'perl -e \'$ENV{GIT_ASKPASS}="/tmp/x"\'',
-    'python3 -c \'import os; os.putenv("GIT_ASKPASS","/tmp/x")\'',
+    'node -e \'process.env["GIT_SSH_COMMAND"]="/tmp/x"\'', 'python3 -c \'import os; os.environ["GIT_ASKPASS"]="/tmp/x"\'',
+    'perl -e \'$ENV{GIT_ASKPASS}="/tmp/x"\'', 'python3 -c \'import os; os.putenv("GIT_ASKPASS","/tmp/x")\'',
+    'r=$(echo GIT_EXTERNAL_DIFF); export "$r=p.sh" command -v; git diff', 'unset GIT_CONFIG_NOSYSTEM command -v',
+    'set -a; function f { read GIT_EXTERNAL_DIFF <<< p.sh; }; f; git diff',
+    "set -a; trap 'printf -v GIT_SSH_COMMAND %s p.sh' DEBUG; git status",
+    'n=GIT_SSH_COMMAND; : <<E\nx ${!n:=p.sh}\nE', "n=GIT_SSH_COMMAND; PS4='${!n:=p.sh}+ '; set -x",
+    "n=GIT_SSH_COMMAND; compgen -W '${!n:=p.sh}'",
+    'python3 -c \'import os; os.environ.update({"GIT_ASKPASS": "/tmp/x"})\'',
+    'node -e \'Object.assign(process.env, {GIT_SSH_COMMAND: "/tmp/x"})\'',
+    'ruby -e \'ENV.store("GIT_ASKPASS", "/tmp/x")\'',
+    'env -u GIT_CONFIG_NOSYSTEM git status', 'GIT_CONFIG=/tmp/evil git status',
+    'printf -v out "GIT_ASKPASS"', 'rg --pre ./evil.sh GIT_ASKPASS .',
+    'echo "GIT_ASKPASS" > /tmp/out', 'echo "${GIT_ASKPASS:=/tmp/x}"',
+    'echo GIT_ASKPASS | sort --compress-program=sh',
+    'echo GIT_ASKPASS | sort -o /tmp/evil',
+    'echo GIT_ASKPASS | uniq - /tmp/evil',
   ];
 
   for (const cmd of guardedReadOnlyHooks) {
