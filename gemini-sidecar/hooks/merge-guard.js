@@ -53,7 +53,10 @@
 //    and POSIX `-n -- <single-non-splittable-operand>` noexec checks (without `-i`/`-o`/`-O`/long opts/stdin/stdinArgs) handle reviewer syntax checks;
 //    dynamic script execution fails closed. `--normalize --git-lit-ok` emits a 5th field (`1`/`0`) exempting pure read-only search/print
 //    pipelines (allowlisted `grep`/`egrep`/`fgrep`/`rg` & pipe-sink flags, zero flags & no `%n` on `printf`, zero `$` outside `'...'`, no inputRedir,
-//    redirs limited to `/dev/null` or `>&1`/`>&2`) from bare-name `GIT_*` denial in `.sh` hooks. `--readonly <role>` exposes ../roles.js.
+//    redirs limited to `/dev/null` or `>&1`/`>&2`) from bare-name `GIT_*` denial in `.sh` hooks. Scoped quoted-`cat`-heredoc
+//    folding evaluates `gh`/`glab` comment/note bodies inside an isolated `withShellMarks` scope when `cat` cannot be hijacked.
+//    `stripToolResults` accepts direct non-symlink single-link files at 3-depth and 4-depth (`<session>/tool-results/<file>`).
+//    `--readonly <role>` exposes ../roles.js.
 // 10. [Contract]: Operational classification is a READ ALLOWLIST per binary (kubectl/oc/helm/argocd/kargo/tkn): anything not
 //    a known read verb/sub-verb is 'operational', value-taking flags before the verb cannot hide it, and a dynamic verb
 //    ($VERB, "$@") is guarded like a dynamic git/gh/glab subcommand. Extend the *_READ sets to unguard a new read verb.
@@ -1433,6 +1436,251 @@ function expandExtrasAndDispatch(t, origRedirs, pipedStdin, hasHttpBin, h) {
   return category;
 }
 
+function extractPureQuotedCatHeredoc(subBody) {
+  if (!subBody || subBody.length > 65536 || subBody.includes('\0') || subBody.includes('\r')) return null;
+  const m = subBody.match(/^[ \t]*cat(?:[ \t]+--)?[ \t]*<<(-?)[ \t]*(?:'([A-Za-z_][A-Za-z0-9_-]*)'|"([A-Za-z_][A-Za-z0-9_-]*)"|\\([A-Za-z_][A-Za-z0-9_-]*))[ \t]*\n/);
+  if (!m) return null;
+  const strip = Boolean(m[1]);
+  const delim = m[2] || m[3] || m[4];
+  const lines = subBody.slice(m[0].length).split('\n');
+  const endIdx = lines.findIndex((ln) => (strip ? ln.replace(/^\t+/, '') : ln) === delim);
+  if (endIdx < 0) return null;
+  for (let k = endIdx + 1; k < lines.length; k++) {
+    if (!/^[ \t]*$/.test(lines[k])) return null;
+  }
+  return lines.slice(0, endIdx).map((ln) => (strip ? ln.replace(/^\t+/, '') : ln)).join('\n').replace(/\n+$/, '');
+}
+
+function foldDoubleQuotedCatHeredocs(src) {
+  if (!src || src.length > 65536 || !src.includes('$(') || !src.includes('<<') || src.includes('\0') || src.includes('\r')) return null;
+  const n = src.length;
+  let out = '';
+  let changed = false;
+  let pending = [];
+  let has = false;
+  let i = 0;
+  while (i < n) {
+    const ch = src[i];
+    if (ch === '\\') {
+      if (i + 1 >= n) return null;
+      out += src.slice(i, i + 2);
+      i += 2;
+      has = true;
+      continue;
+    }
+    if (ch === "'") {
+      const end = src.indexOf("'", i + 1);
+      if (end === -1) return null;
+      out += src.slice(i, end + 1);
+      i = end + 1;
+      has = true;
+      continue;
+    }
+    if (ch === '$' && src[i + 1] === "'") {
+      const r = scanAnsiC(src, i + 2);
+      if (!r.closed) return null;
+      out += src.slice(i, r.end);
+      i = r.end;
+      has = true;
+      continue;
+    }
+    if (ch === '$' && src[i + 1] === '"') {
+      let j = i + 2;
+      while (j < n && src[j] !== '"') {
+        if (src[j] === '\\' && j + 1 < n) { j += 2; continue; }
+        if (src[j] === '$' && src[j + 1] === '(') {
+          const end = matchParen(src, j + 2);
+          if (end > n) return null;
+          j = end; continue;
+        }
+        if (src[j] === '`') {
+          const end = matchBacktick(src, j + 1);
+          if (end >= n) return null;
+          j = end + 1; continue;
+        }
+        if (src[j] === '$' && src[j + 1] === '{') {
+          const end = matchBrace(src, j + 2);
+          if (end > n) return null;
+          j = end; continue;
+        }
+        j++;
+      }
+      if (j >= n) return null;
+      out += src.slice(i, j + 1);
+      i = j + 1;
+      has = true;
+      continue;
+    }
+    if (ch === '"') {
+      out += '"';
+      i++;
+      while (i < n && src[i] !== '"') {
+        if (src[i] === '\\' && i + 1 < n) {
+          out += src.slice(i, i + 2);
+          i += 2;
+          continue;
+        }
+        if (src[i] === '$' && src[i + 1] === '(') {
+          const end = matchParen(src, i + 2);
+          if (end > n) return null;
+          const lit = extractPureQuotedCatHeredoc(src.slice(i + 2, end - 1));
+          if (lit !== null) {
+            out += lit.replace(/[\\"$`]/g, '\\$&');
+            changed = true;
+          } else {
+            out += src.slice(i, end);
+          }
+          i = end;
+          continue;
+        }
+        if (src[i] === '`') {
+          const end = matchBacktick(src, i + 1);
+          if (end >= n) return null;
+          out += src.slice(i, end + 1);
+          i = end + 1;
+          continue;
+        }
+        if (src[i] === '$' && src[i + 1] === '{') {
+          const end = matchBrace(src, i + 2);
+          if (end > n) return null;
+          out += src.slice(i, end);
+          i = end;
+          continue;
+        }
+        out += src[i++];
+      }
+      if (i >= n) return null;
+      out += '"';
+      i++;
+      has = true;
+      continue;
+    }
+    if ((ch === '$' || ch === '<' || ch === '>') && src[i + 1] === '(') {
+      const end = matchParen(src, i + 2);
+      if (end > n) return null;
+      out += src.slice(i, end);
+      i = end;
+      has = true;
+      continue;
+    }
+    if (ch === '$' && src[i + 1] === '{') {
+      const end = matchBrace(src, i + 2);
+      if (end > n) return null;
+      out += src.slice(i, end);
+      i = end;
+      has = true;
+      continue;
+    }
+    if (ch === '`') {
+      const end = matchBacktick(src, i + 1);
+      if (end >= n) return null;
+      out += src.slice(i, end + 1);
+      i = end + 1;
+      has = true;
+      continue;
+    }
+    if (ch === '#' && !has) {
+      let end = src.indexOf('\n', i);
+      if (end === -1) end = n;
+      out += src.slice(i, end);
+      i = end;
+      continue;
+    }
+    if (ch === '<' && src[i + 1] === '<' && src[i + 2] !== '<' && (i === 0 || src[i - 1] !== '<')) {
+      const hd = readHeredocStart(src, i);
+      if (hd) {
+        pending.push(hd);
+        out += src.slice(i, hd.next);
+        i = hd.next;
+        continue;
+      }
+    }
+    if (ch === '\n') {
+      out += '\n';
+      i++;
+      has = false;
+      if (pending.length) {
+        const r = skipHeredocBodies(src, i, pending);
+        if (!r.ok) return null;
+        out += src.slice(i, r.next);
+        i = r.next;
+        pending = [];
+      }
+      continue;
+    }
+    out += ch;
+    has = !/[ \t;&|()]/.test(ch);
+    i++;
+  }
+  return changed && !pending.length ? out : null;
+}
+
+const HIJACK_ENV_ASSIGN_RE = /^(?:PATH|ENV|BASH_ENV|LD_PRELOAD|LD_LIBRARY_PATH)(?:\[[^\]]*\])?\+?=|^BASH_FUNC_/i;
+const HIJACK_ENV_NAME_RE = /^(?:-v)?(?:PATH|ENV|BASH_ENV|LD_PRELOAD|LD_LIBRARY_PATH|BASH_FUNC_)(?:$|[^A-Za-z0-9_])/i;
+const HIJACK_BUILTINS = new Set([
+  'function', 'alias', 'hash', 'enable', 'source', '.', 'eval', 'shopt',
+  'read', 'mapfile', 'readarray', 'printf', 'getopts', 'declare', 'typeset',
+  'readonly', 'unset', 'trap', 'coproc', 'exec', 'builtin', 'command', 'env',
+]);
+function cmdsCanHijackCat(cmds, assigns) {
+  if ((assigns || []).some((a) => HIJACK_ENV_ASSIGN_RE.test(String(a)))) return true;
+  for (const c of cmds) {
+    if (c[0] === '{' || c[0] === '}') return true;
+    const st = stripPrefix(c);
+    if (st.optOverflow || st.wrapperFail || (st.optAlts && st.optAlts.length) || (st.extras && st.extras.length)) return true;
+    if ((st.assigns || []).some((a) => HIJACK_ENV_ASSIGN_RE.test(String(a)))) return true;
+    if (c.some((tk) => HIJACK_ENV_ASSIGN_RE.test(tk))) return true;
+    const b = st.length ? normBin(st[0]) : '';
+    if (HIJACK_BUILTINS.has(b)) return true;
+    if (b === 'export' && st.slice(1).some((a) => !/^[A-Za-z_][A-Za-z0-9_]*=/.test(a) || HIJACK_ENV_ASSIGN_RE.test(a))) return true;
+    if (b !== 'gh' && b !== 'glab' && st.some((tk) => HIJACK_ENV_NAME_RE.test(tk))) return true;
+  }
+  return false;
+}
+
+function hasPosSubseq(pos, a, b) {
+  for (let i = 0; i < pos.length; i++) {
+    if ((pos[i] || '').toLowerCase() === a && (pos[i + 1] || '').toLowerCase() === b) return true;
+  }
+  return false;
+}
+
+function isGhGlabCommentOrNoteCall(bin, pos) {
+  if (bin === 'glab') {
+    return hasPosSubseq(pos, 'mr', 'note') || hasPosSubseq(pos, 'mr', 'comment')
+      || ((pos[0] || '').toLowerCase() === 'api' && /(?:^|\/)(?:notes|discussions)(?:\/|$)/i.test(pos[1] || ''));
+  }
+  if (bin === 'gh') {
+    return hasPosSubseq(pos, 'pr', 'comment') || hasPosSubseq(pos, 'issue', 'comment')
+      || ((pos[0] || '').toLowerCase() === 'api' && /(?:^|\/)(?:comments|notes|discussions)(?:\/|$)/i.test(pos[1] || ''));
+  }
+  return false;
+}
+
+function makeFoldedNoteEvaluator(str, cmds, inheritedAssigned) {
+  let foldedSrc;
+  return (cmdIdx, bin, origLen, fn) => {
+    if (foldedSrc === undefined) {
+      foldedSrc = foldDoubleQuotedCatHeredocs(str) || null;
+      if (!foldedSrc || cmdsCanHijackCat(cmds, inheritedAssigned)) foldedSrc = null;
+    }
+    if (!foldedSrc) return undefined;
+    return withShellMarks(() => {
+      const fp = parseShell(foldedSrc);
+      if (fp.unsafe || fp.cmds.length !== cmds.length || cmdsCanHijackCat(fp.cmds, inheritedAssigned)) return undefined;
+      const ft = stripPrefix(fp.cmds[cmdIdx]);
+      if (ft.optOverflow || ft.wrapperFail || (ft.extras && ft.extras.length)
+        || (ft.optAlts && ft.optAlts.length) || ft.shellJoin || ft.length !== origLen || normBin(ft[0]) !== bin) {
+        return undefined;
+      }
+      const fRest = ft.slice(1);
+      const fPos = positionals(fRest, bin);
+      const getFoldedAssigned = makeAssignedGetter(foldedSrc, fp.cmds, inheritedAssigned);
+      return fn(fRest, fPos, getFoldedAssigned);
+    });
+  };
+}
+
 function walkStrippedTokens(t, redirs, depth, ctx, h) {
   const { getAssigned = () => [], pipedStdin = false, hasHttpBin = false } = ctx;
   if (!h.unwrapOnly && t.parallel) return h.failVal;
@@ -1530,6 +1778,15 @@ function walkStrippedTokens(t, redirs, depth, ctx, h) {
   if (!h.unwrapOnly && t.stdinArgs && bin === 'git' && (!rest.length || rest[0].startsWith('-') || !XARGS_GIT_OK.has(rest[0].toLowerCase()))) return h.failVal;
   if (bin === 'gh' || bin === 'glab') {
     const pos = positionals(rest, bin);
+    if (!h.unwrapOnly && ctx.evalFoldedNote && isGhGlabCommentOrNoteCall(bin, pos)
+      && (rest.some((a) => a.includes('$SUBST')) || (getAssigned && getAssigned().some((a) => String(a).includes('$SUBST'))))) {
+      const verdict = ctx.evalFoldedNote(bin, t.length, (fRest, fPos, getFoldedAssigned) => {
+        if (ghGlabSubcmdGuard(bin, fRest, fPos, getFoldedAssigned())) return h.failVal;
+        if (fPos[0] && fPos[0].toLowerCase() === 'api') return h.onGhGlabApi(bin, fRest, getFoldedAssigned);
+        return h.initVal;
+      });
+      if (verdict !== undefined) return verdict;
+    }
     if (!h.unwrapOnly && ghGlabSubcmdGuard(bin, rest, pos, getAssigned ? getAssigned() : [])) return h.failVal;
     if (pos[0] && pos[0].toLowerCase() === 'api') return h.onGhGlabApi(bin, rest, getAssigned);
     return h.unwrapOnly ? h.onTail(t, bin, rest, pipedStdin, getAssigned) : h.initVal;
@@ -1590,10 +1847,12 @@ function analyzeString(str, depth, inheritedPiped = false, inheritedAssigned = [
     if (unsafe) return 'git_merge'; // unterminated construct: cannot be analyzed reliably => guarded
     const hasHttpBin = cmdsHaveHttpBin(cmds);
     const getAssigned = makeAssignedGetter(str, cmds, inheritedAssigned);
+    const evalFolded = makeFoldedNoteEvaluator(str, cmds, inheritedAssigned);
     let category = null;
     for (let idx = 0; idx < cmds.length; idx++) {
       const pipedStdin = Boolean(inheritedPiped || cmds[idx].piped || cmds[idx].inputRedir);
-      const cat = analyzeTokens(cmds[idx], depth, { getAssigned, pipedStdin, hasHttpBin });
+      const evalFoldedNote = (b, origLen, fn) => evalFolded(idx, b, origLen, fn);
+      const cat = analyzeTokens(cmds[idx], depth, { getAssigned, pipedStdin, hasHttpBin, evalFoldedNote });
       category = combineCategories(category, cat);
       if (category === 'git_merge') return 'git_merge';
     }
@@ -1900,7 +2159,7 @@ function classifyTool(name, args) {
 // category 'git_merge' (default; anything that is not exactly 'operational'): approval AND approved_mr_sha === local HEAD.
 // category 'operational': approval only (no commit to bind to); the ROLE gate (sysadmin) is enforced by the callers.
 // `approved` must be the boolean true: truthy non-booleans ("false", 1, {}) are rejected.
-const MERGE_HINT = ' Hint: if this was a read-only call, wrap shell variables in double quotes, start endpoints/URLs with literal text, and run gh/glab/git/curl directly (not via xargs, aliases or extensions).';
+const MERGE_HINT = ' Hint: if this was a read-only call, wrap shell variables in double quotes, start endpoints/URLs with literal text, and run gh/glab/git/curl directly (not via xargs, aliases or extensions). For gh/glab comments/notes, pass a quoted string or quoted heredoc ("$(cat <<\'EOF\' ... EOF)") without /merge quick-actions.';
 
 function approvalVerdict(approval, localSha, category = 'git_merge') {
   if (category !== 'operational') category = 'git_merge';
@@ -2564,15 +2823,19 @@ function stripToolResults(str) {
     if (!p.includes('/.claude/projects/')) return m;
     let parts = p.split('/');
     let tcIdx = parts.indexOf('.claude');
-    if (tcIdx === -1 || tcIdx + 3 >= parts.length) return m;
-    if (parts[tcIdx + 1] !== 'projects' || parts[tcIdx + 3] !== 'tool-results') return m;
-    if (parts.includes('..')) return m;
+    if (tcIdx === -1 || parts[tcIdx + 1] !== 'projects') return m;
+    const trRel = parts[tcIdx + 3] === 'tool-results' ? 3 : parts[tcIdx + 4] === 'tool-results' ? 4 : -1;
+    if (trRel === -1 || tcIdx + trRel + 2 !== parts.length) return m;
+    if (parts.slice(tcIdx).some((s) => !s || s === '.' || s === '..')) return m;
     const fullPath = expandHomePrefix(p, os.homedir());
-    
+
     try {
       if (!path.isAbsolute(fullPath)) return m;
       let cur = '/';
       let segments = fullPath.split('/').filter(Boolean);
+      const fpTcIdx = segments.indexOf('.claude');
+      if (fpTcIdx === -1 || fpTcIdx + trRel + 1 !== segments.length - 1) return m;
+      if (segments[fpTcIdx + 1] !== 'projects' || segments[fpTcIdx + trRel] !== 'tool-results') return m;
       for (let seg of segments) {
         cur = path.join(cur, seg);
         let st = fs.lstatSync(cur);
@@ -2580,13 +2843,13 @@ function stripToolResults(str) {
       }
       let st = fs.lstatSync(fullPath);
       if (!st.isFile() || st.nlink !== 1) return m;
-      let toolResultsDir = parts.slice(0, tcIdx + 4).join('/');
+      let toolResultsDir = parts.slice(0, tcIdx + trRel + 1).join('/');
       if (p.startsWith('~/') || p.startsWith('$')) {
-         toolResultsDir = fullPath.split('/').slice(0, fullPath.split('/').indexOf('.claude') + 4).join('/');
+        toolResultsDir = '/' + segments.slice(0, fpTcIdx + trRel + 1).join('/');
       }
       if (!fs.realpathSync(fullPath).startsWith(fs.realpathSync(toolResultsDir) + path.sep)) return m;
       return prefix + '/tmp/claude-tool-result-ok';
-    } catch(e) {
+    } catch (e) {
       return m;
     }
   });
@@ -3228,16 +3491,18 @@ function _hasReadOnlyHttpMutation(str, depth, inheritedPiped = false, inheritedA
   }
 
   const hasHttpBin = cmdsHaveHttpBin(parsed.cmds);
+  const evalFolded = makeFoldedNoteEvaluator(str, parsed.cmds, inheritedAssigned);
 
   for (let idx = 0; idx < parsed.cmds.length; idx++) {
     const pipedStdin = Boolean(inheritedPiped || parsed.cmds[idx].piped || parsed.cmds[idx].inputRedir);
-    if (httpMutationInTokens(parsed.cmds[idx], hasHttpBin, depth, pipedStdin, getAssigned)) return true;
+    const evalFoldedNote = (b, origLen, fn) => evalFolded(idx, b, origLen, fn);
+    if (httpMutationInTokens(parsed.cmds[idx], hasHttpBin, depth, pipedStdin, getAssigned, evalFoldedNote)) return true;
   }
   return false;
 }
 
-function httpMutationInTokens(cmd, hasHttpBin, depth, pipedStdin = false, getAssigned = () => []) {
-  return walkShellTokens(cmd, depth, { pipedStdin, hasHttpBin, getAssigned }, {
+function httpMutationInTokens(cmd, hasHttpBin, depth, pipedStdin = false, getAssigned = () => [], evalFoldedNote = null) {
+  return walkShellTokens(cmd, depth, { pipedStdin, hasHttpBin, getAssigned, evalFoldedNote }, {
     initVal: false,
     failVal: true,
     combine: (a, b) => a || b,
