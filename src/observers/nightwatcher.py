@@ -477,12 +477,6 @@ class NightwatcherObserver:
                     "remaining backlog waits for the next sweep", batch_no,
                 )
                 return
-            if ctx and ctx.degraded_plan:
-                logger.warning(
-                    "Nightwatcher: batch %d used the emergency clustering fallback, stopping drain (circuit breaker); "
-                    "remaining backlog waits for the next sweep", batch_no,
-                )
-                return
             if not (ctx and ctx.created_incidents):
                 logger.warning("Nightwatcher: batch %d produced no incidents, stopping drain to avoid re-leasing the same items", batch_no)
                 return
