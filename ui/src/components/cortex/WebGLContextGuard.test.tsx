@@ -939,6 +939,51 @@ describe('WebGLContextGuard & WebGL Resilience (T-16a / T-16b)', () => {
       expect(latestHook.webglOk).toBe(true);
       expect(latestHook.retryFailCount).toBe(0);
     });
+
+    it('recovers directly inside handleContextLost() and re-arms stable timer without visibilitychange', () => {
+      vi.useFakeTimers();
+      const origVis = Object.getOwnPropertyDescriptor(document, 'visibilityState');
+      let visibilityState: DocumentVisibilityState = 'visible';
+      Object.defineProperty(document, 'visibilityState', { configurable: true, get: () => visibilityState });
+      vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue({
+        getExtension: () => ({ loseContext: vi.fn() }),
+      } as unknown as RenderingContext);
+
+      try {
+        let latestHook!: ReturnType<typeof useWebGLRecovery>;
+        function RecoveryHarness() {
+          const hook = useWebGLRecovery();
+          useEffect(() => { latestHook = hook; });
+          return null;
+        }
+
+        render(<RecoveryHarness />);
+
+        act(() => {
+          latestHook.cancelStableReset();
+          latestHook.handleContextLost();
+        });
+        
+        expect(latestHook.remountCount).toBe(1);
+        const initialKey = latestHook.remountKey;
+
+        visibilityState = 'hidden';
+        act(() => { latestHook.cancelStableReset(); });
+        visibilityState = 'visible';
+        
+        act(() => { latestHook.handleContextLost(); });
+        
+        expect(latestHook.remountCount).toBe(1);
+        expect(latestHook.remountKey).toBeGreaterThan(initialKey);
+
+        act(() => { vi.advanceTimersByTime(10_000); });
+        
+        expect(latestHook.remountCount).toBe(0);
+      } finally {
+        if (origVis) Object.defineProperty(document, 'visibilityState', origVis);
+        vi.useRealTimers();
+      }
+    });
   });
 
   describe('T-4 & T-5: Actionable WebGLFallbackCard hints and Retry status feedback (D-5)', () => {

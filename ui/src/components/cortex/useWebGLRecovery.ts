@@ -131,7 +131,7 @@ export function useWebGLRecovery() {
   }, [webglOk, isRecovering, crashedInBoundary, remountCount]);
 
   useEffect(() => {
-    if (!webglOk || isRecovering || crashedInBoundary || remountCount <= 0 || remountCount > MAX_REMOUNTS) return;
+    if (remountKey < 0 || !webglOk || isRecovering || crashedInBoundary || remountCount <= 0 || remountCount > MAX_REMOUNTS) return;
     const arm = () => {
       clearStableTimer();
       if (!isHidden() && !lossPendingRef.current) {
@@ -141,7 +141,7 @@ export function useWebGLRecovery() {
     arm();
     document.addEventListener('visibilitychange', arm);
     return () => { clearStableTimer(); document.removeEventListener('visibilitychange', arm); };
-  }, [webglOk, isRecovering, crashedInBoundary, remountCount, clearStableTimer]);
+  }, [webglOk, isRecovering, crashedInBoundary, remountCount, remountKey, clearStableTimer]);
 
   return { webglOk, remountCount, remountKey, isRecovering, crashedInBoundary, retryFailCount, cancelStableReset, handleContextLost, handleBoundaryCrash, handleRetry };
 }
