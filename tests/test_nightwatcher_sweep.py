@@ -596,6 +596,34 @@ class TestStreamTimeoutRetry:
         assert adapter.generate.call_args.kwargs["ttfb_timeout_s"] == 120.0
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("env_val, expected_ttfb", [
+        ("5", 30.0),
+        ("9999", 600.0)
+    ])
+    async def test_generate_with_stream_retry_clamps_ttfb_env(self, monkeypatch, env_val, expected_ttfb):
+        obs = _make_observer()
+        adapter = AsyncMock()
+        adapter.generate = AsyncMock(return_value=MockResponse(text="ok"))
+
+        monkeypatch.setenv("NIGHTWATCHER_STREAM_TTFB_TIMEOUT_SECONDS", env_val)
+        await obs._generate_with_stream_retry(adapter, label="env")
+        assert adapter.generate.call_args.kwargs["ttfb_timeout_s"] == expected_ttfb
+
+    @pytest.mark.asyncio
+    async def test_generate_with_stream_retry_falls_back_to_batch_deadline(self):
+        obs = _make_observer()
+        adapter = AsyncMock()
+        adapter.generate = AsyncMock(side_effect=LLMStreamTTFBTimeoutError("first chunk timeout"))
+        
+        obs._batch_deadline = asyncio.get_running_loop().time() + 1.0
+        
+        with pytest.raises(LLMStreamTTFBTimeoutError) as exc_info:
+            await obs._generate_with_stream_retry(adapter, label="test", contents=[])
+            
+        assert adapter.generate.await_count == 1
+        assert getattr(exc_info.value, "_nightwatcher_retry_skipped", False) is True
+
+    @pytest.mark.asyncio
     async def test_generate_with_stream_retry_marks_budget_skip_attr(self):
         """Budget-skipped retry sets _nightwatcher_retry_skipped=True; exhausted retries do not."""
         obs = _make_observer()

@@ -1578,3 +1578,47 @@ async def test_ensure_agent_spawn_timeout_retry(caplog) -> None:
     mock_wait.assert_not_called()
     assert prov._infra_failures["evt-t2"] == 1
     assert any("Spawn deadline exhausted before retry wait" in rec.getMessage() for rec in caplog.records)
+
+@pytest.mark.asyncio
+async def test_ensure_agent_failure_pops_spawned_events():
+    import httpx
+    registry = AsyncMock()
+    registry.get_ephemeral = AsyncMock(return_value=None)
+    prov = EphemeralProvisioner(registry, "http://fake", deadline_sec=60.0)
+    
+    async def mock_spawn(*args, **kwargs):
+        raise httpx.ConnectError("fail")
+        
+    with patch.object(prov, "_spawn", side_effect=mock_spawn):
+        with patch.object(prov, "_cancel_taskrun"):
+            with patch("asyncio.sleep", new_callable=AsyncMock):
+                res = await prov.ensure_agent("evt-pop", deadline_sec=60.0)
+                
+    assert res == INFRA_SENTINEL
+    assert "evt-pop" not in prov._spawned_events
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("ws_send_fails", [False, True])
+async def test_terminate_agent_for_recycle_clears_spawned_events(ws_send_fails):
+    registry = AsyncMock()
+    prov = EphemeralProvisioner(registry, "http://fake")
+    prov._spawned_events["evt-term"] = None
+    
+    agent = AsyncMock()
+    agent.ws = AsyncMock()
+    agent.ephemeral = True
+    if ws_send_fails:
+        agent.ws.send_json.side_effect = RuntimeError("closed")
+    registry.get_all_by_event = AsyncMock(return_value=[agent])
+    registry.get_ephemerals = AsyncMock(return_value=[agent])
+    registry.get_ephemeral = AsyncMock(return_value=agent)
+    
+    with patch.object(prov, "_cancel_taskrun") as mock_cancel:
+        await prov.terminate_agent("evt-term", for_recycle=True)
+        
+    assert "evt-term" not in prov._spawned_events
+    if ws_send_fails:
+        mock_cancel.assert_called_once_with("evt-term")
+    else:
+        mock_cancel.assert_not_called()

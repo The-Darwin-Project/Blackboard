@@ -2715,6 +2715,45 @@ async def test_stream_sweep_wires_batch_deadline_into_generate_with_stream_retry
 
 
 @pytest.mark.asyncio
+async def test_sweep_wires_batch_deadline_into_nightwatcher_context(monkeypatch):
+    """_sweep() passes _batch_deadline into NightwatcherContext."""
+    monkeypatch.setenv("NIGHTWATCHER_BATCH_TIMEOUT_SECONDS", "600")
+    obs = make_observer()
+    esc = make_escalation("evt-1")
+    obs.blackboard.lease_pending_escalations = AsyncMock(
+        return_value=([esc], [esc.model_dump_json()]),
+    )
+    obs.blackboard.count_pending_escalations = AsyncMock(return_value=0)
+
+    captured_deadline = None
+
+    async def fake_cart(ctx, *args, **kwargs):
+        nonlocal captured_deadline
+        captured_deadline = ctx.batch_deadline
+        from src.models import ShiftReport
+        return ShiftReport(
+            shift_date="2024-01-01", window="morning", window_start="", window_end="",
+            status="completed", manifest=[], incidents=[], investigations=[], metrics={}
+        )
+
+    obs._run_report_cart = fake_cart
+
+    analysis_calls = [
+        MockResponse(function_call=MockFunctionCall("set_phase", {"phase": "investigate"})),
+        MockResponse(function_call=MockFunctionCall("set_phase", {"phase": "report"})),
+    ]
+    mock_adapter = AsyncMock()
+    mock_adapter.generate = AsyncMock(side_effect=analysis_calls)
+    obs._get_adapter = AsyncMock(return_value=mock_adapter)
+
+    now = asyncio.get_running_loop().time()
+    await obs._sweep()
+
+    assert captured_deadline is not None
+    assert captured_deadline == pytest.approx(now + 600.0, abs=5.0)
+
+
+@pytest.mark.asyncio
 async def test_stream_budget_skip_logs_skipped_not_exhausted(board, caplog):
     """T-5: Budget-skipped stream timeout logs 'skipped stream-timeout retry', never 'exhausted'."""
     await e2e_stage(board, 2)

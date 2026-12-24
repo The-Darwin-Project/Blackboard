@@ -706,6 +706,73 @@ async def test_dispatch_to_agent_invalid_timeout_s_warns_and_falls_back(
 
 
 @pytest.mark.asyncio
+async def test_dispatch_to_agent_timeout_s_clamped_to_dispatch_timeout_ceiling(monkeypatch):
+    """timeout_s is clamped to the ceiling returned by _dispatch_timeout_s()."""
+    import asyncio
+    from unittest.mock import AsyncMock, patch
+    from src.agents.dispatch import dispatch_to_agent
+
+    monkeypatch.setenv("DISPATCH_TIMEOUT_S", "42")
+    registry = AgentRegistry()
+    bridge = TaskBridge()
+    ws = AsyncMock()
+
+    async def immediate_result(msg):
+        bridge.put(
+            msg["task_id"],
+            {"type": "result", "task_id": msg["task_id"], "status": "success", "output": "ok"},
+        )
+
+    ws.send_json.side_effect = immediate_result
+    await registry.register(
+        "sys-ceiling",
+        "sysadmin",
+        ws,
+        [],
+        "claude",
+        "m",
+        ephemeral=True,
+        event_id="evt-ceiling",
+        pod_name="pod-ceiling",
+    )
+
+    captured_claims = []
+
+    async def fake_mint(claims):
+        captured_claims.append(claims)
+        return "tok-invalid-1"
+
+    token_port = AsyncMock()
+    token_port.mint = AsyncMock(side_effect=fake_mint)
+    token_port.revoke = AsyncMock()
+
+    seen_timeouts = []
+    real_wait_for = asyncio.wait_for
+
+    async def spy_wait_for(aw, timeout=None, *args, **kwargs):
+        seen_timeouts.append(timeout)
+        return await real_wait_for(aw, timeout=timeout, *args, **kwargs)
+
+    t0 = time.time()
+    with patch("src.agents.dispatch.asyncio.wait_for", side_effect=spy_wait_for):
+        out, _ = await dispatch_to_agent(
+            registry,
+            bridge,
+            "sysadmin",
+            "evt-ceiling",
+            "quick check",
+            timeout_s=9999.0,
+            task_token_port=token_port,
+        )
+    t1 = time.time()
+
+    assert out == "ok"
+    assert seen_timeouts == [42.0]
+    assert len(captured_claims) == 1
+    assert (t0 + 42.0 + 15.0 - 0.5) <= captured_claims[0].expires_at <= (t1 + 42.0 + 15.0 + 0.5)
+
+
+@pytest.mark.asyncio
 async def test_dispatch_send_cancel_timeout_hanging(monkeypatch, caplog) -> None:
     from src.agents import dispatch as dispatch_mod
     monkeypatch.setattr(dispatch_mod, "SEND_CANCEL_TIMEOUT_S", 0.1)

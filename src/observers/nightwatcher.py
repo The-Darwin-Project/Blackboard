@@ -462,15 +462,24 @@ class NightwatcherObserver:
 
             # Decide whether to drain another batch within this sweep.
             ctx = self._batch_ctx
+            if ctx and ctx.stream_timeout_degraded:
+                degraded_alert = getattr(ctx, "_degraded_ops_alert", None)
+                if degraded_alert:
+                    await self._notify_ops(degraded_alert, context="degraded stream-timeout")
+                logger.warning(
+                    "Nightwatcher: batch %d degraded due to LLM stream timeout(s), stopping drain; "
+                    "remaining backlog waits for the next sweep", batch_no,
+                )
+                return
             if ctx and ctx.degraded_plan:
                 logger.warning(
                     "Nightwatcher: batch %d used the emergency clustering fallback, stopping drain (circuit breaker); "
                     "remaining backlog waits for the next sweep", batch_no,
                 )
                 return
-            if ctx and ctx.stream_timeout_degraded:
+            if ctx and ctx.degraded_plan:
                 logger.warning(
-                    "Nightwatcher: batch %d hit exhausted LLM stream timeouts, stopping drain; "
+                    "Nightwatcher: batch %d used the emergency clustering fallback, stopping drain (circuit breaker); "
                     "remaining backlog waits for the next sweep", batch_no,
                 )
                 return
@@ -1030,15 +1039,19 @@ class NightwatcherObserver:
             "sweep_duration_s": round(time.time() - sweep_start, 1),
         }
         summary_skipped_reason: str | None = None
-        if breaker_tripped:
-            summary_skipped_reason = (
-                f"consecutive cluster stream-timeout breaker tripped ({MAX_CONSECUTIVE_STREAM_TIMEOUT_CLUSTERS})"
-            )
+        def _mark_summary_degraded(reason: str) -> None:
+            nonlocal summary_skipped_reason, noise_pct, response
+            summary_skipped_reason = reason
             ctx.stream_timeout_degraded = True
             noise_pct = 0
             metrics["stream_timeout_degraded_count"] = 1
             metrics["noise_reduction_pct"] = 0
             response = None
+
+        if breaker_tripped:
+            _mark_summary_degraded(
+                f"consecutive cluster stream-timeout breaker tripped ({MAX_CONSECUTIVE_STREAM_TIMEOUT_CLUSTERS})"
+            )
         else:
             summary_prompt = build_summary_prompt(completed_reports, metrics)
             summary_tools = build_summary_tool(completed_reports, metrics)
@@ -1057,12 +1070,7 @@ class NightwatcherObserver:
                     "skipping Slack summary and completing batch with committed Jira incidents",
                     reason, type(te).__name__,
                 )
-                summary_skipped_reason = f"shift summary {reason} ({type(te).__name__})"
-                ctx.stream_timeout_degraded = True
-                noise_pct = 0
-                metrics["stream_timeout_degraded_count"] = 1
-                metrics["noise_reduction_pct"] = 0
-                response = None
+                _mark_summary_degraded(f"shift summary {reason} ({type(te).__name__})")
         if response is not None:
             from ..agents.llm import PROVIDER_VERTEX_GEMINI, record_token_usage
             record_token_usage("nightwatcher", response.usage, provider=PROVIDER_VERTEX_GEMINI)
@@ -1092,14 +1100,13 @@ class NightwatcherObserver:
             if failed_cluster_count:
                 details.append(f"{failed_cluster_count} failed/skipped cluster(s)")
             if breaker_tripped:
-                details.append("consecutive stream-timeout breaker tripped")
-            if summary_skipped_reason:
+                details.append("consecutive stream-timeout breaker tripped; summary skipped")
+            elif summary_skipped_reason:
                 details.append(f"summary skipped: {summary_skipped_reason}")
             detail_str = "; ".join(details) if details else "stream timeout degradation"
-            await self._notify_ops(
+            ctx._degraded_ops_alert = (
                 f":warning: Nightwatcher batch degraded due to LLM stream timeout(s): {detail_str}. "
-                f"Committed {len(ctx.created_incidents)} incident(s); sweep drain stopped until next sweep.",
-                context="degraded stream-timeout",
+                f"Committed {len(ctx.created_incidents)} incident(s); sweep drain stopped until next sweep."
             )
         logger.info("Nightwatcher sweep complete: %d escalations -> %d incidents (%.0f%% reduction, %.1fs)",
                      pending_count, len(ctx.created_incidents), noise_pct, time.time() - sweep_start)

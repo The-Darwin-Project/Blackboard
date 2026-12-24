@@ -377,6 +377,45 @@ class TestDispatchInvestigation:
         assert "budget" in result.lower()
 
     @pytest.mark.asyncio
+    async def test_dispatch_large_batch_deadline_clamped_by_per_investigation_cap(self, monkeypatch):
+        monkeypatch.delenv("NIGHTWATCHER_INVESTIGATION_TIMEOUT_SECONDS", raising=False)
+        ctx = _make_ctx(dispatch_count=0, dispatch_cap=3)
+        ctx.batch_deadline = asyncio.get_running_loop().time() + 1700.0
+        mock_agent = AsyncMock()
+        mock_agent.agent_id = "agent-cap"
+        ctx.provisioner.ensure_agent = AsyncMock(return_value=mock_agent)
+        mock_dispatch = AsyncMock(return_value=("ok", None))
+
+        with patch("src.agents.dispatch.dispatch_to_agent", new=mock_dispatch):
+            await execute_tool("dispatch_investigation", {"service": "svc-a"}, ctx)
+
+        assert ctx.provisioner.ensure_agent.call_args.kwargs["deadline_sec"] == pytest.approx(240.0, abs=5.0)
+        assert mock_dispatch.call_args.kwargs["timeout_s"] == pytest.approx(300.0, abs=5.0)
+        assert ctx.dispatch_count == 1
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("env_val, expected_timeout", [
+        ("180", 180.0),
+        ("10", 90.0),
+        ("9999", 1800.0)
+    ])
+    async def test_dispatch_investigation_timeout_env_override_and_clamps(self, monkeypatch, env_val, expected_timeout):
+        monkeypatch.setenv("NIGHTWATCHER_INVESTIGATION_TIMEOUT_SECONDS", env_val)
+        ctx = _make_ctx(dispatch_count=0, dispatch_cap=3)
+        ctx.batch_deadline = None
+        mock_agent = AsyncMock()
+        mock_agent.agent_id = "agent-cap"
+        ctx.provisioner.ensure_agent = AsyncMock(return_value=mock_agent)
+        mock_dispatch = AsyncMock(return_value=("ok", None))
+
+        with patch("src.agents.dispatch.dispatch_to_agent", new=mock_dispatch):
+            await execute_tool("dispatch_investigation", {"service": "svc-a"}, ctx)
+
+        assert ctx.provisioner.ensure_agent.call_args.kwargs["deadline_sec"] == pytest.approx(expected_timeout - 60.0, abs=5.0)
+        assert mock_dispatch.call_args.kwargs["timeout_s"] == pytest.approx(expected_timeout, abs=5.0)
+        assert ctx.dispatch_count == 1
+
+    @pytest.mark.asyncio
     async def test_dispatch_no_batch_deadline_bounds_by_per_invocation_cap(self, monkeypatch):
         """(d) batch_deadline=None bounds ensure_agent to ~240s (per_inv_cap - 60) and dispatch_to_agent to <=300s."""
         monkeypatch.delenv("NIGHTWATCHER_INVESTIGATION_TIMEOUT_SECONDS", raising=False)
