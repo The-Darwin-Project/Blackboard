@@ -53,7 +53,11 @@
 //    and POSIX `-n -- <single-non-splittable-operand>` noexec checks (without `-i`/`-o`/`-O`/long opts/stdin/stdinArgs) handle reviewer syntax checks;
 //    dynamic script execution fails closed. `--normalize --git-lit-ok` emits a 5th field (`1`/`0`) exempting pure read-only search/print
 //    pipelines (allowlisted `grep`/`egrep`/`fgrep`/`rg` & pipe-sink flags, zero flags & no `%n` on `printf`, zero `$` outside `'...'`, no inputRedir,
-//    redirs limited to `/dev/null` or `>&1`/`>&2`) from bare-name `GIT_*` denial in `.sh` hooks. `--readonly <role>` exposes ../roles.js.
+//    redirs limited to `/dev/null` or `>&1`/`>&2`) from bare-name `GIT_*` denial in `.sh` hooks. Strict depth-0 allowlist
+//    folds a single <=16KB quoted-`cat` heredoc on standalone `gh`/`glab` comment/note/api-note calls (and optional single allowlisted
+//    `SAFE_NOTE_VAR_ALLOW_RE` `VAR="$(cat ...)";` prelude, <=4 refs, <=32KB folded cap, unquoted raw binary).
+//    `stripToolResults` accepts UUID-validated 4-depth (`<session-uuid>/tool-results/<file>`) and legacy 3-depth direct non-symlink
+//    single-link files with whole-path `.`/`..` rejection and `realpathSync` containment. `--readonly <role>` exposes ../roles.js.
 // 10. [Contract]: Operational classification is a READ ALLOWLIST per binary (kubectl/oc/helm/argocd/kargo/tkn): anything not
 //    a known read verb/sub-verb is 'operational', value-taking flags before the verb cannot hide it, and a dynamic verb
 //    ($VERB, "$@") is guarded like a dynamic git/gh/glab subcommand. Extend the *_READ sets to unguard a new read verb.
@@ -1433,6 +1437,169 @@ function expandExtrasAndDispatch(t, origRedirs, pipedStdin, hasHttpBin, h) {
   return category;
 }
 
+const MAX_NOTE_HEREDOC_LEN = 16384;
+const MAX_NOTE_VAR_REFS = 4;
+const SAFE_NOTE_VAR_ALLOW_RE = /^(?:MSG|BODY|NOTE|COMMENT|TEXT|REVIEW|SUMMARY)(?:_[0-9]+)?$/i;
+
+function extractPureQuotedCatHeredoc(subBody) {
+  if (!subBody || subBody.length > MAX_NOTE_HEREDOC_LEN || subBody.includes('\0') || subBody.includes('\r')) return null;
+  const hm = /^[ \t]*cat(?:[ \t]+--)?[ \t]*(<<-?)/.exec(subBody);
+  if (!hm) return null;
+  const hdIdx = hm[0].length - hm[1].length;
+  const hd = readHeredocStart(subBody, hdIdx);
+  if (!hd || !hd.quoted || !/^[A-Za-z_][A-Za-z0-9_-]*$/.test(hd.delim) || /\$['"]/.test(subBody.slice(hdIdx, hd.next))) return null;
+  if (!/^[ \t]*\n/.test(subBody.slice(hd.next))) return null;
+  const nlIdx = subBody.indexOf('\n', hd.next);
+  const r = skipHeredocBodies(subBody, nlIdx + 1, [hd]);
+  if (!r.ok || !/^[ \t\n]*$/.test(subBody.slice(r.next))) return null;
+  const rawLines = r.bodies[0].text.split('\n');
+  const cleanLines = [];
+  for (const ln of rawLines) {
+    const cl = hd.strip ? ln.replace(/^\t+/, '') : ln;
+    if (cl.startsWith(hd.delim)) return null;
+    cleanLines.push(cl);
+  }
+  const joined = cleanLines.join('\n');
+  let end = joined.length;
+  while (end > 0 && joined[end - 1] === '\n') end--;
+  return joined.slice(0, end);
+}
+
+function foldStrictTopLevelNoteHeredoc(str, assignVarName, noteRawBin) {
+  if (!str || str.length > MAX_NOTE_HEREDOC_LEN || str.includes('\0') || str.includes('\r')) return null;
+  if (assignVarName !== null) {
+    if (!new RegExp(`^[ \\t\\n]*${assignVarName}="\\$\\(`).test(str)) return null;
+  } else {
+    const lead = /^[ \t\n]*/.exec(str)[0].length;
+    if (!str.slice(lead).startsWith(noteRawBin) || !/^[ \t]/.test(str.slice(lead + noteRawBin.length))) return null;
+  }
+  const n = str.length;
+  let out = '';
+  let foldCount = 0;
+  let inSecondCmd = false;
+  let assignedEscaped = null;
+  let usedAssignVar = false;
+  let varRefCount = 0;
+  let i = 0;
+  while (i < n) {
+    const ch = str[i];
+    if (ch === ' ' || ch === '\t') { out += ch; i++; continue; }
+    if (ch === ';' || ch === '\n') {
+      if (ch === '\n' && /^[ \t\n]*$/.test(str.slice(i))) { out += str.slice(i); break; }
+      if (assignVarName !== null && !inSecondCmd && foldCount === 1) {
+        inSecondCmd = true;
+        out += ch;
+        i++;
+        while (i < n && (str[i] === ' ' || str[i] === '\t' || str[i] === '\n')) out += str[i++];
+        if (i >= n || !str.slice(i).startsWith(noteRawBin) || !/^[ \t]/.test(str.slice(i + noteRawBin.length))) return null;
+        continue;
+      }
+      return null;
+    }
+    if (ch === "'") {
+      if (assignVarName !== null && !inSecondCmd) return null;
+      const end = str.indexOf("'", i + 1);
+      if (end === -1) return null;
+      out += str.slice(i, end + 1);
+      i = end + 1;
+      continue;
+    }
+    if (ch === '"') {
+      out += '"';
+      i++;
+      while (i < n && str[i] !== '"') {
+        if (str[i] === '\\' && i + 1 < n) { out += str.slice(i, i + 2); i += 2; continue; }
+        if (str[i] === '$' && str[i + 1] === '(') {
+          if (foldCount > 0 || (assignVarName !== null && inSecondCmd)) return null;
+          const end = matchParen(str, i + 2);
+          if (end > n) return null;
+          if (assignVarName !== null && !inSecondCmd && str[end] !== '"') return null;
+          const lit = extractPureQuotedCatHeredoc(str.slice(i + 2, end - 1));
+          if (lit === null) return null;
+          const escaped = lit.replace(/[\\"$`]/g, '\\$&');
+          if (out.length + escaped.length > MAX_NOTE_HEREDOC_LEN * 2) return null;
+          foldCount++;
+          assignedEscaped = escaped;
+          out += escaped;
+          i = end;
+          continue;
+        }
+        if (str[i] === '$' && assignVarName !== null && inSecondCmd && assignedEscaped !== null) {
+          const vm = /^\$(?:\{([A-Za-z_][A-Za-z0-9_]*)\}|([A-Za-z_][A-Za-z0-9_]*))/.exec(str.slice(i));
+          if (!vm || (vm[1] || vm[2]) !== assignVarName) return null;
+          if (++varRefCount > MAX_NOTE_VAR_REFS || out.length + assignedEscaped.length > MAX_NOTE_HEREDOC_LEN * 2) return null;
+          usedAssignVar = true;
+          out += assignedEscaped;
+          i += vm[0].length;
+          continue;
+        }
+        if (str[i] === '$' || str[i] === '`') return null;
+        out += str[i++];
+      }
+      if (i >= n) return null;
+      out += '"';
+      i++;
+      if (assignVarName !== null && !inSecondCmd && !/^[ \t]*(?:;|\n)/.test(str.slice(i))) return null;
+      continue;
+    }
+    if (!/^[A-Za-z0-9_./:=,@+%-]$/.test(ch)) return null;
+    out += ch;
+    i++;
+  }
+  if (foldCount !== 1) return null;
+  if (assignVarName !== null && (!inSecondCmd || !usedAssignVar)) return null;
+  return out;
+}
+
+function hasPosSubseq(pos, a, b) {
+  for (let i = 0; i < pos.length; i++) {
+    if ((pos[i] || '').toLowerCase() === a && (pos[i + 1] || '').toLowerCase() === b) return true;
+  }
+  return false;
+}
+
+function isGhGlabCommentOrNoteCall(bin, pos) {
+  if (bin === 'glab') {
+    return hasPosSubseq(pos, 'mr', 'note') || hasPosSubseq(pos, 'mr', 'comment')
+      || ((pos[0] || '').toLowerCase() === 'api' && /(?:^|\/)(?:notes|discussions)(?:\/|$)/i.test(pos[1] || ''));
+  }
+  if (bin === 'gh') {
+    return hasPosSubseq(pos, 'pr', 'comment') || hasPosSubseq(pos, 'issue', 'comment')
+      || ((pos[0] || '').toLowerCase() === 'api' && /(?:^|\/)(?:comments|notes|discussions)(?:\/|$)/i.test(pos[1] || ''));
+  }
+  return false;
+}
+
+function evalTopLevelFoldedNote(str, depth, inheritedPiped, inheritedAssigned, cmds, nested, evalFn) {
+  if (depth !== 0 || inheritedPiped || (inheritedAssigned && inheritedAssigned.length > 0)) return undefined;
+  if (nested.length !== 1 || (cmds.length !== 1 && cmds.length !== 2)) return undefined;
+  if (cmds.some((c) => c.piped || c.inputRedir || (c.redirs && c.redirs.length > 0))) return undefined;
+  const noteIdx = cmds.length - 1;
+  const noteCmd = cmds[noteIdx];
+  if (noteCmd.length < 3 || !['gh', 'glab', '.gh-real', 'gh-real'].includes(noteCmd[0])) return undefined;
+  const bin = normBin(noteCmd[0]);
+  if (!isGhGlabCommentOrNoteCall(bin, positionals(noteCmd.slice(1), bin))) return undefined;
+  let assignVarName = null;
+  if (cmds.length === 2) {
+    if (cmds[0].length !== 1) return undefined;
+    const am = /^([A-Za-z_][A-Za-z0-9_]*)=\$SUBST$/.exec(cmds[0][0]);
+    if (!am || !SAFE_NOTE_VAR_ALLOW_RE.test(am[1])) return undefined;
+    assignVarName = am[1];
+  }
+  const foldedSrc = foldStrictTopLevelNoteHeredoc(str, assignVarName, noteCmd[0]);
+  if (!foldedSrc) return undefined;
+  return withShellMarks(() => {
+    const fp = parseShell(foldedSrc);
+    if (fp.unsafe || fp.nested.length !== 0 || fp.cmds.length !== cmds.length) return undefined;
+    if (fp.cmds.some((fc) => fc.piped || fc.inputRedir || (fc.redirs && fc.redirs.length > 0)
+      || fc.some((tk) => isExpanded(tk) || isSplittable(tk)))) return undefined;
+    const fNote = fp.cmds[noteIdx];
+    if (fNote.length !== noteCmd.length || fNote[0] !== noteCmd[0]) return undefined;
+    const fRest = fNote.slice(1);
+    return evalFn(bin, fRest, positionals(fRest, bin));
+  });
+}
+
 function walkStrippedTokens(t, redirs, depth, ctx, h) {
   const { getAssigned = () => [], pipedStdin = false, hasHttpBin = false } = ctx;
   if (!h.unwrapOnly && t.parallel) return h.failVal;
@@ -1588,6 +1755,12 @@ function analyzeString(str, depth, inheritedPiped = false, inheritedAssigned = [
   try {
     const { cmds, nested, pipedNested, unsafe } = parseShell(str);
     if (unsafe) return 'git_merge'; // unterminated construct: cannot be analyzed reliably => guarded
+    const folded = evalTopLevelFoldedNote(str, depth, inheritedPiped, inheritedAssigned, cmds, nested, (bin, fRest, fPos) => {
+      if (ghGlabSubcmdGuard(bin, fRest, fPos, [])) return 'git_merge';
+      if (fPos[0] && fPos[0].toLowerCase() === 'api') return evaluateApiCall(bin, fRest, [], { hasApiPrefix: true }).guard ? 'git_merge' : null;
+      return null;
+    });
+    if (folded !== undefined) return folded;
     const hasHttpBin = cmdsHaveHttpBin(cmds);
     const getAssigned = makeAssignedGetter(str, cmds, inheritedAssigned);
     let category = null;
@@ -1900,7 +2073,7 @@ function classifyTool(name, args) {
 // category 'git_merge' (default; anything that is not exactly 'operational'): approval AND approved_mr_sha === local HEAD.
 // category 'operational': approval only (no commit to bind to); the ROLE gate (sysadmin) is enforced by the callers.
 // `approved` must be the boolean true: truthy non-booleans ("false", 1, {}) are rejected.
-const MERGE_HINT = ' Hint: if this was a read-only call, wrap shell variables in double quotes, start endpoints/URLs with literal text, and run gh/glab/git/curl directly (not via xargs, aliases or extensions).';
+const MERGE_HINT = ' Hint: if this was a read-only call, wrap shell variables in double quotes, start endpoints/URLs with literal text, and run gh/glab/git/curl directly (not via xargs, aliases or extensions). For standalone <=16KB gh/glab comment/note commands (single command, no redirects or line continuations), pass a literal "-m/-b" string or quoted cat heredoc ("$(cat <<\'EOF\' ... EOF)") without /merge quick-actions.';
 
 function approvalVerdict(approval, localSha, category = 'git_merge') {
   if (category !== 'operational') category = 'git_merge';
@@ -2558,21 +2731,27 @@ module.exports = { shellNeedsGuard, classifyTool, classify, approvalVerdict, par
 
 
 
+const UUID_SEG_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 function stripToolResults(str) {
   let re = /(^|[\s=<>"'@,]|:(?!\/\/))([^\s=<>"'@,;:|&()]+)/g;
   return str.replace(re, (m, prefix, p) => {
     if (!p.includes('/.claude/projects/')) return m;
     let parts = p.split('/');
     let tcIdx = parts.indexOf('.claude');
-    if (tcIdx === -1 || tcIdx + 3 >= parts.length) return m;
-    if (parts[tcIdx + 1] !== 'projects' || parts[tcIdx + 3] !== 'tool-results') return m;
-    if (parts.includes('..')) return m;
+    if (tcIdx === -1 || parts[tcIdx + 1] !== 'projects') return m;
+    const trRel = parts[tcIdx + 3] === 'tool-results' ? 3 : parts[tcIdx + 4] === 'tool-results' ? 4 : -1;
+    if (trRel === -1 || tcIdx + trRel + 2 !== parts.length) return m;
+    if (trRel === 4 && !UUID_SEG_RE.test(parts[tcIdx + 3])) return m;
+    if (parts.some((s, idx) => s === '.' || s === '..' || (idx > 0 && !s))) return m;
     const fullPath = expandHomePrefix(p, os.homedir());
-    
+
     try {
       if (!path.isAbsolute(fullPath)) return m;
       let cur = '/';
       let segments = fullPath.split('/').filter(Boolean);
+      const fpTcIdx = segments.indexOf('.claude');
+      if (fpTcIdx === -1 || fpTcIdx + trRel + 1 !== segments.length - 1) return m;
+      if (segments[fpTcIdx + 1] !== 'projects' || segments[fpTcIdx + trRel] !== 'tool-results') return m;
       for (let seg of segments) {
         cur = path.join(cur, seg);
         let st = fs.lstatSync(cur);
@@ -2580,13 +2759,10 @@ function stripToolResults(str) {
       }
       let st = fs.lstatSync(fullPath);
       if (!st.isFile() || st.nlink !== 1) return m;
-      let toolResultsDir = parts.slice(0, tcIdx + 4).join('/');
-      if (p.startsWith('~/') || p.startsWith('$')) {
-         toolResultsDir = fullPath.split('/').slice(0, fullPath.split('/').indexOf('.claude') + 4).join('/');
-      }
+      const toolResultsDir = '/' + segments.slice(0, fpTcIdx + trRel + 1).join('/');
       if (!fs.realpathSync(fullPath).startsWith(fs.realpathSync(toolResultsDir) + path.sep)) return m;
       return prefix + '/tmp/claude-tool-result-ok';
-    } catch(e) {
+    } catch (e) {
       return m;
     }
   });
@@ -3221,6 +3397,17 @@ function isPureReadOnlySearchPrintCmd(str) {
 function _hasReadOnlyHttpMutation(str, depth, inheritedPiped = false, inheritedAssigned = []) {
   const parsed = parseShell(str);
   if (parsed.unsafe) return true;
+  const folded = evalTopLevelFoldedNote(str, depth, inheritedPiped, inheritedAssigned, parsed.cmds, parsed.nested, (bin, fRest, fPos) => {
+    if (ghGlabSubcmdGuard(bin, fRest, fPos, [])) return true;
+    if (fPos[0] && fPos[0].toLowerCase() === 'api') {
+      const res = evaluateApiCall(bin, fRest, [], { hasApiPrefix: true });
+      const pos1 = res.scan.pos[1] || '';
+      if (isGraphqlEndpoint(pos1)) return res.guard || /\bmutation\b/i.test(fRest.join(' '));
+      return !res.read;
+    }
+    return false;
+  });
+  if (folded !== undefined) return folded;
   const getAssigned = makeAssignedGetter(str, parsed.cmds, inheritedAssigned);
   for (let ni = 0; ni < parsed.nested.length; ni++) {
     const nPiped = Boolean(parsed.pipedNested && parsed.pipedNested[ni]);
