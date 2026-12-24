@@ -1,8 +1,9 @@
 // BlackBoard/ui/src/components/cortex/PhysicsController.tsx
 // @ai-rules:
 // 1. [Pattern]: Headless Sigma v3 RAF physics driver for non-DAG lenses ('orbit' | 'nebulae').
-// 2. [Constraint]: Pauses cleanly (resets lastFrameMs = null) while hidden, transitioning lenses, or disabled.
-// 3. [Gotcha]: Cancels RAF and removes visibilitychange listener on unmount (StrictMode safe).
+// 2. [Constraint]: Throttles physics steps to <=30fps (MIN_FRAME_INTERVAL_MS = 30) without resetting the
+//    frame accumulator, and cancels RAF completely while hidden, blurred, transitioning lenses, or disabled.
+// 3. [Gotcha]: Cancels RAF and removes visibilitychange/blur/focus listeners on unmount (StrictMode safe).
 import { useEffect, useRef, type FC, type RefObject } from 'react';
 import { useSigma } from '@react-sigma/core';
 import type { MultiGraph } from 'graphology';
@@ -12,6 +13,8 @@ import {
 import type { Point2D } from '../../lib/graph/types';
 import type { CortexView, MergedGraphData } from './graphMerge';
 import type { WorkingSetRefs } from './graphSync';
+
+const MIN_FRAME_INTERVAL_MS = 30;
 
 export interface PhysicsControllerProps {
   merged: MergedGraphData;
@@ -71,11 +74,23 @@ export const PhysicsController: FC<PhysicsControllerProps> = ({
     let lastFrameMs: number | null = null;
     let frameParity = 0;
     let cancelled = false;
-    const onVisibilityChange = () => { if (document.hidden) lastFrameMs = null; };
+    let isFocused = typeof document.hasFocus === 'function' ? document.hasFocus() : true;
+
+    const stopRaf = () => {
+      if (rafId !== null) {
+        window.cancelAnimationFrame(rafId);
+        rafId = null;
+      }
+      lastFrameMs = null;
+    };
 
     const tick = (now: number) => {
-      if (cancelled) return;
-      if (document.hidden || now < (lensTransitionUntilRef.current ?? 0)) {
+      rafId = null;
+      if (cancelled || document.hidden || !isFocused) {
+        stopRaf();
+        return;
+      }
+      if (now < (lensTransitionUntilRef.current ?? 0)) {
         lastFrameMs = null;
         rafId = window.requestAnimationFrame(tick);
         return;
@@ -85,7 +100,12 @@ export const PhysicsController: FC<PhysicsControllerProps> = ({
         rafId = window.requestAnimationFrame(tick);
         return;
       }
-      const dt = (now - lastFrameMs) / 1000;
+      const elapsedMs = now - lastFrameMs;
+      if (elapsedMs < MIN_FRAME_INTERVAL_MS) {
+        rafId = window.requestAnimationFrame(tick);
+        return;
+      }
+      const dt = elapsedMs / 1000;
       lastFrameMs = now;
       frameParity += 1;
       const world = worldRef.current;
@@ -127,12 +147,33 @@ export const PhysicsController: FC<PhysicsControllerProps> = ({
       rafId = window.requestAnimationFrame(tick);
     };
 
-    document.addEventListener('visibilitychange', onVisibilityChange);
-    rafId = window.requestAnimationFrame(tick);
+    const startRaf = () => {
+      if (cancelled || document.hidden || !isFocused || rafId !== null) return;
+      rafId = window.requestAnimationFrame(tick);
+    };
+    const syncActive = () => {
+      if (cancelled || document.hidden || !isFocused) stopRaf();
+      else startRaf();
+    };
+    const onBlur = () => {
+      isFocused = false;
+      stopRaf();
+    };
+    const onFocus = () => {
+      isFocused = true;
+      syncActive();
+    };
+
+    document.addEventListener('visibilitychange', syncActive);
+    window.addEventListener('blur', onBlur);
+    window.addEventListener('focus', onFocus);
+    syncActive();
     return () => {
       cancelled = true;
-      if (rafId !== null) window.cancelAnimationFrame(rafId);
-      document.removeEventListener('visibilitychange', onVisibilityChange);
+      stopRaf();
+      document.removeEventListener('visibilitychange', syncActive);
+      window.removeEventListener('blur', onBlur);
+      window.removeEventListener('focus', onFocus);
     };
   }, [sigma, enabled, view, workingSetRef, lensTransitionUntilRef, worldRef]);
 

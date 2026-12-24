@@ -8,7 +8,7 @@ import { render, screen, fireEvent, act } from '@testing-library/react';
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
-import React, { type ReactNode } from 'react';
+import React, { useEffect, type ReactNode } from 'react';
 
 vi.hoisted(() => {
   class WebGLContextStub {
@@ -102,8 +102,9 @@ vi.mock('@react-sigma/core', () => ({
   useRegisterEvents: () => vi.fn(),
 }));
 
-import { WebGLContextGuard, WebGLErrorBoundary } from './WebGLContextGuard';
+import { WebGLContextGuard, WebGLErrorBoundary, WebGLFallbackCard } from './WebGLContextGuard';
 import { probeWebGLAvailability } from './graphSync';
+import { useWebGLRecovery } from './useWebGLRecovery';
 import CortexGraph from './CortexGraph';
 
 function dispatchBurst(canvases: { edges: HTMLCanvasElement; nodes: HTMLCanvasElement; hoverNodes: HTMLCanvasElement }) {
@@ -226,7 +227,7 @@ describe('WebGLContextGuard & WebGL Resilience (T-16a / T-16b)', () => {
       expect(probeWebGLAvailability()).toBe(false);
     });
 
-    it('returns true and immediately releases context via WEBGL_lose_context', () => {
+    it('returns true and immediately releases 3 simultaneous contexts via WEBGL_lose_context', () => {
       const loseContext = vi.fn();
       const getExtension = vi.fn((name: string) =>
         name === 'WEBGL_lose_context' ? { loseContext } : null,
@@ -237,7 +238,7 @@ describe('WebGLContextGuard & WebGL Resilience (T-16a / T-16b)', () => {
 
       expect(probeWebGLAvailability()).toBe(true);
       expect(getExtension).toHaveBeenCalledWith('WEBGL_lose_context');
-      expect(loseContext).toHaveBeenCalledTimes(1);
+      expect(loseContext).toHaveBeenCalledTimes(3);
     });
 
     it('returns false without calling loseContext when gl.isContextLost() is true', () => {
@@ -251,6 +252,189 @@ describe('WebGLContextGuard & WebGL Resilience (T-16a / T-16b)', () => {
       expect(probeWebGLAvailability()).toBe(false);
       expect(getExtension).not.toHaveBeenCalled();
       expect(loseContext).not.toHaveBeenCalled();
+    });
+
+    describe('T-14: 3-context simultaneous probe', () => {
+      function trackCanvases() {
+        const created: HTMLCanvasElement[] = [];
+        const origCreateElement = document.createElement.bind(document);
+        vi.spyOn(document, 'createElement').mockImplementation(
+          (tagName: string, options?: ElementCreationOptions) => {
+            const el = origCreateElement(tagName, options);
+            if (tagName.toLowerCase() === 'canvas') created.push(el);
+            return el;
+          },
+        );
+        return created;
+      }
+
+      it('C4-2/C6-3: returns false and does not throw when gl.isContextLost() throws', () => {
+        vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue({
+          isContextLost: () => { throw new Error('isContextLost crashed'); },
+          getExtension: vi.fn(),
+        } as unknown as RenderingContext);
+
+        expect(probeWebGLAvailability()).toBe(false);
+      });
+
+      it('C4-2/C6-3: returns true and does not throw when getExtension("WEBGL_lose_context").loseContext() throws, still releasing remaining contexts', () => {
+        const created = trackCanvases();
+        const loseSpies = [
+          vi.fn(),
+          vi.fn(() => { throw new Error('loseContext crashed'); }),
+          vi.fn()
+        ];
+        const ctxByCanvas = new Map<HTMLCanvasElement, RenderingContext>();
+        let seenCanvases = 0;
+
+        vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockImplementation(function (
+          this: HTMLCanvasElement,
+        ) {
+          if (ctxByCanvas.has(this)) return ctxByCanvas.get(this)!;
+          seenCanvases += 1;
+          const idx = seenCanvases - 1;
+          const ctx = {
+            isContextLost: () => false,
+            getExtension: (name: string) =>
+              name === 'WEBGL_lose_context' ? { loseContext: loseSpies[idx] } : null,
+          } as unknown as RenderingContext;
+          ctxByCanvas.set(this, ctx);
+          return ctx;
+        });
+
+        expect(probeWebGLAvailability()).toBe(true);
+        expect(created.length).toBe(3);
+        expect(loseSpies[0]).toHaveBeenCalledTimes(1);
+        expect(loseSpies[1]).toHaveBeenCalledTimes(1);
+        expect(loseSpies[2]).toHaveBeenCalledTimes(1);
+      });
+
+      it('C4-2/C6-3: returns false and does not throw when context creation fails and loseContext() throws in finally', () => {
+        const created = trackCanvases();
+        const loseSpies = [
+          vi.fn(() => { throw new Error('loseContext crashed'); }),
+          vi.fn()
+        ];
+        const ctxByCanvas = new Map<HTMLCanvasElement, RenderingContext | null>();
+        let seenCanvases = 0;
+
+        vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockImplementation(function (
+          this: HTMLCanvasElement,
+        ) {
+          if (ctxByCanvas.has(this)) return ctxByCanvas.get(this) as unknown as RenderingContext;
+          seenCanvases += 1;
+          const idx = seenCanvases - 1;
+          if (idx === 2) {
+            ctxByCanvas.set(this, null);
+            return null as unknown as RenderingContext;
+          }
+          const ctx = {
+            isContextLost: () => false,
+            getExtension: (name: string) =>
+              name === 'WEBGL_lose_context' ? { loseContext: loseSpies[idx] } : null,
+          } as unknown as RenderingContext;
+          ctxByCanvas.set(this, ctx);
+          return ctx;
+        });
+
+        expect(probeWebGLAvailability()).toBe(false);
+        expect(created.length).toBe(3);
+        expect(loseSpies[0]).toHaveBeenCalledTimes(1);
+        expect(loseSpies[1]).toHaveBeenCalledTimes(1);
+      });
+
+      it('creates 3 distinct canvases, returns true when all 3 succeed, and releases all 3', () => {
+        const created = trackCanvases();
+        const loseSpies = [vi.fn(), vi.fn(), vi.fn()];
+        const ctxByCanvas = new Map<HTMLCanvasElement, RenderingContext>();
+        let nextIdx = 0;
+
+        vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockImplementation(function (
+          this: HTMLCanvasElement,
+        ) {
+          let ctx = ctxByCanvas.get(this);
+          if (!ctx) {
+            const lose = loseSpies[nextIdx++];
+            ctx = {
+              isContextLost: () => false,
+              getExtension: (name: string) =>
+                name === 'WEBGL_lose_context' ? { loseContext: lose } : null,
+            } as unknown as RenderingContext;
+            ctxByCanvas.set(this, ctx);
+          }
+          return ctx;
+        });
+
+        expect(probeWebGLAvailability()).toBe(true);
+        expect(created.length).toBe(3);
+        expect(new Set(created).size).toBe(3);
+        expect(loseSpies[0]).toHaveBeenCalledTimes(1);
+        expect(loseSpies[1]).toHaveBeenCalledTimes(1);
+        expect(loseSpies[2]).toHaveBeenCalledTimes(1);
+      });
+
+      it('returns false when 3rd context returns null and still releases contexts 1 and 2', () => {
+        const created = trackCanvases();
+        const loseSpies = [vi.fn(), vi.fn()];
+        const ctxByCanvas = new Map<HTMLCanvasElement, RenderingContext | null>();
+        let seenCanvases = 0;
+
+        vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockImplementation(function (
+          this: HTMLCanvasElement,
+        ) {
+          if (ctxByCanvas.has(this)) return ctxByCanvas.get(this) ?? null;
+          seenCanvases += 1;
+          if (seenCanvases >= 3) {
+            ctxByCanvas.set(this, null);
+            return null;
+          }
+          const lose = loseSpies[seenCanvases - 1];
+          const ctx = {
+            isContextLost: () => false,
+            getExtension: (name: string) =>
+              name === 'WEBGL_lose_context' ? { loseContext: lose } : null,
+          } as unknown as RenderingContext;
+          ctxByCanvas.set(this, ctx);
+          return ctx;
+        });
+
+        expect(probeWebGLAvailability()).toBe(false);
+        expect(created.length).toBe(3);
+        expect(new Set(created).size).toBe(3);
+        expect(loseSpies[0]).toHaveBeenCalledTimes(1);
+        expect(loseSpies[1]).toHaveBeenCalledTimes(1);
+      });
+
+      it('returns false when 3rd context evicts 1st context and releases only non-lost contexts', () => {
+        const created = trackCanvases();
+        const loseSpies = [vi.fn(), vi.fn(), vi.fn()];
+        let ctx1Lost = false;
+        const ctxByCanvas = new Map<HTMLCanvasElement, RenderingContext>();
+        let seenCanvases = 0;
+
+        vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockImplementation(function (
+          this: HTMLCanvasElement,
+        ) {
+          if (ctxByCanvas.has(this)) return ctxByCanvas.get(this)!;
+          seenCanvases += 1;
+          const idx = seenCanvases - 1;
+          if (seenCanvases === 3) ctx1Lost = true;
+          const ctx = {
+            isContextLost: () => (idx === 0 ? ctx1Lost : false),
+            getExtension: (name: string) =>
+              name === 'WEBGL_lose_context' ? { loseContext: loseSpies[idx] } : null,
+          } as unknown as RenderingContext;
+          ctxByCanvas.set(this, ctx);
+          return ctx;
+        });
+
+        expect(probeWebGLAvailability()).toBe(false);
+        expect(created.length).toBe(3);
+        expect(new Set(created).size).toBe(3);
+        expect(loseSpies[0]).not.toHaveBeenCalled();
+        expect(loseSpies[1]).toHaveBeenCalledTimes(1);
+        expect(loseSpies[2]).toHaveBeenCalledTimes(1);
+      });
     });
   });
 
@@ -550,6 +734,284 @@ describe('WebGLContextGuard & WebGL Resilience (T-16a / T-16b)', () => {
         if (origVis) Object.defineProperty(document, 'visibilityState', origVis);
         vi.useRealTimers();
       }
+    });
+
+    it('T-1: Given a healthy graph in a backgrounded tab, When evicted 5 consecutive times while hidden and woken each time, Then auto-recovers every time without exhausting MAX_REMOUNTS', () => {
+      const origVis = Object.getOwnPropertyDescriptor(document, 'visibilityState');
+      let visibilityState: DocumentVisibilityState = 'visible';
+      Object.defineProperty(document, 'visibilityState', { configurable: true, get: () => visibilityState });
+      vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue({
+        getExtension: () => ({ loseContext: vi.fn() }),
+      } as unknown as RenderingContext);
+
+      try {
+        render(<CortexGraph {...baseProps} />);
+        expect(sigmaHarness.mountCount).toBe(1);
+
+        for (let cycle = 1; cycle <= 5; cycle++) {
+          visibilityState = 'hidden';
+          act(() => { dispatchBurst(sigmaHarness.canvases); });
+          expect(screen.queryByTestId('sigma-container')).toBeNull();
+          expect(screen.getByText('Restoring WebGL canvas…')).toBeInTheDocument();
+
+          visibilityState = 'visible';
+          act(() => { document.dispatchEvent(new Event('visibilitychange')); });
+          expect(screen.getByTestId('sigma-container')).toBeInTheDocument();
+          expect(sigmaHarness.mountCount).toBe(1 + cycle);
+        }
+      } finally {
+        if (origVis) Object.defineProperty(document, 'visibilityState', origVis);
+      }
+    });
+
+    it('T-2: Given context loss starts while hidden with 500ms cooldown and tab wakes at 200ms, When cooldown elapses at 500ms, Then eviction does not burn the visible crash budget', () => {
+      vi.useFakeTimers();
+      const origVis = Object.getOwnPropertyDescriptor(document, 'visibilityState');
+      let visibilityState: DocumentVisibilityState = 'visible';
+      Object.defineProperty(document, 'visibilityState', { configurable: true, get: () => visibilityState });
+      vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue({
+        getExtension: () => ({ loseContext: vi.fn() }),
+      } as unknown as RenderingContext);
+
+      try {
+        render(<CortexGraph {...baseProps} cooldownMs={500} />);
+        expect(sigmaHarness.mountCount).toBe(1);
+
+        // Burn all 3 visible remounts (remountCount reaches MAX_REMOUNTS = 3; elapsed 1500ms << STABLE_RESET_MS)
+        for (let i = 1; i <= 3; i++) {
+          act(() => {
+            dispatchBurst(sigmaHarness.canvases);
+            vi.advanceTimersByTime(500);
+          });
+          expect(sigmaHarness.mountCount).toBe(1 + i);
+        }
+        expect(screen.getByTestId('sigma-container')).toBeInTheDocument();
+
+        // 4th loss starts while hidden at t=0, wakes at t=200ms, cooldown ends at t=500ms
+        visibilityState = 'hidden';
+        act(() => { dispatchBurst(sigmaHarness.canvases); });
+        act(() => { vi.advanceTimersByTime(200); });
+        visibilityState = 'visible';
+        act(() => { document.dispatchEvent(new Event('visibilitychange')); });
+        act(() => { vi.advanceTimersByTime(300); });
+
+        // Still classified as background eviction -> recovers without exhausting crash budget
+        expect(screen.getByTestId('sigma-container')).toBeInTheDocument();
+        expect(sigmaHarness.mountCount).toBe(5);
+
+        // Next visible loss pushes remountCount from 3 -> 4 (proving budget stayed at 3, not reset to 0)
+        act(() => {
+          dispatchBurst(sigmaHarness.canvases);
+          vi.advanceTimersByTime(500);
+        });
+        expect(screen.queryByTestId('sigma-container')).toBeNull();
+        expect(screen.getByText(/WebGL unavailable/i)).toBeInTheDocument();
+      } finally {
+        if (origVis) Object.defineProperty(document, 'visibilityState', origVis);
+        vi.useRealTimers();
+      }
+    });
+
+    it('T-3: Given 4 visible losses latch fallback while WebGL probe passes, When window merely focuses it stays latched; When tab hides and wakes it performs exactly 1 bounded recovery attempt', () => {
+      const origVis = Object.getOwnPropertyDescriptor(document, 'visibilityState');
+      let visibilityState: DocumentVisibilityState = 'visible';
+      Object.defineProperty(document, 'visibilityState', { configurable: true, get: () => visibilityState });
+      vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue({
+        getExtension: () => ({ loseContext: vi.fn() }),
+      } as unknown as RenderingContext);
+
+      try {
+        render(<CortexGraph {...baseProps} />);
+        expect(sigmaHarness.mountCount).toBe(1);
+
+        // 4 visible bursts latch fallback while webglOk remains true (1 -> 2 -> 3 -> 4, then latched)
+        for (let i = 1; i <= 4; i++) {
+          act(() => { dispatchBurst(sigmaHarness.canvases); });
+        }
+        expect(sigmaHarness.mountCount).toBe(4);
+        expect(screen.queryByTestId('sigma-container')).toBeNull();
+        expect(screen.getByText(/WebGL unavailable/i)).toBeInTheDocument();
+
+        // Bare window.focus while visible must NOT unlatch or trigger a crash-storm
+        act(() => { window.dispatchEvent(new Event('focus')); });
+        expect(sigmaHarness.mountCount).toBe(4);
+        expect(screen.queryByTestId('sigma-container')).toBeNull();
+
+        // visibilitychange while still visible (no real hide->visible cycle) must NOT unlatch
+        act(() => { document.dispatchEvent(new Event('visibilitychange')); });
+        expect(sigmaHarness.mountCount).toBe(4);
+        expect(screen.queryByTestId('sigma-container')).toBeNull();
+
+        // Real hide -> visible cycle grants exactly 1 bounded recovery attempt (remountCount = MAX_REMOUNTS)
+        visibilityState = 'hidden';
+        act(() => { document.dispatchEvent(new Event('visibilitychange')); });
+        visibilityState = 'visible';
+        act(() => { document.dispatchEvent(new Event('visibilitychange')); });
+        expect(screen.getByTestId('sigma-container')).toBeInTheDocument();
+        expect(sigmaHarness.mountCount).toBe(5);
+
+        // Failing once more re-latches cleanly (does NOT reset to 0 for another 3-crash storm)
+        act(() => { dispatchBurst(sigmaHarness.canvases); });
+        expect(sigmaHarness.mountCount).toBe(5);
+        expect(screen.queryByTestId('sigma-container')).toBeNull();
+        expect(screen.getByText(/WebGL unavailable/i)).toBeInTheDocument();
+      } finally {
+        if (origVis) Object.defineProperty(document, 'visibilityState', origVis);
+      }
+    });
+
+    it('C1-3: Given latched fallback (webglOk=true), When hiding and waking while WebGL probe returns false, Then does not unlatch or trigger remount', () => {
+      const origVis = Object.getOwnPropertyDescriptor(document, 'visibilityState');
+      let visibilityState: DocumentVisibilityState = 'visible';
+      Object.defineProperty(document, 'visibilityState', { configurable: true, get: () => visibilityState });
+      const getContextSpy = vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue({
+        getExtension: () => ({ loseContext: vi.fn() }),
+      } as unknown as RenderingContext);
+
+      try {
+        render(<CortexGraph {...baseProps} />);
+        expect(sigmaHarness.mountCount).toBe(1);
+
+        // Latch it
+        for (let i = 1; i <= 4; i++) {
+          act(() => { dispatchBurst(sigmaHarness.canvases); });
+        }
+        expect(sigmaHarness.mountCount).toBe(4);
+        expect(screen.queryByTestId('sigma-container')).toBeNull();
+
+        // Now probe returns false
+        getContextSpy.mockReturnValue(null);
+
+        // Hide and wake
+        visibilityState = 'hidden';
+        act(() => { document.dispatchEvent(new Event('visibilitychange')); });
+        visibilityState = 'visible';
+        act(() => { document.dispatchEvent(new Event('visibilitychange')); });
+
+        expect(sigmaHarness.mountCount).toBe(4); // No remount
+        expect(screen.queryByTestId('sigma-container')).toBeNull();
+        expect(screen.getByText(/WebGL unavailable/i)).toBeInTheDocument();
+      } finally {
+        if (origVis) Object.defineProperty(document, 'visibilityState', origVis);
+      }
+    });
+  });
+
+  describe('useWebGLRecovery: retryFailCount tracking', () => {
+    it('starts at 0, increments on each failed handleRetry(), and resets to 0 on successful retry or auto-recovery', () => {
+      type RecoveryWithRetryCount = ReturnType<typeof useWebGLRecovery> & { retryFailCount?: number };
+      let latestHook!: RecoveryWithRetryCount;
+      function RecoveryHarness() {
+        const hook = useWebGLRecovery() as RecoveryWithRetryCount;
+        useEffect(() => { latestHook = hook; });
+        return null;
+      }
+
+      const getContextSpy = vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue(null);
+      const { unmount } = render(<RecoveryHarness />);
+
+      expect(latestHook.webglOk).toBe(false);
+      expect(latestHook.retryFailCount).toBe(0);
+
+      act(() => { latestHook.handleRetry(); });
+      expect(latestHook.webglOk).toBe(false);
+      expect(latestHook.retryFailCount).toBe(1);
+
+      act(() => { latestHook.handleRetry(); });
+      expect(latestHook.webglOk).toBe(false);
+      expect(latestHook.retryFailCount).toBe(2);
+
+      // Successful manual retry resets retryFailCount to 0
+      getContextSpy.mockReturnValue({ getExtension: () => ({ loseContext: vi.fn() }) } as unknown as RenderingContext);
+      act(() => { latestHook.handleRetry(); });
+      expect(latestHook.webglOk).toBe(true);
+      expect(latestHook.retryFailCount).toBe(0);
+      unmount();
+
+      // Auto-recovery via focus when !webglOk also resets retryFailCount to 0
+      getContextSpy.mockReturnValue(null);
+      render(<RecoveryHarness />);
+      act(() => { latestHook.handleRetry(); });
+      expect(latestHook.retryFailCount).toBe(1);
+
+      getContextSpy.mockReturnValue({ getExtension: () => ({ loseContext: vi.fn() }) } as unknown as RenderingContext);
+      act(() => { window.dispatchEvent(new Event('focus')); });
+      expect(latestHook.webglOk).toBe(true);
+      expect(latestHook.retryFailCount).toBe(0);
+    });
+  });
+
+  describe('T-4 & T-5: Actionable WebGLFallbackCard hints and Retry status feedback (D-5)', () => {
+    const baseProps = {
+      neurons: [],
+      glowingIds: new Set<string>(),
+      activeEvents: [],
+      liveBatches: [],
+      cooldownMs: 0,
+    };
+
+    it('T-4: Given WebGL is disabled, When opening Cortex, Then shows primary message plus non-link chrome://gpu and chrome://restart <code> hints (hidden while recovering)', () => {
+      vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue(null);
+
+      const { container, unmount } = render(<CortexGraph {...baseProps} />);
+
+      expect(
+        screen.getByText(/WebGL unavailable.*enable hardware acceleration or close unused WebGL tabs/i),
+      ).toBeInTheDocument();
+
+      const codeTexts = Array.from(container.querySelectorAll('code')).map((el) => el.textContent?.trim());
+      expect(codeTexts).toContain('chrome://gpu');
+      expect(codeTexts).toContain('chrome://restart');
+
+      const chromeLinks = Array.from(container.querySelectorAll('a')).filter((el) =>
+        (el.getAttribute('href') ?? '').toLowerCase().startsWith('chrome://'),
+      );
+      expect(chromeLinks).toHaveLength(0);
+      expect(screen.queryByRole('status')).toBeNull();
+      unmount();
+
+      // Hints are hidden while recovering
+      const { container: recoveringContainer } = render(<WebGLFallbackCard recovering />);
+      const recoveringCodes = Array.from(recoveringContainer.querySelectorAll('code')).map((el) =>
+        el.textContent?.trim(),
+      );
+      expect(recoveringCodes).not.toContain('chrome://gpu');
+      expect(recoveringCodes).not.toContain('chrome://restart');
+    });
+
+    it('T-5: Given WebGL remains unavailable, When clicking Retry twice, Then shows polite role="status" feedback with incremented count and chrome://restart; When WebGL returns and Retry is clicked, Then status clears and graph mounts', () => {
+      const getContextSpy = vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue(null);
+
+      render(<CortexGraph {...baseProps} />);
+      expect(screen.queryByTestId('sigma-container')).toBeNull();
+      expect(screen.queryByRole('status')).toBeNull();
+
+      // 1st failed Retry
+      fireEvent.click(screen.getByRole('button', { name: /retry/i }));
+      const status1 = screen.getByRole('status');
+      expect(status1).toBeInTheDocument();
+      expect(status1.getAttribute('aria-live')).toBe('polite');
+      expect(status1.textContent).toMatch(/still unavailable/i);
+      expect(status1.textContent).toMatch(/\b1\b/);
+      expect(status1.textContent).toMatch(/chrome:\/\/restart/i);
+
+      // 2nd failed Retry
+      fireEvent.click(screen.getByRole('button', { name: /retry/i }));
+      const status2 = screen.getByRole('status');
+      expect(status2).toBeInTheDocument();
+      expect(status2.getAttribute('aria-live')).toBe('polite');
+      expect(status2.textContent).toMatch(/still unavailable/i);
+      expect(status2.textContent).toMatch(/\b2\b/);
+      expect(status2.textContent).toMatch(/chrome:\/\/restart/i);
+
+      // WebGL becomes available -> Retry clears status and mounts SigmaContainer
+      getContextSpy.mockReturnValue({
+        getExtension: () => ({ loseContext: vi.fn() }),
+      } as unknown as RenderingContext);
+      fireEvent.click(screen.getByRole('button', { name: /retry/i }));
+      expect(screen.getByTestId('sigma-container')).toBeInTheDocument();
+      expect(screen.queryByRole('status')).toBeNull();
+      expect(screen.queryByText(/WebGL unavailable/i)).toBeNull();
     });
   });
 
