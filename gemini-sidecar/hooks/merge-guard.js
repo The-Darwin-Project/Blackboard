@@ -1456,7 +1456,7 @@ function extractPureQuotedCatHeredoc(subBody) {
   const cleanLines = [];
   for (const ln of rawLines) {
     const cl = hd.strip ? ln.replace(/^\t+/, '') : ln;
-    if (new RegExp(`^${hd.delim}[ \\t]*\\)`).test(cl)) return null;
+    if (cl.startsWith(hd.delim)) return null;
     cleanLines.push(cl);
   }
   const joined = cleanLines.join('\n');
@@ -2073,7 +2073,7 @@ function classifyTool(name, args) {
 // category 'git_merge' (default; anything that is not exactly 'operational'): approval AND approved_mr_sha === local HEAD.
 // category 'operational': approval only (no commit to bind to); the ROLE gate (sysadmin) is enforced by the callers.
 // `approved` must be the boolean true: truthy non-booleans ("false", 1, {}) are rejected.
-const MERGE_HINT = ' Hint: if this was a read-only call, wrap shell variables in double quotes, start endpoints/URLs with literal text, and run gh/glab/git/curl directly (not via xargs, aliases or extensions). For standalone <=16KB gh/glab comment/note commands, pass a literal "-m/-b" string or quoted cat heredoc ("$(cat <<\'EOF\' ... EOF)") without /merge quick-actions.';
+const MERGE_HINT = ' Hint: if this was a read-only call, wrap shell variables in double quotes, start endpoints/URLs with literal text, and run gh/glab/git/curl directly (not via xargs, aliases or extensions). For standalone <=16KB gh/glab comment/note commands (single command, no redirects or line continuations), pass a literal "-m/-b" string or quoted cat heredoc ("$(cat <<\'EOF\' ... EOF)") without /merge quick-actions.';
 
 function approvalVerdict(approval, localSha, category = 'git_merge') {
   if (category !== 'operational') category = 'git_merge';
