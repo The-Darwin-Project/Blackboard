@@ -4,6 +4,7 @@
 # which creates a TaskRun with the gemini-sidecar image configured
 # for dynamic role switching (AGENT_ROLE="", role comes from WS msg).
 {{- if .Values.ephemeralAgents.enabled }}
+{{- $eventIdPattern := "^([a-z]{1,6}-[a-f0-9]{8,32}|nw-sweep-[0-9]{10,16})$" -}}
 ---
 apiVersion: triggers.tekton.dev/v1beta1
 kind: TriggerTemplate
@@ -610,6 +611,9 @@ spec:
           steps:
             - name: prune
               image: "{{ .Values.ephemeralAgents.pruneImage }}"
+              env:
+                - name: EVENT_ID
+                  value: "$(tt.params.event_id)"
               computeResources:
                 requests:
                   memory: "64Mi"
@@ -619,10 +623,9 @@ spec:
                   cpu: "100m"
               script: |
                 #!/bin/sh
-                EVENT_ID="$(tt.params.event_id)"
-                # Validate EVENT_ID format (UUID only — prevents shell injection via crafted event_id)
-                if ! echo "${EVENT_ID}" | grep -qE '^[a-z]+-[a-f0-9]{8,}$'; then
-                  echo "ERROR: Invalid EVENT_ID format: '${EVENT_ID}'"
+                # Validate EVENT_ID format: bounded standard event IDs (<= 39 chars) or Nightwatcher sweep IDs, single-line only (prevents shell injection via crafted event_id)
+                if [ "$(printf '%s\n' "${EVENT_ID}" | wc -l)" -ne 1 ] || ! printf '%s\n' "${EVENT_ID}" | LC_ALL=C grep -qE '{{ $eventIdPattern }}'; then
+                  echo "ERROR: Invalid EVENT_ID format"
                   exit 1
                 fi
                 echo "Pruning TaskRuns for event ${EVENT_ID}"
@@ -718,7 +721,7 @@ spec:
             name: "cel"
           params:
             - name: "filter"
-              value: "has(body.event_id) && body.event_id.matches('^[a-z]+-[a-f0-9]{8,}$') && (!has(body.action) || body.action == 'spawn') && has(body.roster) && body.roster == 'squad' && (!has(body.installation_id) || body.installation_id == '' || body.installation_id.matches('^[0-9]+$')) && (!has(body.nonce_secret_name) || body.nonce_secret_name.matches('^darwin-reg-nonce-[a-z0-9-]+$'))"
+              value: "has(body.event_id) && body.event_id.matches('{{ $eventIdPattern }}') && (!has(body.action) || body.action == 'spawn') && has(body.roster) && body.roster == 'squad' && (!has(body.installation_id) || body.installation_id == '' || body.installation_id.matches('^[0-9]+$')) && (!has(body.nonce_secret_name) || body.nonce_secret_name.matches('^darwin-reg-nonce-[a-z0-9-]+$'))"
       bindings:
         - ref: {{ .Release.Name }}-squad-agent
       template:
@@ -729,7 +732,7 @@ spec:
             name: "cel"
           params:
             - name: "filter"
-              value: "has(body.event_id) && body.event_id.matches('^[a-z]+-[a-f0-9]{8,}$') && (!has(body.action) || body.action == 'spawn') && (!has(body.roster) || body.roster == 'single') && (!has(body.installation_id) || body.installation_id == '' || body.installation_id.matches('^[0-9]+$')) && (!has(body.nonce_secret_name) || body.nonce_secret_name.matches('^darwin-reg-nonce-[a-z0-9-]+$'))"
+              value: "has(body.event_id) && body.event_id.matches('{{ $eventIdPattern }}') && (!has(body.action) || body.action == 'spawn') && (!has(body.roster) || body.roster == 'single') && (!has(body.installation_id) || body.installation_id == '' || body.installation_id.matches('^[0-9]+$')) && (!has(body.nonce_secret_name) || body.nonce_secret_name.matches('^darwin-reg-nonce-[a-z0-9-]+$'))"
       bindings:
         - ref: {{ .Release.Name }}-ephemeral-agent
       template:
@@ -740,7 +743,7 @@ spec:
             name: "cel"
           params:
             - name: "filter"
-              value: "has(body.event_id) && body.event_id.matches('^[a-z]+-[a-f0-9]{8,}$') && has(body.action) && body.action == 'cancel'"
+              value: "has(body.event_id) && body.event_id.matches('{{ $eventIdPattern }}') && has(body.action) && body.action == 'cancel'"
       bindings:
         - ref: {{ .Release.Name }}-ephemeral-prune
       template:
