@@ -655,6 +655,10 @@ spec:
               value: "{{ .Values.nightwatcher.batchCooldownSeconds }}"
             - name: NIGHTWATCHER_BATCH_TIMEOUT_SECONDS
               value: {{ if and (hasKey .Values.nightwatcher "batchTimeoutSeconds") (not (kindIs "invalid" .Values.nightwatcher.batchTimeoutSeconds)) (ne (trim (toString .Values.nightwatcher.batchTimeoutSeconds)) "") }}{{ .Values.nightwatcher.batchTimeoutSeconds | toString | trim | quote }}{{ else }}"1800"{{ end }}
+            - name: NIGHTWATCHER_STREAM_TTFB_TIMEOUT_SECONDS
+              value: {{ if and (hasKey .Values.nightwatcher "streamTtfbTimeoutSeconds") (not (kindIs "invalid" .Values.nightwatcher.streamTtfbTimeoutSeconds)) (ne (trim (toString .Values.nightwatcher.streamTtfbTimeoutSeconds)) "") }}{{ .Values.nightwatcher.streamTtfbTimeoutSeconds | toString | trim | quote }}{{ else }}"300"{{ end }}
+            - name: NIGHTWATCHER_INVESTIGATION_TIMEOUT_SECONDS
+              value: {{ if and (hasKey .Values.nightwatcher "investigationTimeoutSeconds") (not (kindIs "invalid" .Values.nightwatcher.investigationTimeoutSeconds)) (ne (trim (toString .Values.nightwatcher.investigationTimeoutSeconds)) "") }}{{ .Values.nightwatcher.investigationTimeoutSeconds | toString | trim | quote }}{{ else }}"300"{{ end }}
             - name: LLM_MODEL_NIGHTWATCHER
               valueFrom:
                 configMapKeyRef:

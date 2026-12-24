@@ -43,7 +43,7 @@ from ..iam.ports_task_token import TaskTokenClaims, TaskTokenPort
 from ..iam.runtime import get_task_token_mode, get_task_token_port
 from .agent_registry import AgentRegistry
 from .llm.quota_registry import parse_tpm_limit
-from .llm.types import TokenUsage
+from .llm.types import TokenUsage, is_positive_finite_timeout
 from .sidecar_usage import (
     _VALID_PROVIDERS,
     normalize_sidecar_provider,
@@ -280,6 +280,7 @@ async def dispatch_to_agent(
     workspace_scope: str = "global",
     created_by_email: str | None = None,
     task_token_port: TaskTokenPort | None = None,
+    timeout_s: float | None = None,
 ) -> tuple[str, str | None]:
     """Send task to an available agent via persistent WS, return (result, session_id)."""
     if mode and mode not in KNOWN_AGENT_MODES:
@@ -384,8 +385,19 @@ async def dispatch_to_agent(
     claimed_busy = False
 
     try:
+        base_timeout_s = float(_dispatch_timeout_s())
+        if timeout_s is None:
+            effective_timeout_s = base_timeout_s
+        elif is_positive_finite_timeout(timeout_s):
+            effective_timeout_s = min(base_timeout_s, float(timeout_s))
+        else:
+            logger.warning(
+                "dispatch_to_agent: invalid timeout_s=%r for role=%s event=%s; falling back to %.1fs",
+                timeout_s, role, event_id, base_timeout_s,
+            )
+            effective_timeout_s = base_timeout_s
+
         if token_port is not None:
-            timeout_s_mint = _dispatch_timeout_s()
             claims = TaskTokenClaims(
                 task_id=task_id,
                 event_id=event_id,
@@ -393,7 +405,7 @@ async def dispatch_to_agent(
                 workspace_scope=workspace_scope or "global",
                 team_id=team_id,
                 created_by_email=created_by_email,
-                expires_at=time.time() + timeout_s_mint + 15,
+                expires_at=time.time() + effective_timeout_s + 15,
             )
             try:
                 task_token = await token_port.mint(claims)
@@ -472,8 +484,7 @@ async def dispatch_to_agent(
         conn_prov = getattr(agent_conn, "provider", "") or ""
 
         # Safety timeout: prevent indefinite blocking when sidecar never responds.
-        # See _dispatch_timeout_s() docstring for the ceiling rationale.
-        timeout_s = _dispatch_timeout_s()
+        # Uses effective_timeout_s resolved once before token_port.mint() above.
 
         async def _consume_queue():
             nonlocal latest_callback_result, returned_session_id
@@ -582,14 +593,25 @@ async def dispatch_to_agent(
                     return RETRYABLE_SENTINEL, None
 
         try:
-            return await asyncio.wait_for(_consume_queue(), timeout=timeout_s)
+            return await asyncio.wait_for(_consume_queue(), timeout=effective_timeout_s)
         except asyncio.TimeoutError:
+            fmt_timeout = f"{round(effective_timeout_s, 2):g}"
             logger.error(
-                "dispatch_to_agent TIMEOUT after %ds for role=%s event=%s task=%s -- sidecar never responded",
-                timeout_s, role, event_id, task_id,
+                "dispatch_to_agent TIMEOUT after %ss for role=%s event=%s task=%s -- sidecar never responded",
+                fmt_timeout, role, event_id, task_id,
             )
-            await send_cancel(registry, bridge, event_id, role=role, task_id=task_id)
-            return f"Error: Agent dispatch timed out after {timeout_s}s (sidecar unresponsive)", returned_session_id
+            try:
+                await asyncio.wait_for(
+                    send_cancel(registry, bridge, event_id, role=role, task_id=task_id),
+                    timeout=SEND_CANCEL_TIMEOUT_S,
+                )
+            except asyncio.TimeoutError:
+                logger.warning(
+                    "dispatch_to_agent: send_cancel timed out after %.1fs for role=%s event=%s task=%s",
+                    SEND_CANCEL_TIMEOUT_S, role, event_id, task_id,
+                )
+                bridge.put_error(task_id, "Cancel timeout -- forced")
+            return f"Error: Agent dispatch timed out after {fmt_timeout}s (sidecar unresponsive)", returned_session_id
 
     finally:
         if claimed_busy:
@@ -777,6 +799,8 @@ async def consume_wake_task(
                     task_id, type(exc).__name__,
                 )
 
+
+SEND_CANCEL_TIMEOUT_S = 6.0
 
 async def send_cancel(
     registry: AgentRegistry,

@@ -238,6 +238,8 @@ Helm block: `cortex.pulseTracking`, `cortex.system2.*`.
 | `NIGHTWATCHER_MAX_BATCHES` | Max batches drained per sweep (`BATCH_SIZE` x `MAX_BATCHES` per sweep) | `10` |
 | `NIGHTWATCHER_BATCH_COOLDOWN_SECONDS` | Pause between batches within a sweep | `30` |
 | `NIGHTWATCHER_BATCH_TIMEOUT_SECONDS` | Per-batch circuit breaker timeout (seconds); clamped to [60, 3300] to settle and restage before inflight TTL (3600s) | `1800` |
+| `NIGHTWATCHER_STREAM_TTFB_TIMEOUT_SECONDS` | Per-call first-chunk (TTFB) timeout override for Nightwatcher Gemini 4 calls (seconds); clamped to [30, 600]. Narrows global `LLM_STREAM_TTFB_TIMEOUT_SEC` (600s) so 2 retries fit inside the 1800s batch without shrinking Brain's timeout | `300` |
+| `NIGHTWATCHER_INVESTIGATION_TIMEOUT_SECONDS` | Per-investigation combined `ensure_agent` + `dispatch_to_agent` budget cap (seconds); clamped to [90, 1800] and capped below remaining batch budget minus 30s cleanup headroom (90s pre-spawn / 60s post-spawn gates) | `300` |
 | `LLM_MODEL_NIGHTWATCHER` | Nightwatcher model | `gemini-4-argon` |
 | `LLM_TEMPERATURE_NIGHTWATCHER` | Nightwatcher LLM temperature | `0.3` |
 | `LLM_THINKING_NIGHTWATCHER` | Nightwatcher LLM thinking level (`minimal`, `low`, `medium`, `high`; Gemini `ThinkingLevel`, ignored by the Claude adapter) | `medium` (code default and Helm) |

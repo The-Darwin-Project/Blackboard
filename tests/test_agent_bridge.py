@@ -575,3 +575,170 @@ async def test_dispatch_meta_poisoned_m10():
     res4, _ = await consume_wake_task(bridge, registry, "dev-m10d", "task_124", "evt-m10d", "developer", meta_out=meta_out2)
     assert res4 == "Error: EAGAIN"
     assert meta_out2.poisoned is True
+
+
+@pytest.mark.asyncio
+async def test_dispatch_to_agent_timeout_s_caps_wait_token_expiry_and_cancels():
+    """T-11: timeout_s=0.1 fires wait_for at 0.1s, formats '0.1s', uses Unix epoch for token TTL, and awaits send_cancel()."""
+    from unittest.mock import AsyncMock, patch
+
+    registry = AgentRegistry()
+    bridge = TaskBridge()
+    ws = AsyncMock()
+    await registry.register(
+        "sys-timeout-1",
+        "sysadmin",
+        ws,
+        [],
+        "claude",
+        "m",
+        ephemeral=True,
+        event_id="evt-timeout-s",
+        pod_name="pod-timeout",
+    )
+
+    captured_claims = []
+
+    async def fake_mint(claims):
+        captured_claims.append(claims)
+        return "tok-timeout-1"
+
+    token_port = AsyncMock()
+    token_port.mint = AsyncMock(side_effect=fake_mint)
+    token_port.revoke = AsyncMock()
+
+    cancel_spy = AsyncMock()
+    t0 = time.time()
+    with patch("src.agents.dispatch.send_cancel", cancel_spy):
+        out, _ = await dispatch_to_agent(
+            registry,
+            bridge,
+            "sysadmin",
+            "evt-timeout-s",
+            "investigate hang",
+            timeout_s=0.1,
+            task_token_port=token_port,
+        )
+    t1 = time.time()
+
+    assert "timed out after 0.1s" in out
+    assert (t1 - t0) < 1.5, f"dispatch timed out in {t1 - t0:.2f}s (send_cancel poll must be spied)"
+    assert len(captured_claims) == 1
+    expected_min = t0 + 0.1 + 15.0 - 0.5
+    expected_max = t1 + 0.1 + 15.0 + 0.5
+    assert expected_min <= captured_claims[0].expires_at <= expected_max
+    cancel_spy.assert_awaited_once()
+    assert cancel_spy.await_args.args[2] == "evt-timeout-s"
+    assert cancel_spy.await_args.kwargs.get("role") == "sysadmin"
+    assert cancel_spy.await_args.kwargs.get("task_id") == captured_claims[0].task_id
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("bad_timeout", [0, -1, True, float("nan"), float("inf")])
+async def test_dispatch_to_agent_invalid_timeout_s_warns_and_falls_back(
+    monkeypatch, caplog, bad_timeout
+):
+    """Invalid timeout_s logs a warning and falls back to _dispatch_timeout_s()."""
+    import asyncio
+    import logging
+    from unittest.mock import AsyncMock, patch
+
+    monkeypatch.setenv("DISPATCH_TIMEOUT_S", "42")
+    registry = AgentRegistry()
+    bridge = TaskBridge()
+    ws = AsyncMock()
+
+    async def immediate_result(msg):
+        bridge.put(
+            msg["task_id"],
+            {"type": "result", "task_id": msg["task_id"], "status": "success", "output": "ok"},
+        )
+
+    ws.send_json.side_effect = immediate_result
+    await registry.register(
+        "sys-invalid-to",
+        "sysadmin",
+        ws,
+        [],
+        "claude",
+        "m",
+        ephemeral=True,
+        event_id="evt-invalid-to",
+        pod_name="pod-invalid",
+    )
+
+    captured_claims = []
+
+    async def fake_mint(claims):
+        captured_claims.append(claims)
+        return "tok-invalid-1"
+
+    token_port = AsyncMock()
+    token_port.mint = AsyncMock(side_effect=fake_mint)
+    token_port.revoke = AsyncMock()
+
+    seen_timeouts = []
+    real_wait_for = asyncio.wait_for
+
+    async def spy_wait_for(aw, timeout=None, *args, **kwargs):
+        seen_timeouts.append(timeout)
+        return await real_wait_for(aw, timeout=timeout, *args, **kwargs)
+
+    t0 = time.time()
+    with caplog.at_level(logging.WARNING):
+        with patch("src.agents.dispatch.asyncio.wait_for", side_effect=spy_wait_for):
+            out, _ = await dispatch_to_agent(
+                registry,
+                bridge,
+                "sysadmin",
+                "evt-invalid-to",
+                "quick check",
+                timeout_s=bad_timeout,
+                task_token_port=token_port,
+            )
+    t1 = time.time()
+
+    assert out == "ok"
+    assert seen_timeouts == [42.0]
+    assert len(captured_claims) == 1
+    assert (t0 + 42.0 + 15.0 - 0.5) <= captured_claims[0].expires_at <= (t1 + 42.0 + 15.0 + 0.5)
+    assert any("timeout_s" in rec.getMessage() for rec in caplog.records if rec.levelno >= logging.WARNING)
+
+
+@pytest.mark.asyncio
+async def test_dispatch_send_cancel_timeout_hanging(monkeypatch, caplog) -> None:
+    from src.agents import dispatch as dispatch_mod
+    monkeypatch.setattr(dispatch_mod, "SEND_CANCEL_TIMEOUT_S", 0.1)
+
+    from unittest.mock import AsyncMock, patch
+    registry = AgentRegistry()
+    bridge = TaskBridge()
+    ws = AsyncMock()
+
+    async def swallow_task(msg):
+        pass
+
+    ws.send_json.side_effect = swallow_task
+    await registry.register("dev-hang", "developer", ws, [], "claude", "m")
+
+    async def hanging_send_cancel(*args, **kwargs):
+        import asyncio
+        await asyncio.sleep(1.0)
+        
+    import logging
+    with caplog.at_level(logging.WARNING):
+        with patch("src.agents.dispatch.send_cancel", side_effect=hanging_send_cancel):
+            with patch.object(bridge, "put_error") as mock_put_error:
+                out, _ = await dispatch_to_agent(
+                    registry,
+                    bridge,
+                    "developer",
+                    "evt-hang",
+                    "do nothing",
+                    timeout_s=0.05,
+                )
+
+    assert out == "Error: Agent dispatch timed out after 0.05s (sidecar unresponsive)"
+    mock_put_error.assert_called_once()
+    assert mock_put_error.call_args[0][1] == "Cancel timeout -- forced"
+    assert "send_cancel timed out after 0.1s for role=developer event=evt-hang" in caplog.text

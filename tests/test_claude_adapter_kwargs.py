@@ -418,3 +418,27 @@ class TestClaude5ToolChoiceNormalization:
         assert kwargs["temperature"] == 0.5
 
 
+class TestClaudeAdapterTtfbTimeoutParity:
+    """T-3: ClaudeAdapter.generate accepts per-call ttfb_timeout_s as a no-op for LLMPort parity."""
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("ttfb_timeout_s", [300.0, None])
+    async def test_t3_claude_generate_accepts_ttfb_timeout_s_as_noop(self, ttfb_timeout_s) -> None:
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock, MagicMock
+
+        adapter = _make_adapter("claude-sonnet-4-5")
+        adapter._client = MagicMock()
+        adapter._client.messages.create = AsyncMock(
+            return_value=SimpleNamespace(
+                content=[SimpleNamespace(type="text", text="ok")],
+                usage=SimpleNamespace(input_tokens=10, output_tokens=5),
+            )
+        )
+
+        resp = await adapter.generate("sys", "hello", ttfb_timeout_s=ttfb_timeout_s)
+        assert resp.text == "ok"
+        assert "ttfb_timeout_s" not in adapter._client.messages.create.call_args.kwargs
+
+
+

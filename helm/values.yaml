@@ -791,6 +791,8 @@ nightwatcher:
   maxBatches: "10" # Max batches drained per sweep (batchSize x maxBatches escalations/sweep). Remainder waits for the next cron fire.
   batchCooldownSeconds: "30" # Pause between batches within one sweep (lets the shared TPM bucket refill)
   batchTimeoutSeconds: "1800" # Per-batch circuit breaker timeout (seconds). Clamped to [60, 3300] to safely settle batch and restage before inflight TTL (3600s) expires.
+  streamTtfbTimeoutSeconds: "300" # Per-call first-chunk (TTFB) timeout override for Nightwatcher Gemini 4 calls (seconds). Clamped to [30, 600]; narrows global brain.streamTtfbTimeoutSec (600s) without shrinking Brain's timeout.
+  investigationTimeoutSeconds: "300" # Per-investigation combined spawn+dispatch cap (seconds). Clamped to [90, 1800] and bounded by remaining batch budget minus 30s cleanup headroom.
   dispatchCap: "3" # Max investigation dispatches per sweep
 # =============================================================================
 # Dex OIDC Identity Provider (bundled, reverse-proxied via Brain at /dex/*)
