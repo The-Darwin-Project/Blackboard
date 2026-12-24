@@ -54,9 +54,10 @@
 //    dynamic script execution fails closed. `--normalize --git-lit-ok` emits a 5th field (`1`/`0`) exempting pure read-only search/print
 //    pipelines (allowlisted `grep`/`egrep`/`fgrep`/`rg` & pipe-sink flags, zero flags & no `%n` on `printf`, zero `$` outside `'...'`, no inputRedir,
 //    redirs limited to `/dev/null` or `>&1`/`>&2`) from bare-name `GIT_*` denial in `.sh` hooks. Strict depth-0 allowlist
-//    folds a single <=16KB quoted-`cat` heredoc on standalone `gh`/`glab` comment/note/api-note calls (and optional single `VAR=...;`).
+//    folds a single <=16KB quoted-`cat` heredoc on standalone `gh`/`glab` comment/note/api-note calls (and optional single allowlisted
+//    `SAFE_NOTE_VAR_ALLOW_RE` `VAR="$(cat ...)";` prelude, <=4 refs, <=32KB folded cap, unquoted raw binary).
 //    `stripToolResults` accepts UUID-validated 4-depth (`<session-uuid>/tool-results/<file>`) and legacy 3-depth direct non-symlink
-//    single-link files with `realpathSync` containment. `--readonly <role>` exposes ../roles.js.
+//    single-link files with whole-path `.`/`..` rejection and `realpathSync` containment. `--readonly <role>` exposes ../roles.js.
 // 10. [Contract]: Operational classification is a READ ALLOWLIST per binary (kubectl/oc/helm/argocd/kargo/tkn): anything not
 //    a known read verb/sub-verb is 'operational', value-taking flags before the verb cannot hide it, and a dynamic verb
 //    ($VERB, "$@") is guarded like a dynamic git/gh/glab subcommand. Extend the *_READ sets to unguard a new read verb.
@@ -1437,7 +1438,8 @@ function expandExtrasAndDispatch(t, origRedirs, pipedStdin, hasHttpBin, h) {
 }
 
 const MAX_NOTE_HEREDOC_LEN = 16384;
-const SAFE_NOTE_VAR_DISALLOW_RE = /^(?:PATH|ENV|BASH_ENV|LD_PRELOAD|LD_LIBRARY_PATH|POSIXLY_CORRECT|IFS|HOME|XDG_CONFIG_HOME|CURL_HOME|WGETRC|HTTPIE_CONFIG_DIR|GIT_.*|SSH_.*|BASH.*|SHELLOPTS|GLOBIGNORE|EXECIGNORE|CDPATH|PROMPT_COMMAND|PS[0-4])$/i;
+const MAX_NOTE_VAR_REFS = 4;
+const SAFE_NOTE_VAR_ALLOW_RE = /^(?:MSG|BODY|NOTE|COMMENT|TEXT|REVIEW|SUMMARY)(?:_[0-9]+)?$/i;
 
 function extractPureQuotedCatHeredoc(subBody) {
   if (!subBody || subBody.length > MAX_NOTE_HEREDOC_LEN || subBody.includes('\0') || subBody.includes('\r')) return null;
@@ -1454,7 +1456,7 @@ function extractPureQuotedCatHeredoc(subBody) {
   const cleanLines = [];
   for (const ln of rawLines) {
     const cl = hd.strip ? ln.replace(/^\t+/, '') : ln;
-    if (cl.startsWith(`${hd.delim})`)) return null;
+    if (new RegExp(`^${hd.delim}[ \\t]*\\)`).test(cl)) return null;
     cleanLines.push(cl);
   }
   const joined = cleanLines.join('\n');
@@ -1463,21 +1465,35 @@ function extractPureQuotedCatHeredoc(subBody) {
   return joined.slice(0, end);
 }
 
-function foldStrictTopLevelNoteHeredoc(str, assignVarName) {
+function foldStrictTopLevelNoteHeredoc(str, assignVarName, noteRawBin) {
   if (!str || str.length > MAX_NOTE_HEREDOC_LEN || str.includes('\0') || str.includes('\r')) return null;
+  if (assignVarName !== null) {
+    if (!new RegExp(`^[ \\t\\n]*${assignVarName}="\\$\\(`).test(str)) return null;
+  } else {
+    const lead = /^[ \t\n]*/.exec(str)[0].length;
+    if (!str.slice(lead).startsWith(noteRawBin) || !/^[ \t]/.test(str.slice(lead + noteRawBin.length))) return null;
+  }
   const n = str.length;
   let out = '';
   let foldCount = 0;
   let inSecondCmd = false;
-  let assignedLit = null;
+  let assignedEscaped = null;
   let usedAssignVar = false;
+  let varRefCount = 0;
   let i = 0;
   while (i < n) {
     const ch = str[i];
     if (ch === ' ' || ch === '\t') { out += ch; i++; continue; }
     if (ch === ';' || ch === '\n') {
       if (ch === '\n' && /^[ \t\n]*$/.test(str.slice(i))) { out += str.slice(i); break; }
-      if (assignVarName !== null && !inSecondCmd && foldCount === 1) { inSecondCmd = true; out += ch; i++; continue; }
+      if (assignVarName !== null && !inSecondCmd && foldCount === 1) {
+        inSecondCmd = true;
+        out += ch;
+        i++;
+        while (i < n && (str[i] === ' ' || str[i] === '\t' || str[i] === '\n')) out += str[i++];
+        if (i >= n || !str.slice(i).startsWith(noteRawBin) || !/^[ \t]/.test(str.slice(i + noteRawBin.length))) return null;
+        continue;
+      }
       return null;
     }
     if (ch === "'") {
@@ -1497,19 +1513,23 @@ function foldStrictTopLevelNoteHeredoc(str, assignVarName) {
           if (foldCount > 0 || (assignVarName !== null && inSecondCmd)) return null;
           const end = matchParen(str, i + 2);
           if (end > n) return null;
+          if (assignVarName !== null && !inSecondCmd && str[end] !== '"') return null;
           const lit = extractPureQuotedCatHeredoc(str.slice(i + 2, end - 1));
           if (lit === null) return null;
+          const escaped = lit.replace(/[\\"$`]/g, '\\$&');
+          if (out.length + escaped.length > MAX_NOTE_HEREDOC_LEN * 2) return null;
           foldCount++;
-          assignedLit = lit;
-          out += lit.replace(/[\\"$`]/g, '\\$&');
+          assignedEscaped = escaped;
+          out += escaped;
           i = end;
           continue;
         }
-        if (str[i] === '$' && assignVarName !== null && inSecondCmd && assignedLit !== null) {
+        if (str[i] === '$' && assignVarName !== null && inSecondCmd && assignedEscaped !== null) {
           const vm = /^\$(?:\{([A-Za-z_][A-Za-z0-9_]*)\}|([A-Za-z_][A-Za-z0-9_]*))/.exec(str.slice(i));
           if (!vm || (vm[1] || vm[2]) !== assignVarName) return null;
+          if (++varRefCount > MAX_NOTE_VAR_REFS || out.length + assignedEscaped.length > MAX_NOTE_HEREDOC_LEN * 2) return null;
           usedAssignVar = true;
-          out += assignedLit.replace(/[\\"$`]/g, '\\$&');
+          out += assignedEscaped;
           i += vm[0].length;
           continue;
         }
@@ -1519,6 +1539,7 @@ function foldStrictTopLevelNoteHeredoc(str, assignVarName) {
       if (i >= n) return null;
       out += '"';
       i++;
+      if (assignVarName !== null && !inSecondCmd && !/^[ \t]*(?:;|\n)/.test(str.slice(i))) return null;
       continue;
     }
     if (!/^[A-Za-z0-9_./:=,@+%-]$/.test(ch)) return null;
@@ -1562,10 +1583,10 @@ function evalTopLevelFoldedNote(str, depth, inheritedPiped, inheritedAssigned, c
   if (cmds.length === 2) {
     if (cmds[0].length !== 1) return undefined;
     const am = /^([A-Za-z_][A-Za-z0-9_]*)=\$SUBST$/.exec(cmds[0][0]);
-    if (!am || SAFE_NOTE_VAR_DISALLOW_RE.test(am[1])) return undefined;
+    if (!am || !SAFE_NOTE_VAR_ALLOW_RE.test(am[1])) return undefined;
     assignVarName = am[1];
   }
-  const foldedSrc = foldStrictTopLevelNoteHeredoc(str, assignVarName);
+  const foldedSrc = foldStrictTopLevelNoteHeredoc(str, assignVarName, noteCmd[0]);
   if (!foldedSrc) return undefined;
   return withShellMarks(() => {
     const fp = parseShell(foldedSrc);
@@ -2052,7 +2073,7 @@ function classifyTool(name, args) {
 // category 'git_merge' (default; anything that is not exactly 'operational'): approval AND approved_mr_sha === local HEAD.
 // category 'operational': approval only (no commit to bind to); the ROLE gate (sysadmin) is enforced by the callers.
 // `approved` must be the boolean true: truthy non-booleans ("false", 1, {}) are rejected.
-const MERGE_HINT = ' Hint: if this was a read-only call, wrap shell variables in double quotes, start endpoints/URLs with literal text, and run gh/glab/git/curl directly (not via xargs, aliases or extensions). For standalone gh/glab comments/notes, pass a literal "-m/-b" string or single <=16KB quoted cat heredoc ("$(cat <<\'EOF\' ... EOF)") without /merge quick-actions.';
+const MERGE_HINT = ' Hint: if this was a read-only call, wrap shell variables in double quotes, start endpoints/URLs with literal text, and run gh/glab/git/curl directly (not via xargs, aliases or extensions). For standalone <=16KB gh/glab comment/note commands, pass a literal "-m/-b" string or quoted cat heredoc ("$(cat <<\'EOF\' ... EOF)") without /merge quick-actions.';
 
 function approvalVerdict(approval, localSha, category = 'git_merge') {
   if (category !== 'operational') category = 'git_merge';
@@ -2721,7 +2742,7 @@ function stripToolResults(str) {
     const trRel = parts[tcIdx + 3] === 'tool-results' ? 3 : parts[tcIdx + 4] === 'tool-results' ? 4 : -1;
     if (trRel === -1 || tcIdx + trRel + 2 !== parts.length) return m;
     if (trRel === 4 && !UUID_SEG_RE.test(parts[tcIdx + 3])) return m;
-    if (parts.slice(tcIdx).some((s) => !s || s === '.' || s === '..')) return m;
+    if (parts.some((s, idx) => s === '.' || s === '..' || (idx > 0 && !s))) return m;
     const fullPath = expandHomePrefix(p, os.homedir());
 
     try {

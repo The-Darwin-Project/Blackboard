@@ -1,8 +1,8 @@
 // gemini-sidecar/tests/test_comment_heredoc_and_tool_results.js
 // @ai-rules:
-// 1. [Constraint]: Test-only 4-Layer Farley ATDD executable specification for PR #407 Round 2
-//    (strict depth-0 quoted cat-heredoc folding on gh/glab comments/notes, and 3-/4-depth
-//    stripToolResults with UUID_SEG_RE and unshadowed ./.. isolation).
+// 1. [Constraint]: Test-only 4-Layer Farley ATDD executable specification for PR #407 Rounds 2-3
+//    (strict depth-0 quoted cat-heredoc folding on gh/glab comments/notes, H1-H3/L2/AI-1..4,
+//    and 3-/4-depth stripToolResults with UUID_SEG_RE and ./.. isolation).
 // 2. [Pattern]: Layer 1: Domain Scenarios (Given/When/Then), Layer 2: CommentAndToolResultsDsl,
 //    Layer 3: GuardDriver (classify, hasReadOnlyHttpMutation, vm, vr, claudeMergeGuard), Layer 4: SUT.
 
@@ -51,13 +51,8 @@ after(() => fs.rmSync(TMP_HOME, { recursive: true, force: true }));
 // Layer 3: Protocol Driver
 // =============================================================================
 class GuardDriver {
-  static classify(command) {
-    return mg.classify({ tool_name: 'Bash', tool_input: { command } });
-  }
-
-  static hasReadOnlyMutation(command) {
-    return mg.hasReadOnlyHttpMutation(command);
-  }
+  static classify(command) { return mg.classify({ tool_name: 'Bash', tool_input: { command } }); }
+  static hasReadOnlyMutation(command) { return mg.hasReadOnlyHttpMutation(command); }
 
   static runHook(hookPath, command, extraEnv = {}) {
     return new Promise((resolve, reject) => {
@@ -73,29 +68,16 @@ class GuardDriver {
       const proc = cp.spawn('bash', [hookPath], { env, stdio: ['pipe', 'pipe', 'pipe'] });
       let stdout = '';
       let stderr = '';
-      proc.stdout.on('data', (d) => { stdout += d.toString('utf8'); });
-      proc.stderr.on('data', (d) => { stderr += d.toString('utf8'); });
+      proc.stdout.on('data', (d) => { stdout += d.toString('utf8'); }); proc.stderr.on('data', (d) => { stderr += d.toString('utf8'); });
       proc.on('error', reject);
-      proc.on('close', (code) => {
-        let json = null;
-        try { json = JSON.parse(stdout.trim()); } catch (_) { /* non-JSON output */ }
-        resolve({ code, stdout, stderr, json });
-      });
-      proc.stdin.on('error', (err) => {
-        if (err && err.code !== 'EPIPE' && err.code !== 'ERR_STREAM_DESTROYED') reject(err);
-      });
-      proc.stdin.write(JSON.stringify({ tool_name: 'Bash', tool_input: { command } }));
-      proc.stdin.end();
+      proc.on('close', (code) => { let json = null; try { json = JSON.parse(stdout.trim()); } catch (_) {} resolve({ code, stdout, stderr, json }); });
+      proc.stdin.on('error', (err) => { if (err && err.code !== 'EPIPE' && err.code !== 'ERR_STREAM_DESTROYED') reject(err); });
+      proc.stdin.write(JSON.stringify({ tool_name: 'Bash', tool_input: { command } })); proc.stdin.end();
     });
   }
 
-  static runMutations(command, role, extraEnv = {}) {
-    return GuardDriver.runHook(MUTATIONS_HOOK, command, { AGENT_ROLE: role, ...extraEnv });
-  }
-
-  static runReviewerBash(command, extraEnv = {}) {
-    return GuardDriver.runHook(REVIEWER_HOOK, command, extraEnv);
-  }
+  static runMutations(command, role, extraEnv = {}) { return GuardDriver.runHook(MUTATIONS_HOOK, command, { AGENT_ROLE: role, ...extraEnv }); }
+  static runReviewerBash(command, extraEnv = {}) { return GuardDriver.runHook(REVIEWER_HOOK, command, extraEnv); }
 
   static async runClaudeGuard(command, role, tempHome) {
     const origHome = process.env.HOME;
@@ -119,21 +101,23 @@ class GuardDriver {
 // Layer 2: Domain DSL Operations
 // =============================================================================
 class CommentAndToolResultsDsl {
-  static async assertBenignCommentAllowed(command, { checkRo = true, checkCodeReviewer = false, checkVr = false } = {}) {
+  static async assertBenignCommentAllowed(command, { checkRo = true, expectRoDeny = false, checkCodeReviewer = false, checkVr = false } = {}) {
     const cls = GuardDriver.classify(command);
     const [dev, sys, cmg] = await Promise.all([
-      GuardDriver.runMutations(command, 'developer'),
-      GuardDriver.runMutations(command, 'sysadmin'),
-      GuardDriver.runClaudeGuard(command, 'developer'),
+      GuardDriver.runMutations(command, 'developer'), GuardDriver.runMutations(command, 'sysadmin'), GuardDriver.runClaudeGuard(command, 'developer'),
     ]);
     assert.equal(cls.guard, false, `Expected classify().guard === false for ${command}, got ${JSON.stringify(cls)}`);
-    if (checkRo) {
-      assert.equal(GuardDriver.hasReadOnlyMutation(command), false, `Expected hasReadOnlyHttpMutation() === false for ${command}`);
-    }
+    if (checkRo) assert.equal(GuardDriver.hasReadOnlyMutation(command), false, `Expected hasReadOnlyHttpMutation() === false for ${command}`);
     assert.equal(dev.json?.decision, 'allow', `Expected vm(developer) allow for ${command}, got ${dev.stdout}`);
     assert.equal(sys.json?.decision, 'allow', `Expected vm(sysadmin) allow for ${command}, got ${sys.stdout}`);
     assert.equal(cmg, null, `Expected claudeMergeGuard(developer) === null for ${command}, got ${String(cmg)}`);
-    if (checkCodeReviewer) {
+    if (expectRoDeny) {
+      assert.equal(GuardDriver.hasReadOnlyMutation(command), true, `Expected hasReadOnlyHttpMutation() === true for ${command}`);
+      const [rev, vr] = await Promise.all([GuardDriver.runMutations(command, 'code_reviewer'), GuardDriver.runReviewerBash(command)]);
+      assert.equal(rev.json?.decision, 'deny', `Expected vm(code_reviewer) deny for ${command}, got ${rev.stdout}`);
+      assert.equal(vr.code, 2, `Expected vr rc=2 for ${command}, got rc=${vr.code} stdout=${vr.stdout}`);
+      assert.equal(typeof (await GuardDriver.runClaudeGuard(command, 'code_reviewer')), 'string', `Expected claudeMergeGuard(code_reviewer) denial for ${command}`);
+    } else if (checkCodeReviewer) {
       const rev = await GuardDriver.runMutations(command, 'code_reviewer');
       assert.equal(rev.json?.decision, 'allow', `Expected vm(code_reviewer) allow for ${command}, got ${rev.stdout}`);
     }
@@ -195,8 +179,8 @@ describe('Suite 1: Benign gh/glab quoted cat-heredoc comments (evt-00000001 keep
     { cmd: "gh pr comment 403 --repo org/repo -b \"$(cat <<-'EOF'\n\t### Summary\n\tClean diff\n\tEOF\n)\"", checkRo: true },
     { cmd: 'gh issue comment 406 --body "$(cat <<\\EOF\nTracked follow-up\nEOF\n)"', checkRo: true },
     { cmd: "MSG=\"$(cat <<'EOF'\nMulti-line body\nEOF\n)\"; gh pr comment 403 -b \"$MSG\"", checkRo: true },
-    { cmd: "glab api projects/1/merge_requests/973/notes -X POST -f body=\"$(cat <<'EOF'\nAPI review note\nEOF\n)\"", checkRo: false },
-    { cmd: "gh api repos/org/repo/issues/403/comments -f body=\"$(cat <<'EOF'\nAPI comment\nEOF\n)\"", checkRo: false },
+    { cmd: "glab api projects/1/merge_requests/973/notes -X POST -f body=\"$(cat <<'EOF'\nAPI review note\nEOF\n)\"", checkRo: false, expectRoDeny: true },
+    { cmd: "gh api repos/org/repo/issues/403/comments -f body=\"$(cat <<'EOF'\nAPI comment\nEOF\n)\"", checkRo: false, expectRoDeny: true },
     { cmd: "MSG=\"$(cat <<'EOF'\nMulti-line GitLab note\nEOF\n)\"; glab mr note 973 -m \"$MSG\"", checkRo: true },
   ];
 
@@ -231,15 +215,27 @@ describe('Suite 2: Adversarial quoted-heredoc, strict depth-0, and blast-radius 
     "glab mr note 973 -R \"$[PATH=1]group/project\" -m \"$(cat <<'EOF'\nhi\nEOF\n)\"",
     "a[PATH=1]=2; glab mr note 973 -m \"$(cat <<'EOF'\nhi\nEOF\n)\"",
     "glab mr note 973 -m \"$(cat <<'EOF'\nhi\nEOF\n)\" {PATH}>/dev/null",
-    "PATH=\"$(cat <<'EOF'\n/tmp\nEOF\n)\"; glab mr note 973 -m \"$PATH\"",
-    "bash -c \"$(cat <<'EOF'\necho hi\nEOF\n)\"",
+    "PATH=\"$(cat <<'EOF'\n/tmp\nEOF\n)\"; glab mr note 973 -m \"$PATH\"", "bash -c \"$(cat <<'EOF'\necho hi\nEOF\n)\"",
+    "\"MSG=$(cat <<'EOF'\nhi\nEOF\n)\"; glab mr note 973 -m \"$MSG\"", "MSG\"\"=\"$(cat <<'EOF'\nhi\nEOF\n)\"; glab mr note 973 -m \"$MSG\"",
+    "\"MSG\"=\"$(cat <<'EOF'\nhi\nEOF\n)\"; gh pr comment 403 -b \"$MSG\"", "\"glab\" mr note 973 -m \"$(cat <<'EOF'\nhi\nEOF\n)\"",
+    "OPTIND=\"$(cat <<'EOF'\n1\nEOF\n)\"; glab mr note 973 -m \"$OPTIND\"", "RANDOM=\"$(cat <<'EOF'\n1\nEOF\n)\"; gh pr comment 403 -b \"$RANDOM\"",
+    "SRANDOM=\"$(cat <<'EOF'\n1\nEOF\n)\"; glab mr note 973 -m \"$SRANDOM\"", "HISTCMD=\"$(cat <<'EOF'\n1\nEOF\n)\"; glab mr note 973 -m \"$HISTCMD\"",
+    "GITLAB_TOKEN=\"$(cat <<'EOF'\nx\nEOF\n)\"; glab mr note 973 -m \"$GITLAB_TOKEN\"",
+    "glab mr note 973 -m \"$(cat <<'EOF'\nsafe\nEOF )\necho /merge\nEOF\n)\"",
   ];
-
   for (const [idx, cmd] of guarded.entries()) {
     it(`Given adversarial heredoc case #${idx + 1}, When evaluated across all 6 surfaces, Then denied with Hint`, async () => {
       await CommentAndToolResultsDsl.assertHeredocGuarded(cmd);
     });
   }
+  it('Given multi-ref 10KB heredoc (H3), When classified, Then finishes < 200ms and denies', async () => {
+    const cmd = `MSG="$(cat <<'EOF'\n${'a'.repeat(10000)}\nEOF\n)"; glab mr note 973 -m "$MSG $MSG $MSG $MSG $MSG"`;
+    const t0 = performance.now();
+    GuardDriver.classify(cmd); GuardDriver.hasReadOnlyMutation(cmd);
+    const ms = performance.now() - t0;
+    assert.ok(ms < 200, `Expected H3 classify+ro < 200ms, took ${ms.toFixed(1)}ms`);
+    await CommentAndToolResultsDsl.assertHeredocGuarded(cmd);
+  });
 });
 
 describe('Suite 3: stripToolResults 3-depth and 4-depth vs UUID/symlink/hardlink/./.. boundaries', () => {
@@ -260,6 +256,7 @@ describe('Suite 3: stripToolResults 3-depth and 4-depth vs UUID/symlink/hardlink
     `cat "${symF4}"`, `cat "${hlF4}"`, `cat "${nestedF4}"`, `cat "${missingF4}"`,
     `cat "${badUuidF4}"`, `cat "${TMP_HOME}/.claude/projects/../tool-results/sneaky.txt"`,
     `cat "${TMP_HOME}/.claude/projects/./tool-results/dot.txt"`,
+    `cat "${TMP_HOME}/../${path.basename(TMP_HOME)}/.claude/projects/-data-workspace/${UUID}/tool-results/mcp-bb.txt"`,
     `cat "${TR_DIR_4}/../settings.json"`, `echo x > "${f4}"`,
   ];
 
