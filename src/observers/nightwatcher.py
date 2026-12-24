@@ -22,6 +22,15 @@
 # 14. [Gotcha]: INFLIGHT_TTL EXPIREs (deletes) the inflight SET after 1h -- it never requeues. Anything stranded there is lost unless
 #     requeue_inflight() runs first (on start() or the failure-path fallback in _settle_failed_batch).
 # 15. [Gotcha]: self._batch_ctx is per-sweep mutable state; safe only because _sweep() runs strictly sequentially (single poll loop).
+# 16. [Constraint]: All 4 adapter.generate() calls go through _generate_with_stream_retry() (MAX_STREAM_TIMEOUT_RETRIES=2,
+#     5s/10s exponential backoff on retryable LLMStreamTimeoutError; 0 retries on LLMStreamTotalTimeoutError; never catches
+#     asyncio.CancelledError; skips retry when remaining batch budget <= delay_s + attempt_elapsed). Partial-cluster
+#     exhaustion records ctx.failed_cluster_events + ctx.stream_timeout_degraded and continues; 100%-cluster exhaustion
+#     re-raises before the coverage gate; summary exhaustion warns, skips Slack summary, sets ctx.stream_timeout_degraded
+#     (with metrics.stream_timeout_degraded_count=1 and noise_reduction_pct=0), and completes. Any ctx.stream_timeout_degraded
+#     batch STOPS the sweep drain.
+# 17. [Constraint]: _sweep() initializes batch_cm=None and batch_start before try to disambiguate true batch circuit-breaker
+#     expiration (batch_cm.expired()) from inner TimeoutError / LLMStreamTimeoutError / pre-batch_cm Redis TimeoutError.
 """
 Nightwatcher Observer -- end-of-shift incident consolidation agent.
 
@@ -35,6 +44,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import re
 import time
 from typing import TYPE_CHECKING, Awaitable, Callable, Optional
 
@@ -51,6 +61,8 @@ logger = logging.getLogger(__name__)
 MAX_ANALYSIS_ROUNDS = 30
 MAX_DECLARE_RETRIES = 2
 MAX_CART_RETRIES = 2
+MAX_STREAM_TIMEOUT_RETRIES = 2
+STREAM_TIMEOUT_BACKOFF_BASE_S = 5.0
 NIGHTWATCHER_SWEEP_CRON = os.getenv("NIGHTWATCHER_SWEEP_CRON", "0 6,18 * * *")
 DEFAULT_BATCH_SIZE = 25
 DEFAULT_MAX_BATCHES = 10
@@ -69,6 +81,14 @@ def _append_user_turn(contents: list, text: str) -> None:
         contents[-1].setdefault("parts", []).append({"text": text})
     else:
         contents.append({"role": "user", "parts": [{"text": text}]})
+
+
+def _sanitize_single_line(text: object, limit: int = 200, *, escape_slack: bool = False) -> str:
+    """Collapse ASCII control characters (incl. CR/LF) to spaces, truncate, and optionally escape Slack mrkdwn."""
+    cleaned = re.sub(r"[\x00-\x1f\x7f]", " ", str(text or "")).strip()[:limit]
+    if escape_slack:
+        cleaned = cleaned.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+    return cleaned
 
 
 def _env_int(name: str, default: int, minimum: int = 1) -> int:
@@ -108,6 +128,7 @@ def _env_float(name: str, default: float, minimum: float = 0.0, maximum: Optiona
         return maximum
     return value
 
+from ..agents.llm import LLMStreamTimeoutError, LLMStreamTotalTimeoutError
 from .nightwatcher_tools import (
     NightwatcherContext,
     execute_tool,
@@ -148,6 +169,7 @@ class NightwatcherObserver:
         self._task: Optional[asyncio.Task] = None
         self._running = False
         self._batch_ctx: Optional[NightwatcherContext] = None
+        self._batch_deadline: Optional[float] = None
 
     async def start(self) -> None:
         if self._running:
@@ -202,6 +224,41 @@ class NightwatcherObserver:
             except Exception:
                 logger.exception("Nightwatcher sweep error")
                 await asyncio.sleep(60)
+
+    async def _generate_with_stream_retry(self, adapter, *, label: str, deadline: float | None = None, **kwargs):
+        """Invoke adapter.generate() with bounded exponential backoff on retryable stream timeouts.
+
+        Retries LLMStreamTTFBTimeoutError and LLMStreamInterChunkTimeoutError up to
+        MAX_STREAM_TIMEOUT_RETRIES times (5s, 10s). Never retries LLMStreamTotalTimeoutError
+        and never catches asyncio.CancelledError. Skips retry immediately when the remaining
+        batch budget cannot cover the backoff plus another attempt of similar duration.
+        """
+        for attempt in range(MAX_STREAM_TIMEOUT_RETRIES + 1):
+            attempt_start = time.monotonic()
+            try:
+                return await adapter.generate(**kwargs)
+            except LLMStreamTotalTimeoutError:
+                raise
+            except LLMStreamTimeoutError as te:
+                if attempt >= MAX_STREAM_TIMEOUT_RETRIES:
+                    raise
+                delay_s = STREAM_TIMEOUT_BACKOFF_BASE_S * (2 ** attempt)
+                attempt_elapsed = time.monotonic() - attempt_start
+                eff_deadline = deadline if deadline is not None else getattr(self, "_batch_deadline", None)
+                if eff_deadline is not None:
+                    remaining_s = eff_deadline - asyncio.get_running_loop().time()
+                    if remaining_s <= delay_s + attempt_elapsed:
+                        logger.warning(
+                            "Nightwatcher: skipping LLM stream retry during %s (%s); "
+                            "remaining batch budget %.1fs <= backoff+attempt %.1fs",
+                            label, type(te).__name__, remaining_s, delay_s + attempt_elapsed,
+                        )
+                        raise
+                logger.warning(
+                    "Nightwatcher: LLM stream timeout during %s (attempt %d/%d, %s); retrying in %.1fs",
+                    label, attempt + 1, MAX_STREAM_TIMEOUT_RETRIES + 1, type(te).__name__, delay_s,
+                )
+                await asyncio.sleep(delay_s)
 
     async def _sweep(self) -> None:
         from ..models import ShiftReport
@@ -272,33 +329,70 @@ class NightwatcherObserver:
                 return
 
             self._batch_ctx = None
+            self._batch_deadline = None
+            batch_cm = None
+            batch_start = time.monotonic()
             try:
                 system_prompt = build_system_prompt(escalations, window_start, window_end)
                 # Refresh inflight TTL at the start of each batch so multi-batch sweeps do not expire
                 if hasattr(self.blackboard, "refresh_inflight_ttl"):
                     await self.blackboard.refresh_inflight_ttl()
 
-                async with asyncio.timeout(batch_timeout_s):
-                    contents, ctx = await self._run_analysis_loop(
-                        escalations, json_members, system_prompt,
-                        window_start, window_end, shift_date, window,
-                        sweep_start, pending_count,
-                        dispatch_count=sweep_dispatch_count, dispatch_cap=dispatch_cap,
+                async with asyncio.timeout(batch_timeout_s) as batch_cm:
+                    self._batch_deadline = batch_cm.when()
+                    try:
+                        contents, ctx = await self._run_analysis_loop(
+                            escalations, json_members, system_prompt,
+                            window_start, window_end, shift_date, window,
+                            sweep_start, pending_count,
+                            dispatch_count=sweep_dispatch_count, dispatch_cap=dispatch_cap,
+                        )
+                        sweep_dispatch_count = ctx.dispatch_count
+                        if hasattr(self.blackboard, "refresh_inflight_ttl"):
+                            await self.blackboard.refresh_inflight_ttl()
+                        cumulative = await self._run_report_cart(
+                            ctx, contents, json_members, escalations, system_prompt,
+                            shift_date, window, window_start, window_end,
+                            sweep_start, pending_count, prior_report=cumulative,
+                        )
+                    finally:
+                        self._batch_deadline = None
+            except TimeoutError as te:
+                elapsed_s = time.monotonic() - batch_start
+                try:
+                    if batch_cm is not None and batch_cm.expired():
+                        logger.error(
+                            "Nightwatcher batch %d timed out after %.1fs (limit=%.1fs, circuit breaker triggered)",
+                            batch_no, elapsed_s, batch_timeout_s,
+                        )
+                        await asyncio.wait_for(
+                            self._notify_ops(
+                                f":warning: Nightwatcher batch {batch_no} timed out after {elapsed_s:.1f}s (limit={batch_timeout_s:.0f}s). "
+                                f"Settling batch and restaging non-committed events before inflight TTL expiration."
+                            ),
+                            timeout=FALLBACK_NOTIFY_TIMEOUT_S,
+                        )
+                    else:
+                        log_detail = _sanitize_single_line(te)
+                        slack_detail = _sanitize_single_line(te, escape_slack=True)
+                        logger.error(
+                            "Nightwatcher batch %d aborted by inner %s after %.1fs (batch limit=%.1fs): %s",
+                            batch_no, type(te).__name__, elapsed_s, batch_timeout_s, log_detail,
+                            exc_info=True,
+                        )
+                        detail_suffix = f" Detail: {slack_detail}" if slack_detail else ""
+                        await asyncio.wait_for(
+                            self._notify_ops(
+                                f":warning: Nightwatcher batch {batch_no} aborted by inner {type(te).__name__} after {elapsed_s:.1f}s. "
+                                f"Settling batch and restaging non-committed events.{detail_suffix}"
+                            ),
+                            timeout=FALLBACK_NOTIFY_TIMEOUT_S,
+                        )
+                except TimeoutError:
+                    logger.warning(
+                        "Nightwatcher: timeout ops notification timed out after %.0fs (non-fatal)",
+                        FALLBACK_NOTIFY_TIMEOUT_S,
                     )
-                    sweep_dispatch_count = ctx.dispatch_count
-                    if hasattr(self.blackboard, "refresh_inflight_ttl"):
-                        await self.blackboard.refresh_inflight_ttl()
-                    cumulative = await self._run_report_cart(
-                        ctx, contents, json_members, escalations, system_prompt,
-                        shift_date, window, window_start, window_end,
-                        sweep_start, pending_count, prior_report=cumulative,
-                    )
-            except TimeoutError:
-                logger.error("Nightwatcher batch %d timed out after %.1fs (circuit breaker triggered)", batch_no, batch_timeout_s)
-                await self._notify_ops(
-                    f":warning: Nightwatcher batch {batch_no} timed out after {batch_timeout_s:.0f}s. "
-                    f"Settling batch and restaging non-committed events before inflight TTL expiration."
-                )
                 await self._settle_failed_batch(
                     "failed", json_members, escalations, cumulative,
                     shift_date, window, window_start, window_end, sweep_start, requeue_all=False,
@@ -342,6 +436,12 @@ class NightwatcherObserver:
             if ctx and ctx.degraded_plan:
                 logger.warning(
                     "Nightwatcher: batch %d used the emergency clustering fallback, stopping drain (circuit breaker); "
+                    "remaining backlog waits for the next sweep", batch_no,
+                )
+                return
+            if ctx and ctx.stream_timeout_degraded:
+                logger.warning(
+                    "Nightwatcher: batch %d hit exhausted LLM stream timeouts, stopping drain; "
                     "remaining backlog waits for the next sweep", batch_no,
                 )
                 return
@@ -489,6 +589,7 @@ class NightwatcherObserver:
             metrics={"escalation_count": len(done_ids), "incident_count": len(created),
                      "investigation_count": len(ctx.investigations) if ctx else 0,
                      "degraded_plan_count": 1 if (ctx and ctx.degraded_plan) else 0,
+                     "stream_timeout_degraded_count": 1 if (ctx and ctx.stream_timeout_degraded) else 0,
                      "failed_cluster_count": 0},
             started_at=sweep_start, completed_at=time.time(),
         )
@@ -501,7 +602,7 @@ class NightwatcherObserver:
         if prior is None:
             return new
         metrics = dict(prior.metrics)
-        for key in ("escalation_count", "incident_count", "investigation_count", "failed_cluster_count", "degraded_plan_count"):
+        for key in ("escalation_count", "incident_count", "investigation_count", "failed_cluster_count", "degraded_plan_count", "stream_timeout_degraded_count"):
             metrics[key] = (prior.metrics.get(key) or 0) + (new.metrics.get(key) or 0)
         esc_total = metrics.get("escalation_count") or 0
         metrics["noise_reduction_pct"] = (
@@ -583,7 +684,8 @@ class NightwatcherObserver:
             if hasattr(self.blackboard, "refresh_inflight_ttl"):
                 await self.blackboard.refresh_inflight_ttl()
             tools = get_phase_tools(current_phase)
-            response = await adapter.generate(
+            response = await self._generate_with_stream_retry(
+                adapter, label=f"analysis round {round_idx + 1}",
                 system_prompt=system_prompt, contents=contents,
                 tools=tools, temperature=temperature,
                 max_output_tokens=analysis_max_tokens, thinking_level=thinking,
@@ -647,7 +749,8 @@ class NightwatcherObserver:
         from ..agents.llm import PROVIDER_VERTEX_GEMINI, record_token_usage
         last_clusters = None
         for attempt in range(MAX_DECLARE_RETRIES + 1):
-            response = await adapter.generate(
+            response = await self._generate_with_stream_retry(
+                adapter, label=f"declare_clusters attempt {attempt + 1}",
                 system_prompt=system_prompt, contents=contents,
                 tools=NIGHTWATCHER_DECLARE_CLUSTERS_SCHEMA, temperature=temperature,
                 max_output_tokens=max_tokens, thinking_level=thinking,
@@ -680,7 +783,7 @@ class NightwatcherObserver:
                     return
                 logger.warning("Nightwatcher: cluster plan rejected on attempt %d: %s", attempt + 1, result[:200])
             else:
-                sanitized_text = (response.text or "").replace("\n", " ").replace("\r", " ").strip()[:200]
+                sanitized_text = _sanitize_single_line(response.text)
                 logger.warning(
                     "Nightwatcher: cluster declaration attempt %d/%d emitted no valid tool call (text len=%d, parts=%d): %s",
                     attempt + 1, MAX_DECLARE_RETRIES + 1,
@@ -760,7 +863,10 @@ class NightwatcherObserver:
 
         # Step 3: Code-driven report loop (write or extend)
         completed_reports: list[dict] = []
+        last_stream_error: LLMStreamTimeoutError | None = None
         for i, cluster in enumerate(ctx.declared_clusters, 1):
+            if hasattr(self.blackboard, "refresh_inflight_ttl"):
+                await self.blackboard.refresh_inflight_ttl()
             is_extend = bool(cluster.get("extends_issue_key"))
             cluster_links: list[str] = []
             for eid in cluster.get("events", []):
@@ -782,12 +888,28 @@ class NightwatcherObserver:
                 expected_tool = "write_incident"
 
             for retry in range(MAX_CART_RETRIES + 1):
-                response = await adapter.generate(
-                    system_prompt=system_prompt,
-                    contents=[{"role": "user", "parts": [{"text": report_prompt}]}],
-                    tools=report_tools, temperature=temperature,
-                    max_output_tokens=max_tokens, thinking_level=thinking,
-                )
+                try:
+                    response = await self._generate_with_stream_retry(
+                        adapter, label=f"report {i}/{len(ctx.declared_clusters)}",
+                        system_prompt=system_prompt,
+                        contents=[{"role": "user", "parts": [{"text": report_prompt}]}],
+                        tools=report_tools, temperature=temperature,
+                        max_output_tokens=max_tokens, thinking_level=thinking,
+                    )
+                except LLMStreamTimeoutError as te:
+                    reason = (
+                        "hit non-retryable total stream timeout"
+                        if isinstance(te, LLMStreamTotalTimeoutError)
+                        else "exhausted stream-timeout retries"
+                    )
+                    logger.error(
+                        "Nightwatcher: report %d/%d %s (%s); marking cluster as failed",
+                        i, len(ctx.declared_clusters), reason, type(te).__name__,
+                    )
+                    last_stream_error = te
+                    ctx.failed_cluster_events.extend(cluster.get("events", []))
+                    ctx.stream_timeout_degraded = True
+                    break
                 from ..agents.llm import PROVIDER_VERTEX_GEMINI, record_token_usage
                 record_token_usage("nightwatcher", response.usage, provider=PROVIDER_VERTEX_GEMINI)
                 if response.function_call and response.function_call.name == expected_tool:
@@ -816,6 +938,11 @@ class NightwatcherObserver:
                         logger.error("Nightwatcher: report %d/%d failed after %d retries, marking cluster as failed", i, len(ctx.declared_clusters), MAX_CART_RETRIES + 1)
                         ctx.failed_cluster_events.extend(cluster.get("events", []))
 
+        # If every cluster failed via stream timeout (0 incidents created), fail the batch cleanly
+        # instead of posting an empty shift briefing and marking completed.
+        if last_stream_error is not None and not ctx.created_incidents:
+            raise last_stream_error
+
         # Step 3: Coverage gate
         if ctx.failed_cluster_events:
             failed_jsons = [jm for jm, e in zip(json_members, escalations) if e.event_id in set(ctx.failed_cluster_events)]
@@ -827,7 +954,7 @@ class NightwatcherObserver:
         # A degraded (emergency-fallback) plan is not real clustering, so it must not claim noise reduction.
         noise_pct = (
             round((1 - len(ctx.created_incidents) / max(pending_count, 1)) * 100, 1)
-            if ctx.created_incidents and not ctx.degraded_plan else 0
+            if ctx.created_incidents and not ctx.degraded_plan and not ctx.stream_timeout_degraded and not ctx.failed_cluster_events else 0
         )
         metrics = {
             "escalation_count": pending_count,
@@ -835,24 +962,44 @@ class NightwatcherObserver:
             "noise_reduction_pct": noise_pct,
             "investigation_count": len(ctx.investigations),
             "degraded_plan_count": 1 if ctx.degraded_plan else 0,
+            "stream_timeout_degraded_count": 1 if ctx.stream_timeout_degraded else 0,
             "failed_cluster_count": len([c for c in ctx.declared_clusters if any(eid in ctx.failed_cluster_events for eid in c.get("events", []))]),
             "sweep_duration_s": round(time.time() - sweep_start, 1),
         }
         summary_prompt = build_summary_prompt(completed_reports, metrics)
         summary_tools = build_summary_tool(completed_reports, metrics)
-        response = await adapter.generate(
-            system_prompt=system_prompt,
-            contents=[{"role": "user", "parts": [{"text": summary_prompt}]}],
-            tools=summary_tools, temperature=temperature,
-            max_output_tokens=max_tokens, thinking_level=thinking,
-        )
-        from ..agents.llm import PROVIDER_VERTEX_GEMINI, record_token_usage
-        record_token_usage("nightwatcher", response.usage, provider=PROVIDER_VERTEX_GEMINI)
-        if response.function_call and response.function_call.name == "post_shift_summary":
-            from .nightwatcher_tools import _handle_post_shift_summary
-            await _handle_post_shift_summary(response.function_call.args, ctx)
-        else:
-            logger.warning("Nightwatcher: summary LLM call did not produce post_shift_summary tool call")
+        try:
+            response = await self._generate_with_stream_retry(
+                adapter, label="shift summary",
+                system_prompt=system_prompt,
+                contents=[{"role": "user", "parts": [{"text": summary_prompt}]}],
+                tools=summary_tools, temperature=temperature,
+                max_output_tokens=max_tokens, thinking_level=thinking,
+            )
+        except LLMStreamTimeoutError as te:
+            reason = (
+                "hit non-retryable total stream timeout"
+                if isinstance(te, LLMStreamTotalTimeoutError)
+                else "exhausted stream-timeout retries"
+            )
+            logger.warning(
+                "Nightwatcher: shift summary %s (%s); "
+                "skipping Slack summary and completing batch with committed Jira incidents",
+                reason, type(te).__name__,
+            )
+            ctx.stream_timeout_degraded = True
+            noise_pct = 0
+            metrics["stream_timeout_degraded_count"] = 1
+            metrics["noise_reduction_pct"] = 0
+            response = None
+        if response is not None:
+            from ..agents.llm import PROVIDER_VERTEX_GEMINI, record_token_usage
+            record_token_usage("nightwatcher", response.usage, provider=PROVIDER_VERTEX_GEMINI)
+            if response.function_call and response.function_call.name == "post_shift_summary":
+                from .nightwatcher_tools import _handle_post_shift_summary
+                await _handle_post_shift_summary(response.function_call.args, ctx)
+            else:
+                logger.warning("Nightwatcher: summary LLM call did not produce post_shift_summary tool call")
 
         # Step 5: Safety net -- per-cluster commits above already removed incidented events; this is a no-op
         # unless an earlier commit failed (it is retried here).

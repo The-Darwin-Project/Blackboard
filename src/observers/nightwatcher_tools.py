@@ -13,6 +13,7 @@
 # 11. [Constraint]: auto_reconcile defaults to False everywhere; only the final declare_clusters retry opts in (see nightwatcher._run_clustering_agent). An empty/None cluster list is rejected even then, so it reaches the degraded emergency fallback.
 # 12. [Constraint]: validators/handlers must tolerate malformed LLM payloads (None/non-list clusters, non-dict clusters, non-string IDs) by REJECTING with feedback, never raising.
 # 13. [Pattern]: ctx.degraded_plan marks a plan built by the emergency fallback (salvage_cluster_plan + reconcile); the cart surfaces it in metrics and the sweep stops draining.
+# 14. [Pattern]: ctx.stream_timeout_degraded marks a batch that hit exhausted LLMStreamTimeoutError (partial cluster or shift summary); the sweep stops draining additional batches.
 """
 Nightwatcher tool execution router and phase-gated tool filtering.
 
@@ -76,6 +77,7 @@ class NightwatcherContext:
     failed_cluster_events: list[str] = field(default_factory=list)
     committed_event_ids: set[str] = field(default_factory=set)  # already SREM'd from inflight (see Nightwatcher._commit_processed)
     degraded_plan: bool = False  # True when the cluster plan came from the emergency fallback, not a model-accepted plan
+    stream_timeout_degraded: bool = False  # True when any cluster or shift summary exhausted LLMStreamTimeoutError retries
     _summary_text: str = ""
 
 

@@ -7,11 +7,17 @@
 """Unit tests for Nightwatcher sweep orchestration."""
 from __future__ import annotations
 
+import asyncio
 import time
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
+from src.agents.llm import (
+    LLMStreamInterChunkTimeoutError,
+    LLMStreamTotalTimeoutError,
+    LLMStreamTTFBTimeoutError,
+)
 from src.models import ShiftIncident, ShiftReport, StagedEscalation
 from src.observers.nightwatcher import (
     MAX_ANALYSIS_ROUNDS,
@@ -471,3 +477,99 @@ class TestLifecycle:
         await obs.start()
         assert obs.blackboard.requeue_inflight.await_count == 1
         await obs.stop()
+
+
+# =========================================================================
+# Stream-timeout retry & cancellation tests (T-2, T-11)
+# =========================================================================
+
+class TestStreamTimeoutRetry:
+    @pytest.mark.asyncio
+    async def test_stream_t2_ttfb_stall_twice_on_analysis_and_declare(self):
+        """T-2: TTFB stall twice on analysis and declare_clusters retries 2x (5s, 10s) and completes."""
+        obs = _make_observer()
+        esc = _make_escalation("evt-1", "svc-a")
+        obs.blackboard.lease_pending_escalations = AsyncMock(
+            return_value=([esc], [esc.model_dump_json()]),
+        )
+        obs.blackboard.commit_inflight = AsyncMock()
+        obs.blackboard.persist_shift_report = AsyncMock()
+
+        responses = [
+            LLMStreamTTFBTimeoutError("TTFB stall analysis 1"),
+            LLMStreamTTFBTimeoutError("TTFB stall analysis 2"),
+            MockResponse(function_call=MockFunctionCall("set_phase", {"phase": "investigate"})),
+            MockResponse(function_call=MockFunctionCall("set_phase", {"phase": "report"})),
+            LLMStreamTTFBTimeoutError("TTFB stall declare 1"),
+            LLMStreamTTFBTimeoutError("TTFB stall declare 2"),
+            MockResponse(function_call=MockFunctionCall("declare_clusters", {
+                "clusters": [{"root_cause": "CPU", "platform": "Konflux", "events": ["evt-1"]}],
+            })),
+            MockResponse(function_call=MockFunctionCall("write_incident", {
+                "summary": "CPU spike", "description": "desc", "priority": "Normal", "status": "New",
+            })),
+            MockResponse(function_call=MockFunctionCall("post_shift_summary", {
+                "summary": "1 incident from 1 escalation.",
+            })),
+        ]
+        mock_adapter = AsyncMock()
+        mock_adapter.generate = AsyncMock(side_effect=responses)
+        obs._get_adapter = AsyncMock(return_value=mock_adapter)
+        obs._incident_adapter = AsyncMock()
+        obs._incident_adapter.create_incident = AsyncMock(
+            return_value={"issue_key": "VMER-42", "issue_url": "https://jira.example.com/browse/VMER-42"},
+        )
+        obs._incident_adapter.search_open_incidents = AsyncMock(return_value=[])
+
+        sleep = AsyncMock()
+        with patch("src.observers.nightwatcher.asyncio.sleep", new=sleep):
+            await obs._sweep()
+
+        assert [c.args[0] for c in sleep.call_args_list] == [5.0, 10.0, 5.0, 10.0]
+        assert mock_adapter.generate.await_count == 9
+        report = obs.blackboard.persist_shift_report.call_args[0][0]
+        assert report.status == "completed"
+        assert len(report.incidents) == 1
+        assert report.incidents[0].affected_events == ["evt-1"]
+        obs.blackboard.commit_inflight.assert_awaited()
+
+    @pytest.mark.asyncio
+    async def test_stream_t11_cancelled_error_propagates_without_retry(self):
+        """T-11: asyncio.CancelledError propagates immediately with 0 retries and 0 backoff sleeps."""
+        obs = _make_observer()
+
+        # Case 1: direct CancelledError from adapter.generate()
+        direct_adapter = AsyncMock()
+        direct_adapter.generate = AsyncMock(side_effect=asyncio.CancelledError())
+        sleep_direct = AsyncMock()
+        with patch("src.observers.nightwatcher.asyncio.sleep", new=sleep_direct):
+            with pytest.raises(asyncio.CancelledError):
+                await obs._generate_with_stream_retry(
+                    direct_adapter, label="analysis",
+                    system_prompt="s", contents=[], tools=[],
+                    temperature=0.3, max_output_tokens=100, thinking_level="medium",
+                )
+        assert direct_adapter.generate.await_count == 1
+        sleep_direct.assert_not_awaited()
+
+        # Case 2: CancelledError triggered by an expiring outer asyncio.timeout
+        calls = 0
+
+        async def hang(**kwargs):
+            nonlocal calls
+            calls += 1
+            await asyncio.Event().wait()
+
+        timeout_adapter = AsyncMock()
+        timeout_adapter.generate = hang
+        sleep_timeout = AsyncMock()
+        with patch("src.observers.nightwatcher.asyncio.sleep", new=sleep_timeout):
+            with pytest.raises(TimeoutError):
+                async with asyncio.timeout(0.05):
+                    await obs._generate_with_stream_retry(
+                        timeout_adapter, label="report",
+                        system_prompt="s", contents=[], tools=[],
+                        temperature=0.3, max_output_tokens=100, thinking_level="medium",
+                    )
+        assert calls == 1
+        sleep_timeout.assert_not_awaited()

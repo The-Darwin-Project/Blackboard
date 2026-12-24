@@ -30,6 +30,11 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import fakeredis.aioredis
 import pytest
 
+from src.agents.llm import (
+    LLMStreamInterChunkTimeoutError,
+    LLMStreamTotalTimeoutError,
+    LLMStreamTTFBTimeoutError,
+)
 from src.agents.llm.quota_tracker import (
     QuotaExhaustedError,
     QuotaTracker,
@@ -1133,7 +1138,10 @@ class ScriptedLLM:
         self.clusters: list[list[str]] = []
         self.cluster_idx = 0
         self.one = one_cluster_per_event
-        self.boom = boom or {}            # {(batch_no, stage[, cluster_idx]): Exception}
+        self.boom = {
+            k: list(v) if isinstance(v, list) else v
+            for k, v in (boom or {}).items()
+        }            # {(batch_no, stage[, cluster_idx]): Exception | list[Exception]}
         self.skip_write_for = set(skip_write_for)
         self.analysis_calls = 0
 
@@ -1155,16 +1163,19 @@ class ScriptedLLM:
                 {"events": c, "root_cause": f"rc-{c[0]}", "platform": "Konflux", "services": ["svc"]}
                 for c in self.clusters]})
         if "write_incident" in flat:
-            cl = self.clusters[self.cluster_idx]
-            self._maybe_boom("write", self.cluster_idx)
-            self.cluster_idx += 1
+            m = re.search(r"## Report (\d+) of \d+", text0) or re.search(r"Cluster (\d+) of \d+", flat)
+            idx = int(m.group(1)) - 1 if m else self.cluster_idx
+            self.cluster_idx = idx
+            cl = self.clusters[idx]
+            self._maybe_boom("write", idx)
+            self.cluster_idx = idx + 1
             if cl[0] in self.skip_write_for:
                 return MockResponse(text="no tool call")
             return fc("write_incident", {"summary": f"inc {cl[0]}", "description": "d",
                                           "priority": "Normal", "status": "New"})
         # analysis phase (set_phase) -- first call of a new batch carries the manifest as contents[0]
         found = re.findall(r"\*\*(evt-\d+)\*\*", text0)
-        if len(contents) == 1:
+        if len(contents) == 1 and (found != self.events or self.analysis_calls > 0):
             self.batch += 1
             self.stage = "analysis"
             self.events = found
@@ -1177,6 +1188,15 @@ class ScriptedLLM:
     def _maybe_boom(self, stage, idx=None):
         for key in ((self.batch, stage, idx), (self.batch, stage)):
             if key in self.boom:
+                val = self.boom[key]
+                if isinstance(val, list):
+                    if not val:
+                        del self.boom[key]
+                        continue
+                    exc = val.pop(0)
+                    if not val:
+                        del self.boom[key]
+                    raise exc
                 raise self.boom.pop(key)
 
 
@@ -2225,3 +2245,355 @@ async def test_vmer_2272_x_partial_plan_on_final_attempt_still_accepted_non_degr
     assert ctx.degraded_plan is False
     assert any(c.get("auto_reconciled") for c in ctx.declared_clusters)
     obs._slack_notify.assert_not_awaited()
+
+
+# ==============================================================================
+# Stream-timeout resilience & batch_cm.expired() disambiguation (T-1, T-3..T-8, T-12)
+# ==============================================================================
+
+@pytest.mark.asyncio
+async def test_stream_t1_inter_chunk_stall_twice_then_succeeds_on_report_1(board):
+    """T-1: Report 1 stalls mid-stream twice then succeeds on 3rd attempt (5s/10s backoff, no dup Jira)."""
+    await e2e_stage(board, 2)
+    llm = ScriptedLLM(
+        one_cluster_per_event=True,
+        boom={(1, "write", 0): [
+            LLMStreamInterChunkTimeoutError("inter-chunk stall 1"),
+            LLMStreamInterChunkTimeoutError("inter-chunk stall 2"),
+        ]},
+    )
+    obs = e2e_observer(board, llm)
+    sleep = AsyncMock()
+    with patch("src.observers.nightwatcher.asyncio.sleep", new=sleep):
+        await obs._sweep()
+
+    assert [c.args[0] for c in sleep.call_args_list] == [5.0, 10.0]
+    pend, infl = await e2e_snapshot(board)
+    assert pend == set() and infl == set()
+    rep = await e2e_latest_report(board)
+    assert rep.status == "completed"
+    assert len(rep.incidents) == 2
+    assert obs._incident_adapter.create_incident.await_count == 2
+    covered = [eid for inc in rep.incidents for eid in inc.affected_events]
+    assert sorted(covered) == ["evt-001", "evt-002"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stage,expected_calls", [("analysis", 1), ("declare", 3)], ids=["analysis", "declare"])
+async def test_stream_t3_total_stream_timeout_no_retry_restages(board, stage, expected_calls):
+    """T-3: LLMStreamTotalTimeoutError on analysis or declaration does 0 retries and restages all events."""
+    await e2e_stage(board, 2)
+    llm = ScriptedLLM(boom={(1, stage): LLMStreamTotalTimeoutError(f"total stream timeout on {stage}")})
+    obs = e2e_observer(board, llm)
+    gen_spy = AsyncMock(wraps=llm.generate)
+    adapter = AsyncMock()
+    adapter.generate = gen_spy
+    obs._get_adapter = AsyncMock(return_value=adapter)
+
+    sleep = AsyncMock()
+    with patch("src.observers.nightwatcher.asyncio.sleep", new=sleep):
+        await obs._sweep()
+
+    sleep.assert_not_awaited()
+    assert gen_spy.await_count == expected_calls
+    pend, infl = await e2e_snapshot(board)
+    assert pend == {"evt-001", "evt-002"} and infl == set()
+    rep = await e2e_latest_report(board)
+    assert rep.status == "failed"
+
+
+@pytest.mark.asyncio
+async def test_stream_t4_cluster1_exhausts_cluster2_succeeds_and_stops_drain(board):
+    """T-4: Cluster 1 exhausts stream-timeout retries while Cluster 2 succeeds; drain stops after batch 1."""
+    await e2e_stage(board, 4)
+    llm = ScriptedLLM(
+        one_cluster_per_event=True,
+        boom={(1, "write", 0): [
+            LLMStreamInterChunkTimeoutError(f"c1 inter-chunk stall {i}") for i in range(3)
+        ]},
+    )
+    obs = e2e_observer(board, llm)
+    lease_spy = AsyncMock(wraps=board.lease_pending_escalations)
+    board.lease_pending_escalations = lease_spy
+
+    sleep = AsyncMock()
+    with patch("src.observers.nightwatcher.asyncio.sleep", new=sleep):
+        await obs._sweep()
+
+    assert [c.args[0] for c in sleep.call_args_list] == [5.0, 10.0]
+    assert obs._incident_adapter.create_incident.await_count == 1
+    assert "evt-002" in obs._incident_adapter.create_incident.call_args[0][0]["summary"]
+    assert lease_spy.await_count == 1
+    pend, infl = await e2e_snapshot(board)
+    assert infl == set()
+    assert pend == {"evt-001", "evt-003", "evt-004"}
+    rep = await e2e_latest_report(board)
+    assert rep.status == "completed"
+    assert rep.metrics["failed_cluster_count"] == 1
+    assert rep.metrics["stream_timeout_degraded_count"] == 1
+    assert rep.metrics["noise_reduction_pct"] == 0
+    assert [eid for inc in rep.incidents for eid in inc.affected_events] == ["evt-002"]
+
+
+@pytest.mark.asyncio
+async def test_stream_t5_all_clusters_exhaust_fails_batch_and_restages_once(board):
+    """T-5: All clusters exhaust stream-timeout retries (0 incidents): no briefing, restaged once, ops alerted, failed."""
+    await e2e_stage(board, 2)
+    llm = ScriptedLLM(
+        one_cluster_per_event=True,
+        boom={
+            (1, "write", 0): [LLMStreamInterChunkTimeoutError(f"c1 stall {i}") for i in range(3)],
+            (1, "write", 1): [LLMStreamTTFBTimeoutError(f"c2 stall {i}") for i in range(3)],
+        },
+    )
+    obs = e2e_observer(board, llm)
+    restage_spy = AsyncMock(wraps=board.restage_orphans)
+    board.restage_orphans = restage_spy
+
+    sleep = AsyncMock()
+    with patch("src.observers.nightwatcher.asyncio.sleep", new=sleep):
+        await obs._sweep()
+
+    assert [c.args[0] for c in sleep.call_args_list] == [5.0, 10.0, 5.0, 10.0]
+    assert obs._incident_adapter.create_incident.await_count == 0
+    assert restage_spy.await_count == 1
+    pend, infl = await e2e_snapshot(board)
+    assert pend == {"evt-001", "evt-002"} and infl == set()
+    rep = await e2e_latest_report(board)
+    assert rep.status == "failed"
+    assert rep.summary_text == ""
+    assert obs._slack_notify.await_count == 1
+    msg = obs._slack_notify.call_args[0][0]
+    assert "LLMStreamTTFBTimeoutError" in msg
+    assert "circuit breaker" not in msg.lower()
+
+
+@pytest.mark.asyncio
+async def test_stream_t6_summary_exhausts_stream_retries_keeps_completed(board, caplog):
+    """T-6: Summary stream-timeout exhaustion logs warning, skips Slack summary, persists completed, stops drain."""
+    await e2e_stage(board, 4)
+    llm = ScriptedLLM(
+        boom={(1, "summary"): [LLMStreamInterChunkTimeoutError(f"summary stall {i}") for i in range(3)]},
+    )
+    obs = e2e_observer(board, llm)
+    lease_spy = AsyncMock(wraps=board.lease_pending_escalations)
+    board.lease_pending_escalations = lease_spy
+
+    sleep = AsyncMock()
+    with patch("src.observers.nightwatcher.asyncio.sleep", new=sleep), \
+         caplog.at_level("WARNING", logger="src.observers.nightwatcher"):
+        await obs._sweep()
+
+    assert [c.args[0] for c in sleep.call_args_list] == [5.0, 10.0]
+    assert lease_spy.await_count == 1
+    pend, infl = await e2e_snapshot(board)
+    assert infl == set()
+    assert pend == {"evt-003", "evt-004"}
+    rep = await e2e_latest_report(board)
+    assert rep.status == "completed"
+    assert rep.summary_text == ""
+    assert rep.metrics["stream_timeout_degraded_count"] == 1
+    assert rep.metrics["noise_reduction_pct"] == 0
+    assert len(rep.incidents) == 1
+    assert not obs._slack_notify.called
+    assert any(r.levelname == "WARNING" and "summary" in r.getMessage().lower() for r in caplog.records)
+
+
+@pytest.mark.asyncio
+async def test_stream_t7_inner_timeout_logged_accurately_and_preserves_committed(board, caplog):
+    """T-7: Inner stream timeout logs class name, elapsed, sanitized <=200c detail, exc_info; keeps committed incidents."""
+    await e2e_stage(board, 2)
+    obs = e2e_observer(board, ScriptedLLM())
+    raw_detail = "Stream timed out between chunks\ninternal line 2\rline 3 " + ("x" * 240) + " TAIL_OVER_200"
+
+    async def commit_one_then_inner_timeout(ctx, contents, json_members, escalations, *args, **kwargs):
+        ctx.created_incidents.append(incident("evt-001", key="VMER-101"))
+        await obs._commit_processed(ctx, json_members, escalations)
+        raise LLMStreamInterChunkTimeoutError(raw_detail)
+
+    obs._run_report_cart = commit_one_then_inner_timeout
+
+    with patch.dict("os.environ", {"NIGHTWATCHER_BATCH_TIMEOUT_SECONDS": "1800"}), \
+         caplog.at_level("ERROR", logger="src.observers.nightwatcher"):
+        await obs._sweep()
+
+    pend, infl = await e2e_snapshot(board)
+    assert pend == {"evt-002"} and infl == set()
+    rep = await e2e_latest_report(board)
+    assert rep.status == "failed"
+    assert [i.jira_issue_key for i in rep.incidents] == ["VMER-101"]
+    assert rep.metrics["incident_count"] == 1
+
+    err_records = [r for r in caplog.records if r.levelname == "ERROR" and r.name == "src.observers.nightwatcher"]
+    assert err_records
+    err_rec = err_records[-1]
+    err_msg = err_rec.getMessage()
+    assert err_rec.exc_info is not None
+    assert "LLMStreamInterChunkTimeoutError" in err_msg
+    assert "circuit breaker" not in err_msg.lower()
+    assert "timed out after 1800" not in err_msg.lower()
+    assert re.search(r"\d+\.\d+s", err_msg)
+
+    assert obs._slack_notify.called
+    msg = obs._slack_notify.call_args[0][0]
+    assert "LLMStreamInterChunkTimeoutError" in msg
+    assert "circuit breaker" not in msg.lower()
+    assert "1800" not in msg
+    assert "Traceback" not in msg
+    assert "TAIL_OVER_200" not in msg
+    assert "\r" not in msg
+    assert "\n" not in msg
+    assert "Stream timed out between chunks internal line 2 line 3" in msg
+    assert "x" * 146 not in msg
+    assert re.search(r"\d+\.\d+s", msg)
+
+
+@pytest.mark.asyncio
+async def test_stream_t8_batch_timeout_logs_circuit_breaker_and_restages(board, caplog):
+    """T-8: Genuine batch_timeout_s expiry logs circuit breaker and alerts ops; uncommitted events restaged."""
+    await e2e_stage(board, 2)
+    obs = e2e_observer(board, ScriptedLLM())
+    settle_spy = AsyncMock(wraps=obs._settle_failed_batch)
+    obs._settle_failed_batch = settle_spy
+
+    async def hanging_analysis(*args, **kwargs):
+        await asyncio.Event().wait()
+
+    obs._run_analysis_loop = hanging_analysis
+
+    with patch("src.observers.nightwatcher.MIN_BATCH_TIMEOUT_S", 0.05), \
+         patch.dict("os.environ", {"NIGHTWATCHER_BATCH_TIMEOUT_SECONDS": "0.1"}), \
+         caplog.at_level("ERROR", logger="src.observers.nightwatcher"):
+        await obs._sweep()
+
+    settle_spy.assert_awaited_once()
+    requeue_all = settle_spy.call_args.kwargs.get(
+        "requeue_all",
+        settle_spy.call_args.args[9] if len(settle_spy.call_args.args) > 9 else None,
+    )
+    assert requeue_all is False
+
+    pend, infl = await e2e_snapshot(board)
+    assert pend == {"evt-001", "evt-002"} and infl == set()
+    rep = await e2e_latest_report(board)
+    assert rep.status == "failed"
+
+    err_records = [r for r in caplog.records if r.levelname == "ERROR" and r.name == "src.observers.nightwatcher"]
+    assert err_records
+    err_msg = err_records[-1].getMessage()
+    assert "circuit breaker" in err_msg.lower()
+    assert "timed out" in err_msg.lower()
+
+    assert obs._slack_notify.called
+    msg = obs._slack_notify.call_args[0][0]
+    assert "timed out" in msg
+
+
+@pytest.mark.asyncio
+async def test_stream_t12_pre_batch_cm_redis_timeout_settles_without_unbound_local(board, caplog):
+    """T-12: Redis refresh_inflight_ttl() TimeoutError before batch_cm settles cleanly without UnboundLocalError."""
+    await e2e_stage(board, 2)
+    obs = e2e_observer(board, ScriptedLLM())
+    board.refresh_inflight_ttl = AsyncMock(side_effect=TimeoutError("redis refresh timed out"))
+    settle_spy = AsyncMock(wraps=obs._settle_failed_batch)
+    obs._settle_failed_batch = settle_spy
+
+    with caplog.at_level("ERROR", logger="src.observers.nightwatcher"):
+        await obs._sweep()
+
+    settle_spy.assert_awaited_once()
+    assert settle_spy.call_args.args[0] == "failed"
+    requeue_all = settle_spy.call_args.kwargs.get(
+        "requeue_all",
+        settle_spy.call_args.args[9] if len(settle_spy.call_args.args) > 9 else None,
+    )
+    assert requeue_all is False
+
+    pend, infl = await e2e_snapshot(board)
+    assert pend == {"evt-001", "evt-002"} and infl == set()
+    rep = await e2e_latest_report(board)
+    assert rep.status == "failed"
+
+    assert obs._slack_notify.called
+    msg = obs._slack_notify.call_args[0][0]
+    assert "TimeoutError" in msg
+    assert "redis refresh timed out" in msg
+    assert "circuit breaker" not in msg.lower()
+
+    err_records = [r for r in caplog.records if r.levelname == "ERROR" and r.name == "src.observers.nightwatcher"]
+    assert err_records and err_records[-1].exc_info is not None
+
+
+@pytest.mark.asyncio
+async def test_stream_retry_skips_when_batch_budget_insufficient(caplog):
+    """Deadline-aware retry guard skips sleep and re-raises immediately when remaining budget <= backoff+attempt."""
+    obs = make_observer()
+    adapter = AsyncMock()
+    adapter.generate = AsyncMock(side_effect=LLMStreamInterChunkTimeoutError("stall"))
+    sleep = AsyncMock()
+    deadline = asyncio.get_running_loop().time() + 2.0  # < 5.0s first backoff
+
+    with patch("src.observers.nightwatcher.asyncio.sleep", new=sleep), \
+         caplog.at_level("WARNING", logger="src.observers.nightwatcher"):
+        with pytest.raises(LLMStreamInterChunkTimeoutError, match="stall"):
+            await obs._generate_with_stream_retry(adapter, label="report 1/1", deadline=deadline)
+
+    sleep.assert_not_awaited()
+    assert adapter.generate.await_count == 1
+    assert any("skipping llm stream retry" in r.getMessage().lower() for r in caplog.records)
+
+
+@pytest.mark.asyncio
+async def test_stream_inner_timeout_escapes_slack_mrkdwn_and_omits_empty_detail(board):
+    """Inner timeout escapes Slack mrkdwn special chars and omits trailing 'Detail:' when exception text is empty."""
+    await e2e_stage(board, 2)
+    obs = e2e_observer(board, ScriptedLLM())
+
+    async def boom_mrkdwn(*args, **kwargs):
+        raise LLMStreamInterChunkTimeoutError("<!channel> & <@U123>")
+
+    obs._run_report_cart = boom_mrkdwn
+    await obs._sweep()
+    msg = obs._slack_notify.call_args[0][0]
+    assert "&lt;!channel&gt; &amp; &lt;@U123&gt;" in msg
+    assert "<!channel>" not in msg
+
+    obs2 = e2e_observer(board, ScriptedLLM())
+
+    async def boom_empty(*args, **kwargs):
+        raise TimeoutError()
+
+    obs2._run_report_cart = boom_empty
+    await obs2._sweep()
+    msg2 = obs2._slack_notify.call_args[0][0]
+    assert "Detail:" not in msg2
+
+
+@pytest.mark.asyncio
+async def test_stream_total_timeout_log_wording_in_report_and_summary(board, caplog):
+    """Non-retryable LLMStreamTotalTimeoutError in Step 3/4 does not claim 'exhausted stream-timeout retries'."""
+    await e2e_stage(board, 2)
+    llm = ScriptedLLM(
+        one_cluster_per_event=True,
+        boom={
+            (1, "write", 0): LLMStreamTotalTimeoutError("c1 total"),
+            (1, "summary"): LLMStreamTotalTimeoutError("sum total"),
+        },
+    )
+    obs = e2e_observer(board, llm)
+    sleep = AsyncMock()
+    with patch("src.observers.nightwatcher.asyncio.sleep", new=sleep), \
+         caplog.at_level("WARNING", logger="src.observers.nightwatcher"):
+        await obs._sweep()
+
+    sleep.assert_not_awaited()
+    report_logs = [r.getMessage() for r in caplog.records if "report 1/2" in r.getMessage()]
+    summary_logs = [r.getMessage() for r in caplog.records if "shift summary" in r.getMessage()]
+    assert report_logs and all("exhausted stream-timeout retries" not in m for m in report_logs)
+    assert any("non-retryable total stream timeout" in m for m in report_logs)
+    assert summary_logs and all("exhausted stream-timeout retries" not in m for m in summary_logs)
+    assert any("non-retryable total stream timeout" in m for m in summary_logs)
+    rep = await e2e_latest_report(board)
+    assert rep.status == "completed"
+    assert rep.metrics["stream_timeout_degraded_count"] == 1
+    assert rep.metrics["noise_reduction_pct"] == 0
