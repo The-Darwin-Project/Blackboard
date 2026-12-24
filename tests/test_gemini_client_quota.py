@@ -1805,9 +1805,17 @@ class TestGemini4UnaryStreamTtfbTimeoutAndHelmExposure:
     # -------------------------------------------------------------------------
     # Layer 2: Domain-Specific Language (DSL) & Assertions
     # -------------------------------------------------------------------------
+    _OMIT_TTFB = object()
+
     @classmethod
     async def assert_gemini4_generate_chunk0_budget(
-        cls, monkeypatch, *, ttfb_env: str | None, total_env: str | None, expected_budget: float
+        cls,
+        monkeypatch,
+        *,
+        ttfb_env: str | None,
+        total_env: str | None,
+        expected_budget: float,
+        ttfb_timeout_s: object = _OMIT_TTFB,
     ) -> None:
         from unittest.mock import patch
         from google.genai import types
@@ -1836,8 +1844,12 @@ class TestGemini4UnaryStreamTtfbTimeoutAndHelmExposure:
         ad = cls._make_gemini4_spy_adapter("gemini-4-argon")
         _set_stream(ad, _fast_stream)
 
+        gen_kwargs = {}
+        if ttfb_timeout_s is not cls._OMIT_TTFB:
+            gen_kwargs["ttfb_timeout_s"] = ttfb_timeout_s
+
         with patch("src.agents.llm.gemini_client.asyncio.wait_for", _spy_wait_for):
-            resp = await ad.generate("sys", "hello")
+            resp = await ad.generate("sys", "hello", **gen_kwargs)
 
         assert resp.text == "ok"
         assert len(seen_budgets) > 0, "asyncio.wait_for was never called"
@@ -1972,6 +1984,129 @@ class TestGemini4UnaryStreamTtfbTimeoutAndHelmExposure:
             ttfb_env="200",
             total_env="180",
             expected_budget=180.0,
+        )
+
+    @pytest.mark.asyncio
+    async def test_t1_per_call_ttfb_override_300_under_helm_default_600_raises_ttfb_timeout(
+        self, monkeypatch, real_tracker
+    ):
+        """T-1: ttfb_timeout_s=300.0 under Helm default LLM_STREAM_TTFB_TIMEOUT_SEC="600"
+        yields Chunk-0 wait_for(timeout=300.0) and raises LLMStreamTTFBTimeoutError on stall.
+        """
+        from unittest.mock import patch
+        from src.agents.llm import LLMStreamInterChunkTimeoutError, LLMStreamTTFBTimeoutError
+
+        monkeypatch.delenv("LLM_STREAM_CHUNK_TIMEOUT_SEC", raising=False)
+        monkeypatch.setenv("LLM_STREAM_TTFB_TIMEOUT_SEC", "600")
+        monkeypatch.setenv("LLM_STREAM_TOTAL_TIMEOUT_SEC", "1200")
+
+        class _HangingSDKStream:
+            def __init__(self):
+                self.aclose_awaited = 0
+
+            def __aiter__(self):
+                return self
+
+            async def __anext__(self):
+                await asyncio.Event().wait()
+
+            async def aclose(self):
+                self.aclose_awaited += 1
+
+        seen_budgets = []
+        real_wait_for = asyncio.wait_for
+
+        async def _spy_wait_for(aw, timeout=None):
+            seen_budgets.append(timeout)
+            return await real_wait_for(aw, timeout=0.01)
+
+        spy_stream = _HangingSDKStream()
+        ad = self._make_gemini4_spy_adapter("gemini-4-argon", tracker=real_tracker)
+        ad._client.aio.models.generate_content_stream = AsyncMock(return_value=spy_stream)
+
+        with patch("src.agents.llm.gemini_client.asyncio.wait_for", _spy_wait_for):
+            with pytest.raises(LLMStreamTTFBTimeoutError, match=r"300\.0s.*chunks_seen=0") as exc_info:
+                await ad.generate("sys", "hello", ttfb_timeout_s=300.0)
+
+        assert not isinstance(exc_info.value, LLMStreamInterChunkTimeoutError)
+        assert seen_budgets == [300.0, ad.ACLOSE_TIMEOUT_S]
+        assert spy_stream.aclose_awaited == 1
+        _assert_released(real_tracker)
+
+    @pytest.mark.asyncio
+    async def test_t2_per_call_ttfb_override_300_preserves_tighter_env_120(self, monkeypatch):
+        """T-2: ttfb_timeout_s=300.0 under explicit tighter LLM_STREAM_TTFB_TIMEOUT_SEC="120"
+        preserves the tighter 120.0s global ceiling.
+        """
+        await self.assert_gemini4_generate_chunk0_budget(
+            monkeypatch,
+            ttfb_env="120",
+            total_env="1200",
+            expected_budget=120.0,
+            ttfb_timeout_s=300.0,
+        )
+
+    @pytest.mark.asyncio
+    async def test_t1_per_call_ttfb_override_9999_clamps_to_total_timeout(self, monkeypatch):
+        """T-1: ttfb_timeout_s=9999.0 exceeding total_timeout clamps to total_timeout."""
+        await self.assert_gemini4_generate_chunk0_budget(
+            monkeypatch,
+            ttfb_env="600",
+            total_env="1200",
+            expected_budget=1200.0,
+            ttfb_timeout_s=9999.0,
+        )
+        await self.assert_gemini4_generate_chunk0_budget(
+            monkeypatch,
+            ttfb_env="600",
+            total_env="180",
+            expected_budget=180.0,
+            ttfb_timeout_s=9999.0,
+        )
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("bad_ttfb", [0, -5, True, float("nan"), float("inf")])
+    async def test_t3_invalid_per_call_ttfb_override_warns_and_falls_back(
+        self, monkeypatch, caplog, bad_ttfb
+    ):
+        """T-3: Invalid ttfb_timeout_s logs a warning and falls back to env-derived effective_ttfb (1200.0s)."""
+        caplog.clear()
+        with caplog.at_level(logging.WARNING, logger=_CLAMP_LOGGER):
+            await self.assert_gemini4_generate_chunk0_budget(
+                monkeypatch,
+                ttfb_env="600",
+                total_env="1200",
+                expected_budget=1200.0,
+                ttfb_timeout_s=bad_ttfb,
+            )
+
+        assert any("ttfb_timeout_s" in r.getMessage() for r in caplog.records), (
+            f"Expected warning mentioning ttfb_timeout_s for {bad_ttfb!r}, got: {[r.getMessage() for r in caplog.records]}"
+        )
+
+    @pytest.mark.asyncio
+    async def test_t3_explicit_none_ttfb_override_preserves_t5_and_t6_behavior(self, monkeypatch):
+        """T-3: Explicit ttfb_timeout_s=None preserves existing T-5/T-6 timeout behavior."""
+        await self.assert_gemini4_generate_chunk0_budget(
+            monkeypatch,
+            ttfb_env="600",
+            total_env="1200",
+            expected_budget=1200.0,
+            ttfb_timeout_s=None,
+        )
+        await self.assert_gemini4_generate_chunk0_budget(
+            monkeypatch,
+            ttfb_env="45",
+            total_env="180",
+            expected_budget=45.0,
+            ttfb_timeout_s=None,
+        )
+        await self.assert_gemini4_generate_chunk0_budget(
+            monkeypatch,
+            ttfb_env="200",
+            total_env="180",
+            expected_budget=180.0,
+            ttfb_timeout_s=None,
         )
 
     @pytest.mark.skipif(not shutil.which("helm"), reason="helm CLI required")

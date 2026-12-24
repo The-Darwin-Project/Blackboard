@@ -6,6 +6,7 @@
 """Unit tests for Nightwatcher tool execution and phase gating."""
 from __future__ import annotations
 
+import asyncio
 import copy
 import os
 import pytest
@@ -306,6 +307,133 @@ class TestDispatchInvestigation:
                    new_callable=AsyncMock, return_value=("ok", None)):
             await execute_tool("dispatch_investigation", {"service": "svc-a"}, ctx)
         assert ctx.dispatch_count == 2
+
+    @pytest.mark.asyncio
+    async def test_dispatch_low_budget_skips_spawn_and_dispatch(self):
+        """(a) Remaining batch budget < 120s (90s min + 30s headroom) skips spawn and dispatch without incrementing dispatch_count."""
+        ctx = _make_ctx(dispatch_count=0, dispatch_cap=3)
+        ctx.batch_deadline = asyncio.get_running_loop().time() + 110.0
+        mock_dispatch = AsyncMock(return_value=("ok", None))
+
+        with patch("src.agents.dispatch.dispatch_to_agent", new=mock_dispatch):
+            result = await execute_tool("dispatch_investigation", {"service": "svc-a"}, ctx)
+
+        ctx.provisioner.ensure_agent.assert_not_awaited()
+        mock_dispatch.assert_not_awaited()
+        assert ctx.dispatch_count == 0
+        assert "budget" in result.lower()
+
+    @pytest.mark.asyncio
+    async def test_dispatch_sufficient_budget_clamps_spawn_and_dispatch(self):
+        """(b) Sufficient remaining budget passes deadline_sec ~= avail_s - 60 and remaining timeout_s to dispatch_to_agent."""
+        ctx = _make_ctx(dispatch_count=0, dispatch_cap=3)
+        now = asyncio.get_running_loop().time()
+        ctx.batch_deadline = now + 250.0  # avail_s ~= 220s (below 300s default cap)
+        mock_agent = AsyncMock()
+        mock_agent.agent_id = "agent-budget"
+        ctx.provisioner.ensure_agent = AsyncMock(return_value=mock_agent)
+        mock_dispatch = AsyncMock(return_value=("Pipeline healthy.", None))
+
+        with patch("src.agents.dispatch.dispatch_to_agent", new=mock_dispatch):
+            await execute_tool("dispatch_investigation", {"service": "svc-a"}, ctx)
+
+        assert ctx.provisioner.ensure_agent.call_args.kwargs["deadline_sec"] == pytest.approx(160.0, abs=5.0)
+        assert mock_dispatch.call_args.kwargs["timeout_s"] == pytest.approx(220.0, abs=5.0)
+        assert ctx.dispatch_count == 1
+
+    @pytest.mark.asyncio
+    async def test_dispatch_post_spawn_budget_exhausted_skips_dispatch_and_terminates(self):
+        """(c) Post-spawn budget < 60s skips dispatch_to_agent and still calls terminate_agent() in finally."""
+        ctx = _make_ctx(dispatch_count=0, dispatch_cap=3)
+        real_loop = asyncio.get_running_loop()
+        base = real_loop.time()
+        clock = [base]
+
+        class _ClockLoop:
+            def time(self) -> float:
+                return clock[0]
+
+            def __getattr__(self, name):
+                return getattr(real_loop, name)
+
+        ctx.batch_deadline = base + 200.0  # inv_deadline = base + 170.0 (avail_s = 170 >= 90)
+        mock_agent = AsyncMock()
+        mock_agent.agent_id = "agent-slow"
+
+        async def slow_spawn(*args, **kwargs):
+            clock[0] = base + 120.0  # remaining dispatch budget = 170 - 120 = 50s < 60s min
+            return mock_agent
+
+        ctx.provisioner.ensure_agent = AsyncMock(side_effect=slow_spawn)
+        mock_dispatch = AsyncMock(return_value=("ok", None))
+
+        with patch("asyncio.get_running_loop", return_value=_ClockLoop()), \
+             patch("src.agents.dispatch.dispatch_to_agent", new=mock_dispatch):
+            result = await execute_tool("dispatch_investigation", {"service": "svc-a"}, ctx)
+
+        mock_dispatch.assert_not_awaited()
+        ctx.provisioner.terminate_agent.assert_awaited_once()
+        assert ctx.dispatch_count == 0
+        assert "budget" in result.lower()
+
+    @pytest.mark.asyncio
+    async def test_dispatch_large_batch_deadline_clamped_by_per_investigation_cap(self, monkeypatch):
+        monkeypatch.delenv("NIGHTWATCHER_INVESTIGATION_TIMEOUT_SECONDS", raising=False)
+        ctx = _make_ctx(dispatch_count=0, dispatch_cap=3)
+        ctx.batch_deadline = asyncio.get_running_loop().time() + 1700.0
+        mock_agent = AsyncMock()
+        mock_agent.agent_id = "agent-cap"
+        ctx.provisioner.ensure_agent = AsyncMock(return_value=mock_agent)
+        mock_dispatch = AsyncMock(return_value=("ok", None))
+
+        with patch("src.agents.dispatch.dispatch_to_agent", new=mock_dispatch):
+            await execute_tool("dispatch_investigation", {"service": "svc-a"}, ctx)
+
+        assert ctx.provisioner.ensure_agent.call_args.kwargs["deadline_sec"] == pytest.approx(240.0, abs=5.0)
+        assert mock_dispatch.call_args.kwargs["timeout_s"] == pytest.approx(300.0, abs=5.0)
+        assert ctx.dispatch_count == 1
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("env_val, expected_timeout", [
+        ("180", 180.0),
+        ("10", 90.0),
+        ("9999", 1800.0)
+    ])
+    async def test_dispatch_investigation_timeout_env_override_and_clamps(self, monkeypatch, env_val, expected_timeout):
+        monkeypatch.setenv("NIGHTWATCHER_INVESTIGATION_TIMEOUT_SECONDS", env_val)
+        ctx = _make_ctx(dispatch_count=0, dispatch_cap=3)
+        ctx.batch_deadline = None
+        mock_agent = AsyncMock()
+        mock_agent.agent_id = "agent-cap"
+        ctx.provisioner.ensure_agent = AsyncMock(return_value=mock_agent)
+        mock_dispatch = AsyncMock(return_value=("ok", None))
+
+        with patch("src.agents.dispatch.dispatch_to_agent", new=mock_dispatch):
+            await execute_tool("dispatch_investigation", {"service": "svc-a"}, ctx)
+
+        assert ctx.provisioner.ensure_agent.call_args.kwargs["deadline_sec"] == pytest.approx(expected_timeout - 60.0, abs=5.0)
+        assert mock_dispatch.call_args.kwargs["timeout_s"] == pytest.approx(expected_timeout, abs=5.0)
+        assert ctx.dispatch_count == 1
+
+    @pytest.mark.asyncio
+    async def test_dispatch_no_batch_deadline_bounds_by_per_invocation_cap(self, monkeypatch):
+        """(d) batch_deadline=None bounds ensure_agent to ~240s (per_inv_cap - 60) and dispatch_to_agent to <=300s."""
+        monkeypatch.delenv("NIGHTWATCHER_INVESTIGATION_TIMEOUT_SECONDS", raising=False)
+        ctx = _make_ctx(dispatch_count=0, dispatch_cap=3)
+        ctx.batch_deadline = None
+        mock_agent = AsyncMock()
+        mock_agent.agent_id = "agent-cap"
+        ctx.provisioner.ensure_agent = AsyncMock(return_value=mock_agent)
+        mock_dispatch = AsyncMock(return_value=("ok", None))
+
+        with patch("src.agents.dispatch.dispatch_to_agent", new=mock_dispatch):
+            await execute_tool("dispatch_investigation", {"service": "svc-a"}, ctx)
+
+        assert ctx.provisioner.ensure_agent.call_args.kwargs["deadline_sec"] == pytest.approx(240.0, abs=5.0)
+        timeout_s = mock_dispatch.call_args.kwargs["timeout_s"]
+        assert 0.0 < timeout_s <= 300.0
+        assert timeout_s == pytest.approx(300.0, abs=5.0)
+        assert ctx.dispatch_count == 1
 
 
 # =========================================================================

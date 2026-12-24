@@ -1200,3 +1200,425 @@ class TestPoisonInvariants:
         prov._cancel_taskrun.assert_awaited_once()
         registry.clear_poisoned_pods.assert_awaited_once_with("evt-1")
         registry.clear_known_pods.assert_awaited_once_with("evt-1")
+
+
+class TestCancelSafeSpawnTrackingAndDeadlineBudget:
+    """Step 3a (T-11/T-13): cancel-safe _spawned_events tracking, fail-closed cap, and deadline_sec budget."""
+
+    @pytest.mark.asyncio
+    async def test_cancelled_ensure_agent_attempt1_still_cancels_taskrun(self):
+        """T-13: externally cancelling ensure_agent() mid-spawn on attempt 1 still prunes TaskRun."""
+        prov, registry = _make_provisioner(deadline_sec=60, poll_interval_sec=5.0)
+        registry.get_ephemerals = AsyncMock(return_value=[])
+        trigger_done = asyncio.Event()
+
+        async def fake_trigger(event_id, installation_id="", model="", cli="", roster="", role=""):
+            trigger_done.set()
+
+        cancel_spy = AsyncMock()
+        with patch.object(prov, "_trigger_taskrun", side_effect=fake_trigger):
+            with patch.object(prov, "_cancel_taskrun", cancel_spy):
+                task = asyncio.create_task(prov.ensure_agent("evt-cancel-a1"))
+                await asyncio.wait_for(trigger_done.wait(), timeout=1.0)
+                await asyncio.sleep(0)
+                task.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await task
+
+                # _pending was cleared by _wait_for_registration's finally block
+                assert "evt-cancel-a1" not in prov._pending
+                await prov.terminate_agent("evt-cancel-a1")
+
+        cancel_spy.assert_awaited_once_with("evt-cancel-a1")
+
+    @pytest.mark.asyncio
+    async def test_cancelled_ensure_agent_attempt2_still_cancels_taskrun(self):
+        """T-13: externally cancelling ensure_agent() mid-spawn on attempt 2 still prunes TaskRun."""
+        prov, registry = _make_provisioner(deadline_sec=60, poll_interval_sec=5.0)
+        registry.get_ephemerals = AsyncMock(return_value=[])
+        attempt = 0
+        attempt2_waiting = asyncio.Event()
+
+        async def fake_trigger(event_id, installation_id="", model="", cli="", roster="", role=""):
+            nonlocal attempt
+            attempt += 1
+
+        real_wait = prov._wait_for_registration
+
+        async def fake_wait(event_id, *args, **kwargs):
+            if attempt == 1:
+                raise asyncio.TimeoutError("attempt 1 timeout")
+            attempt2_waiting.set()
+            return await real_wait(event_id, *args, **kwargs)
+
+        cancel_spy = AsyncMock()
+        with patch.object(prov, "_trigger_taskrun", side_effect=fake_trigger):
+            with patch.object(prov, "_wait_for_registration", side_effect=fake_wait):
+                with patch.object(prov, "_cancel_taskrun", cancel_spy):
+                    with patch("asyncio.sleep", new_callable=AsyncMock):
+                        task = asyncio.create_task(prov.ensure_agent("evt-cancel-a2"))
+                        await asyncio.wait_for(attempt2_waiting.wait(), timeout=1.0)
+                        await asyncio.sleep(0)
+                        task.cancel()
+                        with pytest.raises(asyncio.CancelledError):
+                            await task
+
+                        # Attempt 1 cleanup already ran once; reset to verify terminate_agent prunes attempt 2.
+                        cancel_spy.reset_mock()
+                        assert "evt-cancel-a2" not in prov._pending
+                        await prov.terminate_agent("evt-cancel-a2")
+
+        cancel_spy.assert_awaited_once_with("evt-cancel-a2")
+
+    @pytest.mark.asyncio
+    async def test_clear_event_tracking_clears_spawned_events(self):
+        """T-13: clear_event_tracking() removes event_id from _spawned_events."""
+        prov, _ = _make_provisioner(deadline_sec=60, poll_interval_sec=5.0)
+        trigger_done = asyncio.Event()
+
+        async def fake_trigger(event_id, installation_id="", model="", cli="", roster="", role=""):
+            trigger_done.set()
+
+        with patch.object(prov, "_trigger_taskrun", side_effect=fake_trigger):
+            task = asyncio.create_task(prov.ensure_agent("evt-clear-tracked"))
+            await asyncio.wait_for(trigger_done.wait(), timeout=1.0)
+            await asyncio.sleep(0)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+
+        assert "evt-clear-tracked" in prov._spawned_events
+        await prov.clear_event_tracking("evt-clear-tracked")
+        assert "evt-clear-tracked" not in prov._spawned_events
+
+    @pytest.mark.asyncio
+    async def test_spawned_events_overflow_fails_closed_and_pops_squad_spawn_started(self):
+        """T-13: exceeding 1024 tracked spawns raises RuntimeError without evicting existing keys or leaking _squad_spawn_started."""
+        prov, _ = _make_provisioner(deadline_sec=60)
+        existing = {f"evt-live-{i:04d}": None for i in range(1024)}
+        prov._spawned_events = dict(existing)
+
+        trigger_spy = AsyncMock()
+        with patch.object(prov, "_trigger_taskrun", trigger_spy):
+            with patch.object(
+                prov,
+                "_wait_for_registration",
+                new_callable=AsyncMock,
+                return_value=FakeAgent(event_id="evt-overflow-squad"),
+            ):
+                with pytest.raises(RuntimeError, match="1024"):
+                    await prov.ensure_agent("evt-overflow-squad", roster="squad", role="sysadmin")
+
+        trigger_spy.assert_not_awaited()
+        assert len(prov._spawned_events) == 1024
+        assert set(existing.keys()) == set(prov._spawned_events.keys())
+        assert "evt-overflow-squad" not in prov._squad_spawn_started
+
+    @pytest.mark.asyncio
+    async def test_spawned_events_retrack_existing_key_at_cap_succeeds(self):
+        """An already-tracked event_id may re-spawn while len(_spawned_events) == 1024."""
+        prov, _ = _make_provisioner(deadline_sec=60)
+        prov._spawned_events = {f"evt-live-{i:04d}": None for i in range(1023)}
+        prov._spawned_events["evt-reuse"] = None
+        agent = FakeAgent(event_id="evt-reuse")
+
+        with patch.object(prov, "_trigger_taskrun", new_callable=AsyncMock):
+            with patch.object(prov, "_wait_for_registration", new_callable=AsyncMock, return_value=agent):
+                result = await prov.ensure_agent("evt-reuse")
+
+        assert result is agent
+        assert len(prov._spawned_events) == 1024
+        assert "evt-reuse" in prov._spawned_events
+
+    @pytest.mark.asyncio
+    async def test_ensure_agent_deadline_subtracts_spawn_elapsed_from_attempt1_wait(self, monkeypatch):
+        """T-11: ensure_agent(deadline_sec=...) subtracts _spawn() elapsed (via loop.time()) from attempt1_wait."""
+        prov, _ = _make_provisioner(deadline_sec=300.0)
+        loop = asyncio.get_running_loop()
+        now = [100.0]
+        monkeypatch.setattr(loop, "time", lambda: now[0])
+        monkeypatch.setattr("src.agents.ephemeral_provisioner.time.monotonic", lambda: now[0])
+
+        async def slow_trigger(event_id, installation_id="", model="", cli="", roster="", role=""):
+            now[0] += 15.0
+
+        seen_deadlines: list[float] = []
+        agent = FakeAgent(event_id="evt-dl-sub")
+
+        async def fake_wait(event_id, deadline_sec, *args, **kwargs):
+            seen_deadlines.append(deadline_sec)
+            return agent
+
+        with patch.object(prov, "_trigger_taskrun", side_effect=slow_trigger):
+            with patch.object(prov, "_wait_for_registration", side_effect=fake_wait):
+                result = await prov.ensure_agent("evt-dl-sub", deadline_sec=60.0)
+
+        assert result is agent
+        assert len(seen_deadlines) == 1
+        assert seen_deadlines[0] == pytest.approx(45.0)
+
+    @pytest.mark.asyncio
+    async def test_ensure_agent_deadline_skips_retry_before_sleep_when_budget_low(self, monkeypatch):
+        """T-12: remaining budget < 20.0s after attempt 1 skips asyncio.sleep(5) and increments _infra_failures."""
+        prov, _ = _make_provisioner(deadline_sec=300.0)
+        loop = asyncio.get_running_loop()
+        now = [100.0]
+        monkeypatch.setattr(loop, "time", lambda: now[0])
+        monkeypatch.setattr("src.agents.ephemeral_provisioner.time.monotonic", lambda: now[0])
+
+        async def fake_trigger(event_id, installation_id="", model="", cli="", roster="", role=""):
+            now[0] += 5.0
+
+        async def failing_wait(event_id, deadline_sec, *args, **kwargs):
+            now[0] += 20.0  # total elapsed = 25s -> remaining = 15s (< 20.0s)
+            raise asyncio.TimeoutError("attempt 1 timeout")
+
+        sleep_spy = AsyncMock()
+        cancel_spy = AsyncMock()
+        trigger_spy = AsyncMock(side_effect=fake_trigger)
+        with patch.object(prov, "_trigger_taskrun", trigger_spy):
+            with patch.object(prov, "_wait_for_registration", side_effect=failing_wait):
+                with patch.object(prov, "_cancel_taskrun", cancel_spy):
+                    with patch("asyncio.sleep", sleep_spy):
+                        result = await prov.ensure_agent("evt-dl-skip", deadline_sec=40.0)
+
+        assert result == INFRA_SENTINEL
+        assert prov._infra_failures.get("evt-dl-skip") == 1
+        sleep_spy.assert_not_awaited()
+        assert trigger_spy.await_count == 1
+        cancel_spy.assert_awaited_once_with("evt-dl-skip")
+
+    @pytest.mark.asyncio
+    async def test_ensure_agent_deadline_caps_attempt2_retry_wait(self, monkeypatch):
+        """T-11: when remaining budget >= 20.0s, attempt 2 runs after sleep(5) with capped retry_deadline."""
+        prov, _ = _make_provisioner(deadline_sec=300.0)
+        loop = asyncio.get_running_loop()
+        now = [100.0]
+        monkeypatch.setattr(loop, "time", lambda: now[0])
+        monkeypatch.setattr("src.agents.ephemeral_provisioner.time.monotonic", lambda: now[0])
+
+        attempt = 0
+
+        async def fake_trigger(event_id, installation_id="", model="", cli="", roster="", role=""):
+            nonlocal attempt
+            attempt += 1
+            now[0] += 2.0
+
+        async def fake_sleep(delay):
+            now[0] += delay
+
+        seen_deadlines: list[float] = []
+        agent = FakeAgent(event_id="evt-dl-retry")
+
+        async def fake_wait(event_id, deadline_sec, *args, **kwargs):
+            seen_deadlines.append(deadline_sec)
+            if len(seen_deadlines) == 1:
+                now[0] += 8.0  # total elapsed after attempt 1 = 10s -> remaining = 30s (>= 20s)
+                raise asyncio.TimeoutError("attempt 1 timeout")
+            return agent
+
+        sleep_spy = AsyncMock(side_effect=fake_sleep)
+        with patch.object(prov, "_trigger_taskrun", side_effect=fake_trigger):
+            with patch.object(prov, "_wait_for_registration", side_effect=fake_wait):
+                with patch.object(prov, "_cancel_taskrun", new_callable=AsyncMock):
+                    with patch("asyncio.sleep", sleep_spy):
+                        result = await prov.ensure_agent("evt-dl-retry", deadline_sec=40.0)
+
+        assert result is agent
+        sleep_spy.assert_awaited_once_with(5)
+        # Attempt 1 wait: 40 - 2 = 38. Attempt 2 wait: 40 - (2 + 8 + 5 + 2) = 23.
+        assert seen_deadlines == [pytest.approx(38.0), pytest.approx(23.0)]
+
+    @pytest.mark.asyncio
+    async def test_ensure_agent_deadline_clamps_to_default_when_larger(self, monkeypatch):
+        """deadline_sec larger than self._deadline_sec clamps down to self._deadline_sec."""
+        prov, _ = _make_provisioner(deadline_sec=120.0)
+        loop = asyncio.get_running_loop()
+        monkeypatch.setattr(loop, "time", lambda: 100.0)
+        monkeypatch.setattr("src.agents.ephemeral_provisioner.time.monotonic", lambda: 100.0)
+
+        seen_deadlines: list[float] = []
+        agent = FakeAgent(event_id="evt-dl-cap")
+
+        async def fake_wait(event_id, deadline_sec, *args, **kwargs):
+            seen_deadlines.append(deadline_sec)
+            return agent
+
+        with patch.object(prov, "_trigger_taskrun", new_callable=AsyncMock):
+            with patch.object(prov, "_wait_for_registration", side_effect=fake_wait):
+                result = await prov.ensure_agent("evt-dl-cap", deadline_sec=999.0)
+
+        assert result is agent
+        assert seen_deadlines == [pytest.approx(120.0)]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("bad_deadline", [0, -1, True, float("nan"), float("inf")])
+    async def test_ensure_agent_invalid_deadline_warns_and_falls_back(
+        self, monkeypatch, caplog, bad_deadline
+    ):
+        """Invalid deadline_sec logs a warning and falls back to self._deadline_sec."""
+        import logging
+
+        prov, _ = _make_provisioner(deadline_sec=120.0)
+        loop = asyncio.get_running_loop()
+        monkeypatch.setattr(loop, "time", lambda: 100.0)
+        monkeypatch.setattr("src.agents.ephemeral_provisioner.time.monotonic", lambda: 100.0)
+
+        seen_deadlines: list[float] = []
+        agent = FakeAgent(event_id="evt-dl-bad")
+
+        async def fake_wait(event_id, deadline_sec, *args, **kwargs):
+            seen_deadlines.append(deadline_sec)
+            return agent
+
+        with caplog.at_level(logging.WARNING):
+            with patch.object(prov, "_trigger_taskrun", new_callable=AsyncMock):
+                with patch.object(prov, "_wait_for_registration", side_effect=fake_wait):
+                    result = await prov.ensure_agent("evt-dl-bad", deadline_sec=bad_deadline)
+
+        assert result is agent
+        assert seen_deadlines == [pytest.approx(120.0)]
+        assert any("deadline_sec" in rec.getMessage() for rec in caplog.records if rec.levelno >= logging.WARNING)
+
+@pytest.mark.asyncio
+async def test_spawn_non_retryable_error_pops_spawned_events() -> None:
+    registry = AsyncMock()
+    registry.get_ephemeral.return_value = None
+    prov = EphemeralProvisioner(registry, "http://fake")
+    
+    async def bad_trigger(*args, **kwargs):
+        raise ValueError("bad config")
+        
+    with patch.object(prov, "_trigger_taskrun", side_effect=bad_trigger):
+        with pytest.raises(ValueError, match="bad config"):
+            await prov.ensure_agent("evt-non-retry")
+            
+    assert "evt-non-retry" not in prov._spawned_events
+
+@pytest.mark.asyncio
+async def test_ensure_agent_spawn_timeout_attempt_1(caplog) -> None:
+    import logging
+    registry = AsyncMock()
+    registry.get_ephemeral.return_value = None
+    prov = EphemeralProvisioner(registry, "http://fake", deadline_sec=30.0)
+    
+    async def mock_spawn(*args, **kwargs):
+        # advance time past deadline
+        pass
+        
+    loop = asyncio.get_running_loop()
+    
+    def fake_time():
+        # First call is spawn_start, second is after spawn
+        if not hasattr(fake_time, "calls"):
+            fake_time.calls = 0
+        fake_time.calls += 1
+        if fake_time.calls == 1:
+            return 100.0
+        return 131.0 # 31s elapsed
+        
+    with patch.object(loop, "time", side_effect=fake_time):
+        with patch.object(prov, "_spawn", side_effect=mock_spawn):
+            with patch.object(prov, "_wait_for_registration") as mock_wait:
+                with patch.object(prov, "_cancel_taskrun") as mock_cancel:
+                    with patch("asyncio.sleep", new_callable=AsyncMock): # skip the 5s retry sleep
+                        # We need it to NOT hit the retry budget cutoff (which is < 20.0s)
+                        # Wait, the budget check in attempt 1: if attempt1_wait <= 0.0: raise asyncio.TimeoutError
+                        # then the except block catches it, checks bounded_deadline remaining:
+                        # bounded_deadline - (loop.time() - spawn_start) < 20.0
+                        # 30.0 - (131.0 - 100.0) = -1.0 < 20.0 => returns INFRA_SENTINEL.
+                        with caplog.at_level(logging.WARNING):
+                            res = await prov.ensure_agent("evt-t1", deadline_sec=30.0)
+                        
+    assert res == INFRA_SENTINEL
+    mock_wait.assert_not_called()
+    mock_cancel.assert_called_once()
+    assert any("Spawn deadline exhausted before registration wait" in rec.getMessage() for rec in caplog.records)
+
+
+@pytest.mark.asyncio
+async def test_ensure_agent_spawn_timeout_retry(caplog) -> None:
+    import httpx
+    import logging
+    registry = AsyncMock()
+    registry.get_ephemeral.return_value = None
+    prov = EphemeralProvisioner(registry, "http://fake", deadline_sec=60.0)
+    
+    loop = asyncio.get_running_loop()
+    
+    def fake_time():
+        if not hasattr(fake_time, "calls"):
+            fake_time.calls = 0
+        fake_time.calls += 1
+        if fake_time.calls == 1:
+            return 100.0
+        elif fake_time.calls == 2:
+            return 105.0 # After attempt 1 fail, budget remaining = 60 - 5 = 55s (> 20s, so it retries)
+        elif fake_time.calls == 3:
+            return 165.0 # After retry spawn, total elapsed 65s > 60s deadline
+        return 165.0
+        
+    async def mock_spawn(*args, **kwargs):
+        if not hasattr(mock_spawn, "calls"):
+            mock_spawn.calls = 0
+        mock_spawn.calls += 1
+        if mock_spawn.calls == 1:
+            raise httpx.ConnectError("transient")
+        # Attempt 2 just returns, fake_time will make it seem slow
+            
+    with patch.object(loop, "time", side_effect=fake_time):
+        with patch.object(prov, "_spawn", side_effect=mock_spawn):
+            with patch.object(prov, "_wait_for_registration") as mock_wait:
+                with patch.object(prov, "_cancel_taskrun") as mock_cancel:
+                    with patch("asyncio.sleep", new_callable=AsyncMock):
+                        with caplog.at_level(logging.WARNING):
+                            res = await prov.ensure_agent("evt-t2", deadline_sec=60.0)
+                        
+    assert res == INFRA_SENTINEL
+    mock_wait.assert_not_called()
+    assert prov._infra_failures["evt-t2"] == 1
+    assert any("Spawn deadline exhausted before retry wait" in rec.getMessage() for rec in caplog.records)
+
+@pytest.mark.asyncio
+async def test_ensure_agent_failure_pops_spawned_events():
+    import httpx
+    registry = AsyncMock()
+    registry.get_ephemeral = AsyncMock(return_value=None)
+    prov = EphemeralProvisioner(registry, "http://fake", deadline_sec=60.0)
+    
+    async def mock_spawn(*args, **kwargs):
+        raise httpx.ConnectError("fail")
+        
+    with patch.object(prov, "_spawn", side_effect=mock_spawn):
+        with patch.object(prov, "_cancel_taskrun"):
+            with patch("asyncio.sleep", new_callable=AsyncMock):
+                res = await prov.ensure_agent("evt-pop", deadline_sec=60.0)
+                
+    assert res == INFRA_SENTINEL
+    assert "evt-pop" not in prov._spawned_events
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("ws_send_fails", [False, True])
+async def test_terminate_agent_for_recycle_clears_spawned_events(ws_send_fails):
+    registry = AsyncMock()
+    prov = EphemeralProvisioner(registry, "http://fake")
+    prov._spawned_events["evt-term"] = None
+    
+    agent = AsyncMock()
+    agent.ws = AsyncMock()
+    agent.ephemeral = True
+    if ws_send_fails:
+        agent.ws.send_json.side_effect = RuntimeError("closed")
+    registry.get_all_by_event = AsyncMock(return_value=[agent])
+    registry.get_ephemerals = AsyncMock(return_value=[agent])
+    registry.get_ephemeral = AsyncMock(return_value=agent)
+    
+    with patch.object(prov, "_cancel_taskrun") as mock_cancel:
+        await prov.terminate_agent("evt-term", for_recycle=True)
+        
+    assert "evt-term" not in prov._spawned_events
+    if ws_send_fails:
+        mock_cancel.assert_called_once_with("evt-term")
+    else:
+        mock_cancel.assert_not_called()

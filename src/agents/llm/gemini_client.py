@@ -47,9 +47,11 @@
 #     _UNSET_MAX_OUTPUT_TOKENS, pre-acquires quota before stream_start, and streams internally via
 #     _stream_chunks(preserve_sdk_retries=True) using total_timeout (1200s) across pre-substantive Phase 1 when TTFB/chunk
 #     env vars are unset or equal DEFAULT_STREAM_TTFB_TIMEOUT_S (600s) (preserving the 5-attempt SDK 429/503 retry window
-#     under Helm defaults, while clamping any non-default override to min(ttfb_timeout, total_timeout)), breaking on
-#     done=True, propagating external task.cancel(), and reassembling multi-chunk visible text in raw_parts; on earlier
-#     Gemini models, generate() clamps unary generate_content to 32768.
+#     under Helm defaults, while clamping any non-default override to min(ttfb_timeout, total_timeout)); a valid positive
+#     finite non-bool per-call ttfb_timeout_s further narrows effective_ttfb via min(effective_ttfb, float(ttfb_timeout_s))
+#     (invalid values warn and keep env-derived effective_ttfb). It breaks on done=True, propagates external task.cancel(),
+#     and reassembles multi-chunk visible text in raw_parts; on earlier Gemini models, generate() clamps unary
+#     generate_content to 32768 and ignores ttfb_timeout_s.
 # 18. [Security]: Control-token scrubbing (unary text, candidate parts, stream tail) goes through
 #     utils.prompt_sanitize.strip_control_tokens (bounded fixed point) -- never a hand-rolled fixed-count loop. At stream
 #     end the held tail is dropped via types.strip_trailing_partial_control_token; mid-stream holdback is
@@ -89,6 +91,7 @@ from .types import (
     MAX_STREAM_CALL_SYNTAX_BUFFER,
     PRIORITY_NORMAL,
     TokenUsage,
+    is_positive_finite_timeout,
     _MAX_TIMEOUT_ENV_S,
     _TIMEOUT_ENV_WARNED as _TYPES_TIMEOUT_ENV_WARNED,
     _TIMEOUT_ORDER_WARNED as _TYPES_TIMEOUT_ORDER_WARNED,
@@ -870,6 +873,7 @@ class GeminiAdapter:
         thinking_level: str = "",
         tool_choice: dict | None = None,
         priority: int = PRIORITY_NORMAL,
+        ttfb_timeout_s: float | None = None,
     ) -> LLMResponse:
         """Blocking generateContent call (streams internally on Gemini 4).
 
@@ -912,6 +916,14 @@ class GeminiAdapter:
                 or bool(raw_chunk_env)
             )
             effective_ttfb = min(ttfb_timeout, total_timeout) if explicit_ttfb else total_timeout
+            if ttfb_timeout_s is not None:
+                if is_positive_finite_timeout(ttfb_timeout_s):
+                    effective_ttfb = min(effective_ttfb, float(ttfb_timeout_s))
+                else:
+                    logger.warning(
+                        "Gemini generate(): invalid ttfb_timeout_s=%r for model %s; ignoring override",
+                        ttfb_timeout_s, model_name,
+                    )
             visible_chunks: list[str] = []
             done_chunk: LLMChunk | None = None
             preacquired = await self.acquire_stream_reservation(contents, priority=priority)

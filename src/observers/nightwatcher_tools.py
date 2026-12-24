@@ -13,7 +13,8 @@
 # 11. [Constraint]: auto_reconcile defaults to False everywhere; only the final declare_clusters retry opts in (see nightwatcher._run_clustering_agent). An empty/None cluster list is rejected even then, so it reaches the degraded emergency fallback.
 # 12. [Constraint]: validators/handlers must tolerate malformed LLM payloads (None/non-list clusters, non-dict clusters, non-string IDs) by REJECTING with feedback, never raising.
 # 13. [Pattern]: ctx.degraded_plan marks a plan built by the emergency fallback (salvage_cluster_plan + reconcile); the cart surfaces it in metrics and the sweep stops draining.
-# 14. [Pattern]: ctx.stream_timeout_degraded marks a batch that hit exhausted LLMStreamTimeoutError (partial cluster or shift summary); the sweep stops draining additional batches.
+# 14. [Pattern]: ctx.stream_timeout_degraded marks a batch that hit LLMStreamTimeoutError (partial cluster, breaker trip, or shift summary); the sweep emits one bounded post-persist ops alert and stops draining additional batches.
+# 15. [Pattern]: _handle_dispatch_investigation() caps spawn + dispatch to one combined inv_deadline = min(now + per_inv_cap, batch_deadline - 30s headroom) with 90s pre-spawn / 60s post-spawn gates; reads batch_deadline via getattr() for duck-typed compatibility.
 """
 Nightwatcher tool execution router and phase-gated tool filtering.
 
@@ -22,8 +23,10 @@ Each handler is a thin wrapper around existing infrastructure
 """
 from __future__ import annotations
 
+import asyncio
 import copy
 import logging
+import math
 import os
 import time
 from dataclasses import dataclass, field
@@ -47,6 +50,44 @@ INVESTIGATION_TEMPLATE = (
     "Check current status of {service}. Report: "
     "(1) pipeline health, (2) current errors, (3) manual intervention needed."
 )
+
+DEFAULT_INVESTIGATION_TIMEOUT_S = 300.0
+MIN_SPAWN_BUDGET_S = 30.0
+MIN_INVESTIGATION_DISPATCH_BUDGET_S = 60.0
+INVESTIGATION_CLEANUP_HEADROOM_S = 30.0
+MIN_INVESTIGATION_TIMEOUT_S = MIN_SPAWN_BUDGET_S + MIN_INVESTIGATION_DISPATCH_BUDGET_S  # 90.0
+MAX_INVESTIGATION_TIMEOUT_S = 1800.0
+
+
+def _env_float(
+    name: str,
+    default: float,
+    minimum: float | None = 0.0,
+    maximum: float | None = None,
+) -> float:
+    """Read a finite float env var with optional lower/upper clamps.
+
+    Unset/empty/non-numeric/non-finite (NaN/Inf) values warn and return ``default``.
+    Finite values outside [minimum, maximum] warn and clamp to the violated bound.
+    """
+    raw = os.getenv(name)
+    if raw is None or raw.strip() == "":
+        return default
+    try:
+        value = float(raw)
+    except ValueError:
+        logger.warning("Nightwatcher: invalid %s=%r, using default %s", name, raw, default)
+        return default
+    if not math.isfinite(value):
+        logger.warning("Nightwatcher: non-finite %s=%r, using default %s", name, raw, default)
+        return default
+    if minimum is not None and value < minimum:
+        logger.warning("Nightwatcher: %s=%s below minimum, clamping to %s", name, value, minimum)
+        return minimum
+    if maximum is not None and value > maximum:
+        logger.warning("Nightwatcher: %s=%s above maximum, clamping to %s", name, value, maximum)
+        return maximum
+    return value
 
 _PHASE_TOOLS: dict[str, set[str]] = {
     "review": {"set_phase", "get_event_report", "search_journal", "consult_deep_memory", "search_existing_incidents"},
@@ -78,6 +119,7 @@ class NightwatcherContext:
     committed_event_ids: set[str] = field(default_factory=set)  # already SREM'd from inflight (see Nightwatcher._commit_processed)
     degraded_plan: bool = False  # True when the cluster plan came from the emergency fallback, not a model-accepted plan
     stream_timeout_degraded: bool = False  # True when any cluster or shift summary exhausted LLMStreamTimeoutError retries
+    batch_deadline: float | None = None  # Monotonic loop deadline from _sweep()'s asyncio.timeout()
     _summary_text: str = ""
 
 
@@ -409,6 +451,27 @@ async def _handle_dispatch_investigation(args: dict, ctx: NightwatcherContext) -
 
     task_prompt = INVESTIGATION_TEMPLATE.format(service=service)
     sweep_event_id = f"nw-sweep-{int(time.time())}"
+    batch_deadline = getattr(ctx, "batch_deadline", None)
+    per_inv_cap = _env_float(
+        "NIGHTWATCHER_INVESTIGATION_TIMEOUT_SECONDS",
+        DEFAULT_INVESTIGATION_TIMEOUT_S,
+        minimum=MIN_INVESTIGATION_TIMEOUT_S,
+        maximum=MAX_INVESTIGATION_TIMEOUT_S,
+    )
+    now = asyncio.get_running_loop().time()
+    inv_deadline = (
+        min(now + per_inv_cap, batch_deadline - INVESTIGATION_CLEANUP_HEADROOM_S)
+        if batch_deadline is not None
+        else now + per_inv_cap
+    )
+    avail_s = inv_deadline - now
+    if avail_s < MIN_SPAWN_BUDGET_S + MIN_INVESTIGATION_DISPATCH_BUDGET_S:
+        logger.warning(
+            "Nightwatcher: skipping investigation for %s (remaining budget %.1fs < %.1fs minimum)",
+            service, avail_s, MIN_SPAWN_BUDGET_S + MIN_INVESTIGATION_DISPATCH_BUDGET_S,
+        )
+        return "Remaining batch budget too low for investigation dispatch. Skipping investigation."
+    spawn_deadline_s = avail_s - MIN_INVESTIGATION_DISPATCH_BUDGET_S
 
     async def on_progress(progress_data: dict) -> None:
         if ctx.broadcast:
@@ -426,16 +489,27 @@ async def _handle_dispatch_investigation(args: dict, ctx: NightwatcherContext) -
         from ..agents.dispatch import dispatch_to_agent
         model = os.environ.get("EPHEMERAL_MODEL_SYSADMIN", "claude-sonnet-5-6")
         effort = os.environ.get("EPHEMERAL_EFFORT_SYSADMIN", "medium")
-        agent = await ctx.provisioner.ensure_agent(sweep_event_id, model=model)
+        agent = await ctx.provisioner.ensure_agent(
+            sweep_event_id, model=model, deadline_sec=spawn_deadline_s,
+        )
         if agent == INFRA_SENTINEL:
             return f"Ephemeral agent unavailable (Tekton infra). Skipping investigation for {service}."
         if not agent:
             return "No ephemeral agent available. Skipping investigation."
+        dispatch_budget_s = inv_deadline - asyncio.get_running_loop().time()
+        if dispatch_budget_s < MIN_INVESTIGATION_DISPATCH_BUDGET_S:
+            logger.warning(
+                "Nightwatcher: skipping investigation dispatch for %s after startup "
+                "(remaining budget %.1fs < %.1fs minimum)",
+                service, dispatch_budget_s, MIN_INVESTIGATION_DISPATCH_BUDGET_S,
+            )
+            return "Remaining batch budget too low after agent startup. Skipping investigation."
         result_text, _ = await dispatch_to_agent(
             ctx.registry, ctx.bridge, "sysadmin", sweep_event_id,
             task_prompt, agent_id=agent.agent_id, mode="investigate",
             on_progress=on_progress, effort=effort,
             workspace_scope="global", team_id=None, created_by_email=None,
+            timeout_s=dispatch_budget_s,
         )
     except Exception as e:
         result_text = f"Investigation dispatch failed: {e}"

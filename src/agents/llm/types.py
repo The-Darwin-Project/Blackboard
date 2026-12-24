@@ -363,6 +363,16 @@ def _get_timeout_order_warned() -> set:
     return _TIMEOUT_ORDER_WARNED
 
 
+def is_positive_finite_timeout(value: object) -> bool:
+    """Return True if value is a finite positive int/float (excluding bool)."""
+    return (
+        isinstance(value, (int, float))
+        and not isinstance(value, bool)
+        and math.isfinite(value)
+        and value > 0.0
+    )
+
+
 def parse_timeout_env(name: str, raw: str | None, default: float, max_value: float = _MAX_TIMEOUT_ENV_S) -> float:
     """Parse and validate a timeout env var given in seconds.
 
@@ -449,6 +459,9 @@ class LLMPort(Protocol):
     max_output_tokens: generate_stream() keeps the 65000 parameter default. Adapters clamp
     generate() to the model ceiling (GeminiAdapter.generate() streams up to 65536 on Gemini 4
     and clamps unary generate_content to 32768 on earlier Gemini models with a warning).
+
+    ttfb_timeout_s: advisory first-chunk ceiling for stream-backed unary generate() calls
+    (enforced on GeminiAdapter Gemini 4; no-op on ClaudeAdapter and non-Gemini-4 models).
     """
 
     async def generate(
@@ -462,6 +475,7 @@ class LLMPort(Protocol):
         thinking_level: str = "",
         tool_choice: dict | None = None,
         priority: int = PRIORITY_NORMAL,
+        ttfb_timeout_s: float | None = None,
     ) -> LLMResponse: ...
 
     def generate_stream(

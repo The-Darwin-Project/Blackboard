@@ -1,13 +1,14 @@
 # tests/test_helm_taskrun_naming.py
 # @ai-rules:
 # 1. [Constraint]: Render-only Helm contract probes for TaskRun generateName values plus EventListener CEL and Prune EVENT_ID regex guards.
-# 2. [Pattern]: Uses subprocess.run('helm template') from the BlackBoard root and parses YAML docs; executes the extracted Prune /bin/sh guard via sh -c with EVENT_ID in env.
+# 2. [Pattern]: Uses subprocess.run('helm template --namespace default') from the BlackBoard root, checks raw YAML separators, and executes the FULL rendered Prune /bin/sh script verbatim via sh -c with EVENT_ID in env and a temporary stub kubectl on PATH.
 # 3. [Gotcha]: TriggerTemplate and EventListener exist only when ephemeralAgents.enabled is rendered; values.yaml keeps it on by default.
 # 4. [Contract]: Assert generateName on the oncall TriggerTemplate (darwin-ephemeral-agent, resourcetemplates[0]) and prune TriggerTemplate (darwin-ephemeral-prune, resourcetemplates[0]); assert all 3 EventListener CEL filters (spawn-squad-agent, spawn-ephemeral-agent, cancel-ephemeral-agent) and the Prune TriggerTemplate /bin/sh guard enforce identical EVENT_ID rules.
 from __future__ import annotations
 
 import os
 import re
+import shutil
 import subprocess
 from pathlib import Path
 
@@ -66,13 +67,15 @@ def _render_chart(*extra_args: str) -> list[dict]:
     return [doc for doc in yaml.safe_load_all(result.stdout) if isinstance(doc, dict)]
 
 
-def _render_eventlistener_docs() -> list[dict]:
+def _render_eventlistener_docs() -> tuple[str, list[dict]]:
     result = subprocess.run(
         [
             "helm",
             "template",
             "darwin-brain",
             "helm/",
+            "--namespace",
+            "default",
             "--set",
             "ephemeralAgents.enabled=true",
             "-s",
@@ -84,7 +87,8 @@ def _render_eventlistener_docs() -> list[dict]:
         check=False,
     )
     assert result.returncode == 0, result.stderr
-    return [doc for doc in yaml.safe_load_all(result.stdout) if isinstance(doc, dict)]
+    docs = [doc for doc in yaml.safe_load_all(result.stdout) if isinstance(doc, dict)]
+    return result.stdout, docs
 
 
 def _get_doc(docs: list[dict], kind: str, name: str) -> dict:
@@ -125,17 +129,44 @@ def _extract_prune_guard_line(prune_trigger: dict) -> str:
 _PRUNE_GREP_PATTERN_RE = re.compile(r"grep -qE '([^']+)'")
 
 
-def _run_prune_guard(guard_line: str, event_id: str) -> bool:
-    wrapper = f"{guard_line}\n  exit 1\nfi\nexit 0\n"
+def _run_rendered_prune_script(
+    script: str,
+    event_id: str,
+    tmp_path: Path,
+    stub_get_output: str = "",
+) -> tuple[int, str, list[str]]:
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir(parents=True, exist_ok=True)
+    kubectl_stub = bin_dir / "kubectl"
+    kubectl_stub.write_text(
+        "#!/bin/sh\n"
+        'printf \'%s\\n\' "$*" >> "${STUB_KUBECTL_LOG}"\n'
+        'if [ "${1:-}" = "get" ] && [ -n "${STUB_KUBECTL_GET_OUTPUT:-}" ]; then\n'
+        '  printf \'%s\\n\' "${STUB_KUBECTL_GET_OUTPUT}"\n'
+        "fi\n"
+        "exit 0\n"
+    )
+    kubectl_stub.chmod(0o755)
+    log_path = tmp_path / "kubectl.log"
     result = subprocess.run(
-        ["sh", "-c", wrapper],
-        env={"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "LC_ALL": "C", "EVENT_ID": event_id},
+        ["sh", "-c", script],
+        env={
+            "PATH": f"{bin_dir}:{os.environ.get('PATH', '/usr/bin:/bin')}",
+            "LC_ALL": "C",
+            "EVENT_ID": event_id,
+            "STUB_KUBECTL_GET_OUTPUT": stub_get_output,
+            "STUB_KUBECTL_LOG": str(log_path),
+        },
         capture_output=True,
         text=True,
         check=False,
     )
-    assert result.returncode in (0, 1), f"Unexpected exit {result.returncode}: {result.stderr}"
-    return result.returncode == 0
+    calls = (
+        [line for line in log_path.read_text().splitlines() if line]
+        if log_path.exists()
+        else []
+    )
+    return result.returncode, result.stdout, calls
 
 
 class TestTaskRunNamingInTriggerTemplate:
@@ -154,16 +185,33 @@ class TestTaskRunNamingInTriggerTemplate:
 
 class TestEventListenerAndPruneEventIdValidation:
     @pytest.fixture(scope="class")
-    def rendered_guards(self) -> tuple[dict[str, str], str]:
-        docs = _render_eventlistener_docs()
+    def rendered_guards(self) -> tuple[str, list[dict], dict[str, str], str, str]:
+        raw_stdout, docs = _render_eventlistener_docs()
         eventlistener = _get_doc(docs, "EventListener", "darwin-brain-ephemeral-agent")
         prune_trigger = _get_doc(docs, "TriggerTemplate", "darwin-brain-ephemeral-prune")
-        return _extract_cel_event_id_patterns(eventlistener), _extract_prune_guard_line(prune_trigger)
+        prune_script = prune_trigger["spec"]["resourcetemplates"][0]["spec"]["taskSpec"]["steps"][0]["script"]
+        return (
+            raw_stdout,
+            docs,
+            _extract_cel_event_id_patterns(eventlistener),
+            _extract_prune_guard_line(prune_trigger),
+            prune_script,
+        )
 
     def test_cel_and_prune_share_identical_anchored_pattern_and_env_binding(
-        self, rendered_guards: tuple[dict[str, str], str]
+        self, rendered_guards: tuple[str, list[dict], dict[str, str], str, str]
     ):
-        cel_patterns, prune_guard = rendered_guards
+        raw_stdout, docs, cel_patterns, prune_guard, _ = rendered_guards
+        assert re.search(
+            r"\n---\n(?:# Source: darwin-brain/templates/tekton-eventlistener\.yaml\n)?apiVersion: triggers\.tekton\.dev/v1beta1\nkind: TriggerTemplate\b",
+            raw_stdout,
+        ), (
+            "YAML document separator before TriggerTemplate must start on its own line"
+        )
+        assert ").---" not in raw_stdout, (
+            "Trailing -}} on template directive must not swallow the newline before ---"
+        )
+
         for trigger_name, pattern in cel_patterns.items():
             assert pattern.startswith("^") and pattern.endswith("$") and "(?m)" not in pattern, (
                 f"CEL {trigger_name} pattern must be strictly single-line anchored: {pattern!r}"
@@ -176,30 +224,151 @@ class TestEventListenerAndPruneEventIdValidation:
         assert prune_match is not None, f"Missing single-quoted grep -qE pattern in: {prune_guard}"
         assert prune_match.group(1) == cel_pattern
 
-        docs = _render_eventlistener_docs()
         prune_trigger = _get_doc(docs, "TriggerTemplate", "darwin-brain-ephemeral-prune")
         prune_step = prune_trigger["spec"]["resourcetemplates"][0]["spec"]["taskSpec"]["steps"][0]
         assert {"name": "EVENT_ID", "value": "$(tt.params.event_id)"} in prune_step.get("env", [])
         assert "$(tt.params.event_id)" not in prune_step["script"]
 
     @pytest.mark.parametrize("event_id", VALID_EVENT_IDS, ids=lambda v: repr(v))
-    def test_t9_accepts_valid_event_ids(self, rendered_guards: tuple[dict[str, str], str], event_id: str):
-        cel_patterns, prune_guard = rendered_guards
+    def test_t9_accepts_valid_event_ids(
+        self,
+        rendered_guards: tuple[str, list[dict], dict[str, str], str, str],
+        event_id: str,
+        tmp_path: Path,
+    ):
+        _, _, cel_patterns, _, prune_script = rendered_guards
         failures: list[str] = []
         for trigger_name, pattern in cel_patterns.items():
             if re.fullmatch(pattern, event_id) is None:
                 failures.append(f"CEL {trigger_name} ({pattern}) rejected {event_id!r}")
-        if not _run_prune_guard(prune_guard, event_id):
-            failures.append(f"Prune guard ({prune_guard}) rejected {event_id!r}")
+        rc, stdout, calls = _run_rendered_prune_script(prune_script, event_id, tmp_path)
+        expected_get = f"get taskrun -n default -l darwin.io/event-id={event_id} -o name"
+        if rc != 0:
+            failures.append(f"Prune script exited {rc} for {event_id!r}: {stdout!r}")
+        if "ERROR: Invalid EVENT_ID format" in stdout:
+            failures.append(f"Prune script emitted invalid-ID error for {event_id!r}: {stdout!r}")
+        if expected_get not in calls:
+            failures.append(f"Expected kubectl call {expected_get!r}, got {calls!r}")
         assert not failures, "; ".join(failures)
 
     @pytest.mark.parametrize("event_id", INVALID_EVENT_IDS, ids=lambda v: repr(v))
-    def test_t10_rejects_invalid_event_ids(self, rendered_guards: tuple[dict[str, str], str], event_id: str):
-        cel_patterns, prune_guard = rendered_guards
+    def test_t10_rejects_invalid_event_ids(
+        self,
+        rendered_guards: tuple[str, list[dict], dict[str, str], str, str],
+        event_id: str,
+        tmp_path: Path,
+    ):
+        _, _, cel_patterns, _, prune_script = rendered_guards
         failures: list[str] = []
         for trigger_name, pattern in cel_patterns.items():
             if re.fullmatch(pattern, event_id) is not None:
                 failures.append(f"CEL {trigger_name} ({pattern}) accepted {event_id!r}")
-        if _run_prune_guard(prune_guard, event_id):
-            failures.append(f"Prune guard ({prune_guard}) accepted {event_id!r}")
+        rc, stdout, calls = _run_rendered_prune_script(prune_script, event_id, tmp_path)
+        if rc != 1:
+            failures.append(f"Prune script exited {rc} (expected 1) for {event_id!r}: {stdout!r}")
+        if "ERROR: Invalid EVENT_ID format" not in stdout:
+            failures.append(f"Prune script missing invalid-ID error for {event_id!r}: {stdout!r}")
+        if calls:
+            failures.append(f"Prune script must not invoke kubectl for {event_id!r}, got {calls!r}")
         assert not failures, "; ".join(failures)
+
+    def test_prune_script_deletes_matching_taskruns_for_valid_event_id(
+        self,
+        rendered_guards: tuple[str, list[dict], dict[str, str], str, str],
+        tmp_path: Path,
+    ):
+        _, _, _, _, prune_script = rendered_guards
+        event_id = "nw-sweep-1798092891"
+        taskruns = [
+            "taskrun.tekton.dev/darwin-oncall-nw-sweep-1798092891-abcde",
+            "taskrun.tekton.dev/darwin-oncall-nw-sweep-1798092891-fghij",
+        ]
+        rc, stdout, calls = _run_rendered_prune_script(
+            prune_script,
+            event_id,
+            tmp_path,
+            stub_get_output="\n".join(taskruns),
+        )
+        assert rc == 0, f"Unexpected exit {rc}: {stdout!r}"
+        assert f"get taskrun -n default -l darwin.io/event-id={event_id} -o name" in calls
+        assert f"delete -n default --force --grace-period=0 {' '.join(taskruns)}" in calls
+
+
+def _get_brain_env(docs: list[dict]) -> dict[str, dict]:
+    deployment = _get_doc(docs, "Deployment", "darwin-brain")
+    container = next(c for c in deployment["spec"]["template"]["spec"]["containers"] if c["name"] == "brain")
+    return {entry["name"]: entry for entry in container["env"]}
+
+
+def _render_chart_without_nightwatcher_key(key: str, tmp_path: Path) -> list[dict]:
+    chart_copy = tmp_path / "helm"
+    shutil.copytree(REPO_ROOT / "helm", chart_copy)
+    values_path = chart_copy / "values.yaml"
+    values = yaml.safe_load(values_path.read_text())
+    values.get("nightwatcher", {}).pop(key, None)
+    values_path.write_text(yaml.safe_dump(values))
+    result = subprocess.run(
+        ["helm", "template", "darwin", str(chart_copy), "--set", "nightwatcher.enabled=true"],
+        cwd=REPO_ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    return [doc for doc in yaml.safe_load_all(result.stdout) if isinstance(doc, dict)]
+
+
+class TestNightwatcherTimeoutHelmEnv:
+    def test_stream_ttfb_timeout_default_and_brain_unchanged(self):
+        docs = _render_chart("--set", "nightwatcher.enabled=true")
+        env = _get_brain_env(docs)
+        assert env["NIGHTWATCHER_STREAM_TTFB_TIMEOUT_SECONDS"]["value"] == "300"
+        assert env["LLM_STREAM_TTFB_TIMEOUT_SEC"]["value"] == "600"
+
+    def test_stream_ttfb_timeout_custom_override_leaves_brain_unchanged(self):
+        docs = _render_chart(
+            "--set", "nightwatcher.enabled=true",
+            "--set-string", "nightwatcher.streamTtfbTimeoutSeconds=180",
+        )
+        env = _get_brain_env(docs)
+        assert env["NIGHTWATCHER_STREAM_TTFB_TIMEOUT_SECONDS"]["value"] == "180"
+        assert env["LLM_STREAM_TTFB_TIMEOUT_SEC"]["value"] == "600"
+
+    def test_stream_ttfb_timeout_empty_string_fallback(self):
+        docs = _render_chart(
+            "--set", "nightwatcher.enabled=true",
+            "--set-string", "nightwatcher.streamTtfbTimeoutSeconds=",
+        )
+        env = _get_brain_env(docs)
+        assert env["NIGHTWATCHER_STREAM_TTFB_TIMEOUT_SECONDS"]["value"] == "300"
+
+    def test_stream_ttfb_timeout_partial_map_haskey_fallback(self, tmp_path: Path):
+        docs = _render_chart_without_nightwatcher_key("streamTtfbTimeoutSeconds", tmp_path)
+        env = _get_brain_env(docs)
+        assert env["NIGHTWATCHER_STREAM_TTFB_TIMEOUT_SECONDS"]["value"] == "300"
+
+    def test_investigation_timeout_default(self):
+        docs = _render_chart("--set", "nightwatcher.enabled=true")
+        env = _get_brain_env(docs)
+        assert env["NIGHTWATCHER_INVESTIGATION_TIMEOUT_SECONDS"]["value"] == "300"
+
+    def test_investigation_timeout_custom_override(self):
+        docs = _render_chart(
+            "--set", "nightwatcher.enabled=true",
+            "--set-string", "nightwatcher.investigationTimeoutSeconds=240",
+        )
+        env = _get_brain_env(docs)
+        assert env["NIGHTWATCHER_INVESTIGATION_TIMEOUT_SECONDS"]["value"] == "240"
+
+    def test_investigation_timeout_empty_string_fallback(self):
+        docs = _render_chart(
+            "--set", "nightwatcher.enabled=true",
+            "--set-string", "nightwatcher.investigationTimeoutSeconds=",
+        )
+        env = _get_brain_env(docs)
+        assert env["NIGHTWATCHER_INVESTIGATION_TIMEOUT_SECONDS"]["value"] == "300"
+
+    def test_investigation_timeout_partial_map_haskey_fallback(self, tmp_path: Path):
+        docs = _render_chart_without_nightwatcher_key("investigationTimeoutSeconds", tmp_path)
+        env = _get_brain_env(docs)
+        assert env["NIGHTWATCHER_INVESTIGATION_TIMEOUT_SECONDS"]["value"] == "300"

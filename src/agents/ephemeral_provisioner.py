@@ -22,6 +22,7 @@ from redis.exceptions import RedisError
 
 from ..iam.ports_task_token import TaskTokenPort
 from ..iam.runtime import get_task_token_mode, get_task_token_port
+from .llm.types import is_positive_finite_timeout
 from src.observers.k8s_constants import SpawnStatus, SpawnPollResult
 
 if TYPE_CHECKING:
@@ -84,6 +85,8 @@ class EphemeralProvisioner:
     Brain has already admitted the event.
     """
 
+    MAX_TRACKED_SPAWNS = 1024
+
     def __init__(
         self,
         registry: AgentRegistry,
@@ -110,8 +113,18 @@ class EphemeralProvisioner:
         # roles must wait for it to register instead of POSTing duplicate spawns.
         self._squad_spawn_started: dict[str, float] = {}
         self._infra_failures: dict[str, int] = {}
+        self._spawned_events: dict[str, None] = {}
         self._dispatch_metrics = DispatchMetrics()
         self._retired_pods: dict[str, set[str]] = {}
+
+    def _track_spawned_event(self, event_id: str) -> None:
+        if event_id not in self._spawned_events and len(self._spawned_events) >= self.MAX_TRACKED_SPAWNS:
+            logger.error(
+                "Max tracked spawns exceeded (%d) for %s; refusing to evict active cleanup state",
+                self.MAX_TRACKED_SPAWNS, event_id,
+            )
+            raise RuntimeError(f"Max tracked spawns exceeded ({self.MAX_TRACKED_SPAWNS}) for {event_id}")
+        self._spawned_events[event_id] = None
 
     def _retire_pod(self, event_id: str, pod_name: str) -> None:
         if event_id not in self._retired_pods:
@@ -124,6 +137,7 @@ class EphemeralProvisioner:
 
     async def clear_event_tracking(self, event_id: str) -> None:
         self._retired_pods.pop(event_id, None)
+        self._spawned_events.pop(event_id, None)
         if (token_port := self._get_token_port()) is not None:
             try:
                 await token_port.revoke_event(event_id)
@@ -183,19 +197,23 @@ class EphemeralProvisioner:
                 return
             self._squad_spawn_started[event_id] = time.monotonic()
         try:
+            self._track_spawned_event(event_id)
             if roster or role:
                 await self._trigger_taskrun(
                     event_id, installation_id, model, cli, roster, role or "",
                 )
             else:
                 await self._trigger_taskrun(event_id, installation_id, model, cli)
-        except Exception:
+        except Exception as exc:
             self._squad_spawn_started.pop(event_id, None)
+            if not isinstance(exc, (httpx.HTTPError, asyncio.TimeoutError, SpawnFailed, RedisError)):
+                self._spawned_events.pop(event_id, None)
             raise
 
     async def ensure_agent(
         self, event_id: str, installation_id: str = "", model: str = "",
         cli: str = "", role: str | None = None, roster: str = "",
+        deadline_sec: float | None = None,
     ) -> "AgentConnection | str | None":
         """Ensure an ephemeral agent exists for this event. Spawn if needed.
 
@@ -275,10 +293,31 @@ class EphemeralProvisioner:
             self._infra_failures.pop(event_id, None)
             return None
 
+        bounded_deadline: float | None = None
+        if deadline_sec is not None:
+            if is_positive_finite_timeout(deadline_sec):
+                bounded_deadline = min(float(self._deadline_sec), float(deadline_sec))
+            else:
+                logger.warning(
+                    "Invalid deadline_sec=%r for %s; falling back to default %.1fs",
+                    deadline_sec, event_id, float(self._deadline_sec),
+                )
+
+        loop = asyncio.get_running_loop()
+        spawn_start = loop.time()
+
         try:
             await self._spawn(event_id, installation_id, model, cli, roster, role)
+            if bounded_deadline is not None:
+                attempt1_wait = bounded_deadline - (loop.time() - spawn_start)
+                if attempt1_wait <= 0.0:
+                    raise asyncio.TimeoutError(
+                        f"Spawn deadline exhausted before registration wait ({bounded_deadline:.1f}s)"
+                    )
+            else:
+                attempt1_wait = self._deadline_sec
             agent = await self._wait_for_registration(
-                event_id, self._deadline_sec,
+                event_id, attempt1_wait,
                 self._poll_interval_sec, self._stall_timeout_sec,
                 role=role,
             )
@@ -291,14 +330,32 @@ class EphemeralProvisioner:
             )
             self._squad_spawn_started.pop(event_id, None)
             await self._cancel_taskrun(event_id)
+            self._spawned_events.pop(event_id, None)
             if self._health_port:
                 self._health_port.clear_event(event_id)
             await self._delete_event_nonce_secrets(event_id)
+            if bounded_deadline is not None and bounded_deadline - (loop.time() - spawn_start) < 20.0:
+                self._infra_failures[event_id] = failures + 1
+                logger.warning(
+                    "Ephemeral retry skipped for %s (%d/%d): remaining budget %.1fs < 20.0s.",
+                    event_id, failures + 1, MAX_INFRA_FAILURES,
+                    max(0.0, bounded_deadline - (loop.time() - spawn_start)),
+                )
+                return INFRA_SENTINEL
             await asyncio.sleep(5)
 
             try:
                 await self._spawn(event_id, installation_id, model, cli, roster, role)
-                retry_deadline = max(60.0, self._deadline_sec / 2)
+                base_retry_deadline = max(60.0, self._deadline_sec / 2)
+                if bounded_deadline is not None:
+                    retry_remaining = bounded_deadline - (loop.time() - spawn_start)
+                    if retry_remaining <= 0.0:
+                        raise asyncio.TimeoutError(
+                            f"Spawn deadline exhausted before retry wait ({bounded_deadline:.1f}s)"
+                        )
+                    retry_deadline = min(base_retry_deadline, retry_remaining)
+                else:
+                    retry_deadline = base_retry_deadline
                 agent = await self._wait_for_registration(
                     event_id, retry_deadline,
                     self._poll_interval_sec, self._stall_timeout_sec,
@@ -315,6 +372,7 @@ class EphemeralProvisioner:
                 )
                 self._squad_spawn_started.pop(event_id, None)
                 await self._cancel_taskrun(event_id)
+                self._spawned_events.pop(event_id, None)
                 if self._health_port:
                     self._health_port.clear_event(event_id)
                 await self._delete_event_nonce_secrets(event_id)
@@ -384,7 +442,9 @@ class EphemeralProvisioner:
 
         ws_sent_all = bool(agents) and all(sent_ok)
         was_squad_started = self._squad_spawn_started.pop(event_id, None) is not None
-        had_spawn = bool(agents) or bool(known_raw) or event_id in self._pending or was_squad_started
+        was_tracked_spawn = event_id in self._spawned_events
+        self._spawned_events.pop(event_id, None)
+        had_spawn = bool(agents) or bool(known_raw) or event_id in self._pending or was_squad_started or was_tracked_spawn
         used_prune = False
         if had_spawn and (not for_recycle or not ws_sent_all):
             try:

@@ -4,7 +4,7 @@
 # which creates a TaskRun with the gemini-sidecar image configured
 # for dynamic role switching (AGENT_ROLE="", role comes from WS msg).
 {{- if .Values.ephemeralAgents.enabled }}
-{{- $eventIdPattern := "^([a-z]{1,6}-[a-f0-9]{8,32}|nw-sweep-[0-9]{10,16})$" -}}
+{{- $eventIdPattern := "^([a-z]{1,6}-[a-f0-9]{8,32}|nw-sweep-[0-9]{10,16})$" }}
 ---
 apiVersion: triggers.tekton.dev/v1beta1
 kind: TriggerTemplate

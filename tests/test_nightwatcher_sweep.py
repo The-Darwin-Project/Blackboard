@@ -573,3 +573,113 @@ class TestStreamTimeoutRetry:
                     )
         assert calls == 1
         sleep_timeout.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_generate_with_stream_retry_passes_ttfb_timeout_from_env_and_override(self, monkeypatch):
+        """_generate_with_stream_retry resolves NIGHTWATCHER_STREAM_TTFB_TIMEOUT_SECONDS per call and honors explicit override."""
+        obs = _make_observer()
+        adapter = AsyncMock()
+        adapter.generate = AsyncMock(return_value=MockResponse(text="ok"))
+
+        # Default when env unset
+        monkeypatch.delenv("NIGHTWATCHER_STREAM_TTFB_TIMEOUT_SECONDS", raising=False)
+        await obs._generate_with_stream_retry(adapter, label="default")
+        assert adapter.generate.call_args.kwargs["ttfb_timeout_s"] == 300.0
+
+        # Dynamic env lookup (not frozen as default arg)
+        monkeypatch.setenv("NIGHTWATCHER_STREAM_TTFB_TIMEOUT_SECONDS", "180")
+        await obs._generate_with_stream_retry(adapter, label="env")
+        assert adapter.generate.call_args.kwargs["ttfb_timeout_s"] == 180.0
+
+        # Explicit keyword override (must not raise TypeError: multiple values)
+        await obs._generate_with_stream_retry(adapter, label="override", ttfb_timeout_s=120.0)
+        assert adapter.generate.call_args.kwargs["ttfb_timeout_s"] == 120.0
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("env_val, expected_ttfb", [
+        ("5", 30.0),
+        ("9999", 600.0)
+    ])
+    async def test_generate_with_stream_retry_clamps_ttfb_env(self, monkeypatch, env_val, expected_ttfb):
+        obs = _make_observer()
+        adapter = AsyncMock()
+        adapter.generate = AsyncMock(return_value=MockResponse(text="ok"))
+
+        monkeypatch.setenv("NIGHTWATCHER_STREAM_TTFB_TIMEOUT_SECONDS", env_val)
+        await obs._generate_with_stream_retry(adapter, label="env")
+        assert adapter.generate.call_args.kwargs["ttfb_timeout_s"] == expected_ttfb
+
+    @pytest.mark.asyncio
+    async def test_generate_with_stream_retry_falls_back_to_batch_deadline(self):
+        obs = _make_observer()
+        adapter = AsyncMock()
+        adapter.generate = AsyncMock(side_effect=LLMStreamTTFBTimeoutError("first chunk timeout"))
+        
+        obs._batch_deadline = asyncio.get_running_loop().time() + 1.0
+        
+        with pytest.raises(LLMStreamTTFBTimeoutError) as exc_info:
+            await obs._generate_with_stream_retry(adapter, label="test", contents=[])
+            
+        assert adapter.generate.await_count == 1
+        assert getattr(exc_info.value, "_nightwatcher_retry_skipped", False) is True
+
+    @pytest.mark.asyncio
+    async def test_generate_with_stream_retry_marks_budget_skip_attr(self):
+        """Budget-skipped retry sets _nightwatcher_retry_skipped=True; exhausted retries do not."""
+        obs = _make_observer()
+        skip_adapter = AsyncMock()
+        skip_adapter.generate = AsyncMock(side_effect=LLMStreamInterChunkTimeoutError("stall"))
+        deadline = asyncio.get_running_loop().time() + 1.0  # < 5.0s first backoff
+
+        sleep = AsyncMock()
+        with patch("src.observers.nightwatcher.asyncio.sleep", new=sleep):
+            with pytest.raises(LLMStreamInterChunkTimeoutError) as skip_exc:
+                await obs._generate_with_stream_retry(skip_adapter, label="skip", deadline=deadline)
+        assert getattr(skip_exc.value, "_nightwatcher_retry_skipped", False) is True
+        sleep.assert_not_awaited()
+        assert skip_adapter.generate.await_count == 1
+
+        # Exhausted retry (no deadline) must NOT carry _nightwatcher_retry_skipped
+        exhaust_adapter = AsyncMock()
+        exhaust_adapter.generate = AsyncMock(side_effect=LLMStreamInterChunkTimeoutError("exhaust"))
+        sleep2 = AsyncMock()
+        with patch("src.observers.nightwatcher.asyncio.sleep", new=sleep2):
+            with pytest.raises(LLMStreamInterChunkTimeoutError) as exhaust_exc:
+                await obs._generate_with_stream_retry(exhaust_adapter, label="exhaust", deadline=None)
+        assert getattr(exhaust_exc.value, "_nightwatcher_retry_skipped", False) is False
+        assert exhaust_adapter.generate.await_count == 3
+
+    @pytest.mark.asyncio
+    async def test_sweep_handles_real_redis_timeout_error_as_inner_timeout(self):
+        """_sweep() catches redis.exceptions.TimeoutError (not a builtin TimeoutError subclass) as inner timeout."""
+        from redis.exceptions import TimeoutError as RedisTimeoutError
+
+        obs = _make_observer()
+        esc = _make_escalation("evt-1", "svc-a")
+        obs.blackboard.lease_pending_escalations = AsyncMock(
+            return_value=([esc], [esc.model_dump_json()]),
+        )
+        obs.blackboard.refresh_inflight_ttl = AsyncMock(
+            side_effect=RedisTimeoutError("redis timeout Bearer secret-token-12345678"),
+        )
+        obs.blackboard.restage_orphans = AsyncMock()
+        obs.blackboard.commit_inflight = AsyncMock()
+        obs.blackboard.persist_shift_report = AsyncMock()
+        obs._get_adapter = AsyncMock(return_value=AsyncMock())
+        settle_spy = AsyncMock(wraps=obs._settle_failed_batch)
+        obs._settle_failed_batch = settle_spy
+
+        await obs._sweep()
+
+        settle_spy.assert_awaited_once()
+        assert settle_spy.call_args.args[0] == "failed"
+        requeue_all = settle_spy.call_args.kwargs.get(
+            "requeue_all",
+            settle_spy.call_args.args[9] if len(settle_spy.call_args.args) > 9 else None,
+        )
+        assert requeue_all is False
+        obs._slack_notify.assert_awaited_once()
+        msg = obs._slack_notify.call_args[0][0]
+        assert "TimeoutError" in msg
+        assert "circuit breaker" not in msg.lower()
+        assert "secret-token-12345678" not in msg

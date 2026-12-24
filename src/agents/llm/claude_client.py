@@ -5,7 +5,7 @@
 # 3. [Gotcha]: Never send temperature+top_p; normalize temperature (0-2 -> 0-1). Claude 5.x omits temperature and downgrades tool_choice "tool"/"any" -> "auto".
 # 4. [Pattern]: AsyncAnthropicVertex auth (Brain SA key). _convert_contents handles str | structured | multimodal.
 # 5. [Pattern]: _extract_usage sums input + cache_read + cache_creation + output.
-# 6. [Gotcha]: priority/thinking_level are LLMPort no-ops; pass tool_choice/priority/thinking_level by keyword.
+# 6. [Gotcha]: priority/thinking_level/ttfb_timeout_s are LLMPort no-ops; pass tool_choice/priority/thinking_level/ttfb_timeout_s by keyword.
 # 7. [Constraint]: _build_kwargs clamps max_tokens per model family (3.0:4096, 3.5:8192, Opus 4/4.1:32000, 3.7/4.x:64000, 5.x:unclamped); generate() caps unary at 21333.
 # 8. [Constraint]: generate_stream delegates to _stream_chunks with SSE liveness heartbeats; _convert_structured drops thought/empty dicts.
 """ClaudeAdapter -- LLMPort implementation via Vertex AI."""
@@ -358,6 +358,7 @@ class ClaudeAdapter:
         thinking_level: str = "",
         tool_choice: dict | None = None,
         priority: int = PRIORITY_NORMAL,
+        ttfb_timeout_s: float | None = None,
     ) -> LLMResponse:
         # Normalize temperature: 0.0-2.0 -> 0.0-1.0. Drop top_p (Claude rejects both).
         claude_temp = min(temperature / 2.0, 1.0)
