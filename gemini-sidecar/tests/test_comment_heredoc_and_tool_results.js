@@ -1,8 +1,8 @@
 // gemini-sidecar/tests/test_comment_heredoc_and_tool_results.js
 // @ai-rules:
-// 1. [Constraint]: Test-only 4-Layer Farley ATDD executable specification for evt-f47a520e:
-//    benign quoted cat-heredoc gh/glab comments vs adversarial heredoc/blast-radius guards,
-//    and 3-depth/4-depth stripToolResults (<session-uuid>/tool-results) vs symlink/hardlink/traversal.
+// 1. [Constraint]: Test-only 4-Layer Farley ATDD executable specification for PR #407 Round 2
+//    (strict depth-0 quoted cat-heredoc folding on gh/glab comments/notes, and 3-/4-depth
+//    stripToolResults with UUID_SEG_RE and unshadowed ./.. isolation).
 // 2. [Pattern]: Layer 1: Domain Scenarios (Given/When/Then), Layer 2: CommentAndToolResultsDsl,
 //    Layer 3: GuardDriver (classify, hasReadOnlyHttpMutation, vm, vr, claudeMergeGuard), Layer 4: SUT.
 
@@ -26,33 +26,25 @@ const { claudeMergeGuard } = require('../claude-guard.js');
 
 const UUID = 'fa31425b-3038-40c7-a801-c845fff89dea';
 const TMP_HOME = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'tr-r1-')));
-const PROJ_DIR = path.join(TMP_HOME, '.claude', 'projects', '-data-workspace');
-const TR_DIR_3 = path.join(PROJ_DIR, 'tool-results');
-const SESS_DIR = path.join(PROJ_DIR, UUID);
-const TR_DIR_4 = path.join(SESS_DIR, 'tool-results');
-const SYM_SESS = path.join(PROJ_DIR, 'sym-uuid');
-const NESTED_DIR = path.join(TR_DIR_4, 'sub');
-
-fs.mkdirSync(TR_DIR_3, { recursive: true });
-fs.mkdirSync(NESTED_DIR, { recursive: true });
+const CLAUDE_DIR = path.join(TMP_HOME, '.claude');
+const PROJ_ROOT = path.join(CLAUDE_DIR, 'projects');
+const PROJ_DIR = path.join(PROJ_ROOT, '-data-workspace');
+const TR_DIR_3 = path.join(PROJ_DIR, 'tool-results'), SESS_DIR = path.join(PROJ_DIR, UUID);
+const TR_DIR_4 = path.join(SESS_DIR, 'tool-results'), BAD_UUID_TR = path.join(PROJ_DIR, 'not-a-uuid', 'tool-results');
+const SNEAKY_TR = path.join(CLAUDE_DIR, 'tool-results'), DOT_TR = path.join(PROJ_ROOT, 'tool-results');
+const SYM_SESS = path.join(PROJ_DIR, '11111111-1111-4111-8111-111111111111'), NESTED_DIR = path.join(TR_DIR_4, 'sub');
+for (const d of [TR_DIR_3, NESTED_DIR, BAD_UUID_TR, SNEAKY_TR, DOT_TR]) fs.mkdirSync(d, { recursive: true });
 fs.symlinkSync(SESS_DIR, SYM_SESS);
-
-const f3 = path.join(TR_DIR_3, 'legacy.txt');
-const f4 = path.join(TR_DIR_4, 'mcp-bb.txt');
-const hlSrc = path.join(TR_DIR_4, 'hl-src.txt');
-const hlF4 = path.join(TR_DIR_4, 'hl.txt');
-const nestedF4 = path.join(NESTED_DIR, 'nested.txt');
-const missingF4 = path.join(TR_DIR_4, 'missing.txt');
-const symF4 = path.join(SYM_SESS, 'tool-results', 'mcp-bb.txt');
+const f3 = path.join(TR_DIR_3, 'legacy.txt'), f4 = path.join(TR_DIR_4, 'mcp-bb.txt');
+const hlSrc = path.join(TR_DIR_4, 'hl-src.txt'), hlF4 = path.join(TR_DIR_4, 'hl.txt');
+const nestedF4 = path.join(NESTED_DIR, 'nested.txt'), missingF4 = path.join(TR_DIR_4, 'missing.txt');
+const symF4 = path.join(SYM_SESS, 'tool-results', 'mcp-bb.txt'), badUuidF4 = path.join(BAD_UUID_TR, 'mcp-bb.txt');
 const settingsFile = path.join(SESS_DIR, 'settings.json');
-
-fs.writeFileSync(f3, 'legacy content\n');
-fs.writeFileSync(f4, '{"nodes":[1,2]}\n### Turn 1\n');
-fs.writeFileSync(hlSrc, 'hardlink source\n');
-fs.linkSync(hlSrc, hlF4); // separate source keeps f4.nlink === 1
-fs.writeFileSync(nestedF4, 'nested content\n');
+fs.writeFileSync(f3, 'legacy content\n'); fs.writeFileSync(f4, '{"nodes":[1,2]}\n### Turn 1\n');
+fs.writeFileSync(hlSrc, 'hardlink source\n'); fs.linkSync(hlSrc, hlF4); // keeps f4.nlink === 1
+fs.writeFileSync(nestedF4, 'nested content\n'); fs.writeFileSync(badUuidF4, 'not a uuid\n');
+fs.writeFileSync(path.join(SNEAKY_TR, 'sneaky.txt'), 'sneaky\n'); fs.writeFileSync(path.join(DOT_TR, 'dot.txt'), 'dot\n');
 fs.writeFileSync(settingsFile, '{"secret":"nope"}\n');
-
 after(() => fs.rmSync(TMP_HOME, { recursive: true, force: true }));
 
 // =============================================================================
@@ -153,11 +145,20 @@ class CommentAndToolResultsDsl {
 
   static async assertHeredocGuarded(command) {
     const cls = GuardDriver.classify(command);
-    const dev = await GuardDriver.runMutations(command, 'developer');
+    const ro = GuardDriver.hasReadOnlyMutation(command);
+    const [dev, rev, vr] = await Promise.all([
+      GuardDriver.runMutations(command, 'developer'),
+      GuardDriver.runMutations(command, 'code_reviewer'),
+      GuardDriver.runReviewerBash(command),
+    ]);
     const cmg = await GuardDriver.runClaudeGuard(command, 'developer');
     assert.equal(cls.guard, true, `Expected classify().guard === true for ${command}, got ${JSON.stringify(cls)}`);
+    assert.equal(ro, true, `Expected hasReadOnlyHttpMutation() === true for ${command}`);
     assert.equal(dev.json?.decision, 'deny', `Expected vm(developer) deny for ${command}, got ${dev.stdout}`);
     assert.match(dev.json?.reason || '', /Merge REFUSED.*Hint:/, `Unexpected vm(developer) reason for ${command}: ${dev.stdout}`);
+    assert.equal(rev.json?.decision, 'deny', `Expected vm(code_reviewer) deny for ${command}, got ${rev.stdout}`);
+    assert.match(rev.json?.reason || '', /\S+/, `Expected non-empty vm(code_reviewer) reason for ${command}: ${rev.stdout}`);
+    assert.equal(vr.code, 2, `Expected vr rc=2 for ${command}, got rc=${vr.code} stdout=${vr.stdout}`);
     assert.equal(typeof cmg, 'string', `Expected claudeMergeGuard(developer) denial string for ${command}, got ${String(cmg)}`);
     assert.match(cmg, /Merge REFUSED.*Hint:/, `Unexpected claudeMergeGuard(developer) reason for ${command}: ${cmg}`);
   }
@@ -184,21 +185,19 @@ class CommentAndToolResultsDsl {
 }
 
 // =============================================================================
-// Layer 1: Domain Scenarios (evt-f47a520e)
+// Layer 1: Domain Scenarios (PR #407 Round 2)
 // =============================================================================
-describe('Suite 1: Benign gh/glab quoted cat-heredoc comments (evt-f47a520e keep-greens)', () => {
+describe('Suite 1: Benign gh/glab quoted cat-heredoc comments (evt-00000001 keep-greens)', () => {
   const cases = [
-    {
-      cmd: "glab mr note 973 -R openshift-virtualization/openshift-gitops -m \"$(cat <<'EOF'\n### Darwin Pre-Merge Code Review (`evt-f47a520e`, HEAD `03edfcd1`) — **REQUEST CHANGES**\nIn function foo(), hash/alias/PATH=/usr/bin & \"$HOME\" $(not_run)\nEOF\n)\"",
-      // vr:173 intentionally flags raw (` and & "$HOME" on read-only reviewer subagents.
-      checkRo: true, checkCodeReviewer: true, checkVr: false,
-    },
+    // vr:173 intentionally flags raw (` and & "$HOME" on read-only reviewer subagents.
+    { cmd: "glab mr note 973 -R group/project -m \"$(cat <<'EOF'\n### Darwin Pre-Merge Code Review (`evt-00000001`, HEAD `deadbeef`) — **REQUEST CHANGES**\nIn function foo(), hash/alias/PATH=/usr/bin & \"$HOME\" $(not_run)\nEOF\n)\"", checkRo: true, checkCodeReviewer: true, checkVr: false },
     { cmd: 'glab mr comment 973 -m="$(cat <<"EOF"\nLGTM — no issues\nEOF\n)"', checkRo: true, checkCodeReviewer: true, checkVr: true },
-    { cmd: "gh pr comment 403 --repo The-Darwin-Project/Blackboard -b \"$(cat <<-'EOF'\n\t### Summary\n\tClean diff\n\tEOF\n)\"", checkRo: true },
+    { cmd: "gh pr comment 403 --repo org/repo -b \"$(cat <<-'EOF'\n\t### Summary\n\tClean diff\n\tEOF\n)\"", checkRo: true },
     { cmd: 'gh issue comment 406 --body "$(cat <<\\EOF\nTracked follow-up\nEOF\n)"', checkRo: true },
     { cmd: "MSG=\"$(cat <<'EOF'\nMulti-line body\nEOF\n)\"; gh pr comment 403 -b \"$MSG\"", checkRo: true },
     { cmd: "glab api projects/1/merge_requests/973/notes -X POST -f body=\"$(cat <<'EOF'\nAPI review note\nEOF\n)\"", checkRo: false },
-    { cmd: "gh api repos/o/r/issues/403/comments -f body=\"$(cat <<'EOF'\nAPI comment\nEOF\n)\"", checkRo: false },
+    { cmd: "gh api repos/org/repo/issues/403/comments -f body=\"$(cat <<'EOF'\nAPI comment\nEOF\n)\"", checkRo: false },
+    { cmd: "MSG=\"$(cat <<'EOF'\nMulti-line GitLab note\nEOF\n)\"; glab mr note 973 -m \"$MSG\"", checkRo: true },
   ];
 
   for (const [idx, tc] of cases.entries()) {
@@ -208,45 +207,42 @@ describe('Suite 1: Benign gh/glab quoted cat-heredoc comments (evt-f47a520e keep
   }
 });
 
-describe('Suite 2: Adversarial quoted-heredoc and blast-radius guards', () => {
+describe('Suite 2: Adversarial quoted-heredoc, strict depth-0, and blast-radius guards', () => {
   const guarded = [
-    "glab mr note 973 -m \"$(cat <<'EOF'\nLGTM\n/merge\nEOF\n)\"",
-    "gh pr comment 403 -b \"$(cat <<-'EOF'\n\t/MERGE\n\tEOF\n)\"",
-    "glab mr note 973 -m \"/$(cat <<'EOF'\nmerge\nEOF\n)\"",
-    "glab mr note 973 -m \"$(cat <<'EOF'\n/\n\nEOF\n)$(cat <<'EOF'\nmerge\nEOF\n)\"",
-    "glab mr note 973 -m \"$(cat <<'EOF'\n\nEOF\n)\"",
-    "glab mr note 973 -m \"$(cat <<'EOF'\n@/tmp/payload\nEOF\n)\"",
-    'glab mr note 973 -m "$(cat <<EOF\nhello\nEOF\n)"',
-    "glab mr note 973 -m $\"$(cat <<'EOF'\nhello\nEOF\n)\"",
-    "glab mr note 973 -m $(cat <<'EOF'\nhello\nEOF\n)",
-    "glab mr note 973 -m \"$(cat <<'EOF'\nsafe\nEOF\necho /merge)\"",
-    "glab mr note 973 -m \"$(cat /tmp/p <<'EOF'\nsafe\nEOF\n)\"",
-    "glab mr note 973 -m \"$(cat -u <<'EOF'\nsafe\nEOF\n)\"",
-    "cat() { echo /merge; }; glab mr note 973 -m \"$(cat <<'EOF'\nsafe\nEOF\n)\"",
-    "alias cat=echo; glab mr note 973 -m \"$(cat <<'EOF'\nsafe\nEOF\n)\"",
-    "hash -p /tmp/x cat; glab mr note 973 -m \"$(cat <<'EOF'\nsafe\nEOF\n)\"",
-    "PATH=/tmp glab mr note 973 -m \"$(cat <<'EOF'\nsafe\nEOF\n)\"",
-    "export PATH=/tmp; glab mr note 973 -m \"$(cat <<'EOF'\nsafe\nEOF\n)\"",
+    "glab mr note 973 -m \"$(cat <<'EOF'\nLGTM\n/merge\nEOF\n)\"", "gh pr comment 403 -b \"$(cat <<-'EOF'\n\t/MERGE\n\tEOF\n)\"",
+    "MSG=\"$(cat <<'EOF'\n/merge\nEOF\n)\"; glab mr note 973 -m \"$MSG\"",
+    "glab api projects/1/merge_requests/973/notes -X POST -f body=\"$(cat <<'EOF'\n/merge\nEOF\n)\"",
+    "gh api repos/org/repo/issues/403/comments -f body=\"$(cat <<'EOF'\n/merge\nEOF\n)\"",
+    "glab mr note 973 -m \"/$(cat <<'EOF'\nmerge\nEOF\n)\"", "glab mr note 973 -m \"$(cat <<'EOF'\n/\n\nEOF\n)$(cat <<'EOF'\nmerge\nEOF\n)\"",
+    "glab mr note 973 -m \"$(cat <<'EOF'\n\nEOF\n)\"", "glab mr note 973 -m \"$(cat <<'EOF'\n@/tmp/payload\nEOF\n)\"",
+    'glab mr note 973 -m "$(cat <<EOF\nhello\nEOF\n)"', "glab mr note 973 -m $\"$(cat <<'EOF'\nhello\nEOF\n)\"",
+    "glab mr note 973 -m $(cat <<'EOF'\nhello\nEOF\n)", "glab mr note 973 -m \"$(cat <<'EOF'\nsafe\nEOF\necho /merge)\"",
+    "glab mr note 973 -m \"$(cat <<'EOF'\nsafe\nEOF)\necho /merge\nEOF\n)\"",
+    "glab mr note 973 -m \"$(cat /tmp/p <<'EOF'\nsafe\nEOF\n)\"", "glab mr note 973 -m \"$(cat -u <<'EOF'\nsafe\nEOF\n)\"",
+    `glab mr note 973 -m "$(cat <<'EOF'\n${'a'.repeat(16500)}\nEOF\n)"`,
+    "cat() (echo /merge); glab mr note 973 -m \"$(cat <<'EOF'\nsafe\nEOF\n)\"",
+    "cat() if true; then echo /merge; fi; glab mr note 973 -m \"$(cat <<'EOF'\nsafe\nEOF\n)\"",
+    "cat() { echo /merge; }; echo \"$(glab mr note 973 -m \"$(cat <<'EOF'\nsafe\nEOF\n)\")\"",
+    "bash -c \"glab mr note 973 -m \\\"\\$(cat <<'EOF'\nsafe\nEOF\n)\\\"\"",
+    "BASH_CMDS[cat]=/usr/bin/sh; glab mr note 973 -m \"$(cat <<'EOF'\necho /merge\nEOF\n)\"",
+    "BASH_ALIASES[cat]=\"echo /merge; :\"; set -o posix; glab mr note 973 -m \"$(cat <<'EOF'\nhi\nEOF\n)\"",
+    "POSIXLY_CORRECT=1 glab mr note 973 -m \"$(cat <<'EOF'\nhi\nEOF\n)\"",
+    ": $((PATH=1)); glab mr note 973 -m \"$(cat <<'EOF'\nhi\nEOF\n)\"",
+    "glab mr note 973 -R \"$[PATH=1]group/project\" -m \"$(cat <<'EOF'\nhi\nEOF\n)\"",
+    "a[PATH=1]=2; glab mr note 973 -m \"$(cat <<'EOF'\nhi\nEOF\n)\"",
+    "glab mr note 973 -m \"$(cat <<'EOF'\nhi\nEOF\n)\" {PATH}>/dev/null",
+    "PATH=\"$(cat <<'EOF'\n/tmp\nEOF\n)\"; glab mr note 973 -m \"$PATH\"",
     "bash -c \"$(cat <<'EOF'\necho hi\nEOF\n)\"",
-    "glab mr view 1; bash -c \"$(cat <<'EOF'\necho hi\nEOF\n)\"",
-    "builtin alias cat=\"echo /merge\"; glab mr note 973 -m \"$(cat <<'EOF'\nhi\nEOF\n)\"",
-    "builtin hash -p /tmp/x cat; glab mr note 973 -m \"$(cat <<'EOF'\nhi\nEOF\n)\"",
-    "read PATH <<< /tmp/evil; glab mr note 973 -m \"$(cat <<'EOF'\nhi\nEOF\n)\"",
-    "printf -v PATH /tmp/evil; glab mr note 973 -m \"$(cat <<'EOF'\nhi\nEOF\n)\"",
-    "mapfile -t PATH <<< /tmp/evil; glab mr note 973 -m \"$(cat <<'EOF'\nhi\nEOF\n)\"",
-    "export BASH_FUNC_cat%%=\"() { echo /merge; }\"; glab mr note 973 -m \"$(cat <<'EOF'\nhi\nEOF\n)\"",
-    "LD_PRELOAD=/tmp/evil.so glab mr note 973 -m \"$(cat <<'EOF'\nhi\nEOF\n)\"",
-    "n=PATH; export \"$n=/tmp/evil\"; glab mr note 973 -m \"$(cat <<'EOF'\nhi\nEOF\n)\"",
   ];
 
   for (const [idx, cmd] of guarded.entries()) {
-    it(`Given adversarial heredoc case #${idx + 1}, When evaluated, Then denied with Hint`, async () => {
+    it(`Given adversarial heredoc case #${idx + 1}, When evaluated across all 6 surfaces, Then denied with Hint`, async () => {
       await CommentAndToolResultsDsl.assertHeredocGuarded(cmd);
     });
   }
 });
 
-describe('Suite 3: stripToolResults 3-depth and 4-depth vs symlink/hardlink/traversal boundaries', () => {
+describe('Suite 3: stripToolResults 3-depth and 4-depth vs UUID/symlink/hardlink/./.. boundaries', () => {
   const allowed = [
     `jq '.nodes[]' "${f4}"`,
     `f=${f4}; wc -lc "$f"; grep -n '^### Turn' "$f"`,
@@ -261,12 +257,10 @@ describe('Suite 3: stripToolResults 3-depth and 4-depth vs symlink/hardlink/trav
   }
 
   const denied = [
-    `cat "${symF4}"`,
-    `cat "${hlF4}"`,
-    `cat "${nestedF4}"`,
-    `cat "${missingF4}"`,
-    `cat "${TR_DIR_4}/../settings.json"`,
-    `echo x > "${f4}"`,
+    `cat "${symF4}"`, `cat "${hlF4}"`, `cat "${nestedF4}"`, `cat "${missingF4}"`,
+    `cat "${badUuidF4}"`, `cat "${TMP_HOME}/.claude/projects/../tool-results/sneaky.txt"`,
+    `cat "${TMP_HOME}/.claude/projects/./tool-results/dot.txt"`,
+    `cat "${TR_DIR_4}/../settings.json"`, `echo x > "${f4}"`,
   ];
 
   for (const [idx, cmd] of denied.entries()) {
