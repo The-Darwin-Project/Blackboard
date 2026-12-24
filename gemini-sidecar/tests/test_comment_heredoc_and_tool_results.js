@@ -227,6 +227,10 @@ describe('Suite 2: Adversarial quoted-heredoc, strict depth-0, and blast-radius 
     "glab mr note 973 -m \"$(cat <<'EOF'\nsafe\nEOF (extra)\necho /merge\nEOF\n)\"",
     "gh pr comment 403 -b \"$(cat <<-'EOF'\n\tsafe\n\tEOF (extra)\n\techo /merge\n\tEOF\n)\"",
     "MSG=\"$(cat <<'EOF'\nhi\nEOF\n)\"; glab mr note 973 -m \"$MSG $MSG $MSG $MSG $MSG\"",
+    "glab mr note 973 -m \"$(cat <<'EOF'; echo /merge\nsafe\nEOF\n)\"", "glab mr note 973 -m \"$(cat <<'EOF' | tr a b\nsafe\nEOF\n)\"",
+    "glab mr note 973 -m \"$(cat <<'EOF' >/tmp/out\nsafe\nEOF\n)\"", "glab mr note 973 -m \"$(cat <<'EOF' /tmp/extra\nsafe\nEOF\n)\"",
+    "MSG=\"$(cat <<'EOF'\nhi\nEOF\n)\"; glab mr note 973 -m \"$MSG $OTHER\"", "MSG=\"$(cat <<'EOF'\nhi\nEOF\n)\"; gh pr comment 403 -b \"$MSG ${SECRET}\"",
+    "gh pr merge 403 --body \"$(cat <<'EOF'\nsafe\nEOF\n)\"",
   ];
   for (const [idx, cmd] of guarded.entries()) {
     it(`Given adversarial heredoc case #${idx + 1}, When evaluated across all 6 surfaces, Then denied with Hint`, async () => {
