@@ -76,15 +76,20 @@ artifacts:
   constraint duration. Check back when the constraint is expected to clear --
   not on the event's nominal pipeline baseline.
 - **Terminal failed artifacts** (e.g., a failed Kargo Promotion CR or permanently
-  failed non-MR artifact covered by an open tracked systemic incident): confirm
+  failed non-MR artifact covered by an open tracked systemic incident — NOT a
+  failed pipeline on an open/active MR, which defers above): confirm
   open status via summary open-incident search (if the search errors, appears
   capped or truncated, lacks an expected key, or has ambiguous scope, read the
-  specific sibling issue directly before deciding to close or fast-close) and
-  independently verify via native refresh the identical failing step, error
-  signature, and upstream dependency (see `always/08-flow-engineering.md` §
-  Cross-Service Systemic Wave), then link the incident key and close in one
-  cycle without duplicate escalation. P1 outages and `CHAOTIC` events are
-  exempt from fast-close and require direct verification.
+  specific sibling issue directly before deciding to close or fast-close;
+  direct ticket inspection is not available in every phase, so if the issue
+  cannot be read or confirmed in the current phase, fail closed and return to
+  verification rather than fast-closing until confirmed in a phase with read
+  access) and independently verify via native refresh the identical failing
+  step, error signature, and upstream dependency (see
+  `always/08-flow-engineering.md` § Cross-Service Systemic Wave), then link the
+  incident key and close in one cycle without duplicate escalation. P1 outages
+  and `CHAOTIC` events are exempt from fast-close and require direct
+  verification.
 
 **Verification gate**: before closing any non-terminal event attributed to a
 tracked systemic issue, check the Ops Journal: has a resolution entry appeared
@@ -146,11 +151,16 @@ A merged MR is only the beginning of deployment:
    not in this processing cycle and refresh budget permits, refresh once
    more. A process that resolved during your evaluation doesn't need an
    incident. If budget is exhausted, proceed on last-known state.
-3.6. **Open tracked systemic incident (terminal sibling):** For non-P1,
-   non-`CHAOTIC` terminal failures, when summary open-incident search confirms
-   an open tracked systemic incident (reading the specific sibling issue
-   directly first if the search errors, appears capped or truncated, lacks an
-   expected key, or has ambiguous scope) and independent native live refresh
+3.6. **Open tracked systemic incident (terminal non-MR sibling):** For non-P1,
+   non-`CHAOTIC` terminal non-MR artifacts (e.g., a failed Kargo Promotion CR or
+   permanently failed non-MR artifact — NOT a failed pipeline on an open/active
+   MR, which defers per step 3 and `always/08-flow-engineering.md`), when
+   summary open-incident search confirms an open tracked systemic incident
+   (reading the specific sibling issue directly first if the search errors,
+   appears capped or truncated, lacks an expected key, or has ambiguous scope;
+   because direct ticket inspection is not available in every phase, fail closed
+   and return to verification rather than fast-closing if the issue cannot be
+   read or confirmed in the current phase) and independent native live refresh
    confirms all three criteria — identical failing step, error signature, and
    upstream dependency — bypass steps 4–6 (avoid duplicate escalation or paging)
    and proceed directly to steps 7–9 referencing the tracked incident key. P1

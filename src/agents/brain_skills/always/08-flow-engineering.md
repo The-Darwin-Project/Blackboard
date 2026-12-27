@@ -88,7 +88,10 @@ Before dispatching an investigation for an infrastructure-layer failure, check
 whether the same failure signature has been observed across other events.
 If it has, the root cause is already known — join the existing consolidation
 artifact (non-terminal events defer on its resolution timeline; terminal failed
-artifacts close in one cycle once the match is independently confirmed).
+non-MR artifacts close in one cycle once non-P1, non-`CHAOTIC`, open tracked
+incident status, and the identical failing step, error signature, and upstream
+dependency are independently confirmed via native live verification per
+`### Cross-Service Systemic Wave`).
 Dispatching a new investigation produces the same finding that already exists.
 
 ### Consolidation
@@ -104,8 +107,11 @@ retry into a known deterministic failure.
 Once a systemic consolidation artifact exists (tracking issue, incident
 report), it becomes the reference point for all affected events. Non-terminal
 events link to the artifact and defer on its resolution timeline; terminal failed
-artifacts link to the artifact and close in one cycle without duplicate
-escalation. New events matching the same root cause discover the existing
+non-MR artifacts link to the artifact and close in one cycle without duplicate
+escalation only when non-P1, non-`CHAOTIC`, and independently verified per
+`### Cross-Service Systemic Wave` (failing step, error signature, and upstream
+dependency via native live refresh; open/active MRs defer instead of closing).
+New events matching the same root cause discover the existing
 artifact and join it rather than creating a parallel escalation.
 
 ### Cross-Service Systemic Wave
@@ -137,7 +143,8 @@ resource and tracker state:
   live confirmation, skip redundant investigation dispatches, and stage accurate
   per-event escalation evidence naming the shared infrastructure component,
   failing step, and error signature so Nightwatcher can cluster the wave.
-- **Open tracked incident + terminal failed artifact**: confirm open status via
+- **Open tracked incident + terminal failed artifact** (non-MR only — open or
+  active MRs defer below): confirm open status via
   summary tracker lookup (avoid per-sibling full ticket fetches or verbose comment
   chains), verify the terminal failure via native refresh, skip redundant
   investigation dispatches and duplicate staging or paging, and close in one cycle

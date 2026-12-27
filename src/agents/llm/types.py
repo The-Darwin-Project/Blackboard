@@ -1006,11 +1006,13 @@ BRAIN_TOOL_SCHEMAS: list[dict] = [
     {
         "name": "fetch_jira_issue",
         "description": (
-            "Retrieve the current state of a Jira issue -- description, comments, linked PRs, "
-            "child issues, status, and priority. Returns a structured summary snapshot for a "
-            "single issue key (including tracked incident keys or sibling issues) that "
-            "supplements the evidence snapshot taken at event creation time. Available for "
-            "any issue key when Jira is configured. Graceful degradation: proceed without if unavailable."
+            "Retrieve the current state of a Jira issue -- summary, description, status, "
+            "recent comments (last 5), issue links, labels, and fixVersions (the API "
+            "request also retrieves subtasks, currently unformatted in the snapshot). "
+            "Returns a structured summary snapshot for a single issue key (including "
+            "tracked incident keys or sibling issues) that supplements the evidence "
+            "snapshot taken at event creation time. Available for any issue key when "
+            "Jira is configured. Graceful degradation: proceed without if unavailable."
         ),
         "input_schema": {
             "type": "object",
@@ -1169,10 +1171,10 @@ BRAIN_TOOL_SCHEMAS: list[dict] = [
             "this stages the escalation for consolidated batch processing. When disabled, "
             "it writes directly to Jira. "
             "Applies to automated events (headhunter, aligner, timekeeper) with a persistent "
-            "failure requiring team investigation. When Nightwatcher is disabled, each call "
+            "failure requiring team investigation. When Nightwatcher is disabled, the first call per event "
             "creates a new Jira issue directly without searching or deduplicating against open "
-            "incidents from other events; deduplication within the same event is tracked "
-            "separately. Systemic fields (reporter, "
+            "incidents from other events (repeat calls for the same event are skipped). "
+            "Systemic fields (reporter, "
             "date, status, labels, issue type, components) are auto-populated. You only "
             "provide event-specific details."
         ),
@@ -1628,8 +1630,9 @@ BRAIN_TOOL_SCHEMAS: list[dict] = [
         "description": (
             "Record a qualitative field note — an environment quirk, a correction, "
             "a cross-event correlation, a workflow detail, or a convention you discovered. "
-            "The shared notebook is append-only; each call adds a new entry while existing "
-            "entries remain immutable in place, pending periodic digestion into Reference Facts. "
+            "The shared notebook is append-only; each call adds a new entry and appended "
+            "entries cannot be edited in place through this tool, pending periodic digestion "
+            "into Reference Facts. "
             "<bridge>See always/10-observations.md § Field Notes for when to note vs observe.</bridge>"
         ),
         "input_schema": {

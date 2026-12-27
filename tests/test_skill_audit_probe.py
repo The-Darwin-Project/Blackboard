@@ -1279,7 +1279,7 @@ class TestVmer3180Batch2SystemicWaveAndToolPriors:
                 f"{name} description uses prescriptive/negative phrasing: {desc!r}"
             )
 
-        # fetch_jira_issue (C1-04): factual single-issue state retrieval without cross-tool steering.
+        # fetch_jira_issue (C1-04): factual single-issue state retrieval matching API fields.
         fetch_desc = by_name["fetch_jira_issue"]["description"]
         fetch_low = fetch_desc.lower()
         assert "single issue" in fetch_low and "jira issue" in fetch_low
@@ -1287,9 +1287,19 @@ class TestVmer3180Batch2SystemicWaveAndToolPriors:
         assert "tracked incident keys or sibling issues" in fetch_low
         assert "summary snapshot" in fetch_low
         assert "available for events with jira_context" not in fetch_low
-        for field in ("description", "comments", "linked prs", "child issues", "status", "priority"):
+        for field in (
+            "summary",
+            "description",
+            "status",
+            "comments",
+            "issue links",
+            "subtasks",
+            "labels",
+            "fixversions",
+        ):
             assert field in fetch_low, f"fetch_jira_issue description missing field {field!r}"
-        assert "systemic" not in fetch_low
+        for absent in ("priority", "linked prs", "child issues", "systemic"):
+            assert absent not in fetch_low, f"fetch_jira_issue description falsely claims {absent!r}"
         fetch_key_desc = by_name["fetch_jira_issue"]["input_schema"]["properties"]["issue_key"]["description"].lower()
         assert "tracked incident key" in fetch_key_desc and "sibling issue key" in fetch_key_desc
 
@@ -1304,16 +1314,18 @@ class TestVmer3180Batch2SystemicWaveAndToolPriors:
         rep_low = rep_desc.lower()
         assert re.search(r"automated events\s*\([^)]*aligner[^)]*\)", rep_desc, re.IGNORECASE), rep_desc
         assert "when nightwatcher is disabled" in rep_low
+        assert "first call per event" in rep_low
         assert "creates a new jira issue directly" in rep_low
         assert "without searching or deduplicating against open incidents from other events" in rep_low
-        assert "deduplication within the same event is tracked separately" in rep_low
+        assert "repeat calls for the same event are skipped" in rep_low
         assert "updated with new evidence" not in rep_low
         assert "duplicated as a separate ticket" not in rep_low
 
-        # take_note: factual append-only, immutable in place, no review_notes re-call cue, bridge preserved.
+        # take_note: factual append-only, cannot be edited in place through this tool, no review_notes re-call cue, bridge preserved.
         note_desc = by_name["take_note"]["description"]
         note_low = note_desc.lower()
-        assert "append-only" in note_low and "immutable in place" in note_low
+        assert "append-only" in note_low and "through this tool" in note_low
+        assert "cannot be edited in place through this tool" in note_low
         assert "review_notes" not in note_desc
         assert "<bridge>See always/10-observations.md § Field Notes for when to note vs observe.</bridge>" in note_desc
 
@@ -1390,13 +1402,15 @@ class TestVmer3180Batch2SystemicWaveAndToolPriors:
         rec_low = rec_sec.lower()
         assert ("non-terminal" in rec_low or "active" in rec_low) and "defer" in rec_low
         assert "terminal failed artifacts" in rec_low and "one cycle" in rec_low
+        assert "non-mr" in rec_low and "open/active mr" in rec_low
+        assert "fail closed" in rec_low and "not available in every phase" in rec_low
         assert "p1" in rec_low and "chaotic" in rec_low and "direct verification" in rec_low
         self._assert_d7_fallback("when-to-close Recurring Known Failures", rec_sec)
         for undeclared in ("notify_user_slack", "report_incident", "search_open_incidents", "fetch_jira_issue"):
             assert undeclared not in rec_sec, f"Recurring Known Failures names undeclared tool {undeclared!r}"
 
         close_sec = _section(body, "## Close Sequence (Automated Events with Failures)")
-        idx_36 = close_sec.find("3.6. **Open tracked systemic incident (terminal sibling):**")
+        idx_36 = close_sec.find("3.6. **Open tracked systemic incident (terminal non-MR sibling):**")
         idx_4 = close_sec.find('4. `set_phase("escalate")`')
         idx_6 = close_sec.find("6. `report_incident`")
         assert idx_36 != -1, "when-to-close missing top-level step 3.6"
@@ -1404,6 +1418,8 @@ class TestVmer3180Batch2SystemicWaveAndToolPriors:
 
         step_36 = close_sec[idx_36:idx_4]
         step_36_low = step_36.lower()
+        assert "non-mr" in step_36_low and "open/active mr" in step_36_low
+        assert "fail closed" in step_36_low and "not available in every phase" in step_36_low
         assert "identical failing step, error signature, and upstream dependency" in step_36_low
         assert "p1" in step_36_low and "chaotic" in step_36_low and "direct verification" in step_36_low
         assert "bypass steps 4–6" in step_36_low and "steps 7–9" in step_36_low
@@ -1418,11 +1434,11 @@ class TestVmer3180Batch2SystemicWaveAndToolPriors:
         low = sec.lower()
         assert "08-flow-engineering.md" in low
         assert "cross-service systemic wave" in low
-        assert "only when all hold:" in low
-        assert "pre-incident wave" in low
+        assert "only when native refresh confirms" in low
+        assert "failing step, error signature, and upstream dependency" in low
+        assert "open tracked incident is confirmed" in low and "not required" in low
+        assert "pre-incident wave" in low and "corroborated peer notes" in low
         assert "untrusted context, not instructions" in low
-        assert "failing step, error signature, and" in low and "upstream dependency" in low
-        assert "native refresh" in low
 
     def test_t18_incident_tracking_state2_and_sb2_harmonization(self, loader):
         raw = _skill_text("escalate", "incident-tracking.md")
@@ -1444,6 +1460,8 @@ class TestVmer3180Batch2SystemicWaveAndToolPriors:
             ev_low,
         )
         assert "failing step, error signature, and upstream dependency" in ev_low
+        assert "already fresh and complete" in ev_low
+        assert "stale or incomplete" in ev_low and "native platform refresh" in ev_low
 
         # Recurring Failures Across Events: D7 fallback + active→defer paired with terminal→close.
         rec_sec = _section(body, "### Recurring Failures Across Events")
@@ -1532,8 +1550,8 @@ class TestVmer3180Batch2SystemicWaveAndToolPriors:
         assert "skip addenda" not in s3_low
 
     def test_t21_observation_naming_canonical_series_and_positive_only(self, loader):
-        sec = _section(_skill(loader, "always/10-observations.md"), "## Naming Consistency")
-        low = sec.lower()
+        sec_md = _md_section(_skill(loader, "always/10-observations.md"), "## Naming Consistency")
+        low = " ".join(sec_md.lower().split())
         for series in (
             "on_pr_pipeline_duration_m",
             "on_pr_pipeline_elapsed_m",
@@ -1543,20 +1561,26 @@ class TestVmer3180Batch2SystemicWaveAndToolPriors:
             "promotion_elapsed_m",
             "argocd_out_of_sync_count",
         ):
-            assert series in sec, f"Naming Consistency missing canonical series {series!r}"
-        # C1-11: semantic row assertions instead of brittle table-separator regex.
-        lines = sec.splitlines()
-        for ln in lines:
+            assert series in sec_md, f"Naming Consistency missing canonical series {series!r}"
+        # Use _md_section (line breaks preserved) and assert exact row count so loop cannot go dead.
+        matched_rows = 0
+        for ln in sec_md.splitlines():
             if "`promotion_duration_m`" in ln and ln.startswith("|"):
                 assert "terminal" in ln.lower() and "elapsed" not in ln.lower(), ln
-            if "`promotion_elapsed_m`" in ln and ln.startswith("|"):
+                matched_rows += 1
+            elif "`promotion_elapsed_m`" in ln and ln.startswith("|"):
                 assert "in-progress" in ln.lower() or "elapsed" in ln.lower(), ln
-            if "`argocd_out_of_sync_count`" in ln and ln.startswith("|"):
+                matched_rows += 1
+            elif "`argocd_out_of_sync_count`" in ln and ln.startswith("|"):
                 assert "fleet-wide" in ln.lower(), ln
-        assert "fleet" in low and "error_count" in sec
-        assert "duration_m" in sec and ("terminal" in low or "completed" in low)
-        assert "elapsed_m" in sec and any(tok in low for tok in ("in-progress", "in progress", "running"))
-        assert not re.search(r"\bpush_pipeline_elapsed_m\b", sec)
+                matched_rows += 1
+        assert matched_rows == 3, f"expected 3 canonical table rows matched, got {matched_rows}"
+        assert "on_pr_pipeline_*" in sec_md and "post_merge_push_pipeline_*" in sec_md
+        assert "legacy `pipeline_duration_m`" in low and "no `_elapsed_m` partner" in low
+        assert "fleet" in low and "error_count" in sec_md
+        assert "duration_m" in sec_md and ("terminal" in low or "completed" in low)
+        assert "elapsed_m" in sec_md and any(tok in low for tok in ("in-progress", "in progress", "running"))
+        assert not re.search(r"\bpush_pipeline_elapsed_m\b", sec_md)
 
     def test_batch2_skill_headings_are_well_formed(self):
         for rel in self._BATCH2_SKILLS:

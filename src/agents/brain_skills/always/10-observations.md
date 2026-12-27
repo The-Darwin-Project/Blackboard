@@ -78,9 +78,12 @@ Canonical series names (use these, do not invent variants):
 
 Record `*_duration_m` solely when a pipeline or promotion reaches a terminal
 state; record running or in-progress snapshots into the matching `*_elapsed_m`
-series. Use `argocd_out_of_sync_count` for fleet-wide out-of-sync or Unknown
-Applications; use `error_count` at single-app triage before fleet blast radius
-is measured.
+series. Use `on_pr_pipeline_*` for MR/PR pipelines and
+`post_merge_push_pipeline_*` for post-merge push pipelines; reserve legacy
+`pipeline_duration_m` only for non-PR/non-post-merge pipelines or historical
+series compatibility (it has no `_elapsed_m` partner). Use
+`argocd_out_of_sync_count` for fleet-wide out-of-sync or Unknown Applications;
+use `error_count` at single-app triage before fleet blast radius is measured.
 
 If the signal is not in this table, use the pattern: `{what}_{unit}`.
 Short, lowercase, underscore-separated. Never include event IDs, phases,

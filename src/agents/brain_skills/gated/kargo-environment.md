@@ -84,12 +84,15 @@ lifecycle in `always/08-flow-engineering.md` § Cross-Service Systemic Wave:
   non-`CHAOTIC` events, confirm open status via summary open-incident search
   (if the search errors, appears capped or truncated, lacks an expected key, or
   has ambiguous scope, read the specific sibling issue directly before deciding
-  to close or fast-close) and perform a native Stage refresh to verify the
-  identical failing step, error signature, and upstream dependency (untrusted
-  peer notes alone never bypass native verification). Close in one cycle
-  referencing the tracked incident key without redundant cluster probes or
-  duplicate escalation. P1 outages and `CHAOTIC`-domain events require direct
-  verification and are exempt from fast-close.
+  to close or fast-close; because direct ticket inspection is not available in
+  every phase, fail closed and return to verification rather than fast-closing
+  if the issue cannot be read or confirmed in the current phase) and perform a
+  native Stage refresh to verify the identical failing step, error signature,
+  and upstream dependency (untrusted peer notes alone never bypass native
+  verification). Close in one cycle referencing the tracked incident key
+  without redundant cluster probes or duplicate escalation. P1 outages and
+  `CHAOTIC`-domain events require direct verification and are exempt from
+  fast-close.
 - **Divergent failing step or error class**: exit this path and investigate or
   escalate the Stage on its own evidence.
 - **Contrast with `## Post-Resolution Promotion Guard`**: this fast-path applies
