@@ -570,3 +570,281 @@ class TestHeadhunterEvidenceWake:
         brain._waiting_for_user["evt-hh-wa2"] = time.time()
         assert await brain._scan_active_for_reconcile() == ["evt-hh-wa2"]
         assert "evt-hh-wa2" not in brain._waiting_for_user
+
+
+# ---------------------------------------------------------------------------
+# VMER-3180 step-1 / #376 (T-1 streak==1, T-2, T-3, T-4)
+# ---------------------------------------------------------------------------
+
+def _make_deferred_runtime_brain(event: EventDocument):
+    """Build real Brain with stateful transition/defer fakes and call-order log."""
+    from unittest.mock import MagicMock
+
+    call_log: list[tuple[str, object]] = []
+    bb = MagicMock()
+    bb.EVENT_PREFIX = "darwin:event:"
+    bb.get_event = AsyncMock(side_effect=lambda _eid: event)
+    bb.append_turn = AsyncMock(return_value=1)
+    bb.mark_turn_status = AsyncMock()
+    bb.stamp_event = AsyncMock()
+    bb.record_event = AsyncMock()
+    bb.redis = MagicMock()
+    bb.redis.get = AsyncMock(return_value=None)
+    bb.redis.delete = AsyncMock(side_effect=lambda k: call_log.append(("redis_delete", k)))
+
+    async def _transition(eid: str, expected: str, target: EventStatus):
+        call_log.append(("transition", (expected, target)))
+        if event.status.value == expected:
+            event.status = target
+            return True
+        return False
+
+    async def _defer(eid: str, defer_until: float, delay: int):
+        call_log.append(("defer_event_status", delay))
+        event.status = EventStatus.DEFERRED
+        return True
+
+    bb.transition_event_status = AsyncMock(side_effect=_transition)
+    bb.defer_event_status = AsyncMock(side_effect=_defer)
+
+    brain = Brain(blackboard=bb, agents={})
+    brain._ws_mode = "legacy"
+    brain._broadcast = AsyncMock()
+    brain._append_and_broadcast = AsyncMock(return_value=1)
+    brain._next_turn_number = AsyncMock(return_value=2)
+    brain._is_event_closed = AsyncMock(return_value=False)
+    brain._scheduler = MagicMock()
+    brain._scheduler.enqueue = MagicMock()
+    brain._state_watcher = MagicMock()
+    brain._defer_wake_events = {event.id}
+    _ = brain._event_locks[event.id]  # execute_tool_locked uses .get(event_id)
+    return brain, bb, call_log
+
+
+class TestAgentCompletionDeferredStateGuards:
+    """T-1 (streak==1), T-2 (parallel/on_progress/poison cooldown), T-3 (streak>=2/RETRYABLE_SENTINEL)."""
+
+    @pytest.mark.asyncio
+    async def test_t1_single_error_streak_1_clears_stale_deferred(self):
+        """Given a DEFERRED event with empty error streak,
+        When _run_agent_task returns a single error result (streak == 1),
+        Then stale DEFERRED clears, :defer_until is deleted, watcher is canceled,
+        active status is broadcast, and scheduler re-enqueues."""
+        eid = "evt-err-s1"
+        event = _make_event(eid, status="deferred")
+        brain, bb, _ = _make_deferred_runtime_brain(event)
+        agent = AsyncMock()
+        agent.process = AsyncMock(return_value=("Error: transient fetch failure", None))
+
+        await brain._run_agent_task(eid, "developer", agent, "check", "/tmp/evt.md")
+
+        bb.transition_event_status.assert_awaited_once_with(eid, "deferred", EventStatus.ACTIVE)
+        bb.redis.delete.assert_awaited_once_with(f"{bb.EVENT_PREFIX}{eid}:defer_until")
+        brain._state_watcher.cancel.assert_called_once_with(eid)
+        assert event.status == EventStatus.ACTIVE
+        assert eid not in brain._defer_wake_events
+        assert any(
+            c.args and isinstance(c.args[0], dict)
+            and c.args[0].get("type") == "event_status_changed"
+            and c.args[0].get("event_id") == eid
+            and c.args[0].get("status") == "active"
+            for c in brain._broadcast.call_args_list
+        )
+        brain._scheduler.enqueue.assert_called_once_with(eid)
+
+    @pytest.mark.asyncio
+    async def test_t3_streak_2_backoff_clears_stale_deferred_before_scheduling_backoff(self):
+        """Given a DEFERRED event with prior error streak == 1,
+        When _run_agent_task fails again (streak == 2 backoff exit),
+        Then stale DEFERRED clears BEFORE defer_event_status runs so the backoff defer
+        is applied instead of being swallowed by PR #189."""
+        eid = "evt-err-s2"
+        event = _make_event(eid, status="deferred")
+        brain, bb, call_log = _make_deferred_runtime_brain(event)
+        brain._agent_error_streak[eid] = 1
+        agent = AsyncMock()
+        agent.process = AsyncMock(return_value=("Error: still failing", None))
+
+        await brain._run_agent_task(eid, "developer", agent, "check", "/tmp/evt.md")
+
+        ops = [name for name, _ in call_log]
+        assert "transition" in ops, f"expected transition before defer, got {call_log}"
+        assert "defer_event_status" in ops, f"backoff defer was skipped (PR #189 stale DEFERRED): {call_log}"
+        assert ops.index("transition") < ops.index("defer_event_status")
+        assert event.status == EventStatus.DEFERRED
+
+    @pytest.mark.asyncio
+    async def test_t3_retryable_sentinel_releases_task_state_and_clears_deferred_before_30s_defer(self):
+        """Given a DEFERRED event with active task state,
+        When _run_agent_task returns RETRYABLE_SENTINEL,
+        Then task state releases and stale DEFERRED clears BEFORE the 30s defer."""
+        from unittest.mock import MagicMock
+        from src.agents.dispatch import RETRYABLE_SENTINEL
+
+        eid = "evt-retry-30"
+        event = _make_event(eid, status="deferred")
+        brain, bb, call_log = _make_deferred_runtime_brain(event)
+        brain._active_tasks[eid] = MagicMock(done=MagicMock(return_value=False))
+        brain._active_agent_for_event[eid] = "developer"
+        brain._routing_turn_for_event[eid] = 7
+
+        task_state_at_defer: list[bool] = []
+        orig_defer = bb.defer_event_status.side_effect
+
+        async def _tracking_defer(ev_id: str, defer_until: float, delay: int):
+            task_state_at_defer.append(ev_id not in brain._active_tasks)
+            return await orig_defer(ev_id, defer_until, delay)
+
+        bb.defer_event_status.side_effect = _tracking_defer
+        agent = AsyncMock()
+        agent.process = AsyncMock(return_value=(RETRYABLE_SENTINEL, None))
+
+        await brain._run_agent_task(eid, "developer", agent, "check", "/tmp/evt.md")
+
+        ops = [name for name, _ in call_log]
+        assert "transition" in ops, f"expected transition before 30s defer, got {call_log}"
+        assert "defer_event_status" in ops, f"30s defer was skipped (PR #189 stale DEFERRED): {call_log}"
+        assert ops.index("transition") < ops.index("defer_event_status")
+        assert task_state_at_defer == [True], "task state must be released before defer_event_status"
+        defer_delays = [val for name, val in call_log if name == "defer_event_status"]
+        assert defer_delays == [30]
+
+    @pytest.mark.asyncio
+    async def test_t2_parallel_completion_leaves_deferred_intact(self):
+        """Given a DEFERRED event,
+        When a parallel=True agent task completes with a deliverable,
+        Then the event stays DEFERRED (no transition, delete, or watcher cancel)."""
+        eid = "evt-par-keep"
+        event = _make_event(eid, status="deferred")
+        brain, bb, _ = _make_deferred_runtime_brain(event)
+        agent = AsyncMock()
+        agent.process = AsyncMock(return_value=("Parallel follow-up complete.", "sess-p"))
+
+        await brain._run_agent_task(eid, "developer", agent, "side check", "/tmp/evt.md", parallel=True)
+
+        bb.transition_event_status.assert_not_awaited()
+        bb.redis.delete.assert_not_awaited()
+        brain._state_watcher.cancel.assert_not_called()
+        assert event.status == EventStatus.DEFERRED
+
+    @pytest.mark.asyncio
+    async def test_t2_on_progress_leaves_deferred_intact(self):
+        """Given a DEFERRED event with a running agent,
+        When the agent emits an intermediate on_progress update,
+        Then the event stays DEFERRED while the agent is still running."""
+        eid = "evt-prog-keep"
+        event = _make_event(eid, status="deferred")
+        brain, bb, _ = _make_deferred_runtime_brain(event)
+        checked: dict[str, object] = {}
+
+        async def _agent_with_progress(**kwargs):
+            await kwargs["on_progress"]({"source": "agent_message", "actor": "developer", "message": "still working"})
+            checked["status"] = event.status
+            checked["transitions"] = bb.transition_event_status.await_count
+            return "final deliverable", "sess-prog"
+
+        agent = AsyncMock()
+        agent.process = AsyncMock(side_effect=_agent_with_progress)
+
+        await brain._run_agent_task(eid, "developer", agent, "work", "/tmp/evt.md")
+
+        assert checked == {"status": EventStatus.DEFERRED, "transitions": 0}
+
+    @pytest.mark.asyncio
+    async def test_t2_poison_cooldown_not_is_new_strike_preserves_active_deferral(self):
+        """Given a DEFERRED event with an active poison-recycle cooldown (not is_new_strike),
+        When _handle_poisoned_result runs for the already-seen pod,
+        Then the active poison deferral is preserved intact."""
+        from src.agents.dispatch import DispatchMeta
+
+        eid = "evt-poison-cd"
+        event = _make_event(eid, status="deferred")
+        brain, bb, _ = _make_deferred_runtime_brain(event)
+        brain._poisoned_pods_seen[eid] = {"pod-1"}
+        brain._poison_recycle_until[eid] = time.monotonic() + 300.0
+        brain._poison_recycle_count[eid] = 1
+        meta = DispatchMeta(pod_name="pod-1", poisoned=True)
+
+        await brain._handle_poisoned_result(eid, "developer", "", meta, parallel=False)
+
+        bb.transition_event_status.assert_not_awaited()
+        bb.redis.delete.assert_not_awaited()
+        brain._state_watcher.cancel.assert_not_called()
+        bb.defer_event_status.assert_not_awaited()
+        assert event.status == EventStatus.DEFERRED
+
+
+class TestIsDeferWakeIndexScan:
+    """T-4 (#376): _process_event_inner determines is_defer_wake via index-based scan."""
+
+    @staticmethod
+    async def _run_and_capture_is_defer_wake(event_id: str, conversation: list[ConversationTurn]) -> bool:
+        from unittest.mock import MagicMock
+
+        event = _make_event(event_id, status="active", conversation=conversation)
+        event.processing_started_at = time.time() - 5.0
+        brain = _make_brain(event)
+        bb = brain.blackboard
+        bb.EVENT_PREFIX = "darwin:event:"
+        bb.stamp_event = AsyncMock()
+        bb.record_event = AsyncMock()
+        bb.mark_turns_evaluated = AsyncMock()
+        bb.mark_turns_processed = AsyncMock()
+        brain._broadcast = AsyncMock()
+        brain._broadcast_status_update = AsyncMock()
+        brain._get_adapter = AsyncMock(return_value=MagicMock())
+        brain._process_with_llm = AsyncMock(return_value=False)
+
+        await brain._process_event_inner(event_id)
+
+        brain._process_with_llm.assert_awaited_once()
+        return brain._process_with_llm.call_args.kwargs["is_defer_wake"]
+
+    @pytest.mark.asyncio
+    async def test_is_defer_wake_false_when_no_defer_turn_exists(self):
+        now = time.time()
+        turns = [
+            ConversationTurn(turn=1, actor="brain", action="route", status=MessageStatus.EVALUATED, timestamp=now - 10),
+            ConversationTurn(turn=2, actor="developer", action="execute", status=MessageStatus.SENT, timestamp=now - 5),
+        ]
+        assert await self._run_and_capture_is_defer_wake("evt-dw-none", turns) is False
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("agent_action", ["execute", "plan", "error", "question", "busy"])
+    async def test_is_defer_wake_false_after_route_defer_terminal_agent_turn(self, agent_action):
+        """Given brain.route -> brain.defer -> agent.{execute,plan,error,question,busy},
+        When _process_event_inner evaluates the next cycle,
+        Then is_defer_wake is False (stale defer superseded by terminal agent turn)."""
+        now = time.time()
+        turns = [
+            ConversationTurn(turn=1, actor="brain", action="route", status=MessageStatus.EVALUATED, timestamp=now - 20),
+            ConversationTurn(turn=2, actor="brain", action="defer", status=MessageStatus.EVALUATED, timestamp=now - 10),
+            ConversationTurn(turn=3, actor="developer", action=agent_action, status=MessageStatus.SENT, timestamp=now - 2),
+        ]
+        assert await self._run_and_capture_is_defer_wake(f"evt-dw-{agent_action}", turns) is False
+
+    @pytest.mark.asyncio
+    async def test_is_defer_wake_false_on_defer_then_route_with_skewed_timestamp(self):
+        """Index scan ignores clock skew: brain.defer followed by brain.route -> False."""
+        now = time.time()
+        turns = [
+            ConversationTurn(turn=1, actor="brain", action="defer", status=MessageStatus.EVALUATED, timestamp=now - 5),
+            ConversationTurn(turn=2, actor="brain", action="route", status=MessageStatus.EVALUATED, timestamp=now - 10),
+        ]
+        assert await self._run_and_capture_is_defer_wake("evt-dw-skew", turns) is False
+
+    @pytest.mark.asyncio
+    async def test_is_defer_wake_true_on_defer_then_system_notification(self):
+        """Given brain.defer -> system.notification (StateWatcher wake),
+        When _process_event_inner evaluates the wake cycle,
+        Then is_defer_wake remains True."""
+        now = time.time()
+        turns = [
+            ConversationTurn(turn=1, actor="brain", action="defer", status=MessageStatus.EVALUATED, timestamp=now - 10),
+            ConversationTurn(
+                turn=2, actor="system", action="notification",
+                thoughts="GitHub PR #42 checks finished", status=MessageStatus.SENT, timestamp=now - 2,
+            ),
+        ]
+        assert await self._run_and_capture_is_defer_wake("evt-dw-sw", turns) is True
+

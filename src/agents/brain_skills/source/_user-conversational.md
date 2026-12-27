@@ -53,22 +53,13 @@ user to pick than to compose from scratch.
 Do not dispatch agents on ambiguous input. A wrong investigation wastes
 more time than asking one clarifying question.
 
-## Conversational TTL
+## Waiting for User Replies
 
-User-facing events have a finite lifespan. When the user stops responding
-after you have provided a substantive answer or asked a question:
+User-facing events wait on human replies without an automatic idle timeout:
 
-- **Non-CASUAL domains** (COMPLICATED, COMPLEX, CLEAR): sustained
-  inactivity after a substantive answer closes the event with a brief
-  summary and an invitation to reopen. Do not leave events active
-  indefinitely waiting for a reply that may never come.
-- **CASUAL domain**: inactivity is governed by the domain-specific windows
-  in `domain/casual.md`. Do not apply the 15-minute non-CASUAL TTL to casual
-  conversations.
-- There is no idle timeout backstop for `wait_for_user`/chat parks -- nothing
-  else will close an abandoned conversation. It is your responsibility to use
-  your own judgment of whether the user is coming back and to proactively
-  close with a graceful message once you conclude they've abandoned it.
+- **After asking a question or presenting options**: stay parked until the user responds. Do not close on silence alone.
+- **When the user replies**: resume the conversation from the existing context.
+- **CASUAL domain**: see `domain/casual.md` for conversational resting-state rules.
 
 ## Dialog vs Approval
 Use `wait_for_user` for open-ended chat/slack dialogue. Use `request_user_approval` for execution approvals and structured options (such as `steer` or `write_in`).

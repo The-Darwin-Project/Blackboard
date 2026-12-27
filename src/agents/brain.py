@@ -369,6 +369,7 @@ from .dispatch import dispatch_to_agent, send_cancel, RETRYABLE_SENTINEL
 from .pod_poison import DispatchMeta, MAX_POISON_RECYCLES, POISON_RECYCLE_DELAY_S, POISON_PRUNE_FALLBACK_DELAY_S, MAX_TRACKED_EVENTS
 from .event_state_tail import format_event_state_tail
 from .tenant_tail import event_session_tenant_kwargs, format_tenant_overlay, is_cross_event_visible, is_private_casual_general
+from .tool_gates import INFRA_DEFER_MARKER, NON_AGENT_ACTORS
 from .prefix_builder import (
     GLOBAL_CORE_EXTRA_PATHS,
     build_global_core_si,
@@ -2814,22 +2815,30 @@ class Brain:
 
             # Determine defer-wake state ONCE before the iterative loop.
             # Persists across iterations so tool stripping survives lookup re-invocations.
-            # Uses defer-vs-route timestamp comparison so intermediate turns (brain.think,
-            # brain.wait from intermediate phase during deferral) don't break detection.
-            last_defer = next(
-                (t for t in reversed(event.conversation)
-                 if t.actor == "brain" and t.action == "defer"),
-                None,
+            # Index-based scan avoids timestamp ties/skew and ignores stale defers
+            # superseded by a brain.route or terminal agent turn while preserving
+            # StateWatcher system.notification wakes (do NOT use _is_participant_turn).
+            last_defer_idx = next(
+                (
+                    i
+                    for i in range(len(event.conversation) - 1, -1, -1)
+                    if event.conversation[i].actor == "brain"
+                    and event.conversation[i].action == "defer"
+                ),
+                -1,
             )
-            last_route = next(
-                (t for t in reversed(event.conversation)
-                 if t.actor == "brain" and t.action == "route"),
-                None,
-            )
-            is_defer_wake = bool(
-                last_defer
-                and (not last_route or last_defer.timestamp > last_route.timestamp)
-            )
+            if last_defer_idx < 0:
+                is_defer_wake = False
+            else:
+                is_defer_wake = not any(
+                    (t.actor == "brain" and t.action == "route")
+                    or t.actor in ("user", "headhunter")
+                    or (
+                        t.actor not in NON_AGENT_ACTORS
+                        and t.action in ("execute", "plan", "error", "question", "busy", "cancel")
+                    )
+                    for t in event.conversation[last_defer_idx + 1:]
+                )
 
             # Iterative LLM loop -- re-invokes when a tool (e.g., lookup_service)
             # returns True, meaning the LLM needs to make a follow-up decision.
@@ -6048,6 +6057,7 @@ class Brain:
                 if result == RETRYABLE_SENTINEL:
                     logger.info("Wake task retryable error for %s, skipping re-entry", event_id)
                     self._release_task_state(event_id)
+                    await self._clear_deferred_on_agent_completion(event_id)
                     return
 
                 if session_id:
@@ -6073,6 +6083,7 @@ class Brain:
                     if isinstance(result_data, dict) and result_data.get("type") == "agent_busy":
                         logger.warning("Wake task: agent %s busy for %s", role, event_id)
                         self._release_task_state(event_id)
+                        await self._clear_deferred_on_agent_completion(event_id)
                         return
                 except (json.JSONDecodeError, TypeError):
                     pass
@@ -6085,6 +6096,7 @@ class Brain:
                     )
                     await self._append_and_broadcast(event_id, turn)
                     self._release_task_state(event_id)
+                    await self._clear_deferred_on_agent_completion(event_id)
                     return
 
                 # WARNING: If WAKE_REGISTER_MODES ever includes "message", this needs
@@ -6097,6 +6109,7 @@ class Brain:
                 )
                 await self._append_and_broadcast(event_id, turn)
                 self._release_task_state(event_id)
+                await self._clear_deferred_on_agent_completion(event_id)
                 logger.info("Wake task completed: %s for %s", role, event_id)
 
                 await self.blackboard.stamp_event(event_id, last_completed_at=time.time())
@@ -6115,6 +6128,7 @@ class Brain:
                 )
                 await self._append_and_broadcast(event_id, turn)
                 self._release_task_state(event_id)
+                await self._clear_deferred_on_agent_completion(event_id)
             finally:
                 # Safety net — same pattern as _run_agent_task finally.
                 # Catches CancelledError (BaseException, not caught by except Exception).
@@ -6143,21 +6157,26 @@ class Brain:
 
         Verified (codereview follow-up, not just asserted): a failed defer_event call
         never transitions the event's status to DEFERRED (that write is inside the
-        handler this call never reached) -- the event's status stays whatever it was
-        before this dispatch attempt (ACTIVE, since _run_agent_task only runs for
-        active events). _scan_active_for_reconcile's active-events loop (every 5s) has
+        handler this call never reached). Callers clear any prior stale DEFERRED
+        state first via _clear_deferred_on_agent_completion(), so if this defer
+        fails, the event remains ACTIVE for ResyncTrigger rediscovery.
+        _scan_active_for_reconcile's active-events loop (every 5s) has
         no path that skips a still-ACTIVE event with no running task in _active_tasks
         (Guard 1 only special-cases events WITH a live task; this one's task already
         finished by the time the scan runs, per _release_task_state in the finally
         block) -- it falls through to the default "active, no task running" handling
         and gets appended to to_enqueue. Rediscovery does NOT depend on any state this
-        failed call would have written; only on the event remaining ACTIVE, which it
-        already is by construction. See src/scheduling/triggers.py ResyncTrigger and
-        brain.py _scan_active_for_reconcile.
+        failed call would have written; only on the event remaining ACTIVE, which
+        callers ensure before invoking this helper. See src/scheduling/triggers.py
+        ResyncTrigger and brain.py _scan_active_for_reconcile.
         """
+        marked_reason = (
+            reason if reason.startswith(INFRA_DEFER_MARKER)
+            else f"{INFRA_DEFER_MARKER} {reason}"
+        )
         try:
             await self.execute_tool_locked(
-                event_id, "defer_event", {"delay_seconds": delay_seconds, "reason": reason},
+                event_id, "defer_event", {"delay_seconds": delay_seconds, "reason": marked_reason},
             )
             return True
         except Exception:
@@ -6359,6 +6378,7 @@ class Brain:
             
         delay = POISON_PRUNE_FALLBACK_DELAY_S if used_prune else POISON_RECYCLE_DELAY_S
         self._poison_recycle_until[event_id] = time.monotonic() + delay
+        await self._clear_deferred_on_agent_completion(event_id)
         await self._defer_event_safely(event_id, delay, f"Poisoned pod recycle ({strike}/{MAX_POISON_RECYCLES})")
 
 
@@ -6383,6 +6403,8 @@ class Brain:
             event_id, agent_name, action, thoughts,
             requesting_agent=requesting_agent, parallel=parallel,
         )
+        if not parallel:
+            await self._clear_deferred_on_agent_completion(event_id)
         await self._reenqueue_if_open(event_id)
 
     async def _consume_jenkins_retrigger_signal(self, event_id: str, agent_name: str, fm: dict) -> None:
@@ -6843,6 +6865,7 @@ class Brain:
                             event_id, type(exc).__name__,
                         )
                         self._release_task_state(event_id)
+                        await self._clear_deferred_on_agent_completion(event_id)
                         streak = self._agent_error_streak.get(event_id, 0) + 1
                         self._agent_error_streak[event_id] = streak
                         backoff = min(300, AGENT_ERROR_BACKOFF_SECONDS * streak)
@@ -6900,9 +6923,10 @@ class Brain:
                     await self._emit_executive_pulse(event_id, [("dispatcher:paused", "system")])
                 except Exception:
                     logger.debug("Dispatcher turn write failed for %s, continuing", event_id)
-                await self.execute_tool_locked(
-                    event_id, "defer_event",
-                    {"reason": "Agent returned retryable error", "delay_seconds": 30},
+                self._release_task_state(event_id)
+                await self._clear_deferred_on_agent_completion(event_id)
+                await self._defer_event_safely(
+                    event_id, 30, "Agent returned retryable error",
                 )
                 return
 
@@ -6962,6 +6986,7 @@ class Brain:
                         close_reason="error",
                     )
                     return
+                await self._clear_deferred_on_agent_completion(event_id)
                 if streak == 1:
                     await self._reenqueue_if_open(event_id)
                 else:
@@ -7019,6 +7044,7 @@ class Brain:
                     )
                     if not parallel:
                         self._release_task_state(event_id)
+                        await self._clear_deferred_on_agent_completion(event_id)
                     self._last_processed[event_id] = time.time()
                     if routing_turn_num:
                         await self.blackboard.mark_turn_status(
@@ -7042,6 +7068,9 @@ class Brain:
 
             if is_cancel:
                 return
+
+            if not parallel:
+                await self._clear_deferred_on_agent_completion(event_id)
 
             if routing_turn_num:
                 await self.blackboard.mark_turn_status(
@@ -7071,6 +7100,7 @@ class Brain:
             await self._append_and_broadcast(event_id, turn)
             if not parallel:
                 self._release_task_state(event_id)
+                await self._clear_deferred_on_agent_completion(event_id)
             if routing_turn_num:
                 await self.blackboard.mark_turn_status(
                     event_id, routing_turn_num, MessageStatus.EVALUATED
@@ -7333,6 +7363,10 @@ class Brain:
         """True if an agent task is actively running for this event."""
         task = self._active_tasks.get(event_id)
         return task is not None and not task.done()
+
+    def is_waiting_for_user(self, event_id: str) -> bool:
+        """True if this event is currently parked waiting for user input."""
+        return event_id in self._waiting_for_user
 
     def last_processed_time(self, event_id: str) -> float:
         """Timestamp of last processing for this event. Returns current time if unknown."""
@@ -8685,6 +8719,63 @@ class Brain:
         if self._scheduler:
             self._scheduler.enqueue(event_id)
         return True
+
+    async def _clear_deferred_on_agent_completion(self, event_id: str) -> bool:
+        """Clear stale DEFERRED state when an agent completes before defer expiry.
+
+        Kept off _event_locks[event_id] to avoid deadlocking against cancel_active_task.
+        Non-fatal: Redis errors are logged and swallowed so completion paths still
+        release state and re-enqueue without appending a spurious agent.error turn.
+        """
+        self._defer_wake_events.discard(event_id)
+        try:
+            evt = await self.blackboard.get_event(event_id)
+            if not evt or getattr(evt, "status", None) != EventStatus.DEFERRED:
+                return False
+            transitioned = await self.blackboard.transition_event_status(
+                event_id, "deferred", EventStatus.ACTIVE,
+            )
+            if transitioned is True:
+                refreshed = await self.blackboard.get_event(event_id)
+                if refreshed is not None and getattr(refreshed, "status", None) != EventStatus.ACTIVE:
+                    logger.debug(
+                        "Skipped deferred cleanup for %s: status changed to %s after CAS",
+                        event_id, getattr(refreshed, "status", None),
+                    )
+                    return True
+                redis = getattr(self.blackboard, "redis", None)
+                if redis is not None:
+                    try:
+                        await redis.delete(f"{self.blackboard.EVENT_PREFIX}{event_id}:defer_until")
+                    except Exception as exc:
+                        logger.warning(
+                            "Failed to delete defer_until key for %s: %s",
+                            event_id, type(exc).__name__,
+                        )
+                if self._state_watcher:
+                    try:
+                        self._state_watcher.cancel(event_id)
+                    except Exception as exc:
+                        logger.warning(
+                            "Failed to cancel state watcher for %s: %s",
+                            event_id, type(exc).__name__,
+                        )
+                try:
+                    await self._broadcast({
+                        "type": "event_status_changed",
+                        "event_id": event_id,
+                        "status": EventStatus.ACTIVE.value,
+                    })
+                except Exception as exc:
+                    logger.warning(
+                        "Failed to broadcast active status for %s: %s",
+                        event_id, type(exc).__name__,
+                    )
+                return True
+            return False
+        except Exception as exc:
+            logger.warning("Failed to clear deferred state for %s: %s", event_id, type(exc).__name__)
+            return False
 
     async def _on_subscription_state_change(self, event_id: str, old_state, new_state, spec) -> None:
         """Hook for StateWatcher: wake deferred event with structured notification."""

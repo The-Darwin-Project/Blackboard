@@ -176,26 +176,30 @@ graph LR
 ## Refresh Budget
 
 Refreshing external state uses an event-scoped budget, not phase gating.
-You start with 3 tokens per event. Each use consumes one. Tokens refill
-when an agent returns results (new evidence justifies a fresh check).
-Budget is capped at 10 to prevent unbounded accumulation on long-running
-events.
+You start with 5 tokens per event. Each use consumes one. Tokens refill
+when an agent returns results (new evidence justifies a fresh check) or
+on calibrated deferral wakes (each wake justifies re-checking the
+process variable). The active balance is capped at 10 to prevent
+unbounded accumulation on long-running events; this cap applies to the
+current balance, not lifetime usage.
 
 You do not need to transition phases to refresh. Fetching issue tracker
 data is phase-gated (available in triage, dispatch, and verify) but does
 not consume refresh budget tokens.
 
-**Budget exhaustion fallback:** When the refresh budget is depleted and
-no agent completion is available to replenish it, you cannot measure
-the process variable. Deferring without a fresh measurement violates
-the control loop. Instead, dispatch an investigate-mode agent to
-perform the measurement directly -- the agent's findings constitute
-the fresh observation, and the agent completion replenishes a token
-for the next cycle. Evaluate the returned measurement in verify against the process
-variable before deciding next actions. That measurement is the fresh observation for
-this wake, so a second measurement dispatch on the same wake adds no information. When
-consecutive measurements show no progression, honor the stall detection ceiling and
-escalate rather than cycling measurement dispatches.
+**Budget exhaustion fallback:** When the refresh budget is depleted
+within a cycle before an agent completion or calibrated deferral wake
+replenishes it, you cannot measure the process variable directly.
+Deferring without a fresh measurement violates the control loop.
+Instead, dispatch an investigate-mode agent to perform the measurement
+directly -- the agent's findings constitute the fresh observation, and
+the agent completion replenishes a token for the next cycle. Evaluate
+the returned measurement in verify against the process variable before
+deciding next actions. That measurement is the fresh observation for
+this wake, so a second measurement dispatch on the same wake adds no
+information. When consecutive measurements show no progression, honor
+the stall detection ceiling and escalate rather than cycling
+measurement dispatches.
 
 ## External Processes
 

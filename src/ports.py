@@ -53,11 +53,13 @@ class BrainLifecyclePort(Protocol):
 class BrainIntrospectionPort(Protocol):
     """Adapter-facing port for reading Brain state without mutation.
 
-    Covers the 5 read-only queries LiveAPIAdapter needs for stale-event
+    Covers the 8 read-only queries LiveAPIAdapter needs for stale-event
     detection, skill manifest generation, and meta-event gating.
     """
 
     def is_task_running(self, event_id: str) -> bool: ...
+
+    def is_waiting_for_user(self, event_id: str) -> bool: ...
 
     def last_processed_time(self, event_id: str) -> float: ...
 

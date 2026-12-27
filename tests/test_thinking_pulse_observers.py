@@ -174,6 +174,124 @@ class TestPulseHistoryThinkingTally:
         a._blackboard.get_event = AsyncMock(return_value=None)
         assert "Thinking pulses: 0" in await a._tool_get_pulse_history("evt-1", 10)
 
+
+class TestPulseHistoryWaitStateAndFetchCount:
+    """T-10, T-13 (step-3 / #367): single get_event fetch across tenancy modes,
+    current status/wait-state reporting, and no stale active defer reason."""
+
+    @staticmethod
+    def _adapter(event):
+        a = LiveAPIAdapter.__new__(LiveAPIAdapter)
+        a._pulse_tracker = MagicMock()
+        a._pulse_tracker.get_batches = AsyncMock(return_value=[
+            {"timestamp": time.time(), "pulses": [{"neuron_id": "tool:defer_event", "neuron_type": "tool"}]},
+        ])
+        a._blackboard = MagicMock()
+        a._blackboard.get_event = AsyncMock(return_value=event)
+        return a
+
+    @pytest.mark.asyncio
+    async def test_get_event_called_once_with_tenancy_disabled(self, monkeypatch):
+        from src.models import ConversationTurn, EventDocument, EventEvidence, EventInput, EventStatus
+        event = EventDocument(
+            id="evt-1", source="headhunter", status=EventStatus.DEFERRED, brain_phase="verify", service="svc",
+            event=EventInput(reason="r", evidence=EventEvidence(display_text="d", source_type="headhunter", domain="complicated", severity="info")),
+            conversation=[ConversationTurn(turn=1, actor="brain", action="defer", thoughts="Deferring event for 300s: waiting CI")],
+        )
+        a = self._adapter(event)
+        monkeypatch.setattr("src.iam.runtime.is_tenancy_enforced", lambda: False)
+
+        out = await a._tool_get_pulse_history("evt-1", 10)
+
+        assert a._blackboard.get_event.await_count == 1
+        assert "deferred" in out.lower()
+        assert "Last defer reason: waiting CI" in out
+
+    @pytest.mark.asyncio
+    async def test_get_event_called_once_with_tenancy_enabled(self, monkeypatch):
+        from src.models import ConversationTurn, EventDocument, EventEvidence, EventInput, EventStatus
+        event = EventDocument(
+            id="evt-1", source="headhunter", status=EventStatus.DEFERRED, brain_phase="verify", service="svc",
+            workspace_scope="global",
+            event=EventInput(reason="r", evidence=EventEvidence(display_text="d", source_type="headhunter", domain="complicated", severity="info")),
+            conversation=[ConversationTurn(turn=1, actor="brain", action="defer", thoughts="Deferring event for 300s: waiting CI")],
+        )
+        a = self._adapter(event)
+        monkeypatch.setattr("src.iam.runtime.is_tenancy_enforced", lambda: True)
+
+        out = await a._tool_get_pulse_history("evt-1", 10)
+
+        assert a._blackboard.get_event.await_count == 1
+        assert "Last defer reason: waiting CI" in out
+
+    @pytest.mark.asyncio
+    async def test_private_event_suppressed_with_tenancy_enabled(self, monkeypatch):
+        from src.models import EventDocument, EventEvidence, EventInput, EventStatus
+        priv = EventDocument(
+            id="evt-priv", source="chat", status=EventStatus.ACTIVE, brain_phase="triage", service="svc",
+            workspace_scope="private",
+            event=EventInput(reason="r", evidence=EventEvidence(display_text="d", source_type="chat", domain="casual", severity="info")),
+            conversation=[],
+        )
+        a = self._adapter(priv)
+        monkeypatch.setattr("src.iam.runtime.is_tenancy_enforced", lambda: True)
+
+        out = await a._tool_get_pulse_history("evt-priv", 10)
+
+        assert out == "No pulse batches for evt-priv in last 10 minutes."
+        assert a._blackboard.get_event.await_count == 1
+
+    @pytest.mark.asyncio
+    async def test_get_event_none_preserved(self, monkeypatch):
+        a = self._adapter(None)
+        monkeypatch.setattr("src.iam.runtime.is_tenancy_enforced", lambda: False)
+
+        out = await a._tool_get_pulse_history("evt-missing", 10)
+
+        assert "Pulse history for evt-missing" in out
+        assert "Last defer reason:" not in out
+        assert a._blackboard.get_event.await_count == 1
+
+    @pytest.mark.asyncio
+    async def test_parked_on_user_with_prior_defer_omits_stale_defer_reason(self, monkeypatch):
+        from src.models import ConversationTurn, EventDocument, EventEvidence, EventInput, EventStatus
+        event = EventDocument(
+            id="evt-wait", source="headhunter", status=EventStatus.ACTIVE, brain_phase="verify", service="svc",
+            event=EventInput(reason="r", evidence=EventEvidence(display_text="d", source_type="headhunter", domain="complicated", severity="info")),
+            conversation=[
+                ConversationTurn(turn=1, actor="brain", action="defer", thoughts="Deferring event for 300s: stale reason"),
+                ConversationTurn(turn=2, actor="brain", action="wait", thoughts="Need user input", waitingFor="user"),
+            ],
+        )
+        a = self._adapter(event)
+        monkeypatch.setattr("src.iam.runtime.is_tenancy_enforced", lambda: False)
+
+        out = await a._tool_get_pulse_history("evt-wait", 10)
+
+        assert "waiting_for_user" in out.lower()
+        assert "Last defer reason:" not in out
+        assert "stale reason" not in out
+
+    @pytest.mark.asyncio
+    async def test_waiting_approval_and_active_non_deferred_omit_stale_defer_reason(self, monkeypatch):
+        from src.models import ConversationTurn, EventDocument, EventEvidence, EventInput, EventStatus
+        for status, expected in ((EventStatus.WAITING_APPROVAL, "waiting_approval"), (EventStatus.ACTIVE, "active")):
+            event = EventDocument(
+                id="evt-x", source="headhunter", status=status, brain_phase="verify", service="svc",
+                event=EventInput(reason="r", evidence=EventEvidence(display_text="d", source_type="headhunter", domain="complicated", severity="info")),
+                conversation=[
+                    ConversationTurn(turn=1, actor="brain", action="defer", thoughts="Deferring event for 300s: old defer"),
+                ],
+            )
+            a = self._adapter(event)
+            monkeypatch.setattr("src.iam.runtime.is_tenancy_enforced", lambda: False)
+
+            out = await a._tool_get_pulse_history("evt-x", 10)
+
+            assert expected in out.lower()
+            assert "Last defer reason:" not in out
+            assert "old defer" not in out
+
 # ---------------------------------------------------------------------------
 # T-9d: End-to-end recall drain logic
 # ---------------------------------------------------------------------------

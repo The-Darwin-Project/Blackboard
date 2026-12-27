@@ -1134,3 +1134,74 @@ class TestIssue349ReviewNotesOnDeferWake:
                 assert n == 0 or lines[n - 1].strip() in ("", "---"), (
                     f"{rel[-1]}:{n + 1} heading lacks a blank line before: {heading!r}"
                 )
+
+
+class TestATDDVmer3180RefreshBudgetProbe:
+    """T-9 (step-2 / #371): Section-scoped contract probe for always/09-phase-lifecycle.md
+    § Refresh Budget — 5 initial tokens, active balance cap 10, deferral-wake replenishment,
+    and preserved TestVmer2409 control-loop / zero-tool / zero-timing invariants."""
+
+    def test_t9_refresh_budget_section_syncs_five_tokens_cap_ten_and_defer_refill(self, loader):
+        """Given the Refresh Budget guidance in always/09-phase-lifecycle.md
+        When audited as an isolated section
+        Then it specifies 5 initial tokens (no stale '3 tokens'), active cap 10,
+        deferral-wake replenishment alongside agent completions, coherent fallback prose,
+        zero tool names, zero duration literals, and preserves TestVmer2409 invariants."""
+        sec = _section(_skill(loader, "always/09-phase-lifecycle.md"), "## Refresh Budget")
+        low = " ".join(sec.lower().split())
+
+        assert "5 tokens" in low, "Refresh Budget must state 5 initial tokens"
+        assert "3 tokens" not in low, "Stale '3 tokens' wording must be removed"
+        assert "10" in low and "cap" in low and ("active" in low or "balance" in low), (
+            "Refresh Budget must document active balance cap of 10"
+        )
+        assert ("replenish" in low or "refill" in low) and re.search(
+            r"defer\w*\s+wake|calibrated\s+defer\w*", low
+        ), "Refresh Budget must document replenishment on calibrated deferral wakes"
+        assert "agent" in low and ("returns results" in low or "completion" in low), (
+            "Refresh Budget must retain agent completion replenishment"
+        )
+        assert "when the refresh budget is depleted and no agent completion is available to replenish it" not in low, (
+            "Budget exhaustion fallback must cohere with deferral-wake replenishment"
+        )
+
+        # Preserve TestVmer2409 control-loop principles and bans.
+        assert "a second measurement dispatch on the same wake adds no information" in low
+        assert "honor the stall detection ceiling" in low
+        assert "maximum 1" not in low and "fallback measurement dispatch per" not in low
+        TestVmer2409KargoSystemicConsolidationAndTsGuardProbe._assert_no_hardcoded_timing(
+            "09-phase-lifecycle Refresh Budget", sec
+        )
+        assert TestVmer2409KargoSystemicConsolidationAndTsGuardProbe._TOOL_RE.findall(sec) == []
+
+
+class TestATDDVmer3180UserWaitDeadProseProbe:
+    """T-14 (step-3 / #367): Unreachable 'proactively close' / 'as abandoned' prose and
+    domain/casual.md AutoClose Mermaid node must be removed while keeping locked contracts."""
+
+    @pytest.mark.parametrize("skill_path", [
+        "source/chat.md",
+        "source/_user-conversational.md",
+        "close/when-to-close.md",
+        "domain/casual.md",
+    ])
+    def test_t14_no_proactively_close_or_abandoned_prose(self, loader, skill_path):
+        low = " ".join(_skill(loader, skill_path).lower().split())
+        assert "proactively close" not in low, f"{skill_path} must not contain 'proactively close'"
+        assert "as abandoned" not in low, f"{skill_path} must not contain 'as abandoned'"
+
+    def test_t14_casual_omits_autoclose_node_and_preserves_park_edge(self, loader):
+        body = _skill(loader, "domain/casual.md")
+        assert "AutoClose" not in body
+        assert 'Greet["Read the room, respond conversationally"] --> Park["Park: wait for user"]' in body
+
+    def test_t14_preserves_dialog_vs_approval_and_close_gates(self, loader):
+        conv = _skill(loader, "source/_user-conversational.md")
+        assert "## Dialog vs Approval" in conv
+        assert "steer" in conv and "write_in" in conv
+
+        close = _skill(loader, "close/when-to-close.md")
+        assert close.index("## Deflection Closure Gate") < close.index("## Domain-Gated Close Criteria")
+        assert "## Closure Reason Turn" in close
+        assert "ci_gating" in close
+        assert "**CHAOTIC**" in close and "**CASUAL**" in close

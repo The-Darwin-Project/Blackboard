@@ -105,6 +105,7 @@ from ..utils.jarvis_ack import (
 if TYPE_CHECKING:
     from ..agents.archivist import Archivist
     from ..memory.pulse_tracker import PulseTracker
+    from ..models import EventDocument
     from ..ports import BrainIntrospectionPort, BrainLifecyclePort
     from ..state.blackboard import BlackboardState
 
@@ -155,6 +156,95 @@ _RESUME_REFS = _build_skill_refs(["shared-context", "darwin-ecosystem"])
 # Overall bound for connect+send of a stabilization handoff prompt (seconds).
 # Sized above _connect()'s internal 15s open + 5s setup budget so slow connects are not torn down mid-send.
 _STABILIZATION_WATCH_TIMEOUT_S = 30.0
+_UNSET = object()
+
+
+_INFRA_ACTORS = frozenset({"jarvis", "system", "dispatcher"})
+
+
+def _normalize_status(event: Any) -> str:
+    raw_status = getattr(event, "status", "")
+    return (raw_status.value if hasattr(raw_status, "value") else str(raw_status)).lower()
+
+
+def _is_numeric_timestamp(value: Any) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+
+def _sanitize_inline_text(text: str, limit: int | None = None) -> str:
+    """Redact PII before collapsing whitespace/newlines and optional slicing."""
+    redacted = " ".join(_redact_pii(text).split())
+    return redacted[:limit] if limit is not None else redacted
+
+
+def _format_event_summary_prefix(
+    eid_str: str,
+    event: Any,
+    status_val: str,
+    elapsed: int,
+    defer_count: int,
+    defer_total_s: int,
+) -> str:
+    return (
+        f"- {eid_str}: phase={_resolve_phase(event.brain_phase)}, status={status_val}, "
+        f"age={elapsed}m, defers={defer_count}, defer_total={defer_total_s // 60}m"
+    )
+
+
+def _find_wait_turn(event: EventDocument | None, wait_state: str) -> Any | None:
+    """Return the latest non-infra wait/approval turn matching wait_state."""
+    for turn in reversed(getattr(event, "conversation", None) or []):
+        actor = getattr(turn, "actor", None)
+        if actor in _INFRA_ACTORS:
+            continue
+        if wait_state == "waiting_approval":
+            if actor == "brain" and getattr(turn, "action", None) == "request_approval":
+                return turn
+        elif (
+            actor == "brain"
+            and getattr(turn, "action", None) in ("wait", "response")
+            and getattr(turn, "waitingFor", None) == "user"
+        ):
+            return turn
+        break
+    return None
+
+
+def _resolve_user_wait_state(
+    event: EventDocument | None,
+    brain: BrainIntrospectionPort | None,
+) -> str | None:
+    """Return 'waiting_approval', 'waiting_for_user', or None via BrainIntrospectionPort and turn state."""
+    if event is None:
+        return None
+    status_val = _normalize_status(event)
+    if status_val in ("closed", "resolved"):
+        return None
+    if status_val == "waiting_approval":
+        return "waiting_approval"
+    if brain is not None and getattr(brain, "is_waiting_for_user", None):
+        try:
+            if brain.is_waiting_for_user(event.id) is True:
+                return "waiting_for_user"
+        except Exception as exc:
+            logger.debug(
+                "is_waiting_for_user failed for %s: %s",
+                getattr(event, "id", "?"),
+                type(exc).__name__,
+            )
+    if _find_wait_turn(event, "waiting_for_user") is not None:
+        return "waiting_for_user"
+    return None
+
+
+def _is_jarvis_visible(event: Any, iam_on: bool) -> bool:
+    """Return True when JARVIS is allowed to observe this event."""
+    if event is None:
+        return False
+    if iam_on:
+        from ..iam.authz_tenancy import infer_tenant_stamp
+        return infer_tenant_stamp(event).workspace_scope == "global"
+    return getattr(event, "workspace_scope", None) not in ("private", "team")
 
 
 def _is_private_event(event: Any) -> bool:
@@ -944,6 +1034,7 @@ class LiveAPIAdapter:
                         pass
 
                     result = await self._handle_tool_call(fc_name, args)
+                    redacted_result = _redact_pii(result) if result else ""
 
                     try:
                         await self._broadcast({
@@ -951,14 +1042,14 @@ class LiveAPIAdapter:
                             "event_id": tool_eid,
                             "content_type": "tool_result",
                             "tool": fc_name,
-                            "result_preview": result[:300] if result else "",
+                            "result_preview": redacted_result[:300] if redacted_result else "",
                             "timestamp": time.time(),
                         })
                     except Exception:
                         pass
 
                     refs = _build_skill_refs(_TOOL_SKILL_MAP.get(fc_name, []))
-                    result_with_refs = _redact_pii(f"{refs}{result}" if refs else result)
+                    result_with_refs = f"{refs}{redacted_result}" if refs else redacted_result
                     responses.append(
                         types.FunctionResponse(
                             name=fc_name,
@@ -1161,9 +1252,11 @@ class LiveAPIAdapter:
         if not event_id:
             return "Error: event_id required"
         from ..iam.runtime import is_tenancy_enforced
-        prefetched_event = None
-        if is_tenancy_enforced():
-            if (prefetched_event := await self._blackboard.get_event(event_id)) is not None and _is_private_event(prefetched_event):
+        iam_on = is_tenancy_enforced()
+        prefetched_event = _UNSET
+        if iam_on:
+            prefetched_event = await self._blackboard.get_event(event_id)
+            if prefetched_event is not None and not _is_jarvis_visible(prefetched_event, iam_on):
                 return f"No pulse batches for {event_id} in last {last_n_minutes} minutes."
         since_ts = time.time() - (last_n_minutes * 60)
         since_ms = int(since_ts * 1000)
@@ -1227,16 +1320,31 @@ class LiveAPIAdapter:
             trail_str = ", ".join(f"{t} x{c}" for t, c in tc.most_common(5))
             lines.append(f"Tool trail: [{trail_str}]")
 
-        # Extract last defer reason from event conversation (not pulse batches)
-        event = await self._blackboard.get_event(event_id)
-        last_defer_reason = None
+        # Reuse prefetched event when tenancy check already fetched it (exact 1 get_event call).
+        event = (
+            await self._blackboard.get_event(event_id)
+            if prefetched_event is _UNSET
+            else prefetched_event
+        )
         if event:
-            for turn in reversed(event.conversation):
-                if turn.actor == "brain" and turn.action == "defer":
-                    last_defer_reason = turn.thoughts.split(": ", 1)[-1] if turn.thoughts and ": " in turn.thoughts else (turn.thoughts or "")
-                    break
-        if last_defer_reason:
-            lines.append(f"Last defer reason: {last_defer_reason}")
+            status_val = _normalize_status(event)
+            wait_state = _resolve_user_wait_state(event, getattr(self, "_brain", None))
+            status_label = wait_state if wait_state is not None else (status_val or "unknown")
+            lines.append(f"Current status: {status_label}")
+            if status_val == "deferred" and wait_state is None:
+                last_defer_reason = None
+                for turn in reversed(getattr(event, "conversation", None) or []):
+                    if turn.actor == "brain" and turn.action == "defer":
+                        last_defer_reason = (
+                            turn.thoughts.split(": ", 1)[-1]
+                            if turn.thoughts and ": " in turn.thoughts
+                            else (turn.thoughts or "")
+                        )
+                        break
+                if last_defer_reason:
+                    safe_defer_reason = _sanitize_inline_text(last_defer_reason, 80)
+                    if safe_defer_reason:
+                        lines.append(f"Last defer reason: {safe_defer_reason}")
 
         return "\n".join(lines)
 
@@ -1708,7 +1816,6 @@ class LiveAPIAdapter:
                 self._meta_event_parked_set = frozenset(eid for eid in active_normalized if eid != existing)
                 return None
 
-        from ..iam.authz_tenancy import infer_tenant_stamp
         from ..iam.runtime import is_tenancy_enforced
         iam_on = is_tenancy_enforced()
         summary_lines, visible_active_ids = [], []
@@ -1716,15 +1823,15 @@ class LiveAPIAdapter:
             eid_str = eid.decode("utf-8", errors="replace") if isinstance(eid, bytes) else str(eid)
             event = await self._blackboard.get_event(eid_str)
             if not event: continue
-            if (infer_tenant_stamp(event).workspace_scope != "global") if iam_on else (getattr(event, "workspace_scope", None) in ("private", "team")): continue
+            if not _is_jarvis_visible(event, iam_on): continue
             visible_active_ids.append(eid_str)
             if len(summary_lines) >= 10: continue
             defer_count = 0
             defer_total_s = 0
             last_defer_turn = None
             last_defer_delay = 300
-            for t in event.conversation:
-                if t.action == "defer":
+            for t in event.conversation or []:
+                if t.actor == "brain" and t.action == "defer":
                     defer_count += 1
                     m = _DEFER_DELAY_RE.match(t.thoughts or "")
                     if m:
@@ -1737,21 +1844,40 @@ class LiveAPIAdapter:
                     last_defer_turn = t
                     last_defer_delay = delay
             elapsed = int((time.time() - event.queued_at) / 60) if event.queued_at else 0
-            last_defer = next(
-                (t.thoughts for t in reversed(event.conversation) if t.action == "defer"), ""
+            status_val = _normalize_status(event)
+            brain = getattr(self, "_brain", None)
+            wait_state = _resolve_user_wait_state(event, brain)
+            prefix = _format_event_summary_prefix(
+                eid_str, event, status_val, elapsed, defer_count, defer_total_s,
             )
-            defer_remaining_str = ""
-            if last_defer_turn and hasattr(last_defer_turn, "timestamp") and last_defer_turn.timestamp:
-                remaining = (last_defer_turn.timestamp + last_defer_delay) - time.time()
-                if remaining > 0:
-                    defer_remaining_str = f" | defer_remaining: ~{int(remaining // 60)}m"
-                else:
-                    defer_remaining_str = " | defer_expired"
-            summary_lines.append(
-                f"- {eid_str}: phase={_resolve_phase(event.brain_phase)}, status={event.status.value}, "
-                f"age={elapsed}m, defers={defer_count}, defer_total={defer_total_s // 60}m{defer_remaining_str}, "
-                f"reason: {(last_defer or '')[:80]}"
-            )
+            if wait_state is not None:
+                matched_turn = _find_wait_turn(event, wait_state)
+                wait_ts = getattr(matched_turn, "timestamp", None) if matched_turn else None
+                if not _is_numeric_timestamp(wait_ts):
+                    fallback_ts = (
+                        brain.last_processed_time(eid_str)
+                        if brain is not None and getattr(brain, "last_processed_time", None)
+                        else None
+                    )
+                    wait_ts = fallback_ts if _is_numeric_timestamp(fallback_ts) else None
+                idle_str = f" (idle ~{max(0, int((time.time() - wait_ts) // 60))}m)" if wait_ts is not None else ""
+                raw_summary = (getattr(matched_turn, "thoughts", None) or "") if matched_turn else ""
+                safe_summary = _sanitize_inline_text(raw_summary, 80)
+                summary_part = f", {safe_summary}" if safe_summary else ""
+                summary_lines.append(f"{prefix} | {wait_state}{idle_str}{summary_part}")
+            elif status_val == "deferred":
+                last_defer = (last_defer_turn.thoughts or "") if last_defer_turn else ""
+                defer_remaining_str = ""
+                if last_defer_turn and _is_numeric_timestamp(getattr(last_defer_turn, "timestamp", None)):
+                    remaining = (last_defer_turn.timestamp + last_defer_delay) - time.time()
+                    if remaining > 0:
+                        defer_remaining_str = f" | defer_remaining: ~{int(remaining // 60)}m"
+                    else:
+                        defer_remaining_str = " | defer_expired"
+                safe_reason = _sanitize_inline_text(last_defer, 80)
+                summary_lines.append(f"{prefix}{defer_remaining_str}, reason: {safe_reason}")
+            else:
+                summary_lines.append(prefix)
 
         skill_manifest = ""
         loader = self._brain.get_skill_loader() if self._brain else None
@@ -1772,8 +1898,9 @@ class LiveAPIAdapter:
                 )
                 logger.debug("Skill manifest: %d phases, %d files", len(manifest_lines), file_count)
 
+        safe_event_reason = _sanitize_inline_text(reason) if reason else ""
         preamble = (
-            f"FRIDAY — {reason}\n\n" if reason
+            f"FRIDAY — {safe_event_reason}\n\n" if safe_event_reason
             else "FRIDAY — I've been watching the pulse stream and we've been quiet for a while. "
         )
         display_text = (
@@ -1789,7 +1916,7 @@ class LiveAPIAdapter:
             + "\n4. Alignment — review your available skills above. Did your behavior this session match them? Any gaps worth a GitHub Issue?"
         )
 
-        event_reason = reason or "Periodic system health review during idle"
+        event_reason = safe_event_reason or "Periodic system health review during idle"
 
         from ..models import EventEvidence
         event_id = await self._blackboard.create_event(
@@ -1859,6 +1986,8 @@ class LiveAPIAdapter:
         audit_lines: list[str] = []
         audit_event_ids: list[str] = []
 
+        from ..iam.runtime import is_tenancy_enforced
+        iam_on = is_tenancy_enforced()
         brain = getattr(self, "_brain", None)
         for eid in non_jarvis:
             if brain and hasattr(brain, "is_task_running") and brain.is_task_running(eid):
@@ -1876,7 +2005,11 @@ class LiveAPIAdapter:
                 continue
             if not event:
                 continue
-            if event.status.value == "deferred":
+            if not _is_jarvis_visible(event, iam_on):
+                continue
+            if _normalize_status(event) == "deferred":
+                continue
+            if _resolve_user_wait_state(event, brain) is not None:
                 continue
             domain = (
                 event.event.evidence.brain_domain
@@ -1898,7 +2031,9 @@ class LiveAPIAdapter:
         if not audit_lines:
             return
 
-        audit_msg = "[AUDIT] Events with no pulse beyond threshold:\n" + "\n".join(audit_lines)
+        audit_msg = _redact_pii(
+            "[AUDIT] Events with no pulse beyond threshold:\n" + "\n".join(audit_lines)
+        )
 
         try:
             self._last_pulse_event_id = audit_event_ids[-1]
@@ -1916,7 +2051,10 @@ class LiveAPIAdapter:
         """Two paths: meta-event (events active) or shift-end (no events)."""
         while self._running and self._session:
             await asyncio.sleep(60)
-            await self._check_silent_events()
+            try:
+                await self._check_silent_events()
+            except Exception as e:
+                logger.warning("Silent-event audit failed: %s", type(e).__name__)
             idle_threshold = int(os.getenv("SYSTEM2_IDLE_SECONDS", "120"))
             if not self._last_pulse_time or (time.time() - self._last_pulse_time) <= idle_threshold:
                 continue

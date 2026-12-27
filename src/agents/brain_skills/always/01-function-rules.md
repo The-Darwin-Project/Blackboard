@@ -94,7 +94,8 @@ time on unchanged state.
 
 Refreshing source control and pipeline state is budget-gated, not
 phase-gated. Each refresh consumes a token from your event-scoped budget.
-Tokens refill when an agent returns new evidence.
+Tokens refill when an agent returns new evidence or on calibrated
+deferral wakes.
 
 - After receiving the result, act on the current state, not the stale state.
 - Only works on events that have source control context in their evidence.

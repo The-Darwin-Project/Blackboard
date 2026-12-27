@@ -51,6 +51,13 @@ from src.utils.turn_decay import (  # noqa: F401 (re-exported)
     decay_cutoff_index,
 )
 
+NON_AGENT_ACTORS: tuple[str, ...] = (
+    "brain", "user", "aligner", "headhunter", "jarvis", "dispatcher", "system",
+)
+INFRA_DEFER_MARKER = "[infra]"
+_MIN_REFILL_DEFER_SECONDS = 60
+_DEFER_THOUGHTS_RE = re.compile(r"^Deferring event for (\d+)s:")
+
 
 def _decay_payload_len(turn: object) -> int:
     """Chars of ``turn`` that evidence decay could replace (0 when the turn type never decays).
@@ -97,6 +104,7 @@ class GateContext:
     refresh_budget: int = 0
     refresh_count: int = 0
     agent_completions: int = 0
+    defer_refills: int = 0
     jarvis_already_waiting: bool = False
     jarvis_wait_count: int = 0
     has_dispatch_backpressure: bool = False
@@ -221,7 +229,7 @@ def _pred_domain_complex(ctx: GateContext) -> bool:
         return False
     agent_rounds = sum(
         1 for t in ctx.conversation
-        if t.actor not in ("brain", "user", "aligner", "headhunter", "jarvis", "dispatcher")
+        if t.actor not in NON_AGENT_ACTORS
     )
     return agent_rounds < 4
 
@@ -615,8 +623,15 @@ def _tools_incident_search(_ctx: GateContext) -> set[str]:
     return {"search_open_incidents"}
 
 
+_BUDGETED_REFRESH_TOOLS: frozenset[str] = frozenset({
+    "refresh_gitlab_context",
+    "refresh_kargo_context",
+    "refresh_github_context",
+})
+
+
 def _tools_budget(_ctx: GateContext) -> set[str]:
-    return {"refresh_gitlab_context", "refresh_kargo_context", "refresh_github_context"}
+    return set(_BUDGETED_REFRESH_TOOLS)
 
 
 # Canonical names for the CI/release tools -- single source of truth so gate
@@ -777,10 +792,11 @@ def _msg_phase_incident_search(tool: str, ctx: GateContext) -> str:
 
 
 def _msg_budget_exhausted(tool: str, ctx: GateContext) -> str:
+    total_refills = ctx.agent_completions + ctx.defer_refills
     return (
         f"[GATE] {tool} unavailable. State: refresh budget exhausted "
-        f"({ctx.refresh_count} used, {ctx.agent_completions} refills). "
-        f"Constraint: budget replenishes after agent completion turns."
+        f"({ctx.refresh_count} used, {total_refills} refills). "
+        f"Constraint: budget replenishes after agent completion or deferral turns."
     )
 
 
@@ -798,7 +814,7 @@ def _msg_domain_clear(tool: str, _ctx: GateContext) -> str:
 def _msg_domain_complex(tool: str, ctx: GateContext) -> str:
     agent_rounds = sum(
         1 for t in ctx.conversation
-        if t.actor not in ("brain", "user", "aligner", "headhunter", "jarvis", "dispatcher")
+        if t.actor not in NON_AGENT_ACTORS
     )
     return (
         f"[GATE] {tool} unavailable. State: domain is COMPLEX, {agent_rounds} agent rounds completed. "
@@ -991,7 +1007,7 @@ GATE_REGISTRY: list[GateDefinition] = [
         predicate=_pred_budget_exhausted,
         tools_affected=_tools_budget,
         message=_msg_budget_exhausted,
-        hint="budget replenishes when agent completion turns are present.",
+        hint="budget replenishes when agent completion or deferral turns are present.",
     ),
     GateDefinition(
         gate_id="UNEVALUATED_CLOSE",
@@ -1217,18 +1233,28 @@ def build_gate_context(
     )
     unread = getattr(event, "unread_notes", 0) or 0
 
-    # Budget computation (refresh tools)
-    refresh_tools_budgeted = {"refresh_gitlab_context", "refresh_kargo_context", "refresh_github_context"}
-    refresh_count = sum(
-        1 for t in conversation
-        if t.actor == "brain" and t.waitingFor in refresh_tools_budgeted
-    )
-    agent_completions = sum(
-        1 for t in conversation
-        if t.actor not in ("brain", "user", "aligner", "headhunter", "jarvis", "dispatcher")
-        and t.action in ("execute", "plan")
-    )
-    budget = min(5 + agent_completions, 10) - refresh_count
+    # Budget computation (sequential active token bucket for refresh tools)
+    budget = 5
+    refresh_count = 0
+    agent_completions = 0
+    defer_refills = 0
+    for t in conversation:
+        if t.actor == "brain" and t.waitingFor in _BUDGETED_REFRESH_TOOLS:
+            refresh_count += 1
+            budget = max(0, budget - 1)
+        elif (
+            t.actor not in NON_AGENT_ACTORS
+            and t.action in ("execute", "plan")
+        ):
+            agent_completions += 1
+            budget = min(budget + 1, 10)
+        elif t.actor == "brain" and t.action == "defer":
+            thoughts = t.thoughts or ""
+            if INFRA_DEFER_MARKER not in thoughts:
+                match = _DEFER_THOUGHTS_RE.match(thoughts)
+                if match is None or int(match.group(1)) >= _MIN_REFILL_DEFER_SECONDS:
+                    defer_refills += 1
+                    budget = min(budget + 1, 10)
 
     has_pruned = (
         conversation_has_decayed_turns(conversation)
@@ -1249,6 +1275,7 @@ def build_gate_context(
         refresh_budget=budget,
         refresh_count=refresh_count,
         agent_completions=agent_completions,
+        defer_refills=defer_refills,
         jarvis_already_waiting=jarvis_already_waiting,
         jarvis_wait_count=jarvis_wait_count,
         has_dispatch_backpressure=flags.get("has_dispatch_backpressure", False),
