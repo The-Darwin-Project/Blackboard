@@ -31,6 +31,54 @@ _MAX_EVENTS = 10_000
 _MAX_MODELS_PER_CALLER_PROVIDER = 64
 
 
+def _sanitize_log_field(val: object) -> str:
+    """Strip CR/LF control characters to prevent single-line log injection."""
+    return str(val).replace("\r", "_").replace("\n", "_")
+
+
+def record_and_log_token_usage(
+    meter: "TokenMeter",
+    logger: logging.Logger,
+    caller: str,
+    usage: "TokenUsage | None",
+    event_id: str | None = None,
+    *,
+    provider: str = "",
+    team_id: str | None = None,
+) -> None:
+    """Best-effort token recording and structured INFO cache telemetry logging. Non-fatal on any failure."""
+    if not usage:
+        return
+    try:
+        from .token_attribution import normalize_model_id
+
+        if provider or team_id is not None:
+            meter.record(caller, usage.model_version, usage, event_id, provider=provider, team_id=team_id)
+        else:
+            meter.record(caller, usage.model_version, usage, event_id)
+        in_tok = getattr(usage, "input_tokens", 0) or 0
+        cached_tok = getattr(usage, "cached_tokens", 0) or 0
+        fields = {
+            "caller": _sanitize_log_field(caller),
+            "model": normalize_model_id(getattr(usage, "model_version", None)),
+            "event_id": _sanitize_log_field(event_id) if event_id is not None else None,
+            "provider": _sanitize_log_field(provider),
+            "input_tokens": in_tok,
+            "cached_tokens": cached_tok,
+            "cache_hit_pct": round(cached_tok / in_tok * 100.0, 1) if in_tok > 0 else 0.0,
+            "thinking_tokens": getattr(usage, "thinking_tokens", 0) or 0,
+            "output_tokens": getattr(usage, "output_tokens", 0) or 0,
+        }
+        logger.info(
+            "LLM tokens caller=%(caller)s model=%(model)s provider=%(provider)s event_id=%(event_id)s "
+            "input_tokens=%(input_tokens)d cached_tokens=%(cached_tokens)d cache_hit_pct=%(cache_hit_pct).1f%% "
+            "thinking_tokens=%(thinking_tokens)d output_tokens=%(output_tokens)d",
+            fields, extra=fields,
+        )
+    except Exception:
+        logger.debug("Token recording failed for %s", caller, exc_info=True)
+
+
 class TokenUsageDict(TypedDict, total=False):
     """Frozen schema for drain_event() and snapshot() return values."""
     input_tokens: int

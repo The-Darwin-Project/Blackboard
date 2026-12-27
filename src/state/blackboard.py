@@ -56,7 +56,7 @@ from typing import TYPE_CHECKING, Any, Callable, List, Optional
 
 from redis.exceptions import ResponseError, WatchError
 
-from ..agents.llm.token_attribution import normalize_model_id
+
 
 from ..utils.jira_context import is_valid_jira_key
 from ..utils.vcs_approval import HEX_SHA_RE
@@ -231,7 +231,8 @@ async def persist_hourly_token_usage_to_redis(
         if not isinstance(counts, Mapping):
             continue
         c_part = _sanitize_hourly_field_part(caller, _HOURLY_CALLER_MAX_LEN)
-        m_part = normalize_model_id(model)
+        from ..agents.llm.token_attribution import normalize_model_id
+        m_part = "_other" if model == "_other" else normalize_model_id(model)
         p_part = _sanitize_hourly_field_part(provider, _HOURLY_PROVIDER_MAX_LEN)
         for metric, val in counts.items():
             if metric in _HOURLY_TOKEN_METRICS_SET and _is_valid_token_delta(val):
