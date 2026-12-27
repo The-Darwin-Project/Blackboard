@@ -31,19 +31,31 @@ export interface WorkingSetRefs {
   lastPulse: Map<string, number>;
 }
 
-/** Pre-mount WebGL capability probe; releases healthy scratch contexts immediately. */
-export function probeWebGLAvailability(): boolean {
+/** Pre-mount WebGL capability probe; acquires distinct scratch contexts and releases non-lost ones. */
+export function probeWebGLAvailability(requiredContexts = 3): boolean {
+  const acquired: Array<WebGLRenderingContext | WebGL2RenderingContext> = [];
   try {
-    const canvas = document.createElement('canvas');
-    const gl = (canvas.getContext('webgl2')
-      ?? canvas.getContext('webgl')
-      ?? canvas.getContext('experimental-webgl')) as WebGLRenderingContext | null;
-    if (!gl) return false;
-    if (typeof gl.isContextLost === 'function' && gl.isContextLost()) return false;
-    gl.getExtension?.('WEBGL_lose_context')?.loseContext();
+    for (let i = 0; i < requiredContexts; i++) {
+      const canvas = document.createElement('canvas');
+      const gl = (canvas.getContext('webgl2')
+        ?? canvas.getContext('webgl')
+        ?? canvas.getContext('experimental-webgl')) as WebGLRenderingContext | WebGL2RenderingContext | null;
+      if (!gl) return false;
+      acquired.push(gl);
+    }
+    if (acquired.some((gl) => typeof gl.isContextLost === 'function' && gl.isContextLost())) {
+      return false;
+    }
     return true;
   } catch {
     return false;
+  } finally {
+    for (const gl of acquired) {
+      try {
+        if (typeof gl.isContextLost === 'function' && gl.isContextLost()) continue;
+        gl.getExtension?.('WEBGL_lose_context')?.loseContext();
+      } catch { /* ignore cleanup errors */ }
+    }
   }
 }
 

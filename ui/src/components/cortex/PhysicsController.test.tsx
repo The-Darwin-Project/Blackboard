@@ -100,6 +100,7 @@ function mockSigma(graph: MultiGraph) {
 }
 
 let hiddenState = false;
+let hasFocusSpy: ReturnType<typeof vi.spyOn>;
 
 beforeEach(() => {
   hiddenState = false;
@@ -107,6 +108,7 @@ beforeEach(() => {
     configurable: true,
     get: () => hiddenState,
   });
+  hasFocusSpy = vi.spyOn(document, 'hasFocus').mockReturnValue(true);
 });
 
 afterEach(() => {
@@ -136,11 +138,11 @@ describe('PhysicsController', () => {
     );
 
     expect(raf.pending.size).toBe(1);
-    // First frame seeds lastFrameMs; subsequent frames step physics
+    // First frame seeds lastFrameMs; subsequent >=30ms frames step physics
     raf.step(1000);
-    raf.step(1016);
-    raf.step(1032);
-    raf.step(1048);
+    raf.step(1033);
+    raf.step(1066);
+    raf.step(1099);
 
     const endA = { x: graph.getNodeAttribute('service:a', 'x') as number, y: graph.getNodeAttribute('service:a', 'y') as number };
     expect(Math.hypot(endA.x - startA.x, endA.y - startA.y)).toBeGreaterThan(0);
@@ -202,7 +204,7 @@ describe('PhysicsController', () => {
     );
 
     raf.step(1000);
-    for (let t = 1016; t <= 1160; t += 16) raf.step(t);
+    for (let t = 1033; t <= 1165; t += 33) raf.step(t);
 
     expect(graph.getNodeAttribute('service:a', 'x')).toBe(500);
     expect(graph.getNodeAttribute('service:a', 'y')).toBe(-250);
@@ -235,10 +237,10 @@ describe('PhysicsController', () => {
     expect(graph.getNodeAttribute('service:a', 'x')).toBe(startA.x);
     expect(graph.getNodeAttribute('service:a', 'y')).toBe(startA.y);
 
-    // First post-transition frame resets lastFrameMs; next frame steps smoothly
+    // First post-transition frame resets lastFrameMs; next >=30ms frame steps smoothly
     raf.step(2000);
     expect(scheduleRender).not.toHaveBeenCalled();
-    raf.step(2016);
+    raf.step(2033);
     expect(scheduleRender).toHaveBeenCalledTimes(1);
     const afterX = graph.getNodeAttribute('service:a', 'x') as number;
     const afterY = graph.getNodeAttribute('service:a', 'y') as number;
@@ -264,7 +266,7 @@ describe('PhysicsController', () => {
     );
 
     raf.step(1000);
-    raf.step(1016);
+    raf.step(1033);
     expect(scheduleRender).toHaveBeenCalledTimes(1);
 
     const beforeHide = { x: graph.getNodeAttribute('service:a', 'x') as number, y: graph.getNodeAttribute('service:a', 'y') as number };
@@ -273,12 +275,12 @@ describe('PhysicsController', () => {
     raf.step(10_000);
     expect(scheduleRender).toHaveBeenCalledTimes(1);
 
-    // Return visible after long gap: first frame resets lastFrameMs, next frame steps normally
+    // Return visible after long gap: first frame resets lastFrameMs, next >=30ms frame steps normally
     hiddenState = false;
     document.dispatchEvent(new Event('visibilitychange'));
     raf.step(60_000);
     expect(scheduleRender).toHaveBeenCalledTimes(1);
-    raf.step(60_016);
+    raf.step(60_033);
     expect(scheduleRender).toHaveBeenCalledTimes(2);
     const afterShow = { x: graph.getNodeAttribute('service:a', 'x') as number, y: graph.getNodeAttribute('service:a', 'y') as number };
     expect(Math.hypot(afterShow.x - beforeHide.x, afterShow.y - beforeHide.y)).toBeLessThan(10);
@@ -372,7 +374,7 @@ describe('PhysicsController', () => {
     );
 
     raf.step(5000);
-    raf.step(5016);
+    raf.step(5033);
     const afterReturnA = {
       x: graph.getNodeAttribute('service:a', 'x') as number,
       y: graph.getNodeAttribute('service:a', 'y') as number,
@@ -399,7 +401,7 @@ describe('PhysicsController', () => {
     );
 
     raf.step(1000);
-    raf.step(1016);
+    raf.step(1033);
     const prePauseA = {
       x: graph.getNodeAttribute('service:a', 'x') as number,
       y: graph.getNodeAttribute('service:a', 'y') as number,
@@ -420,7 +422,7 @@ describe('PhysicsController', () => {
     const draggedA = { x: 1200, y: 500 };
     graph.mergeNodeAttributes('service:a', draggedA);
 
-    // Resume motion: first step seeds lastFrameMs, second step integrates from live dragged position
+    // Resume motion: first step seeds lastFrameMs, second >=30ms step integrates from live dragged position
     rerender(
       <PhysicsController
         merged={merged}
@@ -432,7 +434,7 @@ describe('PhysicsController', () => {
     );
 
     raf.step(2000);
-    raf.step(2016);
+    raf.step(2033);
 
     const afterResumeA = {
       x: graph.getNodeAttribute('service:a', 'x') as number,
@@ -441,7 +443,8 @@ describe('PhysicsController', () => {
     const distFromDragged = Math.hypot(afterResumeA.x - draggedA.x, afterResumeA.y - draggedA.y);
     const distFromPrePause = Math.hypot(afterResumeA.x - prePauseA.x, afterResumeA.y - prePauseA.y);
     expect(distFromDragged).toBeGreaterThan(0);
-    expect(distFromDragged).toBeLessThan(35);
+    // Single 33ms step at 30fps moves ~55px under spring force from a 530px drag
+    expect(distFromDragged).toBeLessThan(70);
     expect(distFromPrePause).toBeGreaterThan(400);
   });
 
@@ -463,7 +466,7 @@ describe('PhysicsController', () => {
     );
 
     raf.step(1000);
-    raf.step(1016);
+    raf.step(1033);
     const oldOrbitA = {
       x: graph.getNodeAttribute('service:a', 'x') as number,
       y: graph.getNodeAttribute('service:a', 'y') as number,
@@ -506,10 +509,10 @@ describe('PhysicsController', () => {
     expect(graph.getNodeAttribute('service:a', 'x')).toBe(oldOrbitA.x);
     expect(graph.getNodeAttribute('service:a', 'y')).toBe(oldOrbitA.y);
 
-    // Once transition expires: first frame sets lastFrameMs, second frame steps from nebulae targets
+    // Once transition expires: first frame sets lastFrameMs, second >=30ms frame steps from nebulae targets
     raf.step(3000);
     expect(scheduleRender.mock.calls.length).toBe(renderCallsBeforeSwitch);
-    raf.step(3016);
+    raf.step(3033);
     expect(scheduleRender.mock.calls.length).toBe(renderCallsBeforeSwitch + 1);
 
     const afterSwitchA = {
@@ -670,7 +673,7 @@ describe('PhysicsController', () => {
     );
 
     raf.step(5000);
-    raf.step(5016);
+    raf.step(5033);
     const resumedNewPos = {
       x: freshGraph.getNodeAttribute('lesson:new', 'x') as number,
       y: freshGraph.getNodeAttribute('lesson:new', 'y') as number,
@@ -701,7 +704,7 @@ describe('PhysicsController', () => {
     );
 
     raf.step(1000);
-    raf.step(1016);
+    raf.step(1033);
     expect(stepSpy).toHaveBeenCalledTimes(1);
     expect(scheduleRender).not.toHaveBeenCalled();
     expect(graph.getNodeAttribute('service:a', 'x')).toBe(670);
@@ -709,8 +712,241 @@ describe('PhysicsController', () => {
     stepSpy.mockImplementationOnce(() => new Map([
       ['service:a', { x: 670.2, y: 0 }],
     ]));
-    raf.step(1032);
+    raf.step(1066);
     expect(scheduleRender).toHaveBeenCalledTimes(1);
     expect(graph.getNodeAttribute('service:a', 'x')).toBe(670.2);
+  });
+
+  // T-10: 30fps VSync-safe throttle without resetting accumulator
+  it('Given 60Hz RAF frames, When frames arrive <30ms apart, Then skips them without resetting accumulator and renders twice across [1000,1016,1033,1049,1066]', () => {
+    const raf = createRafHarness();
+    const { merged, graph } = makeMerged();
+    const { scheduleRender } = mockSigma(graph);
+    const wsRef = { current: makeWorkingSet() };
+    const transitionRef = { current: 0 };
+    const stepSpy = vi.spyOn(orbitalPhysics, 'stepPhysicsWorld');
+    const startA = {
+      x: graph.getNodeAttribute('service:a', 'x') as number,
+      y: graph.getNodeAttribute('service:a', 'y') as number,
+    };
+
+    render(
+      <PhysicsController
+        merged={merged}
+        view="orbit"
+        enabled
+        workingSetRef={wsRef}
+        lensTransitionUntilRef={transitionRef}
+      />,
+    );
+
+    // Seed frame
+    raf.step(1000);
+    expect(scheduleRender).not.toHaveBeenCalled();
+
+    // 16ms < 30ms: skipped without resetting lastFrameMs
+    raf.step(1016);
+    expect(scheduleRender).not.toHaveBeenCalled();
+    expect(stepSpy).not.toHaveBeenCalled();
+    expect(graph.getNodeAttribute('service:a', 'x')).toBe(startA.x);
+    expect(graph.getNodeAttribute('service:a', 'y')).toBe(startA.y);
+
+    // 33ms >= 30ms: steps using accumulated dt (~0.033s)
+    raf.step(1033);
+    expect(scheduleRender).toHaveBeenCalledTimes(1);
+    expect(stepSpy).toHaveBeenCalledTimes(1);
+    expect(stepSpy.mock.calls[0][1]).toBeCloseTo(0.033, 3);
+    const posAt1033 = {
+      x: graph.getNodeAttribute('service:a', 'x') as number,
+      y: graph.getNodeAttribute('service:a', 'y') as number,
+    };
+    expect(Math.hypot(posAt1033.x - startA.x, posAt1033.y - startA.y)).toBeGreaterThan(0);
+
+    // 16ms < 30ms: skipped without resetting lastFrameMs
+    raf.step(1049);
+    expect(scheduleRender).toHaveBeenCalledTimes(1);
+    expect(stepSpy).toHaveBeenCalledTimes(1);
+    expect(graph.getNodeAttribute('service:a', 'x')).toBe(posAt1033.x);
+    expect(graph.getNodeAttribute('service:a', 'y')).toBe(posAt1033.y);
+
+    // 33ms >= 30ms: steps again using accumulated dt (~0.033s)
+    raf.step(1066);
+    expect(scheduleRender).toHaveBeenCalledTimes(2);
+    expect(stepSpy).toHaveBeenCalledTimes(2);
+    expect(stepSpy.mock.calls[1][1]).toBeCloseTo(0.033, 3);
+    const posAt1066 = {
+      x: graph.getNodeAttribute('service:a', 'x') as number,
+      y: graph.getNodeAttribute('service:a', 'y') as number,
+    };
+    expect(Math.hypot(posAt1066.x - posAt1033.x, posAt1066.y - posAt1033.y)).toBeGreaterThan(0);
+  });
+
+  // T-11a: Full RAF cancellation on document.hidden and smooth resume
+  it('Given active orbital physics, When document becomes hidden and later visible, Then cancels pending RAF while hidden and resumes smoothly without jump', () => {
+    const raf = createRafHarness();
+    const { merged, graph } = makeMerged();
+    const { scheduleRender } = mockSigma(graph);
+    const wsRef = { current: makeWorkingSet() };
+    const transitionRef = { current: 0 };
+
+    render(
+      <PhysicsController
+        merged={merged}
+        view="orbit"
+        enabled
+        workingSetRef={wsRef}
+        lensTransitionUntilRef={transitionRef}
+      />,
+    );
+
+    raf.step(1000);
+    raf.step(1033);
+    expect(scheduleRender).toHaveBeenCalledTimes(1);
+    const beforeHide = {
+      x: graph.getNodeAttribute('service:a', 'x') as number,
+      y: graph.getNodeAttribute('service:a', 'y') as number,
+    };
+
+    hiddenState = true;
+    document.dispatchEvent(new Event('visibilitychange'));
+    expect(raf.pending.size).toBe(0);
+    expect(raf.cafSpy).toHaveBeenCalled();
+
+    hiddenState = false;
+    document.dispatchEvent(new Event('visibilitychange'));
+    expect(raf.pending.size).toBe(1);
+
+    raf.step(60_000);
+    expect(scheduleRender).toHaveBeenCalledTimes(1);
+    raf.step(60_033);
+    expect(scheduleRender).toHaveBeenCalledTimes(2);
+    const afterShow = {
+      x: graph.getNodeAttribute('service:a', 'x') as number,
+      y: graph.getNodeAttribute('service:a', 'y') as number,
+    };
+    const disp = Math.hypot(afterShow.x - beforeHide.x, afterShow.y - beforeHide.y);
+    expect(disp).toBeGreaterThan(0);
+    expect(disp).toBeLessThan(10);
+  });
+
+  // T-11b: Full RAF cancellation on window.blur and smooth resume on window.focus
+  it('Given active orbital physics, When window blurs and later regains focus, Then cancels pending RAF while blurred and resumes smoothly without jump', () => {
+    const raf = createRafHarness();
+    const { merged, graph } = makeMerged();
+    const { scheduleRender } = mockSigma(graph);
+    const wsRef = { current: makeWorkingSet() };
+    const transitionRef = { current: 0 };
+
+    render(
+      <PhysicsController
+        merged={merged}
+        view="orbit"
+        enabled
+        workingSetRef={wsRef}
+        lensTransitionUntilRef={transitionRef}
+      />,
+    );
+
+    raf.step(1000);
+    raf.step(1033);
+    expect(scheduleRender).toHaveBeenCalledTimes(1);
+    const beforeBlur = {
+      x: graph.getNodeAttribute('service:a', 'x') as number,
+      y: graph.getNodeAttribute('service:a', 'y') as number,
+    };
+
+    hasFocusSpy.mockReturnValue(false);
+    window.dispatchEvent(new Event('blur'));
+    expect(raf.pending.size).toBe(0);
+    expect(raf.cafSpy).toHaveBeenCalled();
+
+    hasFocusSpy.mockReturnValue(true);
+    window.dispatchEvent(new Event('focus'));
+    expect(raf.pending.size).toBe(1);
+
+    raf.step(60_000);
+    expect(scheduleRender).toHaveBeenCalledTimes(1);
+    raf.step(60_033);
+    expect(scheduleRender).toHaveBeenCalledTimes(2);
+    const afterFocus = {
+      x: graph.getNodeAttribute('service:a', 'x') as number,
+      y: graph.getNodeAttribute('service:a', 'y') as number,
+    };
+    const disp = Math.hypot(afterFocus.x - beforeBlur.x, afterFocus.y - beforeBlur.y);
+    expect(disp).toBeGreaterThan(0);
+    expect(disp).toBeLessThan(10);
+  });
+
+  // T-11c: Unfocused initial mount does not schedule RAF until window.focus fires
+  it('Given document is initially unfocused, When PhysicsController mounts, Then schedules zero RAF until window focus fires', () => {
+    hasFocusSpy.mockReturnValue(false);
+    const raf = createRafHarness();
+    const { merged, graph } = makeMerged();
+    const { scheduleRender } = mockSigma(graph);
+    const wsRef = { current: makeWorkingSet() };
+    const transitionRef = { current: 0 };
+
+    render(
+      <PhysicsController
+        merged={merged}
+        view="orbit"
+        enabled
+        workingSetRef={wsRef}
+        lensTransitionUntilRef={transitionRef}
+      />,
+    );
+
+    expect(raf.rafSpy).not.toHaveBeenCalled();
+    expect(raf.pending.size).toBe(0);
+
+    hasFocusSpy.mockReturnValue(true);
+    window.dispatchEvent(new Event('focus'));
+    expect(raf.pending.size).toBe(1);
+
+    raf.step(1000);
+    raf.step(1033);
+    expect(scheduleRender).toHaveBeenCalledTimes(1);
+  });
+
+  // T-13: StrictMode double-mount cleans up visibilitychange, blur, focus listeners and RAF
+  it('Given React StrictMode double-mounts PhysicsController, When it unmounts, Then removes visibilitychange, blur, and focus listeners and cancels RAF cleanly', () => {
+    const raf = createRafHarness();
+    const docAddSpy = vi.spyOn(document, 'addEventListener');
+    const docRemoveSpy = vi.spyOn(document, 'removeEventListener');
+    const winAddSpy = vi.spyOn(window, 'addEventListener');
+    const winRemoveSpy = vi.spyOn(window, 'removeEventListener');
+    const { merged, graph } = makeMerged();
+    mockSigma(graph);
+    const wsRef = { current: makeWorkingSet() };
+    const transitionRef = { current: 0 };
+
+    const { unmount } = render(
+      <StrictMode>
+        <PhysicsController
+          merged={merged}
+          view="orbit"
+          enabled
+          workingSetRef={wsRef}
+          lensTransitionUntilRef={transitionRef}
+        />
+      </StrictMode>,
+    );
+
+    const countEvents = (spy: ReturnType<typeof vi.spyOn>, name: string) =>
+      spy.mock.calls.filter(([t]) => t === name).length;
+
+    expect(countEvents(docAddSpy, 'visibilitychange')).toBe(2);
+    expect(countEvents(docRemoveSpy, 'visibilitychange')).toBe(1);
+    expect(countEvents(winAddSpy, 'blur')).toBe(2);
+    expect(countEvents(winRemoveSpy, 'blur')).toBe(1);
+    expect(countEvents(winAddSpy, 'focus')).toBe(2);
+    expect(countEvents(winRemoveSpy, 'focus')).toBe(1);
+    expect(raf.pending.size).toBe(1);
+
+    unmount();
+    expect(raf.pending.size).toBe(0);
+    expect(countEvents(docRemoveSpy, 'visibilitychange')).toBe(countEvents(docAddSpy, 'visibilitychange'));
+    expect(countEvents(winRemoveSpy, 'blur')).toBe(countEvents(winAddSpy, 'blur'));
+    expect(countEvents(winRemoveSpy, 'focus')).toBe(countEvents(winAddSpy, 'focus'));
   });
 });

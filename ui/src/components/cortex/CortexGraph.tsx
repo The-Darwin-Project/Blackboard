@@ -76,7 +76,7 @@ export default function CortexGraph({
   const workingSetRef = useRef<WorkingSetRefs>({ materializedNodes: new Map(), typeCounts: new Map(), lastPulse: new Map() });
   const physicsWorldRef = useRef<PhysicsWorld>(createPhysicsWorld());
   const lensTransitionUntilRef = useRef(0);
-  const { webglOk, remountCount, remountKey, isRecovering, crashedInBoundary, cancelStableReset, handleContextLost, handleBoundaryCrash, handleRetry } = useWebGLRecovery();
+  const { webglOk, remountCount, remountKey, isRecovering, crashedInBoundary, retryFailCount, cancelStableReset, handleContextLost, handleBoundaryCrash, handleRetry } = useWebGLRecovery();
 
   useEffect(() => {
     const ws = workingSetRef.current;
@@ -96,7 +96,7 @@ export default function CortexGraph({
 
   return (
     <div className={`relative bg-[#080d17] ${className ?? ''}`} style={{ background: '#080d17', width: '100%', height: '100%' }}>
-      {!webglOk || remountCount > MAX_REMOUNTS ? <WebGLFallbackCard onRetry={handleRetry} /> : isRecovering ? (
+      {!webglOk || remountCount > MAX_REMOUNTS ? <WebGLFallbackCard onRetry={handleRetry} retryFailCount={retryFailCount} /> : isRecovering ? (
         <WebGLFallbackCard recovering onRetry={handleRetry} />
       ) : (
         <WebGLErrorBoundary resetKey={remountKey} recovering={crashedInBoundary} onCrash={handleBoundaryCrash} onRetry={handleRetry}>
