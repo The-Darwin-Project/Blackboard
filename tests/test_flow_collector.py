@@ -956,3 +956,494 @@ class TestFlowCollectorVmer2505T18T22:
         assert agg.enmaas_tpm_limit == 2_000_000
         assert agg.claude_token_total_delta == 1500
         assert agg.sidecar_token_total_delta == 1500
+
+
+# =============================================================================
+# 4-Layer ATDD Specification: VMER-2548 Phase 1 Step 2 (T-1, T-2, T-3, T-16, T-17)
+# Hourly Redis token rollup, bounded retry buffer, standalone archivist_worker flush
+# =============================================================================
+
+_EXISTING_FLOW_SNAPSHOT_FIELDS: frozenset[str] = frozenset({
+    "active_events", "active_subscriptions", "active_user_sessions", "aligner_pending",
+    "atdd_cycle_sec", "avg_event_age_sec", "avg_reconcile_ms", "avg_spawn_latency_sec",
+    "brain_token_cached_delta", "brain_token_input_delta", "busy_agents",
+    "claude_token_total_delta", "claude_tpm_limit", "claude_tpm_used", "deferred_events",
+    "dispatch_circuit_breaks", "dispatch_infra_fails", "dispatch_success_rate_pct",
+    "dispatch_total", "enmaas_tpm_limit", "enmaas_tpm_used", "error_count_delta",
+    "gemini_tpm_limit", "gemini_tpm_used", "headhunter_github_breaker",
+    "headhunter_github_pending", "headhunter_gitlab_breaker", "headhunter_gitlab_pending",
+    "headhunter_pending", "idle_agents", "jenkins_breaker_open", "jenkins_pending",
+    "jenkins_view_unhealthy", "peak_pool_utilization_pct", "queue_depth",
+    "quota_shed_tier1_total", "quota_shed_tier2_total", "quota_throttle_delta",
+    "reconcile_count_delta", "sidecar_token_total_delta", "tampering_strikes", "timestamp",
+    "token_cached_delta", "token_calls_delta", "token_input_delta", "token_output_delta",
+    "token_thinking_delta", "token_tool_use_delta", "token_total_cumulative",
+    "token_total_delta", "tpm_limit", "tpm_used", "tpm_utilization_pct",
+    "waiting_approval_events", "wip_available", "wip_by_team", "wip_cap", "wip_used",
+    "wip_utilization_pct",
+})
+
+
+class FakeRedisPipeline:
+    """Async pipeline supporting transaction=True, hincrby, expire(nx=True), and hgetall."""
+
+    def __init__(self, driver: "FakeRedisHashDriver", transaction: bool) -> None:
+        self._driver = driver
+        self._transaction = transaction
+        self._ops: list[tuple[str, tuple[Any, ...], dict[str, Any]]] = []
+
+    async def __aenter__(self) -> "FakeRedisPipeline":
+        return self
+
+    async def __aexit__(self, exc_type, exc, tb) -> None:
+        return None
+
+    def hincrby(self, key: str, field: str, amount: int) -> "FakeRedisPipeline":
+        self._ops.append(("hincrby", (key, field, amount), {}))
+        return self
+
+    def expire(self, key: str, time_s: int, nx: bool = False) -> "FakeRedisPipeline":
+        self._ops.append(("expire", (key, time_s), {"nx": nx}))
+        return self
+
+    def hgetall(self, key: str) -> "FakeRedisPipeline":
+        self._ops.append(("hgetall", (key,), {}))
+        return self
+
+    async def execute(self, *args: Any, **kwargs: Any) -> list[Any]:
+        self._driver.execute_calls += 1
+        if self._driver.fail_predicate is not None and self._driver.fail_predicate(self._ops):
+            raise ConnectionError("simulated Redis outage")
+        results: list[Any] = []
+        for op, op_args, op_kwargs in self._ops:
+            if op == "hincrby":
+                key, field, amount = op_args
+                self._driver.hincrby_calls.append((key, field, amount))
+                bucket = self._driver.hashes.setdefault(key, {})
+                bucket[field] = int(bucket.get(field, 0)) + int(amount)
+                results.append(bucket[field])
+            elif op == "expire":
+                key, time_s = op_args
+                nx = bool(op_kwargs.get("nx", False))
+                self._driver.expire_calls.append((key, time_s, nx))
+                if not nx or key not in self._driver.ttls:
+                    self._driver.ttls[key] = time_s
+                results.append(True)
+            elif op == "hgetall":
+                (key,) = op_args
+                results.append(dict(self._driver.hashes.get(key, {})))
+        return results
+
+
+class FakeRedisHashDriver:
+    """Layer 3 Redis hash driver accepting pipeline(transaction=True) and expire(..., nx=True)."""
+
+    def __init__(self, *, fail_predicate: Any = None) -> None:
+        self.hashes: dict[str, dict[str, Any]] = {}
+        self.ttls: dict[str, int] = {}
+        self.pipeline_calls: list[bool] = []
+        self.expire_calls: list[tuple[str, int, bool]] = []
+        self.hincrby_calls: list[tuple[str, str, int]] = []
+        self.execute_calls = 0
+        self.forbidden_ops: list[str] = []
+        self.fail_predicate = fail_predicate
+
+    def pipeline(self, transaction: bool = True) -> FakeRedisPipeline:
+        self.pipeline_calls.append(transaction)
+        return FakeRedisPipeline(self, transaction=transaction)
+
+    def register_script(self, _script: str) -> Any:
+        return AsyncMock(return_value=None)
+
+    async def hgetall(self, key: str) -> dict[str, Any]:
+        return dict(self.hashes.get(key, {}))
+
+    async def zrangebyscore(self, *args: Any, **kwargs: Any) -> list[Any]:
+        self.forbidden_ops.append("zrangebyscore")
+        raise AssertionError("get_hourly_token_usage must not use zrangebyscore")
+
+    async def scan(self, *args: Any, **kwargs: Any) -> Any:
+        self.forbidden_ops.append("scan")
+        raise AssertionError("get_hourly_token_usage must not use scan")
+
+    async def keys(self, *args: Any, **kwargs: Any) -> list[Any]:
+        self.forbidden_ops.append("keys")
+        raise AssertionError("get_hourly_token_usage must not use keys")
+
+
+class TestHourlyTokenRollupAndWorkerATDD:
+    """VMER-2548 Step 2: persist_hourly_token_usage_to_redis, retry buffer, T-16, T-17."""
+
+    @pytest.mark.asyncio
+    async def test_persist_hourly_token_usage_per_hour_tx_and_expire_nx(self):
+        """Each epoch_hour flushes in its own pipeline(transaction=True) with expire(key, 604800, nx=True)."""
+        import time
+        from src.state.blackboard import BlackboardState, persist_hourly_token_usage_to_redis
+
+        redis = FakeRedisHashDriver()
+        now_hour = int(time.time() // 3600)
+        prev_hour = now_hour - 1
+
+        await persist_hourly_token_usage_to_redis(
+            redis,
+            {
+                ("archivist", "gemini-4-argon", "vertex_gemini"): {
+                    "input_tokens": 1000, "cached_tokens": 100, "output_tokens": 50,
+                    "thinking_tokens": 0, "tool_use_tokens": 0, "total_tokens": 1050, "calls": 1,
+                },
+            },
+            epoch_hour=prev_hour,
+        )
+        await persist_hourly_token_usage_to_redis(
+            redis,
+            {
+                ("archivist", "gemini-4-argon", "vertex_gemini"): {
+                    "input_tokens": 500, "cached_tokens": 50, "output_tokens": 25,
+                    "thinking_tokens": 0, "tool_use_tokens": 0, "total_tokens": 525, "calls": 1,
+                },
+                ("archivist", "claude-sonnet-5", "vertex_claude"): {
+                    "input_tokens": 2000, "cached_tokens": 400, "output_tokens": 100,
+                    "thinking_tokens": 0, "tool_use_tokens": 0, "total_tokens": 2100, "calls": 2,
+                },
+            },
+            epoch_hour=now_hour,
+        )
+
+        assert redis.pipeline_calls == [True, True]
+        assert (f"darwin:tokens:hourly:{prev_hour}", 604800, True) in redis.expire_calls
+        assert (f"darwin:tokens:hourly:{now_hour}", 604800, True) in redis.expire_calls
+
+        bb = BlackboardState(redis)
+        rollup = await bb.get_hourly_token_usage(hours=168)
+        gem = rollup[("archivist", "gemini-4-argon", "vertex_gemini")]
+        cld = rollup[("archivist", "claude-sonnet-5", "vertex_claude")]
+        assert gem["input_tokens"] == 1500
+        assert gem["cached_tokens"] == 150
+        assert gem["calls"] == 2
+        assert cld["input_tokens"] == 2000
+        assert cld["calls"] == 2
+
+    @pytest.mark.asyncio
+    async def test_persist_sanitizes_delimiters_crlf_truncates_and_guards_read_parts(self):
+        """Sanitizes |, \\r, \\n to '_', caps lengths, and skips corrupt len(parts)!=3 fields on read."""
+        import time
+        from src.state.blackboard import BlackboardState, persist_hourly_token_usage_to_redis
+
+        redis = FakeRedisHashDriver()
+        now_hour = int(time.time() // 3600)
+        long_caller = "bad|caller\r\n" + ("c" * 160)
+        dirty_model = "gemini-4\r\n|x" + ("m" * 100)
+
+        await persist_hourly_token_usage_to_redis(
+            redis,
+            {
+                (long_caller, dirty_model, "vertex|gemini\r\n"): {
+                    "input_tokens": 300, "cached_tokens": 30, "output_tokens": 10,
+                    "thinking_tokens": 0, "tool_use_tokens": 0, "total_tokens": 310, "calls": 1,
+                },
+            },
+            epoch_hour=now_hour,
+        )
+
+        bucket = redis.hashes[f"darwin:tokens:hourly:{now_hour}"]
+        assert bucket, "Expected sanitized fields written to hourly bucket"
+        for field in bucket:
+            assert "\r" not in field and "\n" not in field
+            # Must not contain injected caller/model pipes beyond schema delimiter
+            assert "bad|caller" not in field
+            assert "vertex|gemini" not in field
+            # Component lengths stay bounded (128-char caller cap, 64-char model cap)
+            triple = field.rsplit("|", 1)[0]
+            if triple.count("|") == 2:
+                c_part, m_part, _p_part = triple.split("|")
+                assert len(c_part) <= 128
+                assert len(m_part) <= 64
+
+        # Inject corrupt fields directly into Redis to verify len(parts)==3 read guard
+        bucket["only_one_part"] = 999
+        bucket["two|parts"] = 888
+        bucket["a|b|c|extra|metric"] = 777
+        bucket["valid|gemini-4-argon|vertex_gemini|not_a_metric"] = 666
+        bucket["corrupt|gemini-4-argon|vertex_gemini|input_tokens"] = "not-an-int"
+        bucket["neg|gemini-4-argon|vertex_gemini|input_tokens"] = -5
+
+        bb = BlackboardState(redis)
+        rollup = await bb.get_hourly_token_usage(hours=168)
+        assert len(rollup) == 1
+        only_row = next(iter(rollup.values()))
+        assert only_row["input_tokens"] == 300
+        assert only_row["calls"] == 1
+
+    @pytest.mark.asyncio
+    async def test_persist_rejects_bool_negative_nan_and_non_int_values(self):
+        """Rejects bool (before int), negative, NaN/Inf, float, and string values safely."""
+        import time
+        from src.state.blackboard import persist_hourly_token_usage_to_redis
+
+        redis = FakeRedisHashDriver()
+        now_hour = int(time.time() // 3600)
+        await persist_hourly_token_usage_to_redis(
+            redis,
+            {
+                ("brain", "gemini-4-neon", "vertex_gemini"): {
+                    "input_tokens": True,        # type: ignore[dict-item]
+                    "cached_tokens": False,      # type: ignore[dict-item]
+                    "output_tokens": -42,
+                    "thinking_tokens": float("nan"),  # type: ignore[dict-item]
+                    "tool_use_tokens": float("inf"),  # type: ignore[dict-item]
+                    "total_tokens": "123",       # type: ignore[dict-item]
+                    "calls": 1.5,                # type: ignore[dict-item]
+                },
+            },
+            epoch_hour=now_hour,
+        )
+        assert redis.hincrby_calls == []
+
+    @pytest.mark.asyncio
+    async def test_flow_collector_retry_buffer_pop_on_ack_no_double_count(self, monkeypatch):
+        """Multi-hour partial flush failure pops acked epoch_hour buckets without double-counting."""
+        from src.agents.llm.token_meter import TokenMeter
+        from src.agents.llm.types import TokenUsage
+        from src.observers.flow_collector import FlowCollector
+        from src.state.blackboard import BlackboardState
+
+        base_hour = 500_000
+        failing_hours: set[int] = {base_hour}
+
+        def fail_on_hours(ops: list[tuple[str, tuple[Any, ...], dict[str, Any]]]) -> bool:
+            for _op, op_args, _kw in ops:
+                key = op_args[0]
+                if any(key == f"darwin:tokens:hourly:{h}" for h in failing_hours):
+                    return True
+            return False
+
+        redis = FakeRedisHashDriver(fail_predicate=fail_on_hours)
+        bb = BlackboardState(redis)
+        bb.get_flow_metrics = AsyncMock(return_value={"queue_depth": 0, "waiting_approval_events": 0})
+        bb.get_active_events_metadata = AsyncMock(return_value={})
+        bb.persist_flow_snapshot = AsyncMock()
+        meter = TokenMeter()
+        sched = MagicMock()
+        sched.metrics = {"reconcile_count": 0, "error_count": 0}
+        collector = FlowCollector(scheduler=sched, blackboard=bb, token_meter=meter)
+
+        # Tick 1 (base_hour): fails -> buffered under base_hour
+        monkeypatch.setattr("src.observers.flow_collector.time.time", lambda: float(base_hour * 3600 + 10))
+        meter.record("brain", "gemini-4-neon", TokenUsage(input_tokens=100, cached_tokens=50, total_tokens=100), provider="vertex_gemini")
+        await collector._build_snapshot()
+        assert redis.hashes == {}
+
+        # Tick 2 (base_hour + 1): base_hour succeeds (popped!), base_hour + 1 fails (buffered!)
+        failing_hours.clear()
+        failing_hours.add(base_hour + 1)
+        monkeypatch.setattr("src.observers.flow_collector.time.time", lambda: float((base_hour + 1) * 3600 + 10))
+        meter.record("brain", "gemini-4-neon", TokenUsage(input_tokens=200, cached_tokens=100, total_tokens=200), provider="vertex_gemini")
+        await collector._build_snapshot()
+        assert f"darwin:tokens:hourly:{base_hour}" in redis.hashes
+        assert f"darwin:tokens:hourly:{base_hour + 1}" not in redis.hashes
+
+        # Tick 3 (base_hour + 2): all succeed; base_hour must NOT be double-counted
+        failing_hours.clear()
+        monkeypatch.setattr("src.observers.flow_collector.time.time", lambda: float((base_hour + 2) * 3600 + 10))
+        meter.record("brain", "gemini-4-neon", TokenUsage(input_tokens=300, cached_tokens=150, total_tokens=300), provider="vertex_gemini")
+        await collector._build_snapshot()
+
+        h0_inp = sum(v for f, v in redis.hashes[f"darwin:tokens:hourly:{base_hour}"].items() if f.endswith("input_tokens"))
+        h1_inp = sum(v for f, v in redis.hashes[f"darwin:tokens:hourly:{base_hour + 1}"].items() if f.endswith("input_tokens"))
+        h2_inp = sum(v for f, v in redis.hashes[f"darwin:tokens:hourly:{base_hour + 2}"].items() if f.endswith("input_tokens"))
+        assert (h0_inp, h1_inp, h2_inp) == (100, 200, 300)
+
+    @pytest.mark.asyncio
+    async def test_flow_collector_retry_buffer_caps_at_168_drops_oldest_with_warn(self, monkeypatch, caplog):
+        """Retry buffer caps at 168 distinct epoch_hour buckets and drops oldest with WARNING."""
+        import logging
+        from src.agents.llm.token_meter import TokenMeter
+        from src.agents.llm.types import TokenUsage
+        from src.observers.flow_collector import FlowCollector
+
+        redis = FakeRedisHashDriver(fail_predicate=lambda _ops: True)
+        mock_bb = AsyncMock()
+        mock_bb.redis = redis
+        mock_bb.get_flow_metrics = AsyncMock(return_value={"queue_depth": 0, "waiting_approval_events": 0})
+        mock_bb.get_active_events_metadata = AsyncMock(return_value={})
+        meter = TokenMeter()
+        sched = MagicMock()
+        sched.metrics = {"reconcile_count": 0, "error_count": 0}
+        collector = FlowCollector(scheduler=sched, blackboard=mock_bb, token_meter=meter)
+
+        base_hour = 600_000
+        with caplog.at_level(logging.WARNING):
+            for offset in range(170):
+                monkeypatch.setattr(
+                    "src.observers.flow_collector.time.time",
+                    lambda o=offset: float((base_hour + o) * 3600 + 1),
+                )
+                meter.record("aligner", "gemini-4-argon", TokenUsage(input_tokens=10, total_tokens=10), provider="vertex_gemini")
+                await collector._build_snapshot()
+
+        assert any(r.levelno >= logging.WARNING for r in caplog.records)
+
+        # Now let Redis recover and flush remaining buffer: exactly 168 buckets (oldest 2 dropped)
+        redis.fail_predicate = None
+        monkeypatch.setattr("src.observers.flow_collector.time.time", lambda: float((base_hour + 170) * 3600 + 1))
+        await collector._build_snapshot()
+        assert len(redis.hashes) == 168
+        assert f"darwin:tokens:hourly:{base_hour}" not in redis.hashes
+        assert f"darwin:tokens:hourly:{base_hour + 1}" not in redis.hashes
+        assert f"darwin:tokens:hourly:{base_hour + 2}" in redis.hashes
+
+    @pytest.mark.asyncio
+    async def test_flow_collector_spy_token_meter_hasattr_and_redis_none_safe(self):
+        """SpyTokenMeter without last_interval_by_model and mock_bb.redis=None both run safely."""
+        from src.agents.llm.types import TokenUsage
+        from src.observers.flow_collector import FlowCollector
+
+        spy = SpyTokenMeter()
+        assert not hasattr(spy, "last_interval_by_model")
+        spy.record("brain", "gemini-4-neon", TokenUsage(input_tokens=100, cached_tokens=50, total_tokens=100))
+
+        mock_bb = AsyncMock()
+        mock_bb.redis = None
+        mock_bb.get_flow_metrics = AsyncMock(return_value={"queue_depth": 0, "waiting_approval_events": 0})
+        mock_bb.get_active_events_metadata = AsyncMock(return_value={})
+        sched = MagicMock()
+        sched.metrics = {"reconcile_count": 0, "error_count": 0}
+        collector = FlowCollector(scheduler=sched, blackboard=mock_bb, token_meter=spy)  # type: ignore[arg-type]
+        snap = await collector._build_snapshot()
+        assert snap.token_input_delta == 100
+        assert spy.snapshot_with_callers_calls == 1
+
+    @pytest.mark.asyncio
+    async def test_t16_get_hourly_token_usage_168_buckets_single_pipeline_and_flow_snapshot_unchanged(self):
+        """T-16: 168 hourly buckets read in 1 pipelined round-trip; FlowSnapshot schema unchanged."""
+        import time
+        from src.state.blackboard import BlackboardState, persist_hourly_token_usage_to_redis
+
+        assert frozenset(FlowSnapshot.model_fields.keys()) == _EXISTING_FLOW_SNAPSHOT_FIELDS
+
+        redis = FakeRedisHashDriver()
+        now_hour = int(time.time() // 3600)
+        rows = {
+            (f"caller-{i}", "gemini-4-argon", "vertex_gemini"): {
+                "input_tokens": 100, "cached_tokens": 20, "output_tokens": 10,
+                "thinking_tokens": 0, "tool_use_tokens": 0, "total_tokens": 110, "calls": 1,
+            }
+            for i in range(10)
+        }
+        for offset in range(168):
+            await persist_hourly_token_usage_to_redis(redis, rows, epoch_hour=now_hour - offset)
+
+        redis.execute_calls = 0
+        redis.pipeline_calls.clear()
+        bb = BlackboardState(redis)
+        rollup = await bb.get_hourly_token_usage(hours=168)
+
+        assert redis.execute_calls == 1, f"Expected 1 pipelined round-trip, got {redis.execute_calls}"
+        assert redis.forbidden_ops == []
+        assert len(rollup) == 10
+        assert rollup[("caller-0", "gemini-4-argon", "vertex_gemini")]["input_tokens"] == 16800
+        assert rollup[("caller-0", "gemini-4-argon", "vertex_gemini")]["calls"] == 168
+
+        # Internal clamp: hours=999 clamps to 168, hours=0 clamps to 1
+        clamped_hi = await bb.get_hourly_token_usage(hours=999)
+        assert clamped_hi[("caller-0", "gemini-4-argon", "vertex_gemini")]["calls"] == 168
+        clamped_lo = await bb.get_hourly_token_usage(hours=0)
+        assert clamped_lo[("caller-0", "gemini-4-argon", "vertex_gemini")]["calls"] == 1
+
+    @pytest.mark.asyncio
+    async def test_t17_archivist_worker_standalone_flush_and_finally_timeout_guard(self, monkeypatch, caplog):
+        """T-17: archivist_worker registers 60s flush (touch_liveness=False), flushes in finally
+        with asyncio.wait_for(..., timeout=5.0) catching TimeoutError/Exception before client.close(),
+        without importing src.agents.brain or instantiating BlackBoard."""
+        import asyncio
+        import logging
+        import sys
+        from src.agents.llm.token_meter import TokenMeter
+        from src.agents.llm.types import TokenUsage
+        from src.state.blackboard import BlackboardState
+
+        was_brain_loaded = "src.agents.brain" in sys.modules
+        import src.archivist_worker as worker
+        if not was_brain_loaded:
+            assert "src.agents.brain" not in sys.modules
+
+        redis = FakeRedisHashDriver()
+        meter = TokenMeter()
+        meter.record(
+            "archivist", "gemini-4-argon",
+            TokenUsage(input_tokens=800, cached_tokens=80, output_tokens=40, total_tokens=840),
+            provider="vertex_gemini",
+        )
+
+        call_order: list[str] = []
+        registered_loops: list[dict[str, Any]] = []
+
+        class _FakeClient:
+            def __init__(self, **_kw: Any) -> None:
+                pass
+
+            async def connect(self) -> FakeRedisHashDriver:
+                return redis
+
+            async def close(self) -> None:
+                call_order.append("client.close")
+
+        consumer = MagicMock(healthy=True, next_delay_s=0.1, status_reporter=None)
+        consumer.boot_recover = AsyncMock()
+        consumer.drain_once = AsyncMock()
+        sweeper = MagicMock(rebuilder=None)
+        sweeper.sweep_once = AsyncMock()
+
+        async def _fake_run_loop(stop, step, name, *, interval_s, touch_liveness=True, **_kw):
+            registered_loops.append({"name": name, "interval_s": interval_s, "touch_liveness": touch_liveness})
+            if "token" in name or "rollup" in name or "flush" in name:
+                await step()
+
+        monkeypatch.setattr("src.state.redis_client.RedisClient", _FakeClient)
+        monkeypatch.setattr("src.state.archive_selftest.redis_selftest", AsyncMock())
+        monkeypatch.setattr("src.archivist_wiring.build", AsyncMock(return_value=(consumer, sweeper)))
+        monkeypatch.setattr("src.agents.llm.get_token_meter", lambda: meter)
+        monkeypatch.setattr(worker, "run_loop", _fake_run_loop)
+        monkeypatch.setattr(worker, "touch_health", lambda *_a, **_kw: None)
+
+        wait_for_timeouts: list[float | None] = []
+        orig_wait_for = asyncio.wait_for
+
+        async def _spy_wait_for(aw, timeout=None):
+            wait_for_timeouts.append(timeout)
+            call_order.append("finally.wait_for")
+            return await orig_wait_for(aw, timeout=timeout)
+
+        monkeypatch.setattr(asyncio, "wait_for", _spy_wait_for)
+        await worker.main()
+
+        flush_loops = [
+            lp for lp in registered_loops
+            if lp["interval_s"] == 60.0 and lp["touch_liveness"] is False
+        ]
+        assert flush_loops, f"Expected 60s touch_liveness=False flush loop; got {registered_loops}"
+        assert 5.0 in wait_for_timeouts, f"Expected finally flush wait_for timeout=5.0; got {wait_for_timeouts}"
+        assert "finally.wait_for" in call_order and "client.close" in call_order
+        assert call_order.index("finally.wait_for") < call_order.index("client.close")
+
+        bb = BlackboardState(redis)
+        rollup = await bb.get_hourly_token_usage(hours=168)
+        assert rollup[("archivist", "gemini-4-argon", "vertex_gemini")]["input_tokens"] == 800
+
+        # Verify TimeoutError and Exception in finally flush never prevent client.close()
+        for err in (asyncio.TimeoutError("flush stalled"), RuntimeError("redis boom")):
+            call_order.clear()
+            caplog.clear()
+
+            async def _failing_wait_for(aw, timeout=None, _err=err):
+                if hasattr(aw, "close"):
+                    aw.close()
+                call_order.append("finally.wait_for")
+                raise _err
+
+            monkeypatch.setattr(asyncio, "wait_for", _failing_wait_for)
+            with caplog.at_level(logging.WARNING):
+                await worker.main()
+            assert call_order == ["finally.wait_for", "client.close"]
+            assert any(r.levelno >= logging.WARNING for r in caplog.records)
+

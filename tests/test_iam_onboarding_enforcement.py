@@ -63,7 +63,7 @@ USER_GATED_ROUTES: frozenset[tuple[str, str]] = frozenset({
     ("GET", "/queue/headhunter/status"), ("GET", "/queue/{event_id}"), ("GET", "/queue/{event_id}/report"), ("GET", "/reports/list"),
     ("GET", "/reports/search"), ("GET", "/reports/{event_id}"), ("GET", "/jira/missions"), ("GET", "/api/kargo/stages"),
     ("GET", "/api/agents"), ("GET", "/api/queue/{event_id}/observations"), ("GET", "/flow"), ("GET", "/flow/history"), ("GET", "/flow/redis"),
-    ("GET", "/flow/{event_id}"), ("GET", "/telemetry/llm"), ("GET", "/topology/"), ("GET", "/topology/services"), ("GET", "/topology/graph"),
+    ("GET", "/flow/{event_id}"), ("GET", "/telemetry/llm"), ("GET", "/telemetry/tokens"), ("GET", "/topology/"), ("GET", "/topology/services"), ("GET", "/topology/graph"),
 })
 GATED_ROUTES = PRIVILEGE_GATED_ROUTES | USER_GATED_ROUTES
 
@@ -125,7 +125,7 @@ def _build_seeded_mocks(owner_email: str = "member@example.com"):
         ("list_reports", {"items": [], "next_cursor": None, "has_more": False}), ("search_reports", {"reports": [], "next_cursor": None, "has_more": False}), ("get_report", None),
         ("get_events_in_range", []), ("get_events_for_service", []), ("get_shadow_event_ids", []), ("get_shadow_interventions", []),
         ("get_handoff_reports", []), ("get_proposals", []), ("get_flow_metrics", {"queue_depth": 0, "active_events": 0}),
-        ("get_latest_flow_snapshot", None), ("get_flow_history", []), ("get_headhunter_snapshot", []), ("get_notes", []),
+        ("get_latest_flow_snapshot", None), ("get_flow_history", []), ("get_hourly_token_usage", {}), ("get_headhunter_snapshot", []), ("get_notes", []),
         ("get_topology", TopologySnapshot()), ("get_all_services", {}), ("get_services", []), ("get_graph_data", GraphResponse()),
     ):
         setattr(mock_bb, m, AsyncMock(return_value=val))

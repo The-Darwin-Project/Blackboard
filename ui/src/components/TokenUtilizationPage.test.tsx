@@ -2,6 +2,7 @@ import { render, screen, within } from '@testing-library/react';
 import { beforeEach, afterEach, describe, it, expect, vi } from 'vitest';
 import type { ReactNode } from 'react';
 import TokenUtilizationPage from './TokenUtilizationPage';
+import * as apiClient from '../api/client';
 import { setTokenGetter } from '../api/client';
 import type { FlowSnapshot } from '../api/types';
 
@@ -229,5 +230,242 @@ describe('TokenUtilizationPage', () => {
     expect(screen.getByText('Total Tokens')).toBeInTheDocument();
     expect(screen.getByText('Claude Tokens')).toBeInTheDocument();
     expect(screen.getByText('Sidecar Tokens')).toBeInTheDocument();
+  });
+
+  it('T-6: exports getTokenRollup and renders 7d hit-rate table with breakeven highlighting, N/A badge, zero-input 0.0%, and optional cache_control omitted cleanly', async () => {
+    expect(typeof (apiClient as Record<string, unknown>).getTokenRollup).toBe('function');
+
+    setTokenGetter(() => 'test-bearer-jwt');
+    const rollupPayload = {
+      hours: 168,
+      breakeven_hit_pct: 20.83,
+      rows: [
+        {
+          caller: 'archivist',
+          model: 'gemini-4-argon',
+          provider: 'vertex_gemini',
+          input_tokens: 1000,
+          cached_tokens: 100,
+          output_tokens: 50,
+          thinking_tokens: 0,
+          total_tokens: 1050,
+          calls: 2,
+          cache_hit_pct: 10.0,
+          breakeven_applicable: true,
+          below_breakeven: true,
+        },
+        {
+          caller: 'archivist',
+          model: 'claude-sonnet-5',
+          provider: 'vertex_claude',
+          input_tokens: 2000,
+          cached_tokens: 100,
+          output_tokens: 80,
+          thinking_tokens: 0,
+          total_tokens: 2080,
+          calls: 3,
+          cache_hit_pct: 5.0,
+          breakeven_applicable: false,
+          below_breakeven: null,
+        },
+        {
+          caller: 'brain',
+          model: 'gemini-4-neon',
+          provider: 'vertex_gemini',
+          input_tokens: 1000,
+          cached_tokens: 500,
+          output_tokens: 40,
+          thinking_tokens: 0,
+          total_tokens: 1040,
+          calls: 4,
+          cache_hit_pct: 50.0,
+          breakeven_applicable: true,
+          below_breakeven: false,
+        },
+        {
+          caller: 'aligner',
+          model: 'gemini-4-argon',
+          provider: 'vertex_gemini',
+          input_tokens: 0,
+          cached_tokens: 0,
+          output_tokens: 0,
+          thinking_tokens: 0,
+          total_tokens: 0,
+          calls: 1,
+          cache_hit_pct: 0.0,
+          breakeven_applicable: true,
+          below_breakeven: true,
+        },
+      ],
+    };
+
+    const fetchMock = vi.fn().mockImplementation(async (url: string) => {
+      if (url.startsWith('/telemetry/tokens')) {
+        return { ok: true, json: async () => rollupPayload };
+      }
+      return { ok: false };
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    vi.mocked(useFlowHistory).mockReturnValue({
+      data: [makeSnapshot()],
+      isLoading: false,
+      error: null,
+      refetch: vi.fn(),
+    } as any);
+
+    render(<TokenUtilizationPage />);
+
+    const tableCard = await screen.findByTestId('token-rollup-7d');
+    const view = within(tableCard);
+
+    expect(view.getAllByText('gemini-4-argon').length).toBeGreaterThanOrEqual(2);
+    expect(view.getByText('claude-sonnet-5')).toBeInTheDocument();
+    expect(view.getByText('gemini-4-neon')).toBeInTheDocument();
+    expect(view.getAllByText('vertex_gemini').length).toBeGreaterThanOrEqual(3);
+    expect(view.getByText('vertex_claude')).toBeInTheDocument();
+    expect(view.getByText('10.0%')).toBeInTheDocument();
+    expect(view.getByText('50.0%')).toBeInTheDocument();
+    expect(view.getByText('0.0%')).toBeInTheDocument();
+    expect(view.queryByText(/NaN/)).not.toBeInTheDocument();
+
+    // Isolated archivist Gemini row highlighted below 20.83%; Claude row gets N/A badge and is NOT highlighted
+    const gemRow = view.getByText('10.0%').closest('tr');
+    const cldRow = view.getByText('claude-sonnet-5').closest('tr');
+    const brainRow = view.getByText('gemini-4-neon').closest('tr');
+    const alignerRow = view.getByText('0.0%').closest('tr');
+    expect(gemRow).not.toBeNull();
+    expect(cldRow).not.toBeNull();
+    expect(brainRow).not.toBeNull();
+    expect(alignerRow).not.toBeNull();
+    expect(gemRow?.getAttribute('data-below-breakeven')).toBe('true');
+    expect(brainRow?.getAttribute('data-below-breakeven')).toBe('false');
+    expect(cldRow?.getAttribute('data-below-breakeven')).not.toBe('true');
+    expect(within(cldRow as HTMLElement).getByText('N/A')).toBeInTheDocument();
+    expect(within(alignerRow as HTMLElement).getByText('0.0%')).toBeInTheDocument();
+
+    // Optional cache_control? omitted cleanly pre-PR-2
+    expect(view.queryByTestId('cache-control-latch-badges')).not.toBeInTheDocument();
+
+    expect(fetchMock).toHaveBeenCalledWith(
+      '/telemetry/tokens?hours=168',
+      expect.objectContaining({
+        headers: expect.objectContaining({
+          Authorization: 'Bearer test-bearer-jwt',
+        }),
+      }),
+    );
+  });
+
+  it('renders cache_control latch badges and th scope attributes correctly', async () => {
+    setTokenGetter(() => 'test-bearer-jwt');
+    const rollupPayload = {
+      hours: 168,
+      breakeven_hit_pct: 20.83,
+      rows: [],
+      cache_control: {
+        scope: 'process',
+        policy: 'auto',
+        mode: 'OFF',
+        entries: {
+          'global|gemini-4-argon': { state: 'open', latched_until: 1700003600, last_error_ts: 1700000000, retry_count: 1 },
+          'us-central1|gemini-4-carbon': { state: 'half_open', latched_until: null, last_error_ts: null, retry_count: 0 },
+        },
+      },
+    };
+
+    const fetchMock = vi.fn().mockImplementation(async (url: string) => {
+      if (url.startsWith('/telemetry/tokens')) {
+        return { ok: true, json: async () => rollupPayload };
+      }
+      return { ok: false };
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    vi.mocked(useFlowHistory).mockReturnValue({
+      data: [makeSnapshot()],
+      isLoading: false,
+      error: null,
+      refetch: vi.fn(),
+    } as any);
+
+    render(<TokenUtilizationPage />);
+
+    const badges = await screen.findByTestId('cache-control-latch-badges');
+    expect(badges).toBeInTheDocument();
+    
+    expect(within(badges).getByText('global|gemini-4-argon: open')).toBeInTheDocument();
+    expect(within(badges).getByText('us-central1|gemini-4-carbon: half_open')).toBeInTheDocument();
+
+    const ths = screen.getAllByRole('columnheader');
+    expect(ths).toHaveLength(8);
+    ths.forEach(th => {
+      expect(th.getAttribute('scope')).toBe('col');
+    });
+  });
+
+  it('handles unmount safely without state updates on pending requests', async () => {
+    let resolveLlm: (val: any) => void;
+    let resolveTokens: (val: any) => void;
+
+    const fetchMock = vi.fn().mockImplementation(async (url: string) => {
+      if (url.startsWith('/telemetry/llm')) {
+        return new Promise(resolve => {
+          resolveLlm = () => resolve({ ok: true, json: async () => ({}) });
+        });
+      }
+      if (url.startsWith('/telemetry/tokens')) {
+        return new Promise(resolve => {
+          resolveTokens = () => resolve({ ok: true, json: async () => ({ hours: 168, breakeven_hit_pct: 20, rows: [] }) });
+        });
+      }
+      return { ok: false };
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    vi.mocked(useFlowHistory).mockReturnValue({
+      data: [makeSnapshot()],
+      isLoading: false,
+      error: null,
+      refetch: vi.fn(),
+    } as any);
+
+    const consoleErrorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const consoleWarnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+
+    const { unmount } = render(<TokenUtilizationPage />);
+    
+    unmount();
+    
+    resolveLlm!(null);
+    resolveTokens!(null);
+    
+    await new Promise(resolve => setTimeout(resolve, 0));
+    
+    expect(consoleErrorSpy).not.toHaveBeenCalled();
+    expect(consoleWarnSpy).not.toHaveBeenCalled();
+
+    consoleErrorSpy.mockRestore();
+    consoleWarnSpy.mockRestore();
+  });
+
+  it('T-6: stays fail-open when /telemetry/tokens rejects', async () => {
+    const fetchMock = vi.fn().mockImplementation(async (url: string) => {
+      if (url.startsWith('/telemetry/tokens')) {
+        throw new Error('tokens unavailable');
+      }
+      return { ok: false };
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    vi.mocked(useFlowHistory).mockReturnValue({
+      data: [makeSnapshot()],
+      isLoading: false,
+      error: null,
+      refetch: vi.fn(),
+    } as any);
+
+    render(<TokenUtilizationPage />);
+    expect(screen.getByText('Total Tokens')).toBeInTheDocument();
+    expect(screen.queryByTestId('token-rollup-7d')).not.toBeInTheDocument();
   });
 });

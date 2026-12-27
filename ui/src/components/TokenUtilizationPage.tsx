@@ -6,10 +6,10 @@
 // 3. [Pattern]: Uses useFlowHistory hook with time range selector (same as FlowHistoryPage).
 import { useEffect, useState } from 'react';
 import { LineChart, Line, ResponsiveContainer, Tooltip, YAxis, XAxis } from 'recharts';
-import { getLlmTelemetry } from '../api/client';
+import { getLlmTelemetry, getTokenRollup } from '../api/client';
 import { useFlowHistory } from '../hooks/useFlowHistory';
 import { formatTokenCount } from '../utils/formatTokens';
-import type { FlowSnapshot, LlmTelemetryBreakdown } from '../api/types';
+import type { FlowSnapshot, HourlyTokenRollupResponse, LlmTelemetryBreakdown } from '../api/types';
 
 const RANGES = [
   { label: '1h', seconds: 3600 },
@@ -75,6 +75,7 @@ function SparkCard({ title, data, dataKey, color, subtitle }: {
 export default function TokenUtilizationPage() {
   const [rangeIdx, setRangeIdx] = useState(0);
   const [breakdown, setBreakdown] = useState<LlmTelemetryBreakdown | null>(null);
+  const [rollup, setRollup] = useState<HourlyTokenRollupResponse | null>(null);
   const range = RANGES[rangeIdx];
   const { data, isLoading, error } = useFlowHistory(range.seconds);
 
@@ -86,6 +87,22 @@ export default function TokenUtilizationPage() {
         if (!cancelled && json && typeof json === 'object') setBreakdown(json);
       } catch {
         // Fail-open: SparkCards remain visible when /telemetry/llm is unreachable
+      }
+    })();
+    (async () => {
+      try {
+        const json = await getTokenRollup(168);
+        if (
+          !cancelled &&
+          json &&
+          typeof json === 'object' &&
+          Array.isArray(json.rows) &&
+          typeof json.breakeven_hit_pct === 'number'
+        ) {
+          setRollup(json);
+        }
+      } catch {
+        // Fail-open: SparkCards remain visible when /telemetry/tokens is unreachable
       }
     })();
     return () => { cancelled = true; };
@@ -206,6 +223,74 @@ export default function TokenUtilizationPage() {
                 ))}
               </div>
             )}
+          </div>
+        </div>
+      )}
+
+      {rollup && (
+        <div className="bg-bg-secondary border border-border rounded-lg p-4 space-y-3" data-testid="token-rollup-7d">
+          <div className="flex items-center justify-between flex-wrap gap-2">
+            <h3 className="text-sm font-medium text-text-primary">
+              7d Cache Hit Rate <span className="text-xs text-text-muted font-mono">(break-even: {rollup.breakeven_hit_pct.toFixed(2)}%)</span>
+            </h3>
+            {rollup.cache_control && rollup.cache_control.entries && typeof rollup.cache_control.entries === 'object' && !Array.isArray(rollup.cache_control.entries) && (
+              <div className="flex items-center gap-2 text-[10px] font-mono" data-testid="cache-control-latch-badges">
+                {Object.entries(rollup.cache_control.entries).map(([key, entry]) => (
+                  <span
+                    key={key}
+                    className="px-2 py-0.5 rounded border border-border bg-bg-tertiary text-text-secondary"
+                  >
+                    {key}: {entry.state}
+                  </span>
+                ))}
+              </div>
+            )}
+          </div>
+          <div className="overflow-x-auto">
+            <table className="w-full text-xs font-mono">
+              <thead>
+                <tr className="text-left text-text-muted border-b border-border">
+                  <th scope="col" className="py-1.5 pr-3">Caller</th>
+                  <th scope="col" className="py-1.5 pr-3">Model</th>
+                  <th scope="col" className="py-1.5 pr-3">Provider</th>
+                  <th scope="col" className="py-1.5 pr-3 text-right">Input</th>
+                  <th scope="col" className="py-1.5 pr-3 text-right">Cached</th>
+                  <th scope="col" className="py-1.5 pr-3 text-right">Hit %</th>
+                  <th scope="col" className="py-1.5 pr-3 text-right">Calls</th>
+                  <th scope="col" className="py-1.5 text-right">Break-even</th>
+                </tr>
+              </thead>
+              <tbody>
+                {rollup.rows.map((row) => {
+                  const hitPct = row.input_tokens > 0 && Number.isFinite(row.cache_hit_pct)
+                    ? row.cache_hit_pct.toFixed(1)
+                    : '0.0';
+                  const isBelow = row.breakeven_applicable && row.below_breakeven === true;
+                  return (
+                    <tr
+                      key={`${row.caller}|${row.model}|${row.provider}`}
+                      data-below-breakeven={row.breakeven_applicable ? String(isBelow) : undefined}
+                      className={`border-b border-border/50 last:border-b-0 ${isBelow ? 'text-amber-400 bg-amber-500/5' : 'text-text-secondary'}`}
+                    >
+                      <td className="py-1.5 pr-3">{row.caller}</td>
+                      <td className="py-1.5 pr-3">{row.model}</td>
+                      <td className="py-1.5 pr-3">{row.provider}</td>
+                      <td className="py-1.5 pr-3 text-right">{formatTokens(row.input_tokens)}</td>
+                      <td className="py-1.5 pr-3 text-right">{formatTokens(row.cached_tokens)}</td>
+                      <td className="py-1.5 pr-3 text-right">{hitPct}%</td>
+                      <td className="py-1.5 pr-3 text-right">{row.calls}</td>
+                      <td className="py-1.5 text-right">
+                        {row.breakeven_applicable ? (
+                          <span>{isBelow ? 'Below' : 'OK'}</span>
+                        ) : (
+                          <span className="px-1.5 py-0.5 rounded bg-bg-tertiary text-text-muted">N/A</span>
+                        )}
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
           </div>
         </div>
       )}

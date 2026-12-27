@@ -372,3 +372,197 @@ class TestTokenMeterPerCallerATDD:
         assert caller_totals["aligner"]["calls"] == 400
         assert caller_totals["aligner"]["input_tokens"] == 50 * 200
         assert caller_totals["aligner"]["cached_tokens"] == 0
+
+
+# =============================================================================
+# 4-Layer ATDD Specification: VMER-2548 Phase 1 Step 1 (T-1, T-2)
+# Normalization, process-lifetime BoundedModelCounter LRU 64, single-drain model breakdown
+# =============================================================================
+
+
+class TestTokenAttributionNormalization:
+    """Stateless normalize_model_id() and normalize_location() in token_attribution.py."""
+
+    def test_normalize_model_id_charset_case_crlf_and_length(self):
+        import re
+        from src.agents.llm.token_attribution import normalize_model_id
+
+        assert normalize_model_id("gemini-4-argon") == "gemini-4-argon"
+        assert normalize_model_id("rits/zai-org/glm-5-3") == "rits/zai-org/glm-5-3"
+        assert normalize_model_id("Claude-Opus_5.5:2025") == "Claude-Opus_5.5:2025"
+
+        dirty = normalize_model_id("gemini-4\r\n|bad model$name")
+        assert "\r" not in dirty and "\n" not in dirty and "|" not in dirty and " " not in dirty
+        assert re.fullmatch(r"[a-zA-Z0-9._:/-]+", dirty), f"Unexpected normalized model: {dirty!r}"
+
+        oversized = normalize_model_id("m" * 120)
+        assert len(oversized) <= 64
+        assert re.fullmatch(r"[a-zA-Z0-9._:/-]+", oversized)
+
+        for blank in (None, "", "   ", "\r\n|"):
+            norm = normalize_model_id(blank)
+            assert 1 <= len(norm) <= 64
+            assert re.fullmatch(r"[a-zA-Z0-9._:/-]+", norm), f"Invalid blank fallback: {norm!r}"
+
+    def test_normalize_location_charset_lowercase_crlf_and_length(self):
+        import re
+        from src.agents.llm.token_attribution import normalize_location
+
+        assert normalize_location("global") == "global"
+        assert normalize_location("US-CENTRAL1") == "us-central1"
+
+        dirty = normalize_location("us/east1\r\n|bad loc")
+        assert "\r" not in dirty and "\n" not in dirty and "|" not in dirty and "/" not in dirty
+        assert re.fullmatch(r"[a-z0-9_-]+", dirty), f"Unexpected normalized location: {dirty!r}"
+
+        oversized = normalize_location("u" * 64)
+        assert len(oversized) <= 32
+        assert re.fullmatch(r"[a-z0-9_-]+", oversized)
+
+        for blank in (None, "", "   ", "\r\n/"):
+            norm = normalize_location(blank)
+            assert 1 <= len(norm) <= 32
+            assert re.fullmatch(r"[a-z0-9_-]+", norm), f"Invalid blank location fallback: {norm!r}"
+
+
+class TestTokenMeterModelBreakdownATDD:
+    """VMER-2548 Step 1: LRU cap 64, single-drain copy-before-clear, archivist isolation."""
+
+    def test_lru_cap_64_folds_overflow_into_other_with_exact_totals_and_process_lifetime(self):
+        """Given 70 distinct models sprayed under one (caller, provider) with spray-00 touched before overflow,
+        When drained via snapshot_with_callers() and last_interval_by_model(),
+        Then active model count stays capped at 64 + '_other', spray-00 survives LRU eviction,
+        overflow folds into (caller, '_other', provider), frozen 7 keys hold, and totals remain exact."""
+        meter = TokenMeter()
+        for i in range(64):
+            meter.record(
+                "sidecar:agy",
+                f"spray-{i:02d}",
+                _usage(inp=10, cached=2, out=5, total=15),
+                provider="vertex_gemini",
+            )
+        # Touch spray-00 so it becomes MRU before adding spray-64..69
+        meter.record(
+            "sidecar:agy",
+            "spray-00",
+            _usage(inp=10, cached=2, out=5, total=15),
+            provider="vertex_gemini",
+        )
+        for i in range(64, 70):
+            meter.record(
+                "sidecar:agy",
+                f"spray-{i:02d}",
+                _usage(inp=10, cached=2, out=5, total=15),
+                provider="vertex_gemini",
+            )
+
+        agg, _ = meter.snapshot_with_callers()
+        by_model = meter.last_interval_by_model()
+
+        assert isinstance(by_model, dict)
+        assert len(by_model) <= 65
+        assert ("sidecar:agy", "spray-00", "vertex_gemini") in by_model
+        assert ("sidecar:agy", "_other", "vertex_gemini") in by_model
+        assert by_model[("sidecar:agy", "_other", "vertex_gemini")]["calls"] == 6
+
+        for key, bucket in by_model.items():
+            assert isinstance(key, tuple) and len(key) == 3
+            assert set(bucket.keys()) == EXPECTED_KEYS
+
+        sums = {k: sum(b[k] for b in by_model.values()) for k in EXPECTED_KEYS}
+        assert sums == agg == meter.get_platform_totals()
+        assert sums["calls"] == 71
+
+        # Process-lifetime LRU: after interval drain, recording another new model still folds into '_other'
+        meter.record(
+            "sidecar:agy",
+            "spray-70",
+            _usage(inp=10, cached=2, out=5, total=15),
+            provider="vertex_gemini",
+        )
+        interval2 = meter.drain_model_breakdown()
+        assert ("sidecar:agy", "_other", "vertex_gemini") in interval2 or len(interval2) == 1
+        # Recording 10 more models in interval 2 stays bounded (LRU persisted across drain)
+        for i in range(71, 81):
+            meter.record(
+                "sidecar:agy",
+                f"spray-{i:02d}",
+                _usage(inp=10, cached=2, out=5, total=15),
+                provider="vertex_gemini",
+            )
+        interval3 = meter.drain_model_breakdown()
+        assert ("sidecar:agy", "_other", "vertex_gemini") in interval3
+        assert sum(b["calls"] for b in interval3.values()) == 10
+
+    def test_archivist_aggregate_preserved_while_model_breakdown_isolates_providers(self):
+        """Given archivist usage on both Gemini and Claude,
+        When drained via snapshot_with_callers() + last_interval_by_model(),
+        Then get_caller_totals()['archivist'] keeps the combined aggregate while
+        last_interval_by_model() isolates (archivist, model, provider) entries."""
+        meter = TokenMeter()
+        meter.record(
+            "archivist",
+            "gemini-4-argon",
+            _usage(inp=1000, cached=100, out=50, total=1050),
+            provider="vertex_gemini",
+        )
+        meter.record(
+            "archivist",
+            "claude-sonnet-5",
+            _usage(inp=2000, cached=500, out=100, total=2100),
+            provider="vertex_claude",
+        )
+
+        _, by_caller = meter.snapshot_with_callers()
+        by_model = meter.last_interval_by_model()
+
+        assert by_caller["archivist"]["input_tokens"] == 3000
+        assert by_caller["archivist"]["calls"] == 2
+        assert meter.get_caller_totals()["archivist"]["input_tokens"] == 3000
+        assert meter.get_caller_totals()["archivist"]["cached_tokens"] == 600
+        assert meter.get_caller_totals()["archivist"]["calls"] == 2
+
+        gem_key = ("archivist", "gemini-4-argon", "vertex_gemini")
+        cld_key = ("archivist", "claude-sonnet-5", "vertex_claude")
+        assert gem_key in by_model and cld_key in by_model
+        assert set(by_model[gem_key].keys()) == EXPECTED_KEYS
+        assert by_model[gem_key]["input_tokens"] == 1000
+        assert by_model[gem_key]["cached_tokens"] == 100
+        assert by_model[cld_key]["input_tokens"] == 2000
+        assert by_model[cld_key]["cached_tokens"] == 500
+
+    def test_copy_before_clear_across_snapshot_snapshot_with_callers_and_drain_model_breakdown(self):
+        """All three drain methods copy _interval_by_model_key -> _last_interval_by_model before clearing."""
+        meter = TokenMeter()
+
+        # 1) snapshot()
+        meter.record("brain", "gemini-4-neon", _usage(inp=100, total=100), provider="vertex_gemini")
+        meter.snapshot()
+        last1 = meter.last_interval_by_model()
+        assert last1[("brain", "gemini-4-neon", "vertex_gemini")]["input_tokens"] == 100
+        # Defensive copy: mutating returned dict does not affect stored last_interval
+        last1[("brain", "gemini-4-neon", "vertex_gemini")]["input_tokens"] = -1
+        assert meter.last_interval_by_model()[("brain", "gemini-4-neon", "vertex_gemini")]["input_tokens"] == 100
+        # Subsequent drain sees cleared interval
+        assert meter.drain_model_breakdown() == {}
+        assert meter.last_interval_by_model() == {}
+
+        # 2) snapshot_with_callers()
+        meter.record("aligner", "gemini-4-argon", _usage(inp=200, total=200), provider="vertex_gemini")
+        meter.snapshot_with_callers()
+        assert meter.last_interval_by_model()[("aligner", "gemini-4-argon", "vertex_gemini")]["input_tokens"] == 200
+        assert meter.drain_model_breakdown() == {}
+
+        # 3) drain_model_breakdown() (single-owner archivist_worker path)
+        meter.record("archivist", "gemini-4-argon", _usage(inp=300, cached=30, total=300), provider="vertex_gemini")
+        drained = meter.drain_model_breakdown()
+        assert set(drained[("archivist", "gemini-4-argon", "vertex_gemini")].keys()) == EXPECTED_KEYS
+        assert drained[("archivist", "gemini-4-argon", "vertex_gemini")]["input_tokens"] == 300
+        assert meter.last_interval_by_model()[("archivist", "gemini-4-argon", "vertex_gemini")]["input_tokens"] == 300
+        # Second drain is empty
+        assert meter.drain_model_breakdown() == {}
+        assert meter.last_interval_by_model() == {}
+        # Cumulative totals remain intact
+        assert meter.get_caller_totals()["archivist"]["input_tokens"] == 300
+        assert meter.get_platform_totals()["input_tokens"] == 600
+

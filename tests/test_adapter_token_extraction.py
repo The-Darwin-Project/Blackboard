@@ -1169,7 +1169,8 @@ class TestT35CallerAwareCacheLogging:
     def test_t35_non_brain_callers_record_first_and_log_at_debug_only(self, monkeypatch):
         """Given non-brain callers ('aligner', 'headhunter'),
         When record_token_usage runs,
-        Then TokenMeter.record fires first and structured cache log emits at DEBUG (never INFO)."""
+        Then TokenMeter.record fires first and structured cache log emits at INFO
+        with caller, sanitized model, and cache_hit_pct (VMER-2548 T-5)."""
         usage = TokenUsage(
             input_tokens=10000,
             output_tokens=200,
@@ -1183,17 +1184,19 @@ class TestT35CallerAwareCacheLogging:
                 monkeypatch, caller=caller, usage=usage, event_id=event_id
             )
             assert meter_calls == [(caller, "gemini-4-argon", usage, event_id)]
-            assert order_events == ["record", "log:DEBUG"], (
-                f"Expected record then DEBUG log for {caller}; got {order_events}"
+            assert order_events == ["record", "log:INFO"], (
+                f"Expected record then INFO log for {caller}; got {order_events}"
             )
-            assert [r for r in records if r.levelno >= logging.INFO] == [], (
-                f"Non-brain caller {caller!r} must NOT emit INFO+ log"
+            assert [r for r in records if r.levelno == logging.DEBUG] == [], (
+                f"Non-brain caller {caller!r} must NOT emit duplicate DEBUG cache log"
             )
-            debug_records = [r for r in records if r.levelno == logging.DEBUG]
-            assert len(debug_records) == 1
-            rec = debug_records[0]
+            info_records = [r for r in records if r.levelno == logging.INFO]
+            assert len(info_records) == 1
+            rec = info_records[0]
+            assert "\n" not in rec.getMessage() and "\r" not in rec.getMessage()
             for key, expected in (
                 ("caller", caller),
+                ("model", "gemini-4-argon"),
                 ("event_id", event_id),
                 ("input_tokens", "10000"),
                 ("cached_tokens", "5000"),
@@ -1202,8 +1205,35 @@ class TestT35CallerAwareCacheLogging:
                 ("output_tokens", "200"),
             ):
                 assert _record_has_structured_field(rec, key, expected), (
-                    f"Missing structured field {key}={expected!r} in DEBUG log: {rec.getMessage()!r}"
+                    f"Missing structured field {key}={expected!r} in INFO log: {rec.getMessage()!r}"
                 )
+
+    def test_t35_non_brain_info_log_sanitizes_crlf_caller_and_model(self, monkeypatch):
+        """Given non-brain caller and model containing CRLF injection characters,
+        When record_token_usage runs,
+        Then INFO log emits a single sanitized line without raw CR/LF in caller or model."""
+        usage = TokenUsage(
+            input_tokens=4000,
+            output_tokens=100,
+            cached_tokens=1000,
+            thinking_tokens=0,
+            total_tokens=4100,
+            model_version="gemini-4-argon\r\nforged=1",
+        )
+        order_events, _, records = self._invoke_record_token_usage(
+            monkeypatch, caller="aligner\r\ninjected=1", usage=usage, event_id="evt-crlf"
+        )
+        assert order_events == ["record", "log:INFO"]
+        info_records = [r for r in records if r.levelno == logging.INFO]
+        assert len(info_records) == 1
+        rec = info_records[0]
+        msg = rec.getMessage()
+        assert "\r" not in msg and "\n" not in msg
+        caller_extra = str(getattr(rec, "caller", ""))
+        model_extra = str(getattr(rec, "model", ""))
+        assert caller_extra and "\r" not in caller_extra and "\n" not in caller_extra
+        assert model_extra and "\r" not in model_extra and "\n" not in model_extra
+        assert _record_has_structured_field(rec, "cache_hit_pct", "25.0")
 
     def test_t35_zero_input_tokens_logs_zero_cache_hit_pct_safely(self, monkeypatch):
         """Given TokenUsage with input_tokens=0,

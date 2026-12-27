@@ -42,6 +42,7 @@ from ..models import (
 from ..state.archive_alert_evaluator import ArchiveAlertEvaluator
 from ..state.archive_keys import ARCHIVE_GAUGE_KEYS, WORKER_STATUS_KEY
 from ..state.archive_worker_status import parse_worker_status
+from ..state.blackboard import HourlyTokenRetryBuffer
 from ..state.wip_meta import count_interactive_sessions, fetch_active_events_meta, is_automated_wip_event
 
 logger = logging.getLogger(__name__)
@@ -159,6 +160,7 @@ class FlowCollector:
         self._prev_reconcile_count = 0
         self._prev_error_count = 0
         self._prev_quota_throttles = 0
+        self._token_retry_buffer = HourlyTokenRetryBuffer()
         self.redis_health: dict[str, Any] = default_redis_health()
 
     async def start(self) -> None:
@@ -399,8 +401,18 @@ class FlowCollector:
                 if hasattr(self._token_meter, "last_interval_by_provider")
                 else {}
             )
+            by_model = (
+                self._token_meter.last_interval_by_model()
+                if hasattr(self._token_meter, "last_interval_by_model")
+                else {}
+            )
         else:
-            token_snap, by_caller, platform_totals, by_provider = {}, {}, {}, {}
+            token_snap, by_caller, platform_totals, by_provider, by_model = {}, {}, {}, {}, {}
+        if by_model:
+            self._token_retry_buffer.add(int(now // 3600), by_model)
+        redis = getattr(self._blackboard, "redis", None)
+        if redis is not None and len(self._token_retry_buffer) > 0:
+            await self._token_retry_buffer.flush(redis)
         brain_snap = by_caller.get("brain", {})
         if by_provider:
             claude_token_total_delta = (

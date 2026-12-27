@@ -58,6 +58,29 @@ class TelemetryRoutesDriver:
                 resp = await client.get("/telemetry/llm")
                 return resp.status_code, resp.json()
 
+    async def get_telemetry_tokens(
+        self,
+        mock_bb: AsyncMock,
+        *,
+        params: dict[str, Any] | None = None,
+        headers: dict[str, str] | None = None,
+    ) -> tuple[int, dict[str, Any]]:
+        with patch("src.main.lifespan") as mock_lifespan:
+            mock_lifespan.return_value.__aenter__ = AsyncMock()
+            mock_lifespan.return_value.__aexit__ = AsyncMock()
+            from src import dependencies
+            from src.main import app
+
+            orig_bb = dependencies._blackboard
+            dependencies._blackboard = mock_bb
+            try:
+                transport = ASGITransport(app=app)
+                async with AsyncClient(transport=transport, base_url="http://test") as client:
+                    resp = await client.get("/telemetry/tokens", params=params, headers=headers)
+                    return resp.status_code, resp.json()
+            finally:
+                dependencies._blackboard = orig_bb
+
 
 # ---------------------------------------------------------------------------
 # Layer 1: Domain Scenarios (T-19 & T-21)
@@ -277,3 +300,133 @@ class TestFlowAndTelemetryRoutes:
                     await asyncio.gather(t_auto, t_chat, t_parked, return_exceptions=True)
         finally:
             reset_quota_registry()
+
+
+# ---------------------------------------------------------------------------
+# Layer 1: Domain Scenarios (VMER-2548 Phase 1 Step 3 — GET /telemetry/tokens)
+# ---------------------------------------------------------------------------
+
+def _rollup_bucket(
+    inp: int = 0, cached: int = 0, out: int = 0, think: int = 0, total: int = 0, calls: int = 1
+) -> dict[str, int]:
+    return {
+        "input_tokens": inp,
+        "cached_tokens": cached,
+        "output_tokens": out,
+        "thinking_tokens": think,
+        "tool_use_tokens": 0,
+        "total_tokens": total or (inp + out + think),
+        "calls": calls,
+    }
+
+
+class TestTelemetryTokensRoute:
+    """VMER-2548 Step 3: GET /telemetry/tokens authz, Query bounds, and vertex_gemini breakeven allowlist."""
+
+    @pytest.mark.asyncio
+    async def test_telemetry_tokens_returns_isolated_archivist_and_breakeven_allowlist(self):
+        """Returns isolated (caller, model, provider) rows with breakeven_applicable strictly for vertex_gemini."""
+        mock_bb = AsyncMock()
+        mock_bb.get_hourly_token_usage = AsyncMock(
+            return_value={
+                ("archivist", "gemini-4-argon", "vertex_gemini"): _rollup_bucket(inp=1000, cached=100, out=50, calls=2),
+                ("brain", "gemini-4-neon", "vertex_gemini"): _rollup_bucket(inp=1000, cached=500, out=50, calls=3),
+                ("archivist", "claude-sonnet-5", "vertex_claude"): _rollup_bucket(inp=1000, cached=50, out=40, calls=1),
+                ("sidecar:agy", "glm-5-3", "enmaas"): _rollup_bucket(inp=1000, cached=50, out=40, calls=1),
+                ("legacy", "unknown", ""): _rollup_bucket(inp=1000, cached=50, out=40, calls=1),
+                ("aligner", "gemini-4-argon", "vertex_gemini"): _rollup_bucket(inp=0, cached=0, out=0, total=0, calls=1),
+            }
+        )
+
+        driver = TelemetryRoutesDriver()
+        code, body = await driver.get_telemetry_tokens(mock_bb)
+        assert code == 200
+        assert body["hours"] == 168
+        assert body["breakeven_hit_pct"] == pytest.approx(20.83)
+        mock_bb.get_hourly_token_usage.assert_awaited_once_with(hours=168)
+
+        by_key = {(r["caller"], r["model"], r["provider"]): r for r in body["rows"]}
+        assert len(by_key) == 6
+
+        arch_gem = by_key[("archivist", "gemini-4-argon", "vertex_gemini")]
+        assert arch_gem["input_tokens"] == 1000
+        assert arch_gem["cached_tokens"] == 100
+        assert arch_gem["calls"] == 2
+        assert arch_gem["cache_hit_pct"] == pytest.approx(10.0)
+        assert arch_gem["breakeven_applicable"] is True
+        assert arch_gem["below_breakeven"] is True
+
+        brain_gem = by_key[("brain", "gemini-4-neon", "vertex_gemini")]
+        assert brain_gem["cache_hit_pct"] == pytest.approx(50.0)
+        assert brain_gem["breakeven_applicable"] is True
+        assert brain_gem["below_breakeven"] is False
+
+        # Non-vertex_gemini providers MUST have breakeven_applicable=False and below_breakeven=None
+        for non_gem_key in (
+            ("archivist", "claude-sonnet-5", "vertex_claude"),
+            ("sidecar:agy", "glm-5-3", "enmaas"),
+            ("legacy", "unknown", ""),
+        ):
+            row = by_key[non_gem_key]
+            assert row["breakeven_applicable"] is False, f"Unexpected breakeven_applicable for {non_gem_key}"
+            assert row["below_breakeven"] is None, f"Unexpected below_breakeven for {non_gem_key}"
+
+        # Zero-input guard: cache_hit_pct == 0.0 (no ZeroDivisionError / NaN)
+        aligner = by_key[("aligner", "gemini-4-argon", "vertex_gemini")]
+        assert aligner["cache_hit_pct"] == 0.0
+        assert aligner["breakeven_applicable"] is True
+        assert aligner["below_breakeven"] is True
+
+    @pytest.mark.asyncio
+    async def test_telemetry_tokens_breakeven_boundary_20_83_pct(self):
+        """Exact 20.83% breakeven threshold: 20.82% is below, 20.83% is not below."""
+        mock_bb = AsyncMock()
+        mock_bb.get_hourly_token_usage = AsyncMock(
+            return_value={
+                ("below", "gemini-4-argon", "vertex_gemini"): _rollup_bucket(inp=10000, cached=2082, out=10),
+                ("at", "gemini-4-argon", "vertex_gemini"): _rollup_bucket(inp=10000, cached=2083, out=10),
+            }
+        )
+        driver = TelemetryRoutesDriver()
+        code, body = await driver.get_telemetry_tokens(mock_bb)
+        assert code == 200
+        by_caller = {r["caller"]: r for r in body["rows"]}
+        assert by_caller["below"]["below_breakeven"] is True
+        assert by_caller["at"]["below_breakeven"] is False
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("bad_hours", ["0", "-1", "169", "abc"])
+    async def test_telemetry_tokens_query_bounds_return_422(self, bad_hours: str):
+        """Query(168, ge=1, le=168) rejects out-of-range and non-integer hours with HTTP 422."""
+        mock_bb = AsyncMock()
+        mock_bb.get_hourly_token_usage = AsyncMock(return_value={})
+        driver = TelemetryRoutesDriver()
+        code, _ = await driver.get_telemetry_tokens(mock_bb, params={"hours": bad_hours})
+        assert code == 422
+        mock_bb.get_hourly_token_usage.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("valid_hours", [1, 24, 168])
+    async def test_telemetry_tokens_valid_hours_forwarded(self, valid_hours: int):
+        """Valid hours values within [1, 168] return HTTP 200 and forward hours to BlackboardState."""
+        mock_bb = AsyncMock()
+        mock_bb.get_hourly_token_usage = AsyncMock(return_value={})
+        driver = TelemetryRoutesDriver()
+        code, body = await driver.get_telemetry_tokens(mock_bb, params={"hours": valid_hours})
+        assert code == 200
+        assert body["hours"] == valid_hours
+        mock_bb.get_hourly_token_usage.assert_awaited_once_with(hours=valid_hours)
+
+    @pytest.mark.asyncio
+    async def test_telemetry_tokens_enforces_require_tenant_read_401(self, monkeypatch):
+        """Unauthenticated request with auth enabled is rejected with HTTP 401 by require_tenant_read."""
+        from src import auth
+
+        monkeypatch.setattr(auth, "DEX_ENABLED", True)
+        monkeypatch.setattr(auth, "TRUSTED_PROXY_ENABLED", False)
+        mock_bb = AsyncMock()
+        mock_bb.get_hourly_token_usage = AsyncMock(return_value={})
+        driver = TelemetryRoutesDriver()
+        code, _ = await driver.get_telemetry_tokens(mock_bb)
+        assert code == 401
+        mock_bb.get_hourly_token_usage.assert_not_awaited()

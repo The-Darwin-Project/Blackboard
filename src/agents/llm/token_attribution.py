@@ -11,7 +11,10 @@ import re
 
 _MAX_TEAMS = 256
 _TEAM_SLUG_MAX_LEN = 64
+_MODEL_ID_MAX_LEN = 64
+_LOCATION_MAX_LEN = 32
 _SAFE_CHAR_RE = re.compile(r"[^a-z0-9_-]+")
+_SAFE_MODEL_RE = re.compile(r"[^a-zA-Z0-9._:/-]+")
 _FIELDS = (
     "input_tokens",
     "output_tokens",
@@ -25,6 +28,26 @@ _FIELDS = (
 
 def _zero_bucket() -> dict[str, int]:
     return {k: 0 for k in _FIELDS}
+
+
+def normalize_model_id(model: str | None) -> str:
+    """Normalize arbitrary model identifier to bounded [a-zA-Z0-9._:/-] (<=64 chars, 'unknown' if blank)."""
+    if model is None or not isinstance(model, str):
+        return "unknown"
+    cleaned = _SAFE_MODEL_RE.sub("_", model.strip()).strip("_-")
+    if not cleaned:
+        return "unknown"
+    return cleaned[:_MODEL_ID_MAX_LEN].strip("_-") or "unknown"
+
+
+def normalize_location(location: str | None) -> str:
+    """Normalize arbitrary location to bounded lowercase [a-z0-9_-] (<=32 chars, 'global' if blank)."""
+    if location is None or not isinstance(location, str):
+        return "global"
+    cleaned = _SAFE_CHAR_RE.sub("_", location.strip().lower()).strip("_-")
+    if not cleaned:
+        return "global"
+    return cleaned[:_LOCATION_MAX_LEN].strip("_-") or "global"
 
 
 def normalize_team_id(team_id: str | None) -> str:

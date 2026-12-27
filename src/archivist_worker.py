@@ -12,6 +12,7 @@ import math
 import os
 import signal
 import sys
+import time
 from pathlib import Path
 
 _APP_ROOT = str(Path(__file__).resolve().parent.parent)
@@ -37,6 +38,7 @@ def _parse_interval(env_name: str, default: float, minimum: float = 1.0) -> floa
 
 SWEEP_INTERVAL_S = _parse_interval("ARCHIVE_SWEEP_INTERVAL_S", 300.0)
 REBUILD_INTERVAL_S = _parse_interval("ARCHIVE_REBUILD_INTERVAL_S", 30.0)
+TOKEN_FLUSH_INTERVAL_S = _parse_interval("TOKEN_ROLLUP_FLUSH_INTERVAL_S", 60.0)
 def touch_health(path: str | None = None) -> None:
     _touch_health(path or HEALTH_FILE)
 async def _loop(stop: asyncio.Event, step, name: str, *, interval_s: float,
@@ -52,10 +54,24 @@ async def _loop(stop: asyncio.Event, step, name: str, *, interval_s: float,
 
 async def main() -> None:
     logging.basicConfig(level=logging.DEBUG if os.getenv("DEBUG") else logging.INFO)
+    from src.agents.llm import get_token_meter
     from src.archivist_wiring import build
     from src.state.archive_selftest import redis_selftest
+    from src.state.blackboard import HourlyTokenRetryBuffer
     from src.state.redis_client import RedisClient
     stop, client, closers = asyncio.Event(), RedisClient(max_connections=16), []
+    redis = None
+    token_retry_buf = HourlyTokenRetryBuffer()
+
+    async def _flush_tokens() -> None:
+        if redis is None:
+            return
+        drained = get_token_meter().drain_model_breakdown()
+        if drained:
+            token_retry_buf.add(int(time.time() // 3600), drained)
+        if len(token_retry_buf) > 0:
+            await token_retry_buf.flush(redis)
+
     for sig in (signal.SIGTERM, signal.SIGINT):
         asyncio.get_running_loop().add_signal_handler(sig, stop.set)
     try:
@@ -78,6 +94,8 @@ async def main() -> None:
             _loop(stop, sweeper.sweep_once, "sweeper", interval_s=SWEEP_INTERVAL_S,
                   healthy=lambda: consumer.healthy, health_file=SWEEP_HEALTH_FILE,
                   on_tick=(lambda: reporter.report("sweeper")) if reporter else None),
+            _loop(stop, _flush_tokens, "token-rollup-flush",
+                  interval_s=TOKEN_FLUSH_INTERVAL_S, touch_liveness=False),
         ]
         rebuilder = getattr(sweeper, "rebuilder", None)
         if rebuilder is not None:
@@ -88,6 +106,11 @@ async def main() -> None:
             ))
         await asyncio.gather(*tasks)
     finally:
+        if redis is not None:
+            try:
+                await asyncio.wait_for(_flush_tokens(), timeout=5.0)
+            except (asyncio.TimeoutError, Exception) as exc:
+                logger.warning("final token rollup flush failed (%s): %s", type(exc).__name__, exc)
         for close in reversed(closers):
             try:
                 await close()
