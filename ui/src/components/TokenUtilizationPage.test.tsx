@@ -1,4 +1,4 @@
-import { render, screen, within } from '@testing-library/react';
+import { render, screen, within, waitFor } from '@testing-library/react';
 import { beforeEach, afterEach, describe, it, expect, vi } from 'vitest';
 import type { ReactNode } from 'react';
 import TokenUtilizationPage from './TokenUtilizationPage';
@@ -339,7 +339,9 @@ describe('TokenUtilizationPage', () => {
     expect(brainRow).not.toBeNull();
     expect(alignerRow).not.toBeNull();
     expect(gemRow?.getAttribute('data-below-breakeven')).toBe('true');
+    expect(within(gemRow as HTMLElement).getByText('Below')).toBeInTheDocument();
     expect(brainRow?.getAttribute('data-below-breakeven')).toBe('false');
+    expect(within(brainRow as HTMLElement).getByText('OK')).toBeInTheDocument();
     expect(cldRow?.getAttribute('data-below-breakeven')).not.toBe('true');
     expect(within(cldRow as HTMLElement).getByText('N/A')).toBeInTheDocument();
     expect(within(alignerRow as HTMLElement).getByText('0.0%')).toBeInTheDocument();
@@ -465,7 +467,9 @@ describe('TokenUtilizationPage', () => {
     } as any);
 
     render(<TokenUtilizationPage />);
-    expect(screen.getByText('Total Tokens')).toBeInTheDocument();
-    expect(screen.queryByTestId('token-rollup-7d')).not.toBeInTheDocument();
+    await waitFor(() => {
+      expect(screen.getByText('Total Tokens')).toBeInTheDocument();
+      expect(screen.queryByTestId('token-rollup-7d')).not.toBeInTheDocument();
+    });
   });
 });

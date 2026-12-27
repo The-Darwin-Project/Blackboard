@@ -5,7 +5,7 @@
 # 3. [Pattern]: snapshot() and snapshot_with_callers() atomically reset interval + per-caller interval counters. get_platform_totals() / get_caller_totals() are cumulative.
 # 4. [Pattern]: drain_event() returns per-event totals with frozen key names, then deletes. Idempotent (None on second call).
 # 5. [Gotcha]: event_id=None records land in platform totals only (system bucket), never in per-event.
-# 6. [Pattern]: caller tracked in _interval_by_caller / _cumulative_by_caller (surfaced via snapshot_with_callers / get_caller_totals); model reserved for future per-model breakdown.
+# 6. [Pattern]: caller tracked in _interval_by_caller / _cumulative_by_caller (surfaced via snapshot_with_callers / get_caller_totals); bounded 64-model per-(caller, provider) cap + _other overflow, record_and_log_token_usage helper.
 """
 In-memory token usage counter with per-event and platform-level accumulation.
 
@@ -152,7 +152,7 @@ class TokenMeter:
         provider: str = "",
         team_id: str | None = None,
     ) -> None:
-        """Accumulate a single LLM call's token usage (aggregate, per-caller, per-provider, per-team, and per-event).
+        """Accumulate a single LLM call's token usage (aggregate, per-caller, per-provider, per-team, per-event, and per-(caller, provider) bounded to 64 models with _other overflow).
 
         model: reserved for future per-model breakdown.
         """

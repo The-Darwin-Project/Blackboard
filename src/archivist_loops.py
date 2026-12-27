@@ -21,6 +21,23 @@ def touch_health(path: str) -> None:
         logger.warning("health file touch failed (%s): %s", path, exc)
 
 
+def make_token_flusher(redis: Any, token_retry_buf: Any) -> Any:
+    """Create a flusher function for token rollups."""
+    import time
+    from src.agents.llm import get_token_meter
+
+    async def _flush_tokens() -> None:
+        if not redis:
+            return
+        breakdown = get_token_meter().drain_model_breakdown()
+        if breakdown:
+            token_retry_buf.add(int(time.time() // 3600), breakdown)
+        if len(token_retry_buf):
+            await token_retry_buf.flush(redis)
+
+    return _flush_tokens
+
+
 async def run_loop(
     stop: asyncio.Event,
     step: Any,
