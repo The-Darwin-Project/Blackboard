@@ -2251,3 +2251,274 @@ class TestATDDT27GateContextAndConversationDecayLockstep:
         assert conversation_has_decayed_turns(turns) is expected
 
 
+# ---------------------------------------------------------------------------
+# VMER-3180 / #371: Sequential active refresh_budget token bucket (T-6..T-8)
+# ---------------------------------------------------------------------------
+
+class TestATDDVmer3180RefreshBudgetBucket:
+    """Farley 4-layer ATDD specs (T-6..T-8, step-2/#371) for sequential token-bucket
+    refresh budget accounting, deferral replenishment, floor-at-zero recovery, and
+    separate defer_refills tracking on GateContext."""
+
+    @staticmethod
+    def _make_event(turns: list, event_id: str = "evt-vmer-3180-budget"):
+        from src.models import ConversationTurn, EventDocument, EventEvidence, EventInput
+
+        conv = [
+            ConversationTurn(
+                turn=idx + 1,
+                actor=t["actor"],
+                action=t["action"],
+                waitingFor=t.get("waitingFor"),
+                thoughts=t.get("thoughts"),
+            )
+            for idx, t in enumerate(turns)
+        ]
+        evidence = EventEvidence(
+            display_text="test",
+            source_type="aligner",
+            severity="info",
+            kargo_context={"stage": "prod", "project": "demo"},
+            github_context={"owner": "org", "repo": "svc", "pr_number": 1},
+        )
+        return EventDocument(
+            id=event_id,
+            source="aligner",
+            service="svc",
+            brain_phase="verify",
+            event=EventInput(reason="anomaly", evidence=evidence),
+            conversation=conv,
+        )
+
+    @staticmethod
+    def _refresh(tool: str = "refresh_gitlab_context") -> dict:
+        return {"actor": "brain", "action": "route", "waitingFor": tool}
+
+    @staticmethod
+    def _flags() -> dict:
+        return {"brain_has_classified": True, "event_domain": "complicated"}
+
+    def test_t6_five_consecutive_refreshes_exhaust_budget_and_report_combined_refills(self):
+        """Given a fresh event with no deferrals or agent completions
+        When five consecutive native refreshes occur in one cycle
+        Then refresh budget reaches 0, budgeted refresh tools are stripped,
+        and the exhaustion diagnostic reports combined refills (agent + defer)
+        and mentions both replenishment sources while preserving 'budget replenishes'."""
+        fresh_turns = [
+            self._refresh("refresh_gitlab_context"),
+            self._refresh("refresh_kargo_context"),
+            self._refresh("refresh_github_context"),
+            self._refresh("refresh_gitlab_context"),
+            self._refresh("refresh_kargo_context"),
+        ]
+        fresh_ctx = build_gate_context(
+            event=self._make_event(fresh_turns, "evt-t6-fresh"),
+            brain_phase="verify",
+            context_flags=self._flags(),
+        )
+        assert fresh_ctx.refresh_budget == 0
+        assert fresh_ctx.refresh_count == 5
+        stripped = _names(evaluate_gates(ALL_SCHEMAS, fresh_ctx))
+        for tool in ("refresh_gitlab_context", "refresh_kargo_context", "refresh_github_context"):
+            assert tool not in stripped
+
+        # Drain after 1 agent completion + 1 brain.defer to verify combined refill reporting.
+        mixed_turns = [
+            {"actor": "sysadmin", "action": "execute"},
+            {"actor": "brain", "action": "defer", "thoughts": "wait for CI"},
+            *[self._refresh("refresh_gitlab_context") for _ in range(7)],
+        ]
+        mixed_ctx = build_gate_context(
+            event=self._make_event(mixed_turns, "evt-t6-mixed"),
+            brain_phase="verify",
+            context_flags=self._flags(),
+        )
+        assert mixed_ctx.refresh_budget == 0
+        assert mixed_ctx.refresh_count == 7
+        assert mixed_ctx.agent_completions == 1
+        assert mixed_ctx.defer_refills == 1
+
+        msg = diagnose_rejection("refresh_gitlab_context", mixed_ctx)
+        assert "7 used, 2 refills" in msg
+        assert "Hint:" in msg
+        body_part, hint_part = msg.split("Hint:", 1)
+        assert "budget replenishes" in hint_part.lower()
+        assert "agent" in body_part.lower() and "defer" in body_part.lower()
+        assert "agent" in hint_part.lower() and "defer" in hint_part.lower()
+
+    def test_t7_twelve_refresh_defer_cycles_sustain_positive_budget(self):
+        """Given a long-running event waking on calibrated deferral timers
+        When it performs one refresh per brain.defer across 14 cycles
+        Then refresh budget stays >= 1 and native refresh tools remain available."""
+        turns: list[dict] = []
+        for i in range(14):
+            tool = (
+                "refresh_gitlab_context",
+                "refresh_kargo_context",
+                "refresh_github_context",
+            )[i % 3]
+            turns.append(self._refresh(tool))
+            turns.append({"actor": "brain", "action": "defer", "thoughts": f"cycle {i}"})
+
+        ctx = build_gate_context(
+            event=self._make_event(turns, "evt-t7-cycles"),
+            brain_phase="verify",
+            context_flags=self._flags(),
+        )
+        assert ctx.refresh_count == 14
+        assert ctx.defer_refills == 14
+        assert ctx.agent_completions == 0
+        assert ctx.refresh_budget >= 1
+        available = _names(evaluate_gates(ALL_SCHEMAS, ctx))
+        assert "refresh_gitlab_context" in available
+        assert "refresh_kargo_context" in available
+        assert "refresh_github_context" in available
+
+    def test_t8_over_ten_lifetime_refreshes_refill_above_zero_and_cap_active_balance_at_ten(self):
+        """Given an event that has performed more than 10 lifetime refreshes
+        When a qualifying agent completion or brain.defer occurs
+        Then active refresh balance recovers above 0 and never exceeds 10."""
+        # 11 lifetime refreshes drain past 10; next agent completion restores 1, next defer restores 2.
+        base_turns = [self._refresh("refresh_gitlab_context") for _ in range(11)]
+        after_agent = build_gate_context(
+            event=self._make_event(
+                [*base_turns, {"actor": "sysadmin", "action": "execute"}],
+                "evt-t8-agent",
+            ),
+            brain_phase="verify",
+            context_flags=self._flags(),
+        )
+        assert after_agent.refresh_count == 11
+        assert after_agent.refresh_budget == 1
+
+        after_defer = build_gate_context(
+            event=self._make_event(
+                [
+                    *base_turns,
+                    {"actor": "sysadmin", "action": "execute"},
+                    {"actor": "brain", "action": "defer", "thoughts": "wait"},
+                ],
+                "evt-t8-defer",
+            ),
+            brain_phase="verify",
+            context_flags=self._flags(),
+        )
+        assert after_defer.refresh_budget == 2
+
+        # Additional qualifying refills cap the active balance at 10.
+        many_refills = [
+            {"actor": "brain", "action": "defer"} if i % 2 == 0 else {"actor": "sysadmin", "action": "execute"}
+            for i in range(15)
+        ]
+        capped_ctx = build_gate_context(
+            event=self._make_event([*base_turns, *many_refills], "evt-t8-cap"),
+            brain_phase="verify",
+            context_flags=self._flags(),
+        )
+        assert capped_ctx.refresh_count == 11
+        assert capped_ctx.refresh_budget == 10
+
+    def test_dispatcher_defer_and_duplicate_defer_tool_result_grant_zero_refills(self):
+        """Given an event whose refresh budget is exhausted
+        When dispatcher.defer and a duplicate-defer tool_result occur
+        Then 0 refills are granted, whereas a subsequent brain.defer grants 1."""
+        non_qualifying = [
+            *[self._refresh("refresh_gitlab_context") for _ in range(5)],
+            {"actor": "dispatcher", "action": "defer", "thoughts": "capacity gate"},
+            {
+                "actor": "brain",
+                "action": "tool_result",
+                "waitingFor": "defer_event",
+                "thoughts": "Event already deferred; duplicate defer skipped.",
+            },
+        ]
+        ctx_no_refill = build_gate_context(
+            event=self._make_event(non_qualifying, "evt-non-qualifying"),
+            brain_phase="verify",
+            context_flags=self._flags(),
+        )
+        assert ctx_no_refill.defer_refills == 0
+        assert ctx_no_refill.agent_completions == 0
+        assert ctx_no_refill.refresh_budget == 0
+
+        ctx_after_brain_defer = build_gate_context(
+            event=self._make_event(
+                [*non_qualifying, {"actor": "brain", "action": "defer", "thoughts": "calibrated wait"}],
+                "evt-after-brain-defer",
+            ),
+            brain_phase="verify",
+            context_flags=self._flags(),
+        )
+        assert ctx_after_brain_defer.defer_refills == 1
+        assert ctx_after_brain_defer.refresh_budget == 1
+
+    @pytest.mark.parametrize(
+        "refill_turn",
+        [
+            {"actor": "brain", "action": "defer", "thoughts": "calibrated wait"},
+            {"actor": "sysadmin", "action": "execute"},
+        ],
+        ids=["brain_defer", "agent_completion"],
+    )
+    def test_overdrawn_replay_floors_at_zero_and_recovers_to_one_on_next_refill(self, refill_turn):
+        """Given a replay with more than 5 consecutive refreshes (overdrawn)
+        Then the active balance floors at 0 and a single qualifying refill restores it to 1."""
+        overdrawn_turns = [self._refresh("refresh_gitlab_context") for _ in range(8)]
+        overdrawn_ctx = build_gate_context(
+            event=self._make_event(overdrawn_turns, "evt-overdrawn"),
+            brain_phase="verify",
+            context_flags=self._flags(),
+        )
+        assert overdrawn_ctx.refresh_count == 8
+        assert overdrawn_ctx.refresh_budget == 0
+
+        recovered_ctx = build_gate_context(
+            event=self._make_event([*overdrawn_turns, refill_turn], "evt-recovered"),
+            brain_phase="verify",
+            context_flags=self._flags(),
+        )
+        assert recovered_ctx.refresh_budget == 1
+
+    def test_system_actor_excluded_from_agent_completions(self):
+        """Given system, dispatcher, jarvis, and brain turns mixed with real agents
+        Then only qualifying agent execute/plan turns increment agent_completions."""
+        turns = [
+            {"actor": "system", "action": "execute"},
+            {"actor": "system", "action": "plan"},
+            {"actor": "dispatcher", "action": "execute"},
+            {"actor": "jarvis", "action": "execute"},
+            {"actor": "brain", "action": "execute"},
+            {"actor": "sysadmin", "action": "execute"},
+            {"actor": "developer", "action": "plan"},
+        ]
+        ctx = build_gate_context(
+            event=self._make_event(turns, "evt-system-excl"),
+            brain_phase="verify",
+            context_flags=self._flags(),
+        )
+        assert ctx.agent_completions == 2
+
+    def test_defer_refills_tracked_separately_from_agent_completions(self):
+        """Given a mix of brain.defer turns, qualifying agent completions, and ignored turns
+        Then defer_refills counts only brain.defer while agent_completions counts only agents."""
+        turns = [
+            {"actor": "brain", "action": "defer"},
+            {"actor": "brain", "action": "defer"},
+            {"actor": "sysadmin", "action": "execute"},
+            {"actor": "developer", "action": "plan"},
+            {"actor": "system", "action": "execute"},
+            {"actor": "dispatcher", "action": "defer"},
+            {"actor": "brain", "action": "tool_result", "waitingFor": "defer_event"},
+            self._refresh("refresh_github_context"),
+        ]
+        ctx = build_gate_context(
+            event=self._make_event(turns, "evt-separate-fields"),
+            brain_phase="verify",
+            context_flags=self._flags(),
+        )
+        assert ctx.defer_refills == 2
+        assert ctx.agent_completions == 2
+        assert ctx.refresh_count == 1
+        assert ctx.refresh_budget == 8
+
+

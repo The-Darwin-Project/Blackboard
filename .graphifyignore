@@ -124,3 +124,13 @@ ui/src/utils/stripAnsi.ts
 ui/src/components/cortex/cortex-constants.ts
 ui/src/components/cortex/PulseEffectsOverlay.tsx
 src/observers/nightwatcher_prompt.py
+
+# Non-architectural UI leaf components, browser utilities & constants (VMER-3180)
+ui/src/components/workspace/WorkspaceEmptyState.tsx
+ui/src/components/cortex/NavigationControls.tsx
+ui/src/components/cortex/PulseTimeline.tsx
+ui/src/utils/clipboard.ts
+ui/src/utils/imageResize.ts
+ui/src/utils/formatTokens.ts
+ui/src/utils/eventFormat.ts
+ui/src/components/graph/constants.ts

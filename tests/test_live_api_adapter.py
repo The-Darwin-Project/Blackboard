@@ -1652,3 +1652,340 @@ class TestDeepMemoryScoreCoercion:
         items = [{"id": "x", "score": 0.1, "payload": None}]
         res = await self._adapter(items)._tool_search_deep_memory("q")
         assert "Deep Memory Search" in res
+
+
+class TestVmer3180UserWaitTelemetryAndPort:
+    """T-10, T-11, T-13 (step-3 / #367): BrainIntrospectionPort.is_waiting_for_user,
+    _resolve_user_wait_state, and _create_system_review_event wait/defer/PII telemetry."""
+
+    @staticmethod
+    def _review_event_doc(
+        event_id: str = "evt-1",
+        *,
+        status=None,
+        conversation=None,
+        workspace_scope: str = "global",
+        brain_phase: str = "verify",
+        queued_at: float | None = None,
+    ):
+        from src.models import EventDocument, EventEvidence, EventInput, EventStatus
+        return EventDocument(
+            id=event_id,
+            source="headhunter",
+            status=status or EventStatus.ACTIVE,
+            brain_phase=brain_phase,
+            service="svc-a",
+            workspace_scope=workspace_scope,
+            event=EventInput(
+                reason="test",
+                evidence=EventEvidence(display_text="ev", source_type="headhunter", domain="complicated", severity="info"),
+            ),
+            conversation=conversation or [],
+            queued_at=queued_at if queued_at is not None else time.time() - 3600,
+        )
+
+    @staticmethod
+    def _review_adapter(events: dict[str, object], *, brain=None, with_brain: bool = True):
+        bb = MagicMock()
+        bb.find_active_event_by_source = AsyncMock(return_value=None)
+        bb.get_event = AsyncMock(side_effect=lambda eid: events.get(eid))
+        bb.create_event = AsyncMock(return_value="evt-jarvis-1")
+        if brain is None and with_brain:
+            brain = MagicMock()
+            brain.get_skill_loader = MagicMock(return_value=None)
+            brain.is_waiting_for_user = MagicMock(return_value=False)
+            brain.last_processed_time = MagicMock(return_value=time.time() - 120)
+        adapter = LiveAPIAdapter(bb, MagicMock(), MagicMock(), AsyncMock(), brain)
+        adapter._active_meta_event_id = None
+        adapter._session = None
+        return adapter, bb
+
+    def test_brain_introspection_port_and_brain_declare_is_waiting_for_user(self):
+        from src.agents.brain import Brain
+        from src.ports import BrainIntrospectionPort
+
+        assert hasattr(BrainIntrospectionPort, "is_waiting_for_user")
+        assert "is_waiting_for_user" in BrainIntrospectionPort.__dict__
+        assert hasattr(Brain, "is_waiting_for_user")
+
+        brain = Brain.__new__(Brain)
+        brain._waiting_for_user = {"evt-wait": time.time()}
+        assert brain.is_waiting_for_user("evt-wait") is True
+        assert brain.is_waiting_for_user("evt-other") is False
+
+    def test_resolve_user_wait_state_matrix(self):
+        from types import SimpleNamespace
+        from src.adapters import live_api_adapter as mod
+        from src.models import ConversationTurn, EventStatus
+
+        assert hasattr(mod, "_resolve_user_wait_state"), "_resolve_user_wait_state helper missing"
+        resolve = mod._resolve_user_wait_state
+        now = time.time()
+        no_wait_brain = MagicMock()
+        no_wait_brain.is_waiting_for_user = MagicMock(return_value=False)
+        wait_brain = MagicMock()
+        wait_brain.is_waiting_for_user = MagicMock(return_value=True)
+        truthy_mock_brain = MagicMock()
+        truthy_mock_brain.is_waiting_for_user = MagicMock()  # NOT strict True
+
+        # Active defer -> None
+        ev_active_defer = self._review_event_doc(
+            status=EventStatus.DEFERRED,
+            conversation=[ConversationTurn(turn=1, actor="brain", action="defer", thoughts="Deferring event for 600s: ci", timestamp=now)],
+        )
+        assert resolve(ev_active_defer, no_wait_brain) is None
+
+        # Expired defer -> None
+        ev_expired_defer = self._review_event_doc(
+            status=EventStatus.DEFERRED,
+            conversation=[ConversationTurn(turn=1, actor="brain", action="defer", thoughts="Deferring event for 60s: ci", timestamp=now - 600)],
+        )
+        assert resolve(ev_expired_defer, no_wait_brain) is None
+
+        # Prior defer now wait_for_user (turn + port)
+        ev_prior_defer_wait = self._review_event_doc(
+            status=EventStatus.ACTIVE,
+            conversation=[
+                ConversationTurn(turn=1, actor="brain", action="defer", thoughts="Deferring event for 300s: old", timestamp=now - 900),
+                ConversationTurn(turn=2, actor="brain", action="wait", thoughts="Please confirm", waitingFor="user", timestamp=now - 300),
+            ],
+        )
+        assert resolve(ev_prior_defer_wait, no_wait_brain) == "waiting_for_user"
+        assert resolve(ev_active_defer, wait_brain) == "waiting_for_user"
+
+        # 0-defer wait_for_user via brain.response waitingFor="user"
+        ev_zero_defer = self._review_event_doc(
+            status=EventStatus.ACTIVE,
+            conversation=[ConversationTurn(turn=1, actor="brain", action="response", thoughts="Need input", waitingFor="user", timestamp=now)],
+        )
+        assert resolve(ev_zero_defer, no_wait_brain) == "waiting_for_user"
+
+        # waiting_approval status (including enum/string normalization)
+        ev_approval = self._review_event_doc(status=EventStatus.WAITING_APPROVAL)
+        assert resolve(ev_approval, None) == "waiting_approval"
+        str_status_ev = SimpleNamespace(id="evt-str", status="WAITING_APPROVAL", conversation=[])
+        assert resolve(str_status_ev, None) == "waiting_approval"
+
+        # wait -> user.message clears wait state (returns None)
+        ev_replied = self._review_event_doc(
+            status=EventStatus.ACTIVE,
+            conversation=[
+                ConversationTurn(turn=1, actor="brain", action="wait", thoughts="Question?", waitingFor="user", timestamp=now - 100),
+                ConversationTurn(turn=2, actor="user", action="message", thoughts="Reply", timestamp=now - 10),
+            ],
+        )
+        assert resolve(ev_replied, no_wait_brain) is None
+
+        # wait -> system/dispatcher/jarvis noise stays waiting_for_user
+        ev_noise = self._review_event_doc(
+            status=EventStatus.ACTIVE,
+            conversation=[
+                ConversationTurn(turn=1, actor="brain", action="wait", thoughts="Question?", waitingFor="user", timestamp=now - 100),
+                ConversationTurn(turn=2, actor="system", action="notification", thoughts="tick", timestamp=now - 10),
+                ConversationTurn(turn=3, actor="dispatcher", action="status", thoughts="ok", timestamp=now - 5),
+                ConversationTurn(turn=4, actor="jarvis", action="note", thoughts="obs", timestamp=now - 2),
+            ],
+        )
+        assert resolve(ev_noise, no_wait_brain) == "waiting_for_user"
+
+        # MagicMock truthiness does NOT return waiting_for_user
+        assert resolve(self._review_event_doc(status=EventStatus.ACTIVE), truthy_mock_brain) is None
+
+    @pytest.mark.asyncio
+    async def test_system_review_active_and_expired_defer_emit_remaining_and_reason(self):
+        from src.models import ConversationTurn, EventStatus
+
+        now = time.time()
+        ev_active = self._review_event_doc(
+            "evt-def-act",
+            status=EventStatus.DEFERRED,
+            conversation=[ConversationTurn(turn=1, actor="brain", action="defer", thoughts="Deferring event for 600s: waiting on build", timestamp=now - 60)],
+        )
+        ev_expired = self._review_event_doc(
+            "evt-def-exp",
+            status=EventStatus.DEFERRED,
+            conversation=[ConversationTurn(turn=1, actor="brain", action="defer", thoughts="Deferring event for 60s: poll expired", timestamp=now - 600)],
+        )
+        adapter, bb = self._review_adapter({"evt-def-act": ev_active, "evt-def-exp": ev_expired})
+
+        await adapter._create_system_review_event(["evt-def-act", "evt-def-exp"], from_tool=True)
+
+        display_text = bb.create_event.call_args.kwargs["evidence"].display_text
+        active_line = next(l for l in display_text.splitlines() if "evt-def-act:" in l)
+        expired_line = next(l for l in display_text.splitlines() if "evt-def-exp:" in l)
+        assert "defer_remaining:" in active_line and "reason:" in active_line and "waiting on build" in active_line
+        assert "defer_expired" in expired_line and "reason:" in expired_line and "poll expired" in expired_line
+
+    @pytest.mark.asyncio
+    async def test_system_review_prior_defer_now_wait_for_user_and_approval_omit_stale_defer(self):
+        from src.models import ConversationTurn, EventStatus
+
+        now = time.time()
+        ev_wait = self._review_event_doc(
+            "evt-wait-after-defer",
+            status=EventStatus.ACTIVE,
+            conversation=[
+                ConversationTurn(turn=1, actor="brain", action="defer", thoughts="Deferring event for 300s: stale defer reason", timestamp=now - 900),
+                ConversationTurn(turn=2, actor="brain", action="wait", thoughts="Please confirm rollout", waitingFor="user", timestamp=now - 600),
+            ],
+        )
+        ev_zero = self._review_event_doc(
+            "evt-zero-defer",
+            status=EventStatus.ACTIVE,
+            conversation=[
+                ConversationTurn(turn=1, actor="brain", action="wait", thoughts="Need cluster name", waitingFor="user", timestamp=now - 300),
+            ],
+        )
+        ev_approve = self._review_event_doc(
+            "evt-approve",
+            status=EventStatus.WAITING_APPROVAL,
+            conversation=[
+                ConversationTurn(turn=1, actor="brain", action="defer", thoughts="Deferring event for 300s: old backoff", timestamp=now - 900),
+                ConversationTurn(turn=2, actor="brain", action="request_approval", thoughts="Approve deploy?", waitingFor="user", timestamp=now - 180),
+            ],
+        )
+        adapter, bb = self._review_adapter({
+            "evt-wait-after-defer": ev_wait,
+            "evt-zero-defer": ev_zero,
+            "evt-approve": ev_approve,
+        })
+
+        await adapter._create_system_review_event(
+            ["evt-wait-after-defer", "evt-zero-defer", "evt-approve"], from_tool=True,
+        )
+
+        display_text = bb.create_event.call_args.kwargs["evidence"].display_text
+        lines = {eid: next(l for l in display_text.splitlines() if f"{eid}:" in l) for eid in ("evt-wait-after-defer", "evt-zero-defer", "evt-approve")}
+
+        for eid, line in lines.items():
+            assert "defer_remaining" not in line, f"{eid} leaked stale defer_remaining: {line}"
+            assert "defer_expired" not in line, f"{eid} leaked stale defer_expired: {line}"
+            assert "stale defer reason" not in line and "old backoff" not in line, f"{eid} leaked stale defer reason: {line}"
+
+        assert "defers=1, defer_total=5m" in lines["evt-wait-after-defer"]
+        assert "waiting_for_user" in lines["evt-wait-after-defer"]
+        assert "(idle ~" in lines["evt-wait-after-defer"]
+        assert "defers=0" in lines["evt-zero-defer"] and "waiting_for_user" in lines["evt-zero-defer"]
+        assert "defers=1, defer_total=5m" in lines["evt-approve"] and "waiting_approval" in lines["evt-approve"]
+
+    @pytest.mark.asyncio
+    async def test_system_review_ignores_dispatcher_defer_turns(self):
+        from src.models import ConversationTurn, EventStatus
+
+        now = time.time()
+        ev = self._review_event_doc(
+            "evt-disp",
+            status=EventStatus.ACTIVE,
+            conversation=[
+                ConversationTurn(turn=1, actor="dispatcher", action="defer", thoughts="Deferring event for 600s: infra queue", timestamp=now - 60),
+            ],
+        )
+        adapter, bb = self._review_adapter({"evt-disp": ev})
+
+        await adapter._create_system_review_event(["evt-disp"], from_tool=True)
+
+        display_text = bb.create_event.call_args.kwargs["evidence"].display_text
+        line = next(l for l in display_text.splitlines() if "evt-disp:" in l)
+        assert "defers=0, defer_total=0m" in line
+        assert "defer_remaining" not in line and "defer_expired" not in line
+        assert "infra queue" not in line
+
+    @pytest.mark.asyncio
+    async def test_system_review_idle_timestamp_handles_magicmock_bool_and_numeric(self):
+        from types import SimpleNamespace
+        from src.models import EventStatus
+
+        now = time.time()
+        # Non-numeric MagicMock timestamp on turn AND brain.last_processed_time
+        mock_turn = SimpleNamespace(
+            actor="brain", action="wait", thoughts="Waiting", waitingFor="user", timestamp=MagicMock(),
+        )
+        ev_mock_ts = SimpleNamespace(
+            id="evt-mock-ts", status=EventStatus.ACTIVE, brain_phase="verify",
+            queued_at=now - 600, workspace_scope="global", conversation=[mock_turn],
+        )
+        # bool timestamp (must NOT be treated as int)
+        bool_turn = SimpleNamespace(
+            actor="brain", action="wait", thoughts="Waiting", waitingFor="user", timestamp=True,
+        )
+        ev_bool_ts = SimpleNamespace(
+            id="evt-bool-ts", status=EventStatus.ACTIVE, brain_phase="verify",
+            queued_at=now - 600, workspace_scope="global", conversation=[bool_turn],
+        )
+        # Numeric fallback from brain.last_processed_time
+        ev_num_ts = SimpleNamespace(
+            id="evt-num-ts", status=EventStatus.ACTIVE, brain_phase="verify",
+            queued_at=now - 1200, workspace_scope="global",
+            conversation=[SimpleNamespace(actor="brain", action="wait", thoughts="Waiting", waitingFor="user", timestamp=None)],
+        )
+
+        brain = MagicMock()
+        brain.get_skill_loader = MagicMock(return_value=None)
+        brain.is_waiting_for_user = MagicMock(return_value=False)
+        brain.last_processed_time = MagicMock(
+            side_effect=lambda eid: (now - 600) if eid == "evt-num-ts" else (True if eid == "evt-bool-ts" else MagicMock())
+        )
+        adapter, bb = self._review_adapter(
+            {"evt-mock-ts": ev_mock_ts, "evt-bool-ts": ev_bool_ts, "evt-num-ts": ev_num_ts},
+            brain=brain,
+        )
+
+        await adapter._create_system_review_event(["evt-mock-ts", "evt-bool-ts", "evt-num-ts"], from_tool=True)
+
+        display_text = bb.create_event.call_args.kwargs["evidence"].display_text
+        line_mock = next(l for l in display_text.splitlines() if "evt-mock-ts:" in l)
+        line_bool = next(l for l in display_text.splitlines() if "evt-bool-ts:" in l)
+        line_num = next(l for l in display_text.splitlines() if "evt-num-ts:" in l)
+        assert "(idle ~" not in line_mock
+        assert "(idle ~" not in line_bool
+        assert "(idle ~10m)" in line_num or "(idle ~9m)" in line_num
+
+    @pytest.mark.asyncio
+    async def test_system_review_redacts_pii_before_truncation_sb1(self):
+        """SB-1: Email straddling char 80 in wait summary or defer reason is redacted BEFORE [:80]."""
+        from src.models import ConversationTurn, EventStatus
+
+        now = time.time()
+        # len("note " * 14) == 70 -> "alice@example.com" spans chars 70..87 (straddles 80)
+        wait_summary = "note " * 14 + "alice@example.com"
+        # len("Deferring event for 300s: " + "note " * 9) == 71 -> "bob@corp.example" spans chars 71..87
+        defer_thoughts = "Deferring event for 300s: " + "note " * 9 + "bob@corp.example"
+
+        ev_wait = self._review_event_doc(
+            "evt-pii-wait",
+            status=EventStatus.ACTIVE,
+            conversation=[ConversationTurn(turn=1, actor="brain", action="wait", thoughts=wait_summary, waitingFor="user", timestamp=now - 60)],
+        )
+        ev_defer = self._review_event_doc(
+            "evt-pii-defer",
+            status=EventStatus.DEFERRED,
+            conversation=[ConversationTurn(turn=1, actor="brain", action="defer", thoughts=defer_thoughts, timestamp=now - 60)],
+        )
+        adapter, bb = self._review_adapter({"evt-pii-wait": ev_wait, "evt-pii-defer": ev_defer})
+
+        await adapter._create_system_review_event(["evt-pii-wait", "evt-pii-defer"], from_tool=True)
+
+        display_text = bb.create_event.call_args.kwargs["evidence"].display_text
+        assert "alice" not in display_text, f"SB-1 PII leaked in wait summary: {display_text}"
+        assert "bob" not in display_text, f"SB-1 PII leaked in defer reason: {display_text}"
+        wait_line = next(l for l in display_text.splitlines() if "evt-pii-wait:" in l)
+        defer_line = next(l for l in display_text.splitlines() if "evt-pii-defer:" in l)
+        assert "[redacted" in wait_line
+        assert "[redacted" in defer_line
+
+    @pytest.mark.asyncio
+    async def test_system_review_preserves_tenancy_and_none_brain_safety(self):
+        from src.models import EventStatus
+
+        ev_global = self._review_event_doc("evt-global", status=EventStatus.ACTIVE, workspace_scope="global")
+        ev_priv = self._review_event_doc("evt-priv", status=EventStatus.ACTIVE, workspace_scope="private")
+        adapter, bb = self._review_adapter({"evt-global": ev_global, "evt-priv": ev_priv}, with_brain=False)
+        assert adapter._brain is None
+
+        with patch("src.iam.runtime.is_tenancy_enforced", return_value=True):
+            await adapter._create_system_review_event(["evt-global", "evt-priv"], from_tool=True)
+
+        display_text = bb.create_event.call_args.kwargs["evidence"].display_text
+        assert "evt-global" in display_text
+        assert "evt-priv" not in display_text
+        assert adapter._meta_event_parked_set == frozenset({"evt-global"})

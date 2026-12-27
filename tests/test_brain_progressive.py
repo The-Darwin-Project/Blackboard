@@ -330,74 +330,69 @@ class TestResolvePhase:
 
 
 class TestRefreshBudget:
-    """Tests for the conversation-turn-based refresh budget."""
+    """Tests for the conversation-turn-based refresh budget via build_gate_context."""
 
-    def _make_turn(self, actor="brain", action="phase", waiting_for=None):
+    def _make_turn(self, actor="brain", action="phase", waiting_for=None, thoughts=None):
         from src.models import ConversationTurn
         return ConversationTurn(
             turn=1, actor=actor, action=action,
-            waitingFor=waiting_for,
+            waitingFor=waiting_for, thoughts=thoughts,
         )
 
-    def _compute_budget(self, turns):
-        refresh_tools_budgeted = {"refresh_gitlab_context", "refresh_kargo_context"}
-        refresh_count = sum(
-            1 for t in turns
-            if t.actor == "brain" and t.waitingFor in refresh_tools_budgeted
-        )
-        agent_completions = sum(
-            1 for t in turns
-            if t.actor not in ("brain", "user", "aligner", "headhunter", "jarvis")
-            and t.action in ("execute", "plan")
-        )
-        return min(3 + agent_completions, 10) - refresh_count
+    def _budget_for(self, turns):
+        from types import SimpleNamespace
+        from src.agents.tool_gates import build_gate_context
 
-    def test_new_event_has_budget_3(self):
-        assert self._compute_budget([]) == 3
+        event = SimpleNamespace(
+            source="aligner",
+            conversation=turns,
+            event=None,
+            unread_notes=0,
+        )
+        return build_gate_context(event, brain_phase="verify", context_flags={}).refresh_budget
 
-    def test_three_refreshes_exhausts_budget(self):
+    def test_new_event_has_budget_5(self):
+        assert self._budget_for([]) == 5
+
+    def test_five_refreshes_exhausts_budget(self):
         turns = [
             self._make_turn(waiting_for="refresh_gitlab_context"),
             self._make_turn(waiting_for="refresh_kargo_context"),
             self._make_turn(waiting_for="refresh_gitlab_context"),
+            self._make_turn(waiting_for="refresh_github_context"),
+            self._make_turn(waiting_for="refresh_gitlab_context"),
         ]
-        assert self._compute_budget(turns) == 0
+        assert self._budget_for(turns) == 0
 
-    def test_fourth_refresh_goes_negative(self):
-        turns = [self._make_turn(waiting_for="refresh_gitlab_context") for _ in range(4)]
-        assert self._compute_budget(turns) < 0
+    def test_sixth_refresh_floors_at_zero(self):
+        turns = [self._make_turn(waiting_for="refresh_gitlab_context") for _ in range(6)]
+        assert self._budget_for(turns) == 0
 
     def test_agent_completion_refills(self):
         turns = [
-            self._make_turn(waiting_for="refresh_gitlab_context"),
-            self._make_turn(waiting_for="refresh_gitlab_context"),
-            self._make_turn(waiting_for="refresh_gitlab_context"),
+            *[self._make_turn(waiting_for="refresh_gitlab_context") for _ in range(5)],
             self._make_turn(actor="sysadmin", action="execute"),
         ]
-        assert self._compute_budget(turns) == 1
+        assert self._budget_for(turns) == 1
 
     def test_cancel_does_not_refill(self):
         turns = [
-            self._make_turn(waiting_for="refresh_gitlab_context"),
-            self._make_turn(waiting_for="refresh_gitlab_context"),
-            self._make_turn(waiting_for="refresh_gitlab_context"),
+            *[self._make_turn(waiting_for="refresh_gitlab_context") for _ in range(5)],
             self._make_turn(actor="sysadmin", action="cancel"),
         ]
-        assert self._compute_budget(turns) == 0
+        assert self._budget_for(turns) == 0
 
     def test_huddle_does_not_refill(self):
         turns = [
-            self._make_turn(waiting_for="refresh_gitlab_context"),
-            self._make_turn(waiting_for="refresh_gitlab_context"),
-            self._make_turn(waiting_for="refresh_gitlab_context"),
+            *[self._make_turn(waiting_for="refresh_gitlab_context") for _ in range(5)],
             self._make_turn(actor="developer", action="huddle"),
         ]
-        assert self._compute_budget(turns) == 0
+        assert self._budget_for(turns) == 0
 
     def test_budget_capped_at_10(self):
         turns = [self._make_turn(actor="sysadmin", action="execute") for _ in range(20)]
-        assert self._compute_budget(turns) == 10
+        assert self._budget_for(turns) == 10
 
     def test_aligner_excluded_from_refill(self):
         turns = [self._make_turn(actor="aligner", action="execute")]
-        assert self._compute_budget(turns) == 3
+        assert self._budget_for(turns) == 5

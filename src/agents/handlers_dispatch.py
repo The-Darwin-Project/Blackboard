@@ -21,6 +21,7 @@ from .dispatch import KNOWN_WORK_STYLES
 from .llm import get_quota_registry
 from .llm.types import PRIORITY_NORMAL, derive_llm_priority
 from .sidecar_usage import resolve_sidecar_provider
+from .tool_gates import INFRA_DEFER_MARKER
 from ..event_types import AUTOMATED_SOURCES, AUTOMATED_WIP_EXCLUDED_SOURCES
 from ..models import ConversationTurn, ESCALATION_SCOPE_MAP, EventDocument, EventType
 from ..utils.event_markdown import event_to_markdown
@@ -204,7 +205,7 @@ async def handle_select_agent(
         )
         await ctx.dispatch_handler(
             "defer_event", event_id,
-            {"delay_seconds": 30, "reason": "Dispatch WIP cap reached"},
+            {"delay_seconds": 30, "reason": f"{INFRA_DEFER_MARKER} Dispatch WIP cap reached"},
             None,
         )
         return False
@@ -247,7 +248,7 @@ async def handle_select_agent(
                     "defer_event", event_id,
                     {
                         "delay_seconds": delay_s,
-                        "reason": f"Provider TPM reserve reached (PRIORITY_NORMAL deferred, attempt {prior_defers + 1}/{max_defers})",
+                        "reason": f"{INFRA_DEFER_MARKER} Provider TPM reserve reached (PRIORITY_NORMAL deferred, attempt {prior_defers + 1}/{max_defers})",
                     },
                     None,
                 )

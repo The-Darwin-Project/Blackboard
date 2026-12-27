@@ -374,7 +374,7 @@ class TestDeferEventSafely:
 
         assert result is False
         brain.execute_tool_locked.assert_called_once_with(
-            "evt-hh0001", "defer_event", {"delay_seconds": 60, "reason": "test reason"},
+            "evt-hh0001", "defer_event", {"delay_seconds": 60, "reason": "[infra] test reason"},
         )
 
     @pytest.mark.asyncio

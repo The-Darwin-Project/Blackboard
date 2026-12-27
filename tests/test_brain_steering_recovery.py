@@ -256,7 +256,7 @@ class TestNonSlackExhaustionUnderEventLock:
         assert results == [True, True, False]
         brain._execute_function_call.assert_awaited_once_with(
             "evt-ns-01", "defer_event",
-            {"delay_seconds": 300, "reason": "empty_output_retries_exhausted"},
+            {"delay_seconds": 300, "reason": "[infra] empty_output_retries_exhausted"},
         )
         assert "evt-ns-01" not in brain._waiting_for_user
         assert [t.action for t in _appended(brain)] == ["steering", "steering"]

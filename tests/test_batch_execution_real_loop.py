@@ -1570,3 +1570,182 @@ class TestC7CritC4F4BatchAppendTurnsAndAbort:
             result2 = await brain2._process_with_llm(event_id, event)
             
         assert result2 is False
+
+
+# ---------------------------------------------------------------------------
+# VMER-3180 step-1 / #376 (T-1): Early agent completion clears stale DEFERRED
+# ---------------------------------------------------------------------------
+
+def _make_deferred_agent_harness(
+    event_id: str,
+    *,
+    brain_phase: str = "verify",
+    transition_return: object = True,
+    transition_side_effect: Exception | None = None,
+    has_state_watcher: bool = True,
+):
+    """Build a real Brain + stateful-enough Blackboard fake for _run_agent_task."""
+    event = _make_event(event_id=event_id, brain_phase=brain_phase)
+    event.status = EventStatus.DEFERRED
+
+    bb = MagicMock()
+    bb.EVENT_PREFIX = "darwin:event:"
+    bb.get_event = AsyncMock(side_effect=lambda _eid: event)
+    bb.append_turn = AsyncMock(return_value=1)
+    bb.mark_turn_status = AsyncMock()
+    bb.stamp_event = AsyncMock()
+    bb.record_event = AsyncMock()
+    bb.redis = MagicMock()
+    bb.redis.get = AsyncMock(return_value=None)
+    bb.redis.delete = AsyncMock(return_value=1)
+    bb.defer_event_status = AsyncMock(return_value=True)
+
+    async def _transition(_eid: str, expected: str, target: EventStatus):
+        if transition_side_effect is not None:
+            raise transition_side_effect
+        if transition_return is True and event.status.value == expected:
+            event.status = target
+            return True
+        return transition_return
+
+    bb.transition_event_status = AsyncMock(side_effect=_transition)
+
+    brain = Brain(blackboard=bb, agents={})
+    brain._ws_mode = "legacy"
+    brain._broadcast = AsyncMock()
+    brain._append_and_broadcast = AsyncMock(return_value=1)
+    brain._next_turn_number = AsyncMock(return_value=2)
+    brain._is_event_closed = AsyncMock(return_value=False)
+    brain._scheduler = MagicMock()
+    brain._scheduler.enqueue = MagicMock()
+    brain._state_watcher = MagicMock() if has_state_watcher else None
+    brain._defer_wake_events = {event_id}
+    _ = brain._event_locks[event_id]  # execute_tool_locked uses .get(event_id)
+    return brain, event, bb
+
+
+def _make_agent(result: str):
+    agent = MagicMock()
+    agent.process = AsyncMock(return_value=(result, "sess-1"))
+    return agent
+
+
+def _status_active_broadcasts(brain: Brain, event_id: str) -> list[dict]:
+    return [
+        call.args[0]
+        for call in brain._broadcast.call_args_list
+        if call.args and isinstance(call.args[0], dict)
+        and call.args[0].get("type") == "event_status_changed"
+        and call.args[0].get("event_id") == event_id
+        and call.args[0].get("status") == "active"
+    ]
+
+
+class TestEarlyAgentCompletionClearsDeferred:
+    """T-1 (#376): Early terminal agent completion clears stale DEFERRED state so
+    subsequent VERIFY-phase defer_event calls succeed without hitting PR #189."""
+
+    @pytest.mark.asyncio
+    async def test_early_deliverable_execute_clears_deferred_and_allows_verify_defer(self):
+        """Given a DEFERRED event with an active watcher and stale :defer_until key,
+        When _run_agent_task completes early with an execute deliverable,
+        Then status CAS transitions to ACTIVE, :defer_until is deleted, watcher is canceled,
+        active status is broadcast, _defer_wake_events is discarded, and a follow-up
+        VERIFY-phase defer_event actually calls defer_event_status."""
+        eid = "evt-early-exec"
+        brain, event, bb = _make_deferred_agent_harness(eid, brain_phase="verify")
+        agent = _make_agent("Investigation complete: upstream timeout confirmed.")
+
+        await brain._run_agent_task(eid, "developer", agent, "investigate", "/tmp/evt.md")
+
+        bb.transition_event_status.assert_awaited_once_with(eid, "deferred", EventStatus.ACTIVE)
+        bb.redis.delete.assert_awaited_once_with(f"{bb.EVENT_PREFIX}{eid}:defer_until")
+        brain._state_watcher.cancel.assert_called_once_with(eid)
+        assert _status_active_broadcasts(brain, eid) == [
+            {"type": "event_status_changed", "event_id": eid, "status": "active"},
+        ]
+        assert eid not in brain._defer_wake_events
+        assert event.status == EventStatus.ACTIVE
+
+        # Subsequent VERIFY-phase defer_event must NOT be swallowed by PR #189 duplicate guard.
+        await brain._execute_function_call(
+            eid, "defer_event", {"reason": "awaiting retry", "delay_seconds": 120},
+            response_parts=None,
+        )
+        bb.defer_event_status.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    async def test_early_deliverable_plan_clears_deferred(self):
+        """Given a DEFERRED event,
+        When _run_agent_task completes early with a structured plan deliverable,
+        Then stale DEFERRED clears and active status is broadcast."""
+        eid = "evt-early-plan"
+        brain, event, bb = _make_deferred_agent_harness(eid, brain_phase="verify")
+        plan_text = "---\nreasoning: check pod restarts\n---\n1. Inspect rollout\n2. Verify health"
+        agent = _make_agent(plan_text)
+
+        await brain._run_agent_task(eid, "architect", agent, "plan fix", "/tmp/evt.md")
+
+        bb.transition_event_status.assert_awaited_once_with(eid, "deferred", EventStatus.ACTIVE)
+        bb.redis.delete.assert_awaited_once_with(f"{bb.EVENT_PREFIX}{eid}:defer_until")
+        brain._state_watcher.cancel.assert_called_once_with(eid)
+        assert len(_status_active_broadcasts(brain, eid)) == 1
+        assert eid not in brain._defer_wake_events
+        assert event.status == EventStatus.ACTIVE
+
+    @pytest.mark.asyncio
+    async def test_clear_deferred_safe_when_state_watcher_is_none(self):
+        """Given self._state_watcher is None on a DEFERRED event,
+        When _run_agent_task completes with a deliverable,
+        Then clearing succeeds without raising, appends no error turn, and re-enqueues."""
+        eid = "evt-no-watcher"
+        brain, event, bb = _make_deferred_agent_harness(eid, has_state_watcher=False)
+        agent = _make_agent("Done checking logs.")
+
+        await brain._run_agent_task(eid, "developer", agent, "check logs", "/tmp/evt.md")
+
+        bb.transition_event_status.assert_awaited_once_with(eid, "deferred", EventStatus.ACTIVE)
+        bb.redis.delete.assert_awaited_once_with(f"{bb.EVENT_PREFIX}{eid}:defer_until")
+        assert len(_status_active_broadcasts(brain, eid)) == 1
+        assert not any(t.action == "error" for t in _turns(brain))
+        brain._scheduler.enqueue.assert_called_once_with(eid)
+
+    @pytest.mark.asyncio
+    async def test_clear_deferred_strict_true_check_ignores_truthy_magicmock(self):
+        """Given transition_event_status returns a truthy MagicMock (not literal True),
+        When _run_agent_task completes with a deliverable,
+        Then :defer_until is NOT deleted, watcher is NOT canceled, active status is NOT
+        broadcast, _defer_wake_events is still discarded, and re-enqueue still runs."""
+        eid = "evt-mock-cas"
+        brain, _event, bb = _make_deferred_agent_harness(eid, transition_return=MagicMock())
+        agent = _make_agent("Deliverable with mock CAS.")
+
+        await brain._run_agent_task(eid, "developer", agent, "check", "/tmp/evt.md")
+
+        bb.transition_event_status.assert_awaited_once_with(eid, "deferred", EventStatus.ACTIVE)
+        bb.redis.delete.assert_not_awaited()
+        brain._state_watcher.cancel.assert_not_called()
+        assert _status_active_broadcasts(brain, eid) == []
+        assert eid not in brain._defer_wake_events
+        brain._scheduler.enqueue.assert_called_once_with(eid)
+
+    @pytest.mark.asyncio
+    async def test_clear_deferred_redis_error_is_non_fatal_and_still_reenqueues(self, caplog):
+        """Given Redis/CAS fails during deferred clear on early deliverable,
+        When _run_agent_task finishes,
+        Then error is logged as warning, no bogus agent.error turn is appended,
+        and _scheduler.enqueue still runs."""
+        eid = "evt-redis-err"
+        brain, _event, bb = _make_deferred_agent_harness(
+            eid, transition_side_effect=RuntimeError("Redis blip"),
+        )
+        agent = _make_agent("Clean deliverable despite Redis blip.")
+
+        with caplog.at_level("WARNING"):
+            await brain._run_agent_task(eid, "developer", agent, "check", "/tmp/evt.md")
+
+        bb.transition_event_status.assert_awaited_once_with(eid, "deferred", EventStatus.ACTIVE)
+        assert not any(t.action == "error" for t in _turns(brain))
+        assert eid not in brain._defer_wake_events
+        assert any("Redis blip" in rec.message or eid in rec.message for rec in caplog.records if rec.levelname == "WARNING")
+        brain._scheduler.enqueue.assert_called_once_with(eid)

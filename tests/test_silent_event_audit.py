@@ -36,6 +36,8 @@ def _make_adapter(*, with_brain: bool = True, with_session: bool = True):
     broadcast = AsyncMock()
 
     brain = MagicMock() if with_brain else None
+    if brain is not None:
+        brain.is_waiting_for_user = MagicMock(return_value=False)
 
     adapter = LiveAPIAdapter(
         blackboard=blackboard,
@@ -288,3 +290,128 @@ async def test_multiple_stale_events_batched():
     text = str(turns_arg)
     for eid in events:
         assert eid in text, f"Expected {eid} in batched audit message"
+
+
+# ---------------------------------------------------------------------------
+# T-12 (VMER-3180 / #367): Parked user-wait / approval events skip audit
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_waiting_approval_event_exempt_from_audit():
+    """Events with status=waiting_approval are skipped while active silent events still alert."""
+    adapter = _make_adapter()
+    now = time.time()
+
+    parked = _make_event("evt-approve", status=EventStatus.WAITING_APPROVAL)
+    active = _make_event("evt-stale-active", status=EventStatus.ACTIVE)
+    events = {"evt-approve": parked, "evt-stale-active": active}
+    adapter._blackboard.get_active_events = AsyncMock(return_value=list(events.keys()))
+    adapter._blackboard.get_event = AsyncMock(side_effect=lambda eid: events[eid])
+    adapter._brain.last_processed_time = MagicMock(return_value=now - 1000)
+    adapter._brain.is_task_running = MagicMock(return_value=False)
+
+    await adapter._check_silent_events()
+
+    adapter._session.send_client_content.assert_awaited_once()
+    text = str(adapter._session.send_client_content.call_args)
+    assert "evt-approve" not in text
+    assert "evt-stale-active" in text
+
+
+@pytest.mark.asyncio
+async def test_wait_for_user_port_strict_true_skips_audit():
+    """brain.is_waiting_for_user returning strict True skips audit while active silent event alerts."""
+    adapter = _make_adapter()
+    now = time.time()
+
+    waiting = _make_event("evt-wait-port")
+    active = _make_event("evt-stale-active")
+    events = {"evt-wait-port": waiting, "evt-stale-active": active}
+    adapter._blackboard.get_active_events = AsyncMock(return_value=list(events.keys()))
+    adapter._blackboard.get_event = AsyncMock(side_effect=lambda eid: events[eid])
+    adapter._brain.last_processed_time = MagicMock(return_value=now - 1000)
+    adapter._brain.is_task_running = MagicMock(return_value=False)
+    adapter._brain.is_waiting_for_user = MagicMock(side_effect=lambda eid: eid == "evt-wait-port")
+
+    await adapter._check_silent_events()
+
+    adapter._session.send_client_content.assert_awaited_once()
+    text = str(adapter._session.send_client_content.call_args)
+    assert "evt-wait-port" not in text
+    assert "evt-stale-active" in text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("action", ["wait", "response"])
+async def test_wait_for_user_turn_fallback_skips_audit(action):
+    """Reverse-scanned brain wait/response turn with waitingFor='user' skips audit."""
+    adapter = _make_adapter()
+    now = time.time()
+
+    waiting = _make_event("evt-wait-turn")
+    waiting.conversation.append(
+        ConversationTurn(
+            turn=2,
+            actor="brain",
+            action=action,
+            thoughts="Waiting for user reply",
+            waitingFor="user",
+        )
+    )
+    active = _make_event("evt-stale-active")
+    events = {"evt-wait-turn": waiting, "evt-stale-active": active}
+    adapter._blackboard.get_active_events = AsyncMock(return_value=list(events.keys()))
+    adapter._blackboard.get_event = AsyncMock(side_effect=lambda eid: events[eid])
+    adapter._brain.last_processed_time = MagicMock(return_value=now - 1000)
+    adapter._brain.is_task_running = MagicMock(return_value=False)
+    adapter._brain.is_waiting_for_user = MagicMock(return_value=False)
+
+    await adapter._check_silent_events()
+
+    adapter._session.send_client_content.assert_awaited_once()
+    text = str(adapter._session.send_client_content.call_args)
+    assert "evt-wait-turn" not in text
+    assert "evt-stale-active" in text
+
+
+@pytest.mark.asyncio
+async def test_wait_for_user_magicmock_truthiness_does_not_skip_audit():
+    """A MagicMock returning a truthy mock (not strict True) must NOT falsely skip silent-event audit."""
+    adapter = _make_adapter()
+    now = time.time()
+
+    active = _make_event("evt-mock-truthy")
+    adapter._blackboard.get_active_events = AsyncMock(return_value=["evt-mock-truthy"])
+    adapter._blackboard.get_event = AsyncMock(return_value=active)
+    adapter._brain.last_processed_time = MagicMock(return_value=now - 1000)
+    adapter._brain.is_task_running = MagicMock(return_value=False)
+    adapter._brain.is_waiting_for_user = MagicMock()  # returns truthy MagicMock, NOT True
+
+    await adapter._check_silent_events()
+
+    adapter._session.send_client_content.assert_awaited_once()
+    assert "evt-mock-truthy" in str(adapter._session.send_client_content.call_args)
+
+
+@pytest.mark.asyncio
+async def test_wait_then_user_reply_still_audited():
+    """Once the user replies after a brain.wait turn, the event is active and silent-audited."""
+    adapter = _make_adapter()
+    now = time.time()
+
+    replied = _make_event("evt-replied")
+    replied.conversation.extend([
+        ConversationTurn(turn=2, actor="brain", action="wait", thoughts="Clarify?", waitingFor="user"),
+        ConversationTurn(turn=3, actor="user", action="message", thoughts="Here is the answer"),
+    ])
+    adapter._blackboard.get_active_events = AsyncMock(return_value=["evt-replied"])
+    adapter._blackboard.get_event = AsyncMock(return_value=replied)
+    adapter._brain.last_processed_time = MagicMock(return_value=now - 1000)
+    adapter._brain.is_task_running = MagicMock(return_value=False)
+    adapter._brain.is_waiting_for_user = MagicMock(return_value=False)
+
+    await adapter._check_silent_events()
+
+    adapter._session.send_client_content.assert_awaited_once()
+    assert "evt-replied" in str(adapter._session.send_client_content.call_args)

@@ -32,7 +32,6 @@ graph TD
     PostTask -->|"farewell or done"| ReclassDone["Reclassify -> CLEAR -> close"]
 
     UserMsg -->|"farewell"| ReclassDone
-    UserMsg -->|"prolonged silence"| AutoClose["Reclassify -> CLEAR -> close (proactive, no timeout backstop)"]
 ```
 
 ## Behavior
@@ -63,13 +62,12 @@ If a message could be casual or task-oriented ("how's the cluster?"), lean towar
 ## Phase Sequence
 
 1. After classification, respond conversationally (see Behavior above)
-2. Park and wait for the user to reply (no idle timeout backstop -- if they go silent, it's on you to proactively close per the Inactivity Timeout section below)
+2. Park and wait for the user to reply
 
 ## Exit Criteria (reclassification)
 
 - **User shifts to a task**: reclassify to COMPLICATED (or CLEAR if known fix). After the task resolves, if the user is still chatting, reclassify BACK to CASUAL.
 - **User signals farewell**: reclassify to CLEAR, then close immediately
-- **Prolonged user silence**: reclassify to CLEAR and close proactively per the Inactivity Timeout windows below -- there is no automatic timeout that will do this for you
 
 Reclassification swaps your domain skill. The new domain's strategy loads on the next turn. Do NOT attempt to close from CASUAL directly -- closing is not available in this domain. Reclassify first.
 
@@ -77,24 +75,12 @@ Reclassification swaps your domain skill. The new domain's strategy loads on the
 
 Casual is the resting state for chat/slack conversations. After completing a task (the event cycled through COMPLICATED/CLEAR and resolved the work item), check: is the user still engaged? If yes, reclassify back to CASUAL. Domain cycling is normal: casual -> complicated -> casual -> clear -> close.
 
-## Inactivity Timeout
+## Waiting State
 
-CASUAL events have a finite lifespan. When the user stops responding:
-
-- **10 minutes of inactivity** after your last message (with no user reply):
-  the conversation is likely abandoned. Reclassify to CLEAR and close with a
-  brief farewell ("Looks like you stepped away -- closing this out. Ping me
-  anytime."). Do not wait indefinitely.
-- **If your last message was a question**: extend the window to 15 minutes.
-  The user may be composing or gathering context. After 15 minutes, close
-  with the same brief farewell.
-- There is no idle timeout backstop -- nothing else will close this
-  conversation. Your role is to recognize abandonment proactively and close
-  gracefully using the windows above.
+CASUAL events wait on user replies without an automatic idle timeout. Stay parked until the user returns with a message, a task request, or a farewell.
 
 ## Close Criteria
 
 NEVER close from CASUAL directly. Reclassify first:
 - Farewell -> CLEAR -> close
 - Task shift -> COMPLICATED/COMPLEX -> normal lifecycle -> back to CASUAL if user stays
-- Abandonment -> recognize inactivity, reclassify to CLEAR, close gracefully
