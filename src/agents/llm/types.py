@@ -1007,16 +1007,20 @@ BRAIN_TOOL_SCHEMAS: list[dict] = [
         "name": "fetch_jira_issue",
         "description": (
             "Retrieve the current state of a Jira issue -- description, comments, linked PRs, "
-            "child issues, status, and priority. Returns structured content for a single issue "
-            "key that supplements the evidence snapshot taken at event creation time. Available "
-            "for events with jira_context in evidence. Graceful degradation: proceed without if unavailable."
+            "child issues, status, and priority. Returns a structured summary snapshot for a "
+            "single issue key (including tracked incident keys or sibling issues) that "
+            "supplements the evidence snapshot taken at event creation time. Available for "
+            "any issue key when Jira is configured. Graceful degradation: proceed without if unavailable."
         ),
         "input_schema": {
             "type": "object",
             "properties": {
                 "issue_key": {
                     "type": "string",
-                    "description": "The Jira issue identifier from evidence.jira_context.issue_key",
+                    "description": (
+                        "The Jira issue identifier to fetch (e.g., from evidence.jira_context.issue_key, "
+                        "a tracked incident key, or a sibling issue key)"
+                    ),
                 },
             },
             "required": ["issue_key"],
@@ -1165,9 +1169,10 @@ BRAIN_TOOL_SCHEMAS: list[dict] = [
             "this stages the escalation for consolidated batch processing. When disabled, "
             "it writes directly to Jira. "
             "Applies to automated events (headhunter, aligner, timekeeper) with a persistent "
-            "failure requiring team investigation. An open incident with the same failure "
-            "signature and scope is updated with new evidence rather than duplicated as a "
-            "separate ticket. Systemic fields (reporter, "
+            "failure requiring team investigation. When Nightwatcher is disabled, each call "
+            "creates a new Jira issue directly without searching or deduplicating against open "
+            "incidents from other events; deduplication within the same event is tracked "
+            "separately. Systemic fields (reporter, "
             "date, status, labels, issue type, components) are auto-populated. You only "
             "provide event-specific details."
         ),

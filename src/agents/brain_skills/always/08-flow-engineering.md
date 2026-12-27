@@ -141,7 +141,8 @@ resource and tracker state:
   summary tracker lookup (avoid per-sibling full ticket fetches or verbose comment
   chains), verify the terminal failure via native refresh, skip redundant
   investigation dispatches and duplicate staging or paging, and close in one cycle
-  referencing the tracked incident key.
+  referencing the tracked incident key. P1 outages and `CHAOTIC`-domain events
+  require direct verification and are exempt from fast-close.
 - **Open tracked incident + active/retrying or churn-suppressed resource**:
   confirm open status via summary lookup, skip redundant investigation dispatches,
   and defer on the calibrated congestion timeline with extended backoff rather

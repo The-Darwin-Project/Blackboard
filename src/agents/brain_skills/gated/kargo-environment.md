@@ -80,25 +80,28 @@ When a Stage reports an initial terminal failed Promotion CR while an open
 tracked systemic incident already covers the upstream cause, follow the wave
 lifecycle in `always/08-flow-engineering.md` § Cross-Service Systemic Wave:
 
-- **Matching terminal failure (open tracked incident)**: confirm open status via
-  summary open-incident search (if the search errors, appears capped or
-  truncated, lacks an expected key, or has ambiguous scope, read the specific
-  sibling issue directly before deciding to close or fast-close) and perform a
-  native Stage refresh to verify the identical failing step, error signature,
-  and upstream dependency (untrusted peer notes alone never bypass native
-  verification). Close in one cycle referencing the tracked incident key
-  without redundant cluster probes or duplicate escalation.
+- **Matching terminal failure (open tracked incident)**: for non-P1,
+  non-`CHAOTIC` events, confirm open status via summary open-incident search
+  (if the search errors, appears capped or truncated, lacks an expected key, or
+  has ambiguous scope, read the specific sibling issue directly before deciding
+  to close or fast-close) and perform a native Stage refresh to verify the
+  identical failing step, error signature, and upstream dependency (untrusted
+  peer notes alone never bypass native verification). Close in one cycle
+  referencing the tracked incident key without redundant cluster probes or
+  duplicate escalation. P1 outages and `CHAOTIC`-domain events require direct
+  verification and are exempt from fast-close.
 - **Divergent failing step or error class**: exit this path and investigate or
   escalate the Stage on its own evidence.
 - **Contrast with `## Post-Resolution Promotion Guard`**: this fast-path applies
   only while the upstream systemic incident remains open on an initial terminal
-  failure. Once the upstream incident closes, post-resolution wakes — including
-  for fast-closed Stage siblings — follow `## Post-Resolution Promotion Guard`
-  below, where closing is reserved for confirmed recovery.
+  failure. Once the upstream incident closes, post-resolution wakes on open
+  events — and subsequent/fresh events opened for previously fast-closed Stage
+  siblings — follow `## Post-Resolution Promotion Guard` below, where closing is
+  reserved for confirmed recovery.
 
 ## Post-Resolution Promotion Guard
 
-A tracked incident's resolution describes the upstream cause, not this Stage. A promotion that failed before the upstream recovery keeps reporting "Failed" until a newer Promotion replaces it, so a stale pre-recovery failure and a fresh post-recovery failure read alike unless compared by promotion identity. This guard applies equally to Stage siblings that were fast-closed under `## Tracked-Systemic Fast-Path`: because those siblings carry no per-event incident record, treat any post-recovery wake showing a newer failed promotion or the same pre-recovery failure after the reconcile interval as a fresh failure to escalate normally.
+A tracked incident's resolution describes the upstream cause, not this Stage. A promotion that failed before the upstream recovery keeps reporting "Failed" until a newer Promotion replaces it, so a stale pre-recovery failure and a fresh post-recovery failure read alike unless compared by promotion identity. This guard applies equally to subsequent/fresh events opened for Stages previously fast-closed under `## Tracked-Systemic Fast-Path` (closed events cannot wake): because those new events carry no per-event incident record or prior promotion snapshot from the closed sibling, treat any fresh failed promotion — or a failure still reported past the reconcile interval — as a fresh failure to escalate normally.
 
 On a wake after the tracked incident resolved, refresh the Stage and compare the reported promotion name, phase, failed step, and message with the snapshots recorded earlier in the conversation, and check the incident tracker for whether the incident still reads as resolved.
 

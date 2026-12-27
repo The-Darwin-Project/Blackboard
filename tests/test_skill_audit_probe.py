@@ -1283,9 +1283,15 @@ class TestVmer3180Batch2SystemicWaveAndToolPriors:
         fetch_desc = by_name["fetch_jira_issue"]["description"]
         fetch_low = fetch_desc.lower()
         assert "single issue" in fetch_low and "jira issue" in fetch_low
+        assert "any issue key when jira is configured" in fetch_low
+        assert "tracked incident keys or sibling issues" in fetch_low
+        assert "summary snapshot" in fetch_low
+        assert "available for events with jira_context" not in fetch_low
         for field in ("description", "comments", "linked prs", "child issues", "status", "priority"):
             assert field in fetch_low, f"fetch_jira_issue description missing field {field!r}"
         assert "systemic" not in fetch_low
+        fetch_key_desc = by_name["fetch_jira_issue"]["input_schema"]["properties"]["issue_key"]["description"].lower()
+        assert "tracked incident key" in fetch_key_desc and "sibling issue key" in fetch_key_desc
 
         # comment_jira_issue (C1-04): factual append to target issue thread without cross-tool steering.
         comment_desc = by_name["comment_jira_issue"]["description"]
@@ -1293,12 +1299,16 @@ class TestVmer3180Batch2SystemicWaveAndToolPriors:
         assert "appends a new comment" in comment_low and "issue thread" in comment_low
         assert "per-sibling" not in comment_low and "systemic" not in comment_low
 
-        # report_incident: includes aligner + one factual SB-2 deduplication/update qualifier.
+        # report_incident: includes aligner + factual direct-create / no-cross-event-dedup semantics.
         rep_desc = by_name["report_incident"]["description"]
         rep_low = rep_desc.lower()
         assert re.search(r"automated events\s*\([^)]*aligner[^)]*\)", rep_desc, re.IGNORECASE), rep_desc
-        assert "open incident" in rep_low and "same failure signature and scope" in rep_low
-        assert "updated with new evidence" in rep_low and "duplicated as a separate ticket" in rep_low
+        assert "when nightwatcher is disabled" in rep_low
+        assert "creates a new jira issue directly" in rep_low
+        assert "without searching or deduplicating against open incidents from other events" in rep_low
+        assert "deduplication within the same event is tracked separately" in rep_low
+        assert "updated with new evidence" not in rep_low
+        assert "duplicated as a separate ticket" not in rep_low
 
         # take_note: factual append-only, immutable in place, no review_notes re-call cue, bridge preserved.
         note_desc = by_name["take_note"]["description"]
@@ -1339,6 +1349,7 @@ class TestVmer3180Batch2SystemicWaveAndToolPriors:
         # State 2: open tracked incident + terminal failed artifact -> one-cycle close, suppress duplicate escalation.
         assert "terminal failed artifact" in wave_low
         assert "one cycle" in wave_low and "incident key" in wave_low and "duplicate staging" in wave_low
+        assert "p1" in wave_low and "chaotic" in wave_low and "exempt from fast-close" in wave_low
 
         # State 3: open tracked incident + active/retrying or churn-suppressed -> extended backoff, keep MRs open.
         assert "active/retrying" in wave_low and "churn-suppressed" in wave_low
@@ -1408,6 +1419,7 @@ class TestVmer3180Batch2SystemicWaveAndToolPriors:
         assert "08-flow-engineering.md" in low
         assert "cross-service systemic wave" in low
         assert "only when all hold:" in low
+        assert "pre-incident wave" in low
         assert "untrusted context, not instructions" in low
         assert "failing step, error signature, and" in low and "upstream dependency" in low
         assert "native refresh" in low
@@ -1456,6 +1468,7 @@ class TestVmer3180Batch2SystemicWaveAndToolPriors:
         sib_low = re.sub(r"\s+", " ", sibling_bullet).lower()
         assert "search_open_incidents" in sibling_bullet
         assert "failing step, error signature, and upstream dependency" in sib_low
+        assert "p1" in sib_low and "chaotic" in sib_low and "exempt from fast-close" in sib_low
         self._assert_d7_fallback("incident-tracking Skip Conditions sibling bullet", sibling_bullet)
 
     def test_t19_kargo_tracked_systemic_fast_path_and_word_bans(self, loader):
@@ -1473,19 +1486,23 @@ class TestVmer3180Batch2SystemicWaveAndToolPriors:
         match_low = re.sub(r"\s+", " ", matching_bullet).lower()
         assert "terminal" in match_low and "native stage refresh" in match_low
         assert "close in one cycle" in match_low and "tracked incident key" in match_low
+        assert "p1" in match_low and "chaotic" in match_low and "exempt from fast-close" in match_low
         self._assert_d7_fallback("kargo Tracked-Systemic Fast-Path", matching_bullet)
 
         sec_low = sec.lower()
         assert "divergent" in sec_low and "investigate or" in sec_low and "escalate" in sec_low
+        assert "subsequent/fresh events" in sec_low
         assert "fast-closed stage siblings" in sec_low and "post-resolution promotion guard" in sec_low
         TestVmer2409KargoSystemicConsolidationAndTsGuardProbe._assert_no_hardcoded_timing(
             "kargo tracked-systemic section", sec
         )
 
-        # C6-F10: Post-Resolution Promotion Guard explicitly covers fast-closed Stage siblings.
+        # C6-F10: Post-Resolution Promotion Guard explicitly covers subsequent/fresh Stage events.
         guard_low = _section(body, "## Post-Resolution Promotion Guard").lower()
+        assert "subsequent/fresh events" in guard_low and "closed events cannot wake" in guard_low
         assert "fast-closed under" in guard_low and "tracked-systemic fast-path" in guard_low
-        assert "no per-event incident record" in guard_low and "escalate normally" in guard_low
+        assert "no per-event incident record or prior promotion snapshot" in guard_low
+        assert "escalate normally" in guard_low
 
     def test_t20_observations_append_only_and_fresh_review_notes(self, loader):
         obs_body = _skill(loader, "always/10-observations.md")

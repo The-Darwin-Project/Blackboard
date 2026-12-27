@@ -147,7 +147,9 @@ Skip incident filing when:
   issue directly if the search errors, appears capped or truncated, lacks an
   expected key, or has ambiguous scope) plus independent native live
   verification of the identical failing step, error signature, and upstream
-  dependency (see `always/08-flow-engineering.md` § Cross-Service Systemic Wave)
+  dependency (see `always/08-flow-engineering.md` § Cross-Service Systemic Wave).
+  P1 outages and `CHAOTIC`-domain events require direct verification and are
+  exempt from fast-close.
 - User-initiated (chat/slack) events
 
 ### Incident Description Structure
