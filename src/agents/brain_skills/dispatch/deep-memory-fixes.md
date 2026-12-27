@@ -25,7 +25,7 @@ bump, config change) that matches the current error signature:
    - **report_incident** (offline record for Nightwatcher/Jira): Include the
      proposed fix in the incident description under "Proposed Fix (from Deep Memory)."
      This is the batch tracking artifact -- NOT the authorization channel.
-3. Check `review_notes` first so you extend an existing note instead of duplicating it, then call `take_note(category="cross-event")` with a note summarizing the proposed fix and target MR/PR object identifier before parking.
+3. Call `review_notes` in the same turn first. Because `take_note` is append-only (existing entries remain immutable in place), when no active `cross-event` note already covers this proposed fix and target MR/PR, call `take_note(category="cross-event")` summarizing the proposed fix and target MR/PR object identifier before parking; if an active note already reflects the same state, rely on it until a material state transition occurs.
 4. After sending notifications and recording the note, call `request_user_approval` with the fix proposal as plan_summary (presenting structured choices like `approve`, `steer`, or allowing a `write_in` response) to park the event in `waiting_approval` -- do NOT close the event.
    Closing would discard the investigation context. The event stays in `waiting_approval` so that when the maintainer replies in Slack, FRIDAY resumes
    with full investigation context and executes the authorized fix. If the maintainer

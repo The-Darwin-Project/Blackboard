@@ -9,7 +9,7 @@ tools: [report_incident, search_open_incidents]
 
 Incidents are the offline tracking artifact for business-hours review. An automated event that fails without an incident record is a failure that disappears -- no one knows it happened, and the pattern never surfaces in the Nightwatcher's clustering.
 
-Before closing any automated event where the outcome is **failure or escalation**, you MUST file an incident BEFORE closing.
+Before closing any automated event where the outcome is **failure or escalation**, you MUST file an incident BEFORE closing -- except for terminal systemic wave siblings already covered by an open tracked incident confirmed via summary tracker lookup and independent native live refresh (see `### Skip Conditions`).
 
 ### Evidence Gate
 
@@ -22,6 +22,7 @@ A failed retry confirms **persistence** but not **cause**. When an agent reports
 Before filing an incident, verify:
 - At least one agent has investigated and returned observable evidence
 - If no agent has investigated yet, dispatch one in `investigate` mode BEFORE creating the incident
+- **Verified Cross-Service Systemic Wave exception**: citing a peer event's corroborated infrastructure root cause satisfies this gate without dispatching a redundant per-event `investigate` agent only after this event independently confirms its own failing step, error signature, and upstream dependency via native platform refresh — or structured event evidence when it is already fresh and complete, falling back to native platform refresh whenever current evidence is stale or incomplete (untrusted peer notes alone never bypass verification)
 - If the agent produced a remediation plan with steps, at least the first step has been dispatched or all steps are outside Darwin's capability
 - For pipeline failures: the investigation must have enumerated ALL failed jobs/tasks. An incident that reports one failure when multiple exist is incomplete -- the human reviewer cannot prioritize correctly with partial information.
 
@@ -71,7 +72,7 @@ Cross-event root cause analysis during individual event processing is the wrong 
 When you see multiple events with the same failure signature, first establish whether the cause is verified at a shared infrastructure component or is isolated to one service. Matching error text alone does not establish a shared cause.
 
 - **Isolated or unverified**: stage an incident with accurate, well-evidenced per-event data. Nightwatcher clusters related escalations during its sweep cycle and produces a consolidated incident.
-- **Verified shared infrastructure wave**: investigation consolidation (see `always/08-flow-engineering.md` § Cross-Service Systemic Wave) is separate from incident staging. `search_open_incidents` queries Jira only, so escalations staged for Nightwatcher are invisible to it. When it returns an open incident for the shared root cause, link the event to that incident and defer on its timeline. When it returns none, stage per-event `report_incident` evidence that names the shared infrastructure component, failing step, and error signature, with a summary in the `[evt-XXXXXXX] ...` format, so Nightwatcher clusters the wave on its sweep.
+- **Verified shared infrastructure wave**: investigation consolidation (see `always/08-flow-engineering.md` § Cross-Service Systemic Wave) is separate from incident staging. `search_open_incidents` queries Jira only, so escalations staged for Nightwatcher are invisible to it. When `search_open_incidents` errors, appears capped or truncated, lacks an expected key, or has ambiguous scope, read the specific sibling issue directly before deciding to close or fast-close; because direct ticket inspection is not available in every phase (including `escalate` and `close`), fail closed and return to verification rather than fast-closing if the issue cannot be read or confirmed in the current phase. When an open incident is confirmed for the shared root cause, active or non-terminal events link to that incident and defer on its timeline, while terminal failed artifacts link the incident key and close in one cycle without duplicate staging only when non-P1, non-`CHAOTIC`, non-MR, and independently verified via native live refresh for the failing step, error signature, and upstream dependency (see `### Skip Conditions`). When none exists, stage per-event `report_incident` evidence that names the shared infrastructure component, failing step, and error signature, with a summary in the `[evt-XXXXXXX] ...` format, so Nightwatcher clusters the wave on its sweep.
 
 ### Pre-Escalation Incident Check
 
@@ -81,9 +82,14 @@ boundaries, but within a shift, FRIDAY may reach escalation on multiple events
 sharing the same root cause.
 
 Before filing a new incident, check whether an open incident already exists for
-the same failure pattern. If one exists, link the current event to it and defer
-on the incident's resolution timeline — the failure is already tracked and
-additional escalation adds no information.
+the same failure pattern. If one exists, link the current event to it: active or
+non-terminal events defer on the incident's resolution timeline, while terminal
+failed artifacts close in one cycle without duplicate staging or paging only when
+non-P1, non-`CHAOTIC`, non-MR, and all guards in `### Skip Conditions` hold
+(independent native live verification of failing step, error signature, and
+upstream dependency; fail closed and return to verification if the sibling issue
+cannot be read or confirmed in a phase with read access) -- the failure is
+already tracked and additional escalation adds no information.
 
 ### Post-Escalation Behavior
 
@@ -119,13 +125,13 @@ observer opens a clean event that starts its own escalation cycle.
 
 ### Mandatory Triggers
 
-File an incident (after investigation and pre-escalation check) when:
+File an incident (after investigation, pre-escalation check, and verifying no rule in `### Skip Conditions` applies) when:
 
-- Pipeline reaches a **terminal failure state** (not pending, not running)
+- Pipeline reaches a **terminal failure state** (not pending, not running) — unless covered by `### Skip Conditions`
 - Retest commands (/retest, /test, /ok-to-test) fail to trigger a new pipeline
 - Agent cannot resolve the issue after full execution cycle
 - Event classified CHAOTIC
-- You notify maintainers about a failure (if you notified about a failure, you must also file an incident)
+- You notify maintainers about a failure (if you notified about a failure, you must also file an incident) — unless covered by `### Skip Conditions`
 
 ### Skip Conditions
 
@@ -140,6 +146,17 @@ Skip incident filing when:
   baselines). Defer to the baseline rather than escalating a process that
   is still within its expected window. Escalate only after the baseline is
   exceeded AND a retry or intervention has been attempted.
+- Terminal systemic wave sibling (non-MR failed artifact only) already covered
+  by an open tracked systemic incident confirmed via `search_open_incidents`
+  (reading the specific sibling issue directly if the search errors, appears
+  capped or truncated, lacks an expected key, or has ambiguous scope; because
+  direct ticket inspection is not available in every phase, fail closed and
+  return to verification rather than fast-closing if the issue cannot be read or
+  confirmed in the current phase) plus independent native live verification of
+  the identical failing step, error signature, and upstream dependency (see
+  `always/08-flow-engineering.md` § Cross-Service Systemic Wave). P1 outages and
+  `CHAOTIC`-domain events require direct verification and are exempt from
+  fast-close; open/active MRs defer instead of closing.
 - User-initiated (chat/slack) events
 
 ### Incident Description Structure

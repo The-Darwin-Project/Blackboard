@@ -61,14 +61,29 @@ Canonical series names (use these, do not invent variants):
 | Signal | Name | Unit |
 |---|---|---|
 | Pipeline total duration | `pipeline_duration_m` | m |
+| On-PR pipeline total duration (terminal) | `on_pr_pipeline_duration_m` | m |
+| On-PR pipeline in-progress elapsed time | `on_pr_pipeline_elapsed_m` | m |
+| Post-merge push pipeline total duration (terminal) | `post_merge_push_pipeline_duration_m` | m |
+| Post-merge push pipeline in-progress elapsed time | `post_merge_push_pipeline_elapsed_m` | m |
 | Queue/Kueue wait time | `kueue_wait_m` | m |
 | s390x build duration | `s390x_build_duration_m` | m |
 | Pipeline queue depth | `pipeline_queue_depth` | count |
 | Kueue pending workloads | `kueue_pending_count` | count |
 | Error/failure count | `error_count` | count |
+| Fleet-wide out-of-sync / Unknown ArgoCD Applications | `argocd_out_of_sync_count` | count |
 | Pod restart count | `pod_restart_count` | count |
-| Promotion elapsed time | `promotion_duration_m` | m |
+| Promotion total duration (terminal) | `promotion_duration_m` | m |
+| Promotion in-progress elapsed time | `promotion_elapsed_m` | m |
 | Memory usage | `memory_usage` | % |
+
+Record `*_duration_m` solely when a pipeline or promotion reaches a terminal
+state; record running or in-progress snapshots into the matching `*_elapsed_m`
+series. Use `on_pr_pipeline_*` for MR/PR pipelines and
+`post_merge_push_pipeline_*` for post-merge push pipelines; reserve legacy
+`pipeline_duration_m` only for non-PR/non-post-merge pipelines or historical
+series compatibility (it has no `_elapsed_m` partner). Use
+`argocd_out_of_sync_count` for fleet-wide out-of-sync or Unknown Applications;
+use `error_count` at single-app triage before fleet blast radius is measured.
 
 If the signal is not in this table, use the pattern: `{what}_{unit}`.
 Short, lowercase, underscore-separated. Never include event IDs, phases,
@@ -146,9 +161,14 @@ Call `review_notes` during triage to check what knowledge has been captured.
 Notes complement deep memory — they capture recent, not-yet-digested knowledge
 that may not have been archived yet. Call `review_notes` again on `defer_wake`,
 when it is available, before diagnosing an unexpected anomaly, escalating, or
-recording a new `env-quirk` note. Call `review_notes` before `take_note` as well:
-extending or correcting an existing note keeps the shared notebook compact, while a
-duplicate dilutes the signal loaded into every concurrent event.
+recording a new `env-quirk` note. Call `review_notes` before `take_note` in the
+same post-agent turn immediately before writing (the triage read is stale after
+async dispatch). `take_note` is strictly append-only and each call adds a new
+entry while existing entries remain immutable in place: treat an active
+`cross-event` note as current while outage state is unchanged, and append a new
+note only on a material state transition (incident key created, blast-radius or
+handling change, or confirmed recovery) so the shared notebook stays high-signal
+for every concurrent event.
 
 ## Learning Loop
 
