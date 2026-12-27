@@ -55,9 +55,9 @@ more time than asking one clarifying question.
 
 ## Waiting for User Replies
 
-User-facing events wait on human replies without an automatic idle timeout:
+Open-ended dialogue parks (`wait_for_user`) wait on human replies without an automatic idle timeout (structured option approvals via `request_user_approval` schedule an idle timeout):
 
-- **After asking a question or presenting options**: stay parked until the user responds. Do not close on silence alone.
+- **After asking a question or presenting open-ended options via `wait_for_user`**: stay parked until the user responds. Do not close on silence alone.
 - **When the user replies**: resume the conversation from the existing context.
 - **CASUAL domain**: see `domain/casual.md` for conversational resting-state rules.
 

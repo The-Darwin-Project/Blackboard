@@ -1172,7 +1172,7 @@ async def test_call_syntax_stripped_to_empty_exhaustion_defers_without_deadlock_
     assert any("returned empty response" in m and "after 2 retries" in m for m in warn_messages)
     brain._execute_function_call.assert_awaited_once_with(
         event.id, "defer_event",
-        {"delay_seconds": 300, "reason": "empty_output_retries_exhausted"},
+        {"delay_seconds": 300, "reason": "[infra] empty_output_retries_exhausted"},
     )
     assert not brain._event_locks[event.id].locked()
     # Exhaustion did NOT reset the budget (F5): counter is bumped past the cap as the one-defer marker.

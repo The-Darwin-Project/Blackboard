@@ -172,8 +172,9 @@ def _is_numeric_timestamp(value: Any) -> bool:
 
 
 def _sanitize_inline_text(text: str, limit: int | None = None) -> str:
-    """Redact PII before collapsing whitespace/newlines and optional slicing."""
-    redacted = " ".join(_redact_pii(text).split())
+    """Redact PII before and after collapsing whitespace/newlines, then optionally slice."""
+    collapsed = " ".join(_redact_pii(text).split())
+    redacted = _redact_pii(collapsed)
     return redacted[:limit] if limit is not None else redacted
 
 

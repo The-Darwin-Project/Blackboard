@@ -17,6 +17,7 @@ from src.adapters.live_api_adapter import (
     LiveAPIAdapter,
     _is_jarvis_visible,
     _resolve_user_wait_state,
+    _sanitize_inline_text,
 )
 from src.models import (
     ConversationTurn,
@@ -31,7 +32,8 @@ def _make_event(
     event_id: str = "evt-cr1",
     *,
     status: EventStatus = EventStatus.ACTIVE,
-    workspace_scope: str = "global",
+    workspace_scope: str | None = "global",
+    team_id: str | None = None,
     source: str = "headhunter",
     domain: str = "complicated",
     brain_phase: str = "verify",
@@ -45,6 +47,7 @@ def _make_event(
         brain_phase=brain_phase,
         service="test-svc",
         workspace_scope=workspace_scope,
+        team_id=team_id,
         event=EventInput(
             reason="test",
             evidence=EventEvidence(
@@ -368,3 +371,132 @@ def test_resolve_user_wait_state_survives_port_exception_and_short_circuits_clos
     assert _is_jarvis_visible(SimpleNamespace(workspace_scope="team", team_id="t1"), False) is False
     assert _is_jarvis_visible(SimpleNamespace(workspace_scope="private"), False) is False
     assert _is_jarvis_visible(None, False) is False
+    assert _is_jarvis_visible(SimpleNamespace(workspace_scope=None, source="chat"), True) is False
+    assert _is_jarvis_visible(SimpleNamespace(workspace_scope=None, team_id="team-alpha"), True) is False
+
+
+@pytest.mark.asyncio
+async def test_tool_get_pulse_history_hides_team_event_when_iam_on(monkeypatch):
+    monkeypatch.setattr("src.iam.runtime.is_tenancy_enforced", lambda: True)
+    team_event = _make_event("evt-team-pulse", workspace_scope="team", team_id="team-alpha")
+    adapter = _make_adapter()
+    adapter._blackboard.get_event = AsyncMock(return_value=team_event)
+    adapter._pulse_tracker.get_batches = AsyncMock(return_value=[
+        {"timestamp": time.time(), "pulses": [{"neuron_id": "tool:read_file", "neuron_type": "tool"}]},
+    ])
+
+    out = await adapter._tool_get_pulse_history("evt-team-pulse", 10)
+
+    assert "No pulse batches" in out
+    adapter._pulse_tracker.get_batches.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_check_silent_events_excludes_unstamped_chat_and_team_id_only_when_iam_on(monkeypatch):
+    monkeypatch.setattr("src.iam.runtime.is_tenancy_enforced", lambda: True)
+    now = time.time()
+    ev_global = _make_event("evt-global-ok", workspace_scope="global")
+    ev_unstamped_chat = _make_event("evt-unstamped-chat", workspace_scope=None, source="chat")
+    ev_team_id_only = _make_event("evt-team-id-only", workspace_scope=None, team_id="team-alpha")
+    events = {
+        ev_global.id: ev_global,
+        ev_unstamped_chat.id: ev_unstamped_chat,
+        ev_team_id_only.id: ev_team_id_only,
+    }
+    adapter = _make_adapter()
+    adapter._blackboard.get_active_events = AsyncMock(return_value=list(events.keys()))
+    adapter._blackboard.get_event = AsyncMock(side_effect=lambda eid: events[eid])
+    adapter._brain.last_processed_time = MagicMock(return_value=now - 1200)
+
+    await adapter._check_silent_events()
+
+    adapter._session.send_client_content.assert_awaited_once()
+    audit_text = adapter._session.send_client_content.call_args.kwargs["turns"]["parts"][0]["text"]
+    assert "evt-global-ok" in audit_text
+    assert "evt-unstamped-chat" not in audit_text
+    assert "evt-team-id-only" not in audit_text
+
+
+@pytest.mark.asyncio
+async def test_create_system_review_event_active_with_historical_defer_not_deferred(monkeypatch):
+    monkeypatch.setattr("src.iam.runtime.is_tenancy_enforced", lambda: False)
+    now = time.time()
+    ev_active_hist_defer = _make_event(
+        "evt-active-hist-defer",
+        status=EventStatus.ACTIVE,
+        conversation=[
+            ConversationTurn(
+                turn=1,
+                actor="brain",
+                action="defer",
+                thoughts="Deferring event for 600s: historical reason should not surface",
+                timestamp=now - 1200,
+            ),
+            ConversationTurn(
+                turn=2,
+                actor="brain",
+                action="tool_result",
+                thoughts="resumed and active",
+                timestamp=now - 60,
+            ),
+        ],
+    )
+    adapter = _make_adapter()
+    adapter._blackboard.get_event = AsyncMock(return_value=ev_active_hist_defer)
+
+    await adapter._create_system_review_event(["evt-active-hist-defer"], from_tool=True)
+
+    display_text = adapter._blackboard.create_event.call_args.kwargs["evidence"].display_text
+    line = next(l for l in display_text.splitlines() if l.startswith("- evt-active-hist-defer:"))
+    assert "status=active" in line
+    assert "status=deferred" not in line
+    assert "defer_remaining" not in line
+    assert "defer_expired" not in line
+    assert "reason:" not in line
+    assert "Last defer reason" not in display_text
+    assert "historical reason should not surface" not in display_text
+
+
+@pytest.mark.asyncio
+async def test_ws_result_preview_redacts_email_straddling_300_char_boundary():
+    from google.genai import types
+
+    adapter = _make_adapter()
+    # Space at index 291 keeps _EMAIL_RE from consuming preceding word chars; email starts at char 292.
+    raw = ("p" * 291) + " alice@corp.example trailing"
+    adapter._handle_tool_call = AsyncMock(return_value=raw)
+    adapter._last_pulse_event_id = "evt-ws-boundary"
+
+    msg = MagicMock()
+    msg.server_content = None
+    msg.go_away = None
+    msg.session_resumption_update = None
+    msg.text = None
+    msg.tool_call = MagicMock()
+    msg.tool_call.function_calls = [
+        types.FunctionCall(name="list_active_events", id="c-ws-b", args={"event_id": "evt-ws-boundary"})
+    ]
+
+    await adapter._process_message(msg)
+
+    tool_result_broadcasts = [
+        c.args[0]
+        for c in adapter._broadcast.await_args_list
+        if c.args and c.args[0].get("content_type") == "tool_result"
+    ]
+    assert len(tool_result_broadcasts) == 1
+    preview = tool_result_broadcasts[0]["result_preview"]
+    assert len(preview) == 300
+    assert "alice@corp.example" not in preview
+    assert "alice" not in preview
+    assert "@corp" not in preview
+    assert "corp.example" not in preview
+    assert preview == (("p" * 291) + " [redacted-email] trailing")[:300]
+
+
+def test_sanitize_inline_text_redacts_newline_split_secret():
+    raw = "api_key:\nmy_super_secret_value_12345\nnext line"
+    sanitized = _sanitize_inline_text(raw, 80)
+    assert "my_super_secret_value_12345" not in sanitized
+    assert "\n" not in sanitized
+    assert sanitized == "api_key:[redacted-secret] next line"

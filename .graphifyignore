@@ -125,7 +125,7 @@ ui/src/components/cortex/cortex-constants.ts
 ui/src/components/cortex/PulseEffectsOverlay.tsx
 src/observers/nightwatcher_prompt.py
 
-# Non-architectural static UI chrome, formatting utilities & constants (VMER-3180)
+# Non-architectural UI leaf components, browser utilities & constants (VMER-3180)
 ui/src/components/workspace/WorkspaceEmptyState.tsx
 ui/src/components/cortex/NavigationControls.tsx
 ui/src/components/cortex/PulseTimeline.tsx

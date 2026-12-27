@@ -4238,7 +4238,7 @@ class Brain:
         try:
             await self._execute_function_call(
                 event_id, "defer_event",
-                {"delay_seconds": _EMPTY_OUTPUT_DEFER_SECONDS, "reason": "empty_output_retries_exhausted"},
+                {"delay_seconds": _EMPTY_OUTPUT_DEFER_SECONDS, "reason": f"{INFRA_DEFER_MARKER} empty_output_retries_exhausted"},
             )
             self._empty_output_retries[event_id] = retries + 1
         except Exception as e:
@@ -6157,8 +6157,8 @@ class Brain:
 
         Verified (codereview follow-up, not just asserted): a failed defer_event call
         never transitions the event's status to DEFERRED (that write is inside the
-        handler this call never reached). Callers clear any prior stale DEFERRED
-        state first via _clear_deferred_on_agent_completion(), so if this defer
+        handler this call never reached). Completion-path callers clear any prior stale
+        DEFERRED state first via _clear_deferred_on_agent_completion(), so if this defer
         fails, the event remains ACTIVE for ResyncTrigger rediscovery.
         _scan_active_for_reconcile's active-events loop (every 5s) has
         no path that skips a still-ACTIVE event with no running task in _active_tasks
@@ -8736,7 +8736,14 @@ class Brain:
                 event_id, "deferred", EventStatus.ACTIVE,
             )
             if transitioned is True:
-                refreshed = await self.blackboard.get_event(event_id)
+                try:
+                    refreshed = await self.blackboard.get_event(event_id)
+                except Exception as exc:
+                    logger.warning(
+                        "Failed to re-read event %s after deferred CAS: %s",
+                        event_id, type(exc).__name__,
+                    )
+                    return True
                 if refreshed is not None and getattr(refreshed, "status", None) != EventStatus.ACTIVE:
                     logger.debug(
                         "Skipped deferred cleanup for %s: status changed to %s after CAS",
