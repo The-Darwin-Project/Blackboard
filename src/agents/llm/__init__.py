@@ -62,10 +62,11 @@ def record_token_usage(
     *, provider: str = "", team_id: str | None = None,
 ) -> None:
     """Best-effort token recording and structured INFO cache telemetry logging."""
-    from .token_meter import record_and_log_token_usage
-    record_and_log_token_usage(get_token_meter(), _logger, caller, usage, event_id, provider=provider, team_id=team_id)
-
-
+    try:
+        from .token_meter import record_and_log_token_usage
+        record_and_log_token_usage(get_token_meter(), _logger, caller, usage, event_id, provider=provider, team_id=team_id)
+    except Exception as e:
+        _logger.warning("token meter failed: %s", e)
 
 def create_adapter(provider: str, project: str, location: str, model_name: str) -> LLMPort:
     """Factory: create the appropriate LLM adapter (injects shared QuotaPoolRegistry pool)."""

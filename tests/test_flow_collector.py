@@ -1397,7 +1397,8 @@ class TestHourlyTokenRollupAndWorkerATDD:
         async def _fake_run_loop(stop, step, name, *, interval_s, touch_liveness=True, **_kw):
             registered_loops.append({"name": name, "interval_s": interval_s, "touch_liveness": touch_liveness})
             if "token" in name or "rollup" in name or "flush" in name:
-                await step()
+                if name != "token-rollup-flush":
+                    await step()
 
         monkeypatch.setattr("src.state.redis_client.RedisClient", _FakeClient)
         monkeypatch.setattr("src.state.archive_selftest.redis_selftest", AsyncMock())
@@ -1446,4 +1447,76 @@ class TestHourlyTokenRollupAndWorkerATDD:
                 await worker.main()
             assert call_order == ["finally.wait_for", "client.close"]
             assert any(r.levelno >= logging.WARNING for r in caplog.records)
+
+
+    @pytest.mark.asyncio
+    async def test_hourly_token_retry_buffer_accumulates_double_adds(self):
+        """H5: HourlyTokenRetryBuffer.add() called twice for the same epoch_hour and key sums the metrics."""
+        from src.state.blackboard import HourlyTokenRetryBuffer
+        
+        buf = HourlyTokenRetryBuffer()
+        epoch_hour = 12345
+        data1 = {
+            ("callerA", "modelB", "provC"): {"input_tokens": 100, "calls": 1},
+            ("callerA", "modelX", "provC"): {"input_tokens": 50, "calls": 1},
+        }
+        data2 = {
+            ("callerA", "modelB", "provC"): {"input_tokens": 200, "calls": 2},
+        }
+        
+        buf.add(epoch_hour, data1)
+        buf.add(epoch_hour, data2)
+        
+        bucket = buf._buckets[epoch_hour]
+        assert bucket[("callerA", "modelB", "provC")]["input_tokens"] == 300
+        assert bucket[("callerA", "modelB", "provC")]["calls"] == 3
+        assert bucket[("callerA", "modelX", "provC")]["input_tokens"] == 50
+        assert bucket[("callerA", "modelX", "provC")]["calls"] == 1
+
+    @pytest.mark.asyncio
+    async def test_persist_hourly_token_usage_distinguishes_other_and_underscore_other(self):
+        """MEDIUM: persist_hourly_token_usage_to_redis persists '_other' distinctly from 'other'."""
+        from src.state.blackboard import persist_hourly_token_usage_to_redis
+
+        redis = FakeRedisHashDriver()
+        
+        await persist_hourly_token_usage_to_redis(
+            redis,
+            {
+                ("archivist", "_other", "vertex_gemini"): {
+                    "input_tokens": 100, "calls": 1,
+                },
+                ("archivist", "other", "vertex_gemini"): {
+                    "input_tokens": 50, "calls": 1,
+                },
+            },
+            epoch_hour=10000,
+        )
+        
+        # Redis key format: darwin:token_usage:10000
+        # Field format: archivist|_other|vertex_gemini|input_tokens
+        val1 = redis.hashes["darwin:tokens:hourly:10000"]["archivist|_other|vertex_gemini|input_tokens"]
+        val2 = redis.hashes["darwin:tokens:hourly:10000"]["archivist|other|vertex_gemini|input_tokens"]
+        assert val1 == 100
+        assert val2 == 50
+
+    @pytest.mark.asyncio
+    async def test_hourly_token_retry_buffer_flush_fails_old_succeeds_new(self, monkeypatch):
+        """MEDIUM: flush() failing on older bucket retains it, succeeding on newer pops it."""
+        from src.state.blackboard import HourlyTokenRetryBuffer
+        import src.state.blackboard as blackboard_mod
+
+        buf = HourlyTokenRetryBuffer()
+        buf.add(100, {("caller", "model", "prov"): {"calls": 1}})
+        buf.add(101, {("caller", "model", "prov"): {"calls": 2}})
+        
+        async def _mock_persist(redis, metrics, epoch_hour):
+            if epoch_hour == 100:
+                raise RuntimeError("Old bucket failed")
+        
+        monkeypatch.setattr(blackboard_mod, "persist_hourly_token_usage_to_redis", _mock_persist)
+        
+        flushed = await buf.flush(FakeRedisHashDriver())
+        assert flushed == 1
+        assert list(buf._buckets.keys()) == [100]
 

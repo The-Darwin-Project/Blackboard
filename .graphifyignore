@@ -120,10 +120,7 @@ ui/src/components/cortex/CortexHeartbeat.tsx
 ui/src/components/cortex/NodeDiamondProgram.ts
 ui/src/utils/stripAnsi.ts
 
-# Non-architectural Cortex WebGL visual chrome & static constants (VMER-2548)
+# Non-architectural static constants, canvas chrome & XML prompt templates (VMER-2548)
 ui/src/components/cortex/cortex-constants.ts
 ui/src/components/cortex/PulseEffectsOverlay.tsx
-ui/src/components/cortex/HullLayerController.tsx
-ui/src/components/cortex/PhysicsController.tsx
-ui/src/components/cortex/DragAndEdgeHandler.tsx
-ui/src/components/cortex/NavigationControls.tsx
+src/observers/nightwatcher_prompt.py
