@@ -2885,3 +2885,150 @@ class TestGeminiCacheControlOptOut:
         assert entry["state"] == "open"
         assert entry["latched_until"] == pytest.approx(now[0] + 60.0)
 
+
+
+    async def test_streaming_partial_chunk_then_400_does_not_retry(self, monkeypatch, real_adapter):
+        from src.agents.llm.cache_control import CacheControlController
+        from unittest.mock import AsyncMock, MagicMock
+
+        ctrl = CacheControlController(policy="auto")
+        with ctrl._lock:
+            entry = ctrl._touch_or_create("global|gemini-1.5-pro")
+            entry.state = "probing"
+            entry.probe_id = 42
+
+        class MockError(Exception):
+            code = 400
+            message = "Invalid JSON payload received. Unknown name \"cacheControl\""
+
+        class MockStream:
+            def __init__(self):
+                self.calls = 0
+            def __aiter__(self):
+                return self
+            async def __anext__(self):
+                if self.calls == 0:
+                    self.calls += 1
+                    return type("Chunk", (), {"text": "prefix", "candidates": [type("Cand", (), {"content": type("Content", (), {"parts": [type("Part", (), {"text": "prefix"})]})})]})
+                raise MockError("err")
+
+        real_adapter._cache_ctrl = ctrl
+        real_adapter._model_name = "gemini-1.5-pro"
+        real_adapter._location = "global"
+        
+        real_adapter._client = MagicMock()
+        real_adapter._client.aio = MagicMock()
+        real_adapter._client.aio.models = MagicMock()
+        real_adapter._client.aio.models.generate_content_stream = AsyncMock(return_value=MockStream())
+
+        it = real_adapter.generate_stream("sys", "hi", cache_control="off")
+        await it.__anext__() # first chunk
+        try:
+            await it.__anext__() # second throws
+            assert False, "Should raise"
+        except MockError:
+            pass
+
+    async def test_enforce_mode_does_not_retry_on_400_in_unary_and_streaming(self, monkeypatch, real_adapter):
+        from src.agents.llm.cache_control import CacheControlController
+        from unittest.mock import AsyncMock, MagicMock
+
+        ctrl = CacheControlController(policy="enforce")
+        
+        class MockError(Exception):
+            code = 400
+            message = "Invalid JSON payload received. Unknown name \"cacheControl\""
+            
+        real_adapter._cache_ctrl = ctrl
+        real_adapter._model_name = "gemini-1.5-pro"
+        real_adapter._location = "global"
+            
+        real_adapter._client = MagicMock()
+        real_adapter._client.aio = MagicMock()
+        real_adapter._client.aio.models = MagicMock()
+        real_adapter._client.aio.models.generate_content = AsyncMock(side_effect=MockError("err"))
+        
+        class ThrowingStream:
+            def __aiter__(self): return self
+            async def __anext__(self): raise MockError("err")
+        real_adapter._client.aio.models.generate_content_stream = AsyncMock(return_value=ThrowingStream())
+
+        try:
+            await real_adapter.generate("sys", "hi", cache_control="off")
+            assert False, "Should raise"
+        except MockError:
+            pass
+
+        try:
+            it = real_adapter.generate_stream("sys", "hi", cache_control="off")
+            await it.__anext__()
+            assert False, "Should raise"
+        except MockError:
+            pass
+
+    async def test_half_open_probe_success_calls_record_supported_unary(self, monkeypatch, real_adapter):
+        from src.agents.llm.cache_control import CacheControlController
+        from unittest.mock import AsyncMock, MagicMock
+        import time
+
+        ctrl = CacheControlController(policy="auto")
+        key = "global|gemini-1.5-pro"
+        now = time.monotonic()
+        ctrl._clock = lambda: now
+        
+        with ctrl._lock:
+            entry = ctrl._touch_or_create(key)
+            entry.state = "open"
+            entry.latched_until_mono = now - 1.0
+            entry.probe_id = None
+    
+        real_adapter._cache_ctrl = ctrl
+        real_adapter._model_name = "gemini-1.5-pro"
+        real_adapter._location = "global"
+        
+        resp = type("Resp", (), {"text": "ok", "usage_metadata": type("U", (), {"total_token_count": 1, "prompt_token_count": 0, "candidates_token_count": 1, "cached_content_token_count": 0}), "candidates": [type("Cand", (), {"content": type("Content", (), {"parts": [type("Part", (), {"text": "ok"})]})})], "function_calls": None})
+        real_adapter._client = MagicMock()
+        real_adapter._client.aio = MagicMock()
+        real_adapter._client.aio.models = MagicMock()
+        real_adapter._client.aio.models.generate_content = AsyncMock(return_value=resp)
+        
+        await real_adapter.generate("sys", "hi", cache_control="off")
+        assert ctrl._entries[key].state == "closed"
+
+    async def test_half_open_probe_success_calls_record_supported_stream(self, monkeypatch, real_adapter):
+        from src.agents.llm.cache_control import CacheControlController
+        from unittest.mock import AsyncMock, MagicMock
+        import time
+
+        ctrl = CacheControlController(policy="auto")
+        key = "global|gemini-1.5-pro"
+        now = time.monotonic()
+        ctrl._clock = lambda: now
+        
+        with ctrl._lock:
+            entry = ctrl._touch_or_create(key)
+            entry.state = "open"
+            entry.latched_until_mono = now - 1.0
+            entry.probe_id = None
+            
+        real_adapter._cache_ctrl = ctrl
+        real_adapter._model_name = "gemini-1.5-pro"
+        real_adapter._location = "global"
+        
+        class MockStream:
+            def __aiter__(self): return self
+            async def __anext__(self):
+                raise StopAsyncIteration
+                
+        real_adapter._client = MagicMock()
+        real_adapter._client.aio = MagicMock()
+        real_adapter._client.aio.models = MagicMock()
+        real_adapter._client.aio.models.generate_content_stream = AsyncMock(return_value=MockStream())
+        
+        it = real_adapter.generate_stream("sys", "hi", cache_control="off")
+        try:
+            await it.__anext__()
+        except StopAsyncIteration:
+            pass
+            
+        assert ctrl._entries[key].state == "closed"

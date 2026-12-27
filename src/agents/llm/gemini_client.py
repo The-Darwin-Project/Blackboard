@@ -1067,7 +1067,7 @@ class GeminiAdapter:
                 from google.genai.types import HttpOptions
                 from .cache_control import get_cache_control_controller
                 from .cache_control_predicate import build_extra_body, is_unsupported_cache_control_error
-                ctrl = get_cache_control_controller()
+                ctrl = getattr(self, "_cache_ctrl", None) or get_cache_control_controller()
                 send_extra, probe_id = ctrl.decide(location, model_name, requested=cache_control)
             converted_contents = self._convert_contents(contents)
             attempt_use_extra = send_extra
@@ -1262,7 +1262,7 @@ class GeminiAdapter:
             if cache_control == "off":
                 from .cache_control import get_cache_control_controller
                 from .cache_control_predicate import build_extra_body, is_unsupported_cache_control_error
-                ctrl = get_cache_control_controller()
+                ctrl = getattr(self, "_cache_ctrl", None) or get_cache_control_controller()
                 send_extra, probe_id = ctrl.decide(location, model_name, requested=cache_control)
 
             if send_extra or not preserve_sdk_retries:
@@ -1372,7 +1372,7 @@ class GeminiAdapter:
                     if hasattr(chunk, "usage_metadata") and chunk.usage_metadata:
                         last_usage = chunk.usage_metadata
                     chunk_parts, chunk_thoughts, chunk_grounding = self._read_candidates(chunk)
-                    chunk_fcs = chunk.function_calls or []
+                    chunk_fcs = getattr(chunk, "function_calls", None) or []
                 except (Exception, asyncio.CancelledError) as e:
                     if pending_fc is None:
                         raise

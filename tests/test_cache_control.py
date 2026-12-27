@@ -616,3 +616,44 @@ class TestCallerCacheControlPolicyT11:
             assert got == "off"
         else:
             assert got != "off"
+
+    def test_cache_control_env_zero_kwargs_end_to_end(self, monkeypatch):
+        from src.agents.llm.cache_control import CacheControlController
+        monkeypatch.setenv("LLM_CACHE_CONTROL_POLICY", "disabled")
+        monkeypatch.setenv("LLM_CACHE_CONTROL_MODE", "off")
+        monkeypatch.setenv("LLM_CACHE_CONTROL_LATCH_TTL_MIN_SEC", "120")
+        monkeypatch.setenv("LLM_CACHE_CONTROL_LATCH_TTL_MAX_SEC", "300")
+        ctrl = CacheControlController()
+        assert ctrl.policy == "disabled"
+        assert ctrl.mode == "off"
+        assert ctrl._ttl_min == 120
+        assert ctrl._ttl_max == 300
+        # Verify disabled kill switch
+        assert ctrl.decide("loc", "model", requested="off") == (False, None)
+        assert ctrl.decide("loc", "model", requested="default") == (False, None)
+
+        monkeypatch.setenv("LLM_CACHE_CONTROL_POLICY", "enforce")
+        monkeypatch.setenv("LLM_CACHE_CONTROL_MODE", "OFF")
+        ctrl2 = CacheControlController()
+        assert ctrl2.policy == "enforce"
+        assert ctrl2.mode == "OFF"
+        assert ctrl2.decide("loc", "model", requested="off") == (True, None)
+
+        monkeypatch.setenv("LLM_CACHE_CONTROL_POLICY", "auto")
+        ctrl3 = CacheControlController()
+        assert ctrl3.policy == "auto"
+
+    def test_lru_recency_eviction_promotes_oldest_key(self):
+        from src.agents.llm.cache_control import CacheControlController
+        ctrl = CacheControlController(max_entries=3, policy="auto")
+        ctrl.decide("loc", "model1", requested="off")
+        ctrl.decide("loc", "model2", requested="off")
+        ctrl.decide("loc", "model3", requested="off")
+        # Touch oldest key
+        ctrl.decide("loc", "model1", requested="off")
+        # Add 4th key, should evict model2 (which was second-oldest, now oldest)
+        ctrl.decide("loc", "model4", requested="off")
+        assert "loc|model2" not in ctrl._entries
+        assert "loc|model1" in ctrl._entries
+        assert "loc|model3" in ctrl._entries
+        assert "loc|model4" in ctrl._entries

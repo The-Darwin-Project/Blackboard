@@ -120,14 +120,18 @@ def _record(
     raise_point: str | None,
     error_excerpt: str,
 ) -> dict[str, Any]:
-    return {
+    sanitized = sanitize_error_excerpt(error_excerpt)
+    record = {
         "model": model,
         "mode": mode,
         "transport": transport,
         "outcome": outcome,
         "raise_point": raise_point,
-        "error_excerpt": sanitize_error_excerpt(error_excerpt),
+        "error_excerpt": sanitized,
     }
+    if outcome == "rejected_400":
+        record["predicate_matched"] = error_excerpt.startswith('Invalid JSON payload received. Unknown name "cacheControl"')
+    return record
 
 
 async def _probe_unary(client: Any, types: Any, model: str, mode: str, timeout_sec: float) -> dict[str, Any]:
@@ -249,6 +253,8 @@ def main(argv: list[str] | None = None) -> int:
     results = asyncio.run(run_probes(project, location, models, modes, timeout_sec))
     for row in results:
         print(json.dumps(row, sort_keys=True))
+    if results and all(r["outcome"] != "accepted" for r in results):
+        return 1
     return 0
 
 
