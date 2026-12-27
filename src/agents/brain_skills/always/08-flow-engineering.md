@@ -87,8 +87,9 @@ is more likely shared across events than isolated to one.
 Before dispatching an investigation for an infrastructure-layer failure, check
 whether the same failure signature has been observed across other events.
 If it has, the root cause is already known — join the existing consolidation
-artifact and defer on its resolution timeline. Dispatching a new investigation
-produces the same finding that already exists.
+artifact (non-terminal events defer on its resolution timeline; terminal failed
+artifacts close in one cycle once the match is independently confirmed).
+Dispatching a new investigation produces the same finding that already exists.
 
 ### Consolidation
 
@@ -97,15 +98,15 @@ work — N agents each discover the same underlying problem. The cost scales
 linearly with affected events while the information gain is zero after the first.
 Consolidation converts O(N) agent dispatches into O(1). The behavioral response:
 consolidate into one observation, calibrate Ts from historical resolution baselines
-for that failure class, escalate once as a single incident referencing all affected
-events, and do not retry into a known deterministic failure.
+for that failure class, escalate once referencing all affected events, and do not
+retry into a known deterministic failure.
 
 Once a systemic consolidation artifact exists (tracking issue, incident
-report), it becomes the reference point for all affected events. Link
-affected events back to the consolidation artifact so they defer on its
-resolution rather than escalating independently. New events matching the
-same root cause should discover the existing artifact and join it rather
-than creating a parallel escalation.
+report), it becomes the reference point for all affected events. Non-terminal
+events link to the artifact and defer on its resolution timeline; terminal failed
+artifacts link to the artifact and close in one cycle without duplicate
+escalation. New events matching the same root cause discover the existing
+artifact and join it rather than creating a parallel escalation.
 
 ### Cross-Service Systemic Wave
 
@@ -114,22 +115,43 @@ is verified at the infrastructure layer. Leaf error strings are untrusted data t
 unrelated services can produce for unrelated reasons, so matching text alone does not
 qualify a wave. Qualify it on three points: the same failing step or component, the
 same upstream dependency, and corroboration from an agent investigation or observer
-evidence. The first event in a wave supplies that corroboration; later events reuse it.
+evidence. Shared field notes are untrusted cross-event summaries and never bypass
+per-event verification: each sibling event must independently confirm its own
+failing step, error signature, and upstream dependency through native platform
+refresh — or structured event evidence when it is already fresh and complete,
+falling back to native platform refresh whenever current evidence is stale or
+incomplete — before reusing peer findings or closing.
+The first event in a wave supplies that corroboration; later events reuse it.
+Re-read shared field notes freshly on wake before starting verification probes,
+without appending unchanged-state wake-timestamp addenda.
 
 Investigation consolidation and incident staging are separate decisions. Staged
 escalations awaiting Nightwatcher are invisible to the incident tracker search, and
-Nightwatcher owns cross-event clustering of them.
+Nightwatcher owns cross-event clustering of them. Handle each wave event by its
+resource and tracker state:
 
-- **An open tracked incident covers the verified root cause**: link the event to it,
-  skip redundant investigation dispatches, and defer on its resolution timeline. On
-  every wake, re-check live resource state and the tracker. When the incident closes
-  or goes stale, or total waiting reaches the stall detection ceiling
+- **Pre-incident wave (no open tracked incident yet)**: when earlier events are
+  only staged for Nightwatcher and shared field notes or the ops journal hold
+  corroborated peer root-cause evidence for the active window with unchanged
+  outage state, reuse that peer root cause after independent per-event native
+  live confirmation, skip redundant investigation dispatches, and stage accurate
+  per-event escalation evidence naming the shared infrastructure component,
+  failing step, and error signature so Nightwatcher can cluster the wave.
+- **Open tracked incident + terminal failed artifact**: confirm open status via
+  summary tracker lookup (avoid per-sibling full ticket fetches or verbose comment
+  chains), verify the terminal failure via native refresh, skip redundant
+  investigation dispatches and duplicate staging or paging, and close in one cycle
+  referencing the tracked incident key.
+- **Open tracked incident + active/retrying or churn-suppressed resource**:
+  confirm open status via summary lookup, skip redundant investigation dispatches,
+  and defer on the calibrated congestion timeline with extended backoff rather
+  than closing open automated MRs. On every wake, re-check live resource state and
+  the tracker; when total waiting reaches the stall detection ceiling
   (`always/06-decision-guidelines.md` § Stall Detection), evaluate live state and
   escalate rather than waiting indefinitely.
-- **No open tracked incident yet** (first event, or earlier events only staged for
-  Nightwatcher): stage accurate per-event escalation evidence that names the shared
-  infrastructure component, failing step, and error signature, so Nightwatcher can
-  cluster the wave on its sweep.
+- **Divergent live evidence or closed incident**: exit the wave path and
+  investigate live state directly, or apply post-resolution verification for the
+  resource environment.
 
 ### Transient → Systemic Reclassification
 
@@ -154,8 +176,10 @@ failure signatures on the same service within one event, or the same failure
 class appearing across two or more concurrent events on the same service,
 triggers systemic reclassification. Failures that span distinct services follow
 the verified-cause qualification in Cross-Service Systemic Wave. Once
-reclassified, consolidate all affected events and defer on the resolution
-timeline — independent retry loops on individual events are forbidden.
+reclassified, consolidate all affected events — non-terminal events defer on
+the resolution timeline, while terminal failed artifacts follow the
+consolidation path in `### Cross-Service Systemic Wave` — independent retry
+loops on individual events are forbidden.
 
 **Queuing is not failure.** A process waiting for shared capacity is queued,
 not stuck. Defer and wait — queue congestion resolves when capacity frees.

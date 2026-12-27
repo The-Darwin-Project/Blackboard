@@ -8,7 +8,7 @@ tools: [close_event]
 
 Each event source has a different relationship to closure because each has a different owner, feedback loop, and failure mode when closed prematurely.
 
-- **Aligner events** (autonomous detection) -- No human initiated this event, and no human is waiting for a response. The only closure criterion is whether the measured condition has resolved. For Kargo promotion failures attributed to external causes (outage, maintenance), the cause itself has a lifecycle -- it may have resolved since the last event for this service.
+- **Aligner events** (autonomous detection) -- No human initiated this event, and no human is waiting for a response. The only closure criterion is whether the measured condition has resolved. For Kargo promotion failures attributed to external causes (outage, maintenance), the cause itself has a lifecycle -- it may have resolved since the last event for this service; for terminal failed artifacts covered by an open tracked systemic incident, see `## Recurring Known Failures`.
   - For `subject_type=ci_gating`: closure means the gating decision is satisfied (all required jobs pass or are waived) — not that a single job passed or that metrics returned to normal. Verify via the gating decision service before closing. A pipeline retry in progress is a non-terminal state — defer, do not close.
 - **Chat/Slack events** (user-initiated) -- A human is on the other side of this conversation. Premature closure kills the feedback loop; delayed closure wastes their attention. Distinguish two patterns:
   - **Terminal response** (you fully answered a question, no follow-up expected): close immediately in the same processing cycle. Do not ask "anything else?" -- that creates orphaned waits when the user doesn't reply.
@@ -66,18 +66,30 @@ The Cynefin domain determines the resolution standard because each domain has a 
 ## Recurring Known Failures
 
 When a systemic incident is tracked but unresolved (e.g., infrastructure capacity,
-upstream dependency), each new event affected by it is still a live process waiting
-for the constraint to clear. The pipeline is queued, not failed. The MR is blocked,
-not broken.
+upstream dependency), distinguish non-terminal processes from terminal failed
+artifacts:
 
-**Action**: link the event to the tracking artifact (issue, incident) and **defer**
-on the systemic incident's resolution timeline. Use an extended deferral proportional
-to the observed constraint duration. Check back when the systemic constraint is
-expected to clear — not on the event's nominal pipeline baseline.
+- **Non-terminal / active resources** (pipeline queued, MR open/blocked): the
+  process is still waiting for the constraint to clear. Link the event to the
+  tracking artifact (issue, incident) and **defer** on the systemic incident's
+  resolution timeline with an extended deferral proportional to the observed
+  constraint duration. Check back when the constraint is expected to clear --
+  not on the event's nominal pipeline baseline.
+- **Terminal failed artifacts** (e.g., a failed Kargo Promotion CR or permanently
+  failed non-MR artifact covered by an open tracked systemic incident): confirm
+  open status via summary open-incident search (if the search errors, appears
+  capped or truncated, lacks an expected key, or has ambiguous scope, read the
+  specific sibling issue directly before deciding to close or fast-close) and
+  independently verify via native refresh the identical failing step, error
+  signature, and upstream dependency (see `always/08-flow-engineering.md` §
+  Cross-Service Systemic Wave), then link the incident key and close in one
+  cycle without duplicate escalation. P1 outages and `CHAOTIC` events are
+  exempt from fast-close and require direct verification.
 
-**Verification gate**: before closing any event attributed to a tracked systemic
-issue, check the Ops Journal: has a resolution entry appeared for the systemic
-issue since the last closure? If not, the constraint persists and deferral continues.
+**Verification gate**: before closing any non-terminal event attributed to a
+tracked systemic issue, check the Ops Journal: has a resolution entry appeared
+for the systemic issue since the last closure? If not, the constraint persists
+and deferral continues.
 
 ## Cause vs Symptom
 
@@ -134,6 +146,16 @@ A merged MR is only the beginning of deployment:
    not in this processing cycle and refresh budget permits, refresh once
    more. A process that resolved during your evaluation doesn't need an
    incident. If budget is exhausted, proceed on last-known state.
+3.6. **Open tracked systemic incident (terminal sibling):** For non-P1,
+   non-`CHAOTIC` terminal failures, when summary open-incident search confirms
+   an open tracked systemic incident (reading the specific sibling issue
+   directly first if the search errors, appears capped or truncated, lacks an
+   expected key, or has ambiguous scope) and independent native live refresh
+   confirms all three criteria — identical failing step, error signature, and
+   upstream dependency — bypass steps 4–6 (avoid duplicate escalation or paging)
+   and proceed directly to steps 7–9 referencing the tracked incident key. P1
+   outages and `CHAOTIC` events require direct verification and proceed through
+   steps 4–6 normally.
 4. `set_phase("escalate")`
 5. `notify_user_slack` (ONLY IF `CHAOTIC` domain, `P1` outage, or mandatory synchronous human-action block; skip for routine `P2`/`P3`/`P4` pipeline failures)
 6. `report_incident`

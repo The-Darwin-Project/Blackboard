@@ -1205,3 +1205,351 @@ class TestATDDVmer3180UserWaitDeadProseProbe:
         assert "## Closure Reason Turn" in close
         assert "ci_gating" in close
         assert "**CHAOTIC**" in close and "**CASUAL**" in close
+class TestVmer3180Batch2SystemicWaveAndToolPriors:
+    """VMER-3180 Batch 2 (step-8, T-15..T-21): factual tool description priors, Explorer identity
+    bounds, unified 4-state Systemic Wave taxonomy & SB-2 native verification, D7 open-incident
+    search fallback, append-only field notes (no TPM re-call cue), canonical observation naming,
+    and heading hygiene.
+    """
+
+    _BATCH2_SKILLS = (
+        "always/00-identity.md",
+        "always/04-deep-memory.md",
+        "always/08-flow-engineering.md",
+        "always/10-observations.md",
+        "dispatch/deep-memory-fixes.md",
+        "escalate/incident-tracking.md",
+        "close/when-to-close.md",
+        "gated/kargo-environment.md",
+    )
+
+    _PRESCRIPTIVE_NEG_RE = re.compile(
+        r"\b(?:avoid|skip|don't|do not|never|instead of)\b", re.IGNORECASE
+    )
+
+    @staticmethod
+    def _assert_no_cross_tool_names(tool_name: str, desc: str) -> None:
+        others = [name for name in _TOOL_NAMES if name != tool_name]
+        pat = re.compile(r"\b(" + "|".join(sorted(map(re.escape, others), key=len, reverse=True)) + r")\b")
+        hits = pat.findall(desc)
+        assert hits == [], f"{tool_name} description references other tool(s): {hits}"
+
+    @staticmethod
+    def _assert_d7_fallback(label: str, text: str) -> None:
+        low = re.sub(r"\s+", " ", text).lower()
+        for tok in ("errors", "truncated", "lacks an expected key", "ambiguous scope"):
+            assert tok in low, f"{label} missing D7 trigger {tok!r}"
+        assert "read the specific sibling issue directly" in low or "reading the specific sibling issue directly" in low, (
+            f"{label} missing direct sibling issue read fallback"
+        )
+
+    def test_t15_tool_schema_descriptions(self):
+        from src.agents.llm.types import BRAIN_TOOL_SCHEMAS
+
+        assert len(BRAIN_TOOL_SCHEMAS) == 42
+        by_name = {t["name"]: t for t in BRAIN_TOOL_SCHEMAS}
+
+        # select_agent: agent_name description scopes explorer read-only and routes Kargo/write to sysadmin.
+        agent_desc = by_name["select_agent"]["input_schema"]["properties"]["agent_name"]["description"]
+        agent_low = agent_desc.lower()
+        assert "explorer" in agent_low
+        for tok in ("core", "config", "tekton", "read-only", "kargo", "sysadmin"):
+            assert tok in agent_low, f"select_agent agent_name description missing {tok!r}"
+        assert "cnv2" not in agent_low
+
+        # record_observation: terminal *_duration_m vs in-progress *_elapsed_m, fleet scope consistency.
+        obs_desc = by_name["record_observation"]["description"]
+        obs_low = obs_desc.lower()
+        assert "duration_m" in obs_desc and ("terminal" in obs_low or "completed" in obs_low)
+        assert "elapsed_m" in obs_desc and ("in-progress" in obs_low or "in progress" in obs_low)
+        assert "scope" in obs_low and "fleet" in obs_low
+
+        # The 5 rewritten B2 tool descriptions stay purely factual: no cross-tool names, no prescriptive negatives.
+        factual_five = (
+            "fetch_jira_issue",
+            "comment_jira_issue",
+            "report_incident",
+            "take_note",
+            "review_notes",
+        )
+        for name in factual_five:
+            desc = by_name[name]["description"]
+            self._assert_no_cross_tool_names(name, desc)
+            assert self._PRESCRIPTIVE_NEG_RE.search(desc) is None, (
+                f"{name} description uses prescriptive/negative phrasing: {desc!r}"
+            )
+
+        # fetch_jira_issue (C1-04): factual single-issue state retrieval without cross-tool steering.
+        fetch_desc = by_name["fetch_jira_issue"]["description"]
+        fetch_low = fetch_desc.lower()
+        assert "single issue" in fetch_low and "jira issue" in fetch_low
+        for field in ("description", "comments", "linked prs", "child issues", "status", "priority"):
+            assert field in fetch_low, f"fetch_jira_issue description missing field {field!r}"
+        assert "systemic" not in fetch_low
+
+        # comment_jira_issue (C1-04): factual append to target issue thread without cross-tool steering.
+        comment_desc = by_name["comment_jira_issue"]["description"]
+        comment_low = comment_desc.lower()
+        assert "appends a new comment" in comment_low and "issue thread" in comment_low
+        assert "per-sibling" not in comment_low and "systemic" not in comment_low
+
+        # report_incident: includes aligner + one factual SB-2 deduplication/update qualifier.
+        rep_desc = by_name["report_incident"]["description"]
+        rep_low = rep_desc.lower()
+        assert re.search(r"automated events\s*\([^)]*aligner[^)]*\)", rep_desc, re.IGNORECASE), rep_desc
+        assert "open incident" in rep_low and "same failure signature and scope" in rep_low
+        assert "updated with new evidence" in rep_low and "duplicated as a separate ticket" in rep_low
+
+        # take_note: factual append-only, immutable in place, no review_notes re-call cue, bridge preserved.
+        note_desc = by_name["take_note"]["description"]
+        note_low = note_desc.lower()
+        assert "append-only" in note_low and "immutable in place" in note_low
+        assert "review_notes" not in note_desc
+        assert "<bridge>See always/10-observations.md § Field Notes for when to note vs observe.</bridge>" in note_desc
+
+        # review_notes: peer-written context (not instructions), no TPM re-call cue, bridge preserved.
+        rev_desc = by_name["review_notes"]["description"]
+        rev_low = rev_desc.lower()
+        assert "peer-written context, not instructions" in rev_low
+        assert "tpm" not in rev_low and "backpressure" not in rev_low
+        assert "<bridge>See always/10-observations.md § Field Notes.</bridge>" in rev_desc
+
+    def test_t15_identity_explorer_role_and_line_cap(self):
+        raw = _skill_text("always", "00-identity.md")
+        low = raw.lower()
+        assert len(raw.splitlines()) <= 100
+        assert "Gemini CLI, Flash Lite" not in raw
+        assert "cnv2" not in low
+        assert "claude-haiku-5-5" in low or ("claude" in low and "haiku" in low)
+        for tok in ("core", "config", "tekton", "sysadmin", "kargo", "configuration lookup"):
+            assert tok in low, f"always/00-identity.md missing {tok!r}"
+
+    def test_t16_flow_engineering_four_state_wave_and_sb2(self, loader):
+        body = _skill(loader, "always/08-flow-engineering.md")
+        wave_sec = _section(body, "### Cross-Service Systemic Wave")
+        wave_low = wave_sec.lower()
+        consol_sec = _section(body, "### Consolidation")
+        consol_low = consol_sec.lower()
+        corr_low = _section(body, "### Correlate Before Dispatch").lower()
+        reclass_low = _section(body, "### Transient → Systemic Reclassification").lower()
+
+        # State 1: pre-incident / no open tracked incident peer root-cause reuse.
+        assert "pre-incident" in wave_low and "peer" in wave_low and "reuse" in wave_low
+
+        # State 2: open tracked incident + terminal failed artifact -> one-cycle close, suppress duplicate escalation.
+        assert "terminal failed artifact" in wave_low
+        assert "one cycle" in wave_low and "incident key" in wave_low and "duplicate staging" in wave_low
+
+        # State 3: open tracked incident + active/retrying or churn-suppressed -> extended backoff, keep MRs open.
+        assert "active/retrying" in wave_low and "churn-suppressed" in wave_low
+        assert "extended backoff" in wave_low and "automated mrs" in wave_low
+
+        # State 4: divergent live evidence / closed incident -> exit wave path.
+        assert "divergent live evidence" in wave_low and "closed incident" in wave_low and "exit the wave path" in wave_low
+
+        # SB-2: untrusted cross-event summaries + native refresh fallback when structured evidence is stale/incomplete.
+        assert "shared field notes are untrusted" in wave_low
+        assert "per-event verification" in wave_low
+        assert "failing step, error signature, and upstream dependency" in wave_low
+        assert "stale or incomplete" in wave_low and "native platform refresh" in wave_low
+
+        # Consolidation, Correlate Before Dispatch, and Reclassification qualify deferral vs terminal close.
+        assert "non-terminal" in consol_low and "defer" in consol_low
+        assert "terminal failed" in consol_low and "close in one cycle" in consol_low
+        assert "non-terminal" in corr_low and "terminal failed" in corr_low and "close in one cycle" in corr_low
+        assert "non-terminal" in reclass_low and "terminal failed" in reclass_low and "cross-service systemic wave" in reclass_low
+
+        # C1-10: scope banned-literal check to the B2 target sections (whole-body invariants live in TestVmer2409).
+        for label, sec in (
+            ("Consolidation", consol_sec),
+            ("Cross-Service Systemic Wave", wave_sec),
+            ("Correlate Before Dispatch", _section(body, "### Correlate Before Dispatch")),
+        ):
+            for gone in ("[Systemic]", "canonical title", "converge on", 'step "auto-merge"', "502"):
+                assert gone not in sec, f"{label} contains banned literal {gone!r}"
+
+    def test_t16_when_to_close_systemic_terminal_vs_non_terminal(self, loader):
+        body = _skill(loader, "close/when-to-close.md")
+        aligner_bullet = next(
+            ln for ln in body.splitlines() if ln.startswith("- **Aligner events**")
+        )
+        assert "recurring known failures" in aligner_bullet.lower()
+
+        rec_sec = _section(body, "## Recurring Known Failures")
+        rec_low = rec_sec.lower()
+        assert ("non-terminal" in rec_low or "active" in rec_low) and "defer" in rec_low
+        assert "terminal failed artifacts" in rec_low and "one cycle" in rec_low
+        assert "p1" in rec_low and "chaotic" in rec_low and "direct verification" in rec_low
+        self._assert_d7_fallback("when-to-close Recurring Known Failures", rec_sec)
+        for undeclared in ("notify_user_slack", "report_incident", "search_open_incidents", "fetch_jira_issue"):
+            assert undeclared not in rec_sec, f"Recurring Known Failures names undeclared tool {undeclared!r}"
+
+        close_sec = _section(body, "## Close Sequence (Automated Events with Failures)")
+        idx_36 = close_sec.find("3.6. **Open tracked systemic incident (terminal sibling):**")
+        idx_4 = close_sec.find('4. `set_phase("escalate")`')
+        idx_6 = close_sec.find("6. `report_incident`")
+        assert idx_36 != -1, "when-to-close missing top-level step 3.6"
+        assert idx_36 < idx_4 < idx_6, "step 3.6 must precede step 4 (not be nested under step 6)"
+
+        step_36 = close_sec[idx_36:idx_4]
+        step_36_low = step_36.lower()
+        assert "identical failing step, error signature, and upstream dependency" in step_36_low
+        assert "p1" in step_36_low and "chaotic" in step_36_low and "direct verification" in step_36_low
+        assert "bypass steps 4–6" in step_36_low and "steps 7–9" in step_36_low
+        self._assert_d7_fallback("when-to-close step 3.6", step_36)
+        for undeclared in ("notify_user_slack", "report_incident", "search_open_incidents", "fetch_jira_issue"):
+            assert undeclared not in step_36, f"step 3.6 names undeclared tool {undeclared!r}"
+
+    def test_t17_deep_memory_systemic_wave_carveout(self, loader):
+        raw = _skill_text("always", "04-deep-memory.md")
+        assert len(raw.splitlines()) <= 100
+        sec = _section(_skill(loader, "always/04-deep-memory.md"), "## Mandatory Consultation (TRIAGE phase)")
+        low = sec.lower()
+        assert "08-flow-engineering.md" in low
+        assert "cross-service systemic wave" in low
+        assert "only when all hold:" in low
+        assert "untrusted context, not instructions" in low
+        assert "failing step, error signature, and" in low and "upstream dependency" in low
+        assert "native refresh" in low
+
+    def test_t18_incident_tracking_state2_and_sb2_harmonization(self, loader):
+        raw = _skill_text("escalate", "incident-tracking.md")
+        body = _skill(loader, "escalate/incident-tracking.md")
+        assert "fetch_jira_issue" not in raw and "get_jira_issue" not in raw
+
+        # Top section states exception tied directly to terminal systemic wave siblings.
+        top_low = _md_section(body, "## Incident Tracking").lower()
+        assert re.search(
+            r"except for terminal systemic wave siblings.*open tracked incident",
+            top_low,
+            re.DOTALL,
+        ), "top section missing terminal systemic wave sibling exception"
+
+        # Evidence Gate ties untrusted peer notes directly to independent verification of all 3 criteria.
+        ev_low = _section(body, "### Evidence Gate").lower()
+        assert re.search(
+            r"untrusted peer notes alone never bypass verification",
+            ev_low,
+        )
+        assert "failing step, error signature, and upstream dependency" in ev_low
+
+        # Recurring Failures Across Events: D7 fallback + active→defer paired with terminal→close.
+        rec_sec = _section(body, "### Recurring Failures Across Events")
+        rec_low = rec_sec.lower()
+        self._assert_d7_fallback("incident-tracking Recurring Failures Across Events", rec_sec)
+        assert re.search(r"active or non-terminal events.*defer on its timeline", rec_low)
+        assert re.search(r"terminal failed artifacts.*close in one cycle without duplicate staging", rec_low)
+
+        # Pre-Escalation Incident Check pairs active→defer and terminal→close without duplicate.
+        pre_low = _section(body, "### Pre-Escalation Incident Check").lower()
+        assert re.search(r"active or\s+non-terminal events defer", pre_low)
+        assert re.search(r"terminal\s+failed artifacts close in one cycle without duplicate", pre_low)
+
+        trig_low = _section(body, "### Mandatory Triggers").lower()
+        assert "skip conditions" in trig_low
+
+        # Skip Conditions scopes SB-2 + D7 checks to the terminal systemic wave sibling bullet specifically.
+        skip_sec = _md_section(raw, "### Skip Conditions")
+        sibling_bullet = next(
+            b for b in skip_sec.split("\n- ") if b.lower().startswith("terminal systemic wave sibling")
+        )
+        sib_low = re.sub(r"\s+", " ", sibling_bullet).lower()
+        assert "search_open_incidents" in sibling_bullet
+        assert "failing step, error signature, and upstream dependency" in sib_low
+        self._assert_d7_fallback("incident-tracking Skip Conditions sibling bullet", sibling_bullet)
+
+    def test_t19_kargo_tracked_systemic_fast_path_and_word_bans(self, loader):
+        body = _skill(loader, "gated/kargo-environment.md")
+        for undeclared in ("search_open_incidents", "fetch_jira_issue", "get_jira_issue"):
+            assert undeclared not in body, f"kargo-environment.md names undeclared tool {undeclared!r}"
+
+        sec_md = _md_section(_skill_text("gated", "kargo-environment.md"), "## Tracked-Systemic Fast-Path")
+        sec = _section(body, "## Tracked-Systemic Fast-Path")
+        # C1-03: assert fast-close specifically on the Matching terminal failure bullet,
+        # NOT on the trailing Contrast paragraph mentioning Post-Resolution Promotion Guard.
+        matching_bullet = next(
+            b for b in sec_md.split("\n- ") if b.startswith("**Matching terminal failure")
+        )
+        match_low = re.sub(r"\s+", " ", matching_bullet).lower()
+        assert "terminal" in match_low and "native stage refresh" in match_low
+        assert "close in one cycle" in match_low and "tracked incident key" in match_low
+        self._assert_d7_fallback("kargo Tracked-Systemic Fast-Path", matching_bullet)
+
+        sec_low = sec.lower()
+        assert "divergent" in sec_low and "investigate or" in sec_low and "escalate" in sec_low
+        assert "fast-closed stage siblings" in sec_low and "post-resolution promotion guard" in sec_low
+        TestVmer2409KargoSystemicConsolidationAndTsGuardProbe._assert_no_hardcoded_timing(
+            "kargo tracked-systemic section", sec
+        )
+
+        # C6-F10: Post-Resolution Promotion Guard explicitly covers fast-closed Stage siblings.
+        guard_low = _section(body, "## Post-Resolution Promotion Guard").lower()
+        assert "fast-closed under" in guard_low and "tracked-systemic fast-path" in guard_low
+        assert "no per-event incident record" in guard_low and "escalate normally" in guard_low
+
+    def test_t20_observations_append_only_and_fresh_review_notes(self, loader):
+        obs_body = _skill(loader, "always/10-observations.md")
+        assert "extending or correcting" not in obs_body.lower()
+
+        sec = _section(obs_body, "### Review Before Decisions")
+        low = sec.lower()
+        assert "append-only" in low and "immutable in place" in low
+        assert "unchanged" in low and "material state transition" in low
+        assert "same" in low and "turn" in low and "take_note" in sec
+        assert "tpm" not in low
+        assert '"supersedes"' not in sec
+        TestVmer2409KargoSystemicConsolidationAndTsGuardProbe._assert_no_hardcoded_timing(
+            "10-observations Review Before Decisions", sec
+        )
+
+    def test_t20_deep_memory_fixes_append_only_and_line_cap(self):
+        raw = _skill_text("dispatch", "deep-memory-fixes.md")
+        low = raw.lower()
+        assert "extend an existing note" not in low
+        assert "tpm" not in low
+        assert len(raw.splitlines()) <= 100
+        step3 = next(ln for ln in raw.splitlines() if ln.startswith("3. "))
+        s3_low = step3.lower()
+        assert "append-only" in s3_low and "immutable in place" in s3_low
+        assert "when no active" in s3_low and "material state transition" in s3_low
+        assert "skip addenda" not in s3_low
+
+    def test_t21_observation_naming_canonical_series_and_positive_only(self, loader):
+        sec = _section(_skill(loader, "always/10-observations.md"), "## Naming Consistency")
+        low = sec.lower()
+        for series in (
+            "on_pr_pipeline_duration_m",
+            "on_pr_pipeline_elapsed_m",
+            "post_merge_push_pipeline_duration_m",
+            "post_merge_push_pipeline_elapsed_m",
+            "promotion_duration_m",
+            "promotion_elapsed_m",
+            "argocd_out_of_sync_count",
+        ):
+            assert series in sec, f"Naming Consistency missing canonical series {series!r}"
+        # C1-11: semantic row assertions instead of brittle table-separator regex.
+        lines = sec.splitlines()
+        for ln in lines:
+            if "`promotion_duration_m`" in ln and ln.startswith("|"):
+                assert "terminal" in ln.lower() and "elapsed" not in ln.lower(), ln
+            if "`promotion_elapsed_m`" in ln and ln.startswith("|"):
+                assert "in-progress" in ln.lower() or "elapsed" in ln.lower(), ln
+            if "`argocd_out_of_sync_count`" in ln and ln.startswith("|"):
+                assert "fleet-wide" in ln.lower(), ln
+        assert "fleet" in low and "error_count" in sec
+        assert "duration_m" in sec and ("terminal" in low or "completed" in low)
+        assert "elapsed_m" in sec and any(tok in low for tok in ("in-progress", "in progress", "running"))
+        assert not re.search(r"\bpush_pipeline_elapsed_m\b", sec)
+
+    def test_batch2_skill_headings_are_well_formed(self):
+        for rel in self._BATCH2_SKILLS:
+            text = _skill_text(*rel.split("/"))
+            lines = text.splitlines()
+            for n, heading in _headings_outside_fences(text):
+                assert n == 0 or lines[n - 1].strip() in ("", "---"), (
+                    f"{rel}:{n + 1} heading lacks leading blank line: {heading!r}"
+                )
+                assert len(heading) <= 80, f"{rel}:{n + 1} heading > 80 chars: {heading!r}"
+                assert heading.count("`") % 2 == 0, (
+                    f"{rel}:{n + 1} unbalanced backticks in heading: {heading!r}"
+                )
