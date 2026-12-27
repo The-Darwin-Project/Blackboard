@@ -28,7 +28,7 @@ __all__ = [
     "DEFAULT_TPM_LIMIT", "PRIORITY_HIGH", "PRIORITY_NORMAL",
     "PROVIDER_VERTEX_GEMINI", "PROVIDER_VERTEX_CLAUDE", "PROVIDER_ENMAAS",
     "QuotaPoolRegistry", "get_quota_registry", "is_enmaas_enabled", "reset_quota_registry",
-    "create_adapter", "get_quota_tracker", "get_token_meter", "record_token_usage",
+    "create_adapter", "get_cache_control_controller", "get_quota_tracker", "get_token_meter", "record_token_usage",
     "resolve_stream_timeouts", "derive_llm_priority", "get_default_role_cli_map", "sanitize_call_syntax", "FunctionCall", "LLMResponse",
     "LLMChunk", "LLMPort", "TokenUsage", "LLMStreamTimeoutError", "LLMStreamTTFBTimeoutError",
     "LLMStreamInterChunkTimeoutError", "LLMStreamTotalTimeoutError", "BRAIN_TOOL_SCHEMAS",
@@ -46,6 +46,12 @@ def get_quota_tracker(provider: str = PROVIDER_VERTEX_GEMINI) -> QuotaTracker:
     if provider == PROVIDER_VERTEX_GEMINI:
         _quota_tracker = tracker
     return tracker
+
+
+def get_cache_control_controller():
+    """Return the process-scoped Option B CacheControlController singleton."""
+    from .cache_control import get_cache_control_controller as _get_controller
+    return _get_controller()
 
 
 def get_token_meter() -> "TokenMeter":

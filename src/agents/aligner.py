@@ -443,6 +443,7 @@ class Aligner:
                 temperature=self.temperature,
                 max_output_tokens=int(os.getenv("LLM_MAX_TOKENS_ALIGNER", "10000")),
                 thinking_level=os.getenv("LLM_THINKING_ALIGNER") or "low",
+                cache_control="off",
             )
             from .llm import PROVIDER_VERTEX_GEMINI, record_token_usage
             record_token_usage("aligner", response.usage, provider=PROVIDER_VERTEX_GEMINI)

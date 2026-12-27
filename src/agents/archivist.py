@@ -571,6 +571,7 @@ class Archivist:
             temperature=float(os.getenv("LLM_TEMPERATURE_ARCHIVIST", "0.3")),
             max_output_tokens=int(os.getenv("LLM_MAX_TOKENS_ARCHIVIST", "32000")),
             thinking_level=os.getenv("LLM_THINKING_ARCHIVIST", "high"),
+            cache_control="off",
         )
         from .llm import PROVIDER_VERTEX_GEMINI, record_token_usage
         record_token_usage("archivist", response.usage, event.id, provider=PROVIDER_VERTEX_GEMINI, team_id=getattr(event, "team_id", None))
@@ -1926,6 +1927,7 @@ class Archivist:
             temperature=0.2,
             max_output_tokens=_ARCHIVIST_DIGEST_MAX_TOKENS,
             thinking_level=os.getenv("LLM_THINKING_ARCHIVIST_DIGEST") or "low",
+            cache_control="off",
         )
         if response.usage:
             from .llm import PROVIDER_VERTEX_GEMINI, record_token_usage

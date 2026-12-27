@@ -422,6 +422,7 @@ class Headhunter:
                 temperature=self._temperature,
                 max_output_tokens=self._max_output_tokens,
                 thinking_level=self._thinking_level,
+                cache_control="off" if os.environ.get("LLM_CACHE_CONTROL_HEADHUNTER_OFF", "").strip().lower() == "true" else "default",
             )
             from .llm import PROVIDER_VERTEX_GEMINI, record_token_usage
             record_token_usage("headhunter", response.usage, provider=PROVIDER_VERTEX_GEMINI)

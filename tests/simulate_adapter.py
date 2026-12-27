@@ -9,7 +9,7 @@ import os
 import sys
 import time
 from dataclasses import dataclass
-from typing import Optional
+from typing import Optional, Literal
 
 
 # ============================================================================
@@ -107,6 +107,8 @@ class GeminiAdapter:
         tools: list[dict] | None = None,
         temperature: float = 0.8,
         top_p: float = 0.95,
+        *,
+        cache_control: Literal["default", "off"] = "default",
     ) -> LLMResponse:
         from google.genai import types
 
@@ -161,6 +163,8 @@ class ClaudeAdapter:
         tools: list[dict] | None = None,
         temperature: float = 0.8,
         top_p: float = 0.95,
+        *,
+        cache_control: Literal["default", "off"] = "default",
     ) -> LLMResponse:
         # Claude rejects temperature + top_p together -- use temperature only
         kwargs = {

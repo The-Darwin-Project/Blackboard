@@ -60,6 +60,12 @@ data:
   SIDECAR_MAX_FRAME_TOKENS: "{{ .Values.gcp.sidecarMaxFrameTokens }}"
   SIDECAR_MAX_TASK_TOKENS: "{{ .Values.gcp.sidecarMaxTaskTokens }}"
   SIDECAR_TPM_MAX_DEFERS: "{{ .Values.gcp.sidecarTpmMaxDefers }}"
+  # Vertex AI cacheControl opt-out policy & Option B latch
+  LLM_CACHE_CONTROL_POLICY: {{ .Values.gcp.llm.cacheControl.policy | quote }}
+  LLM_CACHE_CONTROL_MODE: {{ .Values.gcp.llm.cacheControl.mode | quote }}
+  LLM_CACHE_CONTROL_LATCH_TTL_MIN_SEC: {{ .Values.gcp.llm.cacheControl.latchTtlMinSec | quote }}
+  LLM_CACHE_CONTROL_LATCH_TTL_MAX_SEC: {{ .Values.gcp.llm.cacheControl.latchTtlMaxSec | quote }}
+  LLM_CACHE_CONTROL_HEADHUNTER_OFF: {{ .Values.gcp.llm.cacheControl.headhunterOff | quote }}
   
   # Archivist Lesson Quality Thresholds
   LESSON_DEDUP_THRESHOLD: "{{ .Values.archivist.lessonDedupThreshold }}"

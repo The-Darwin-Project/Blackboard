@@ -373,6 +373,32 @@ spec:
                 configMapKeyRef:
                   name: {{ .Release.Name }}-config
                   key: SIDECAR_TPM_MAX_DEFERS
+            # Vertex AI cacheControl opt-out policy & Option B latch
+            - name: LLM_CACHE_CONTROL_POLICY
+              valueFrom:
+                configMapKeyRef:
+                  name: {{ .Release.Name }}-config
+                  key: LLM_CACHE_CONTROL_POLICY
+            - name: LLM_CACHE_CONTROL_MODE
+              valueFrom:
+                configMapKeyRef:
+                  name: {{ .Release.Name }}-config
+                  key: LLM_CACHE_CONTROL_MODE
+            - name: LLM_CACHE_CONTROL_LATCH_TTL_MIN_SEC
+              valueFrom:
+                configMapKeyRef:
+                  name: {{ .Release.Name }}-config
+                  key: LLM_CACHE_CONTROL_LATCH_TTL_MIN_SEC
+            - name: LLM_CACHE_CONTROL_LATCH_TTL_MAX_SEC
+              valueFrom:
+                configMapKeyRef:
+                  name: {{ .Release.Name }}-config
+                  key: LLM_CACHE_CONTROL_LATCH_TTL_MAX_SEC
+            - name: LLM_CACHE_CONTROL_HEADHUNTER_OFF
+              valueFrom:
+                configMapKeyRef:
+                  name: {{ .Release.Name }}-config
+                  key: LLM_CACHE_CONTROL_HEADHUNTER_OFF
             # ArgoCD Application Observer (sole discovery, health, and sync source)
             {{- if .Values.argocdObserver.enabled }}
             - name: ARGOCD_OBSERVER_ENABLED
