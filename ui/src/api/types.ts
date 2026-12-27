@@ -429,6 +429,45 @@ export interface LlmTelemetryBreakdown {
   pools?: Record<string, LlmTelemetryPoolStats>;
   callers?: Record<string, LlmTelemetryBucket>;
   teams?: Record<string, LlmTelemetryBucket>;
+  cache_control?: CacheControlTelemetry;
+}
+
+export interface HourlyTokenRollupRow {
+  caller: string;
+  model: string;
+  provider: string;
+  input_tokens: number;
+  cached_tokens: number;
+  output_tokens: number;
+  thinking_tokens: number;
+  total_tokens: number;
+  calls: number;
+  cache_hit_pct: number;
+  breakeven_applicable: boolean;
+  below_breakeven: boolean | null;
+}
+
+export type CacheControlLatchState = 'closed' | 'open' | 'half_open' | 'probing';
+
+export interface CacheControlLatchEntry {
+  state: CacheControlLatchState;
+  latched_until?: number | null;
+  last_error_ts?: number | null;
+  retry_count: number;
+}
+
+export interface CacheControlTelemetry {
+  scope: 'process';
+  policy: string;
+  mode: string;
+  entries: Record<string, CacheControlLatchEntry>;
+}
+
+export interface HourlyTokenRollupResponse {
+  hours: number;
+  breakeven_hit_pct: number;
+  rows: HourlyTokenRollupRow[];
+  cache_control?: CacheControlTelemetry;
 }
 
 // =============================================================================

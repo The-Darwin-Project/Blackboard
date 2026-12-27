@@ -27,6 +27,7 @@ import type {
   FlowMetrics,
   FlowSnapshot,
   GraphResponse,
+  HourlyTokenRollupResponse,
   KargoStageStatus,
   LlmTelemetryBreakdown,
   ObservationsResponse,
@@ -392,6 +393,10 @@ export async function getFlowHistory(rangeSeconds = 3600): Promise<FlowSnapshot[
 
 export async function getLlmTelemetry(): Promise<LlmTelemetryBreakdown> {
   return fetchApi<LlmTelemetryBreakdown>('/telemetry/llm');
+}
+
+export async function getTokenRollup(hours = 168): Promise<HourlyTokenRollupResponse> {
+  return fetchApi<HourlyTokenRollupResponse>(`/telemetry/tokens?hours=${hours}`);
 }
 
 // =============================================================================

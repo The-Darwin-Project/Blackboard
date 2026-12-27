@@ -61,30 +61,12 @@ def record_token_usage(
     caller: str, usage: "TokenUsage | None", event_id: str | None = None,
     *, provider: str = "", team_id: str | None = None,
 ) -> None:
-    """Best-effort token recording and caller-aware cache telemetry logging. Non-fatal on any failure."""
-    if not usage:
-        return
+    """Best-effort token recording and structured INFO cache telemetry logging."""
     try:
-        meter = get_token_meter()
-        if provider or team_id is not None:
-            meter.record(caller, usage.model_version, usage, event_id, provider=provider, team_id=team_id)
-        else:
-            meter.record(caller, usage.model_version, usage, event_id)
-        in_tok = getattr(usage, "input_tokens", 0) or 0
-        cached_tok = getattr(usage, "cached_tokens", 0) or 0
-        fields = {
-            "caller": caller, "event_id": event_id, "provider": provider, "input_tokens": in_tok,
-            "cached_tokens": cached_tok, "cache_hit_pct": round(cached_tok / in_tok * 100.0, 1) if in_tok > 0 else 0.0,
-            "thinking_tokens": getattr(usage, "thinking_tokens", 0) or 0, "output_tokens": getattr(usage, "output_tokens", 0) or 0,
-        }
-        (_logger.info if caller == "brain" else _logger.debug)(
-            "LLM tokens caller=%(caller)s provider=%(provider)s event_id=%(event_id)s input_tokens=%(input_tokens)d "
-            "cached_tokens=%(cached_tokens)d cache_hit_pct=%(cache_hit_pct).1f%% thinking_tokens=%(thinking_tokens)d output_tokens=%(output_tokens)d",
-            fields, extra=fields,
-        )
-    except Exception:
-        _logger.debug("Token recording failed for %s", caller, exc_info=True)
-
+        from .token_meter import record_and_log_token_usage
+        record_and_log_token_usage(get_token_meter(), _logger, caller, usage, event_id, provider=provider, team_id=team_id)
+    except Exception as e:
+        _logger.warning("token meter failed: %s", e)
 
 def create_adapter(provider: str, project: str, location: str, model_name: str) -> LLMPort:
     """Factory: create the appropriate LLM adapter (injects shared QuotaPoolRegistry pool)."""

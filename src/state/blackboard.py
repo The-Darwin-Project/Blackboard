@@ -49,10 +49,14 @@ import random
 import re
 import time
 import uuid
+from collections import OrderedDict
+from collections.abc import Mapping
 from datetime import datetime
 from typing import TYPE_CHECKING, Any, Callable, List, Optional
 
 from redis.exceptions import ResponseError, WatchError
+
+
 
 from ..utils.jira_context import is_valid_jira_key
 from ..utils.vcs_approval import HEX_SHA_RE
@@ -179,6 +183,135 @@ def calculate_health_from_argocd(
         return "healthy"
 
     return "unknown"
+
+
+HOURLY_TOKENS_KEY_PREFIX = "darwin:tokens:hourly:"
+HOURLY_TOKENS_RETENTION_SECONDS = 604800  # 7 days
+HOURLY_TOKENS_MAX_HOURS = 168
+_HOURLY_CALLER_MAX_LEN = 128
+_HOURLY_PROVIDER_MAX_LEN = 64
+_HOURLY_TOKEN_METRICS = (
+    "input_tokens",
+    "output_tokens",
+    "thinking_tokens",
+    "cached_tokens",
+    "tool_use_tokens",
+    "total_tokens",
+    "calls",
+)
+_HOURLY_TOKEN_METRICS_SET = frozenset(_HOURLY_TOKEN_METRICS)
+
+
+def _sanitize_hourly_field_part(raw: object, max_len: int) -> str:
+    """Replace delimiter and CRLF characters with '_' and truncate."""
+    s = str(raw) if raw is not None else ""
+    for ch in ("|", "\r", "\n"):
+        s = s.replace(ch, "_")
+    return s[:max_len]
+
+
+def _is_valid_token_delta(val: Any) -> bool:
+    """Reject bool (checked before int), non-int, negative, and non-positive values."""
+    return isinstance(val, int) and not isinstance(val, bool) and val > 0
+
+
+async def persist_hourly_token_usage_to_redis(
+    redis: Any,
+    rows: Mapping[tuple[str, str, str], Mapping[str, Any]],
+    *,
+    epoch_hour: int | None = None,
+    ttl_seconds: int = HOURLY_TOKENS_RETENTION_SECONDS,
+) -> int:
+    """Persist one epoch_hour bucket in a single transaction=True pipeline with EXPIRE NX."""
+    if redis is None or not rows:
+        return 0
+    bucket_hour = int(time.time() // 3600) if epoch_hour is None else int(epoch_hour)
+    ops: list[tuple[str, int]] = []
+    for (caller, model, provider), counts in rows.items():
+        if not isinstance(counts, Mapping):
+            continue
+        c_part = _sanitize_hourly_field_part(caller, _HOURLY_CALLER_MAX_LEN)
+        from ..agents.llm.token_attribution import normalize_model_id
+        m_part = "_other" if model == "_other" else normalize_model_id(model)
+        p_part = _sanitize_hourly_field_part(provider, _HOURLY_PROVIDER_MAX_LEN)
+        for metric, val in counts.items():
+            if metric in _HOURLY_TOKEN_METRICS_SET and _is_valid_token_delta(val):
+                ops.append((f"{c_part}|{m_part}|{p_part}|{metric}", val))
+    if not ops:
+        return 0
+    key = f"{HOURLY_TOKENS_KEY_PREFIX}{bucket_hour}"
+    async with redis.pipeline(transaction=True) as pipe:
+        for field, amount in ops:
+            pipe.hincrby(key, field, amount)
+        pipe.expire(key, ttl_seconds, nx=True)
+        await pipe.execute()
+    return len(ops)
+
+
+class HourlyTokenRetryBuffer:
+    """Bounded per-epoch_hour retry buffer (max 168 buckets, pop-on-ack, drop oldest with WARN)."""
+
+    def __init__(self, max_buckets: int = HOURLY_TOKENS_MAX_HOURS) -> None:
+        self._max_buckets = max(1, max_buckets)
+        self._buckets: OrderedDict[int, dict[tuple[str, str, str], dict[str, int]]] = OrderedDict()
+
+    def add(
+        self,
+        epoch_hour: int,
+        rows: Mapping[tuple[str, str, str], Mapping[str, Any]],
+    ) -> None:
+        if not rows:
+            return
+        valid_rows: dict[tuple[str, str, str], dict[str, int]] = {}
+        for key, counts in rows.items():
+            if not isinstance(counts, Mapping):
+                continue
+            clean = {
+                m: v for m, v in counts.items()
+                if m in _HOURLY_TOKEN_METRICS_SET and _is_valid_token_delta(v)
+            }
+            if clean:
+                valid_rows[key] = clean
+        if not valid_rows:
+            return
+        bucket = self._buckets.get(epoch_hour)
+        if bucket is None:
+            while len(self._buckets) >= self._max_buckets:
+                dropped_hour, _ = self._buckets.popitem(last=False)
+                logger.warning(
+                    "HourlyTokenRetryBuffer: cap %d reached, dropping oldest epoch_hour=%d",
+                    self._max_buckets, dropped_hour,
+                )
+            bucket = {}
+            self._buckets[epoch_hour] = bucket
+        for key, clean in valid_rows.items():
+            target = bucket.setdefault(key, {})
+            for metric, val in clean.items():
+                target[metric] = target.get(metric, 0) + val
+
+    async def flush(self, redis: Any) -> int:
+        """Flush buffered buckets oldest-first; pop immediately on per-bucket ack."""
+        if redis is None or not self._buckets:
+            return 0
+        flushed = 0
+        for epoch_hour in list(self._buckets.keys()):
+            rows = self._buckets[epoch_hour]
+            try:
+                await persist_hourly_token_usage_to_redis(redis, rows, epoch_hour=epoch_hour)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.warning(
+                    "HourlyTokenRetryBuffer: flush failed for epoch_hour=%d (%s): %s",
+                    epoch_hour, type(exc).__name__, exc,
+                )
+                continue
+            self._buckets.pop(epoch_hour, None)
+            flushed += 1
+        return flushed
+
+    def __len__(self) -> int:
+        return len(self._buckets)
 
 
 class BlackboardState:
@@ -1989,6 +2122,62 @@ return 1
             except Exception:
                 return None
         return None
+
+    async def persist_hourly_token_usage(
+        self,
+        rows: Mapping[tuple[str, str, str], Mapping[str, Any]],
+        *,
+        epoch_hour: int | None = None,
+    ) -> int:
+        """Persist hourly per-(caller, model, provider) token deltas to Redis."""
+        return await persist_hourly_token_usage_to_redis(
+            self.redis, rows, epoch_hour=epoch_hour
+        )
+
+    async def get_hourly_token_usage(
+        self, hours: int = HOURLY_TOKENS_MAX_HOURS
+    ) -> dict[tuple[str, str, str], dict[str, int]]:
+        """Read up to 168 hourly token rollup buckets in one pipelined round-trip."""
+        clamped = max(1, min(HOURLY_TOKENS_MAX_HOURS, int(hours)))
+        now_hour = int(time.time() // 3600)
+        async with self.redis.pipeline(transaction=False) as pipe:
+            for offset in range(clamped):
+                pipe.hgetall(f"{HOURLY_TOKENS_KEY_PREFIX}{now_hour - offset}")
+            results = await pipe.execute()
+        totals: dict[tuple[str, str, str], dict[str, int]] = {}
+        for raw_hash in results or ():
+            if not isinstance(raw_hash, Mapping):
+                continue
+            for raw_field, raw_val in raw_hash.items():
+                field = (
+                    raw_field.decode("utf-8", errors="ignore")
+                    if isinstance(raw_field, bytes)
+                    else str(raw_field)
+                )
+                if "|" not in field:
+                    continue
+                triple, metric = field.rsplit("|", 1)
+                if metric not in _HOURLY_TOKEN_METRICS_SET:
+                    continue
+                parts = triple.split("|")
+                if len(parts) != 3:
+                    continue
+                if isinstance(raw_val, (bool, float)):
+                    continue
+                val_s = raw_val.decode("utf-8") if isinstance(raw_val, bytes) else raw_val
+                try:
+                    amount = int(val_s)
+                except (TypeError, ValueError):
+                    continue
+                if amount < 0:
+                    continue
+                row_key = (parts[0], parts[1], parts[2])
+                bucket = totals.get(row_key)
+                if bucket is None:
+                    bucket = {m: 0 for m in _HOURLY_TOKEN_METRICS}
+                    totals[row_key] = bucket
+                bucket[metric] += amount
+        return totals
 
     def _downsample_snapshots(
         self, snapshots: "list[FlowSnapshot]", bucket_seconds: int = 300
