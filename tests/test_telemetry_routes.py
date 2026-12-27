@@ -430,3 +430,68 @@ class TestTelemetryTokensRoute:
         code, _ = await driver.get_telemetry_tokens(mock_bb)
         assert code == 401
         mock_bb.get_hourly_token_usage.assert_not_awaited()
+
+
+class TestTelemetryCacheControlSnapshot:
+    """VMER-2548 Step 9: GET /telemetry/llm and GET /telemetry/tokens expose process-scoped cache_control snapshot."""
+
+    @staticmethod
+    def _mock_controller():
+        ctrl = MagicMock()
+        ctrl.snapshot = MagicMock(
+            return_value={
+                "scope": "process",
+                "policy": "auto",
+                "mode": "OFF",
+                "entries": {
+                    "global|gemini-4-argon": {
+                        "state": "open",
+                        "latched_until": 1_700_003_600.0,
+                        "last_error_ts": 1_700_000_000.0,
+                        "retry_count": 1,
+                    },
+                    "us-central1|gemini-4-carbon": {
+                        "state": "half_open",
+                        "latched_until": 1_699_999_000.0,
+                        "last_error_ts": 1_699_995_400.0,
+                        "retry_count": 2,
+                    },
+                },
+            }
+        )
+        return ctrl
+
+    @pytest.mark.asyncio
+    async def test_telemetry_llm_and_tokens_include_process_scoped_cache_control_snapshot(self, monkeypatch):
+        from src.agents.llm.quota_registry import reset_quota_registry
+
+        monkeypatch.setenv("ENMAAS_ENABLED", "false")
+        reset_quota_registry()
+        mock_ctrl = self._mock_controller()
+        mock_bb = AsyncMock()
+        mock_bb.get_hourly_token_usage = AsyncMock(return_value={})
+        driver = TelemetryRoutesDriver()
+
+        try:
+            with patch("src.agents.llm.get_cache_control_controller", return_value=mock_ctrl):
+                llm_code, llm_body = await driver.get_telemetry_llm()
+                tok_code, tok_body = await driver.get_telemetry_tokens(mock_bb)
+
+            for label, code, body in (("/telemetry/llm", llm_code, llm_body), ("/telemetry/tokens", tok_code, tok_body)):
+                assert code == 200, f"{label} expected 200, got {code}"
+                assert "cache_control" in body, f"{label} missing cache_control snapshot"
+                cc = body["cache_control"]
+                assert cc["scope"] == "process"
+                assert cc["policy"] == "auto"
+                assert cc["mode"] == "OFF"
+                assert set(cc["entries"].keys()) == {"global|gemini-4-argon", "us-central1|gemini-4-carbon"}
+                for key, entry in cc["entries"].items():
+                    assert "|" in key
+                    assert entry["state"] in {"closed", "open", "half_open", "probing"}
+                    assert set(entry.keys()) == {"state", "latched_until", "last_error_ts", "retry_count"}
+                serialized = str(cc).lower()
+                assert "project" not in serialized
+                assert "http" not in serialized
+                assert "unknown name" not in serialized
+        finally:
+            reset_quota_registry()

@@ -228,6 +228,12 @@ gcp:
       temperature: "0.3"
       thinkingLevel: "low"
       maxOutputTokens: "6144" # Raised from 4096 for Phase 1 narrative analysis (summary/probable_cause/signals/suggested_next_step) alongside per-job triage.
+    cacheControl:
+      policy: "auto" # disabled | auto | enforce
+      mode: "OFF" # Must be quoted string: YAML 1.1 parses unquoted OFF as boolean false
+      latchTtlMinSec: 3600
+      latchTtlMaxSec: 21600
+      headhunterOff: false
   tpmLimit: "3500000" # Vertex AI Gemini TPM quota (4M GCP ceiling; 3.5M leaves 500k GCP safety buffer for mid-flight sidecars, ~3.0M auto ceiling at 0.85).
   claudeTpmLimit: "2000000" # Vertex AI Claude TPM quota (in-process Claude + claude sidecars).
   enmaasTpmLimit: "2000000" # EnMaaS TPM quota (dormant until ENMAAS_ENABLED=true).

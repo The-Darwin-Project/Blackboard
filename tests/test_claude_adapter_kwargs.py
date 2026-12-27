@@ -441,4 +441,63 @@ class TestClaudeAdapterTtfbTimeoutParity:
         assert "ttfb_timeout_s" not in adapter._client.messages.create.call_args.kwargs
 
 
+class TestClaudeAdapterCacheControlParity:
+    """T-12: ClaudeAdapter.generate and generate_stream accept keyword-only cache_control as a no-op."""
+
+    def test_t12_cache_control_is_keyword_only_with_default(self) -> None:
+        import inspect
+
+        for method_name in ("generate", "generate_stream"):
+            param = inspect.signature(getattr(ClaudeAdapter, method_name)).parameters["cache_control"]
+            assert param.kind is inspect.Parameter.KEYWORD_ONLY
+            assert param.default == "default"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("cache_control", ["default", "off"])
+    async def test_t12_claude_generate_and_stream_accept_cache_control_as_noop(self, cache_control: str) -> None:
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock, MagicMock
+
+        adapter = _make_adapter("claude-sonnet-4-5")
+        adapter._client = MagicMock()
+        adapter._client.messages.create = AsyncMock(
+            return_value=SimpleNamespace(
+                content=[SimpleNamespace(type="text", text="ok")],
+                usage=SimpleNamespace(input_tokens=10, output_tokens=5),
+            )
+        )
+
+        resp = await adapter.generate("sys", "hello", cache_control=cache_control)
+        assert resp.text == "ok"
+        assert "cache_control" not in adapter._client.messages.create.call_args.kwargs
+
+        class _MinimalStream:
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, exc_type, exc_val, exc_tb):
+                return None
+
+            def __aiter__(self):
+                async def _gen():
+                    yield SimpleNamespace(
+                        type="content_block_delta",
+                        delta=SimpleNamespace(type="text_delta", text="stream-ok"),
+                    )
+
+                return _gen()
+
+            async def get_final_message(self):
+                return SimpleNamespace(
+                    content=[SimpleNamespace(type="text", text="stream-ok")],
+                    usage=SimpleNamespace(input_tokens=10, output_tokens=5),
+                )
+
+        adapter._client.messages.stream = MagicMock(return_value=_MinimalStream())
+        chunks = [c async for c in adapter.generate_stream("sys", "hello", cache_control=cache_control)]
+        assert any(c.text == "stream-ok" for c in chunks)
+        assert "cache_control" not in adapter._client.messages.stream.call_args.kwargs
+
+
+
 

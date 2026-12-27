@@ -44,7 +44,7 @@ import re
 import sys
 from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
-from typing import Optional, Protocol
+from typing import Literal, Optional, Protocol
 
 from ...utils.prompt_sanitize import CONTROL_TOKEN_NAMES, strip_control_tokens
 
@@ -476,6 +476,8 @@ class LLMPort(Protocol):
         tool_choice: dict | None = None,
         priority: int = PRIORITY_NORMAL,
         ttfb_timeout_s: float | None = None,
+        *,
+        cache_control: Literal["default", "off"] = "default",
     ) -> LLMResponse: ...
 
     def generate_stream(
@@ -489,6 +491,8 @@ class LLMPort(Protocol):
         thinking_level: str = "",
         tool_choice: dict | None = None,
         priority: int = PRIORITY_NORMAL,
+        *,
+        cache_control: Literal["default", "off"] = "default",
     ) -> AsyncIterator[LLMChunk]: ...
 
 

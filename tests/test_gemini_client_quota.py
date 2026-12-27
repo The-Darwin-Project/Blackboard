@@ -2572,3 +2572,463 @@ class TestControlTokenSplitChunksAndDeepNesting:
         full = "".join(texts)
         assert full == "Result: done ok."
         assert "<" not in full and ">" not in full
+
+
+class TestGeminiCacheControlOptOut:
+    """VMER-2548 (T-7, T-8, T-10): cacheControl opt-out, dual-site 1-retry, clean attempt-2, lease safety."""
+
+    @staticmethod
+    def _unknown_cache_control_error(secret_text: str = "SECRET-BODY-TOKEN"):
+        from google.genai.errors import APIError
+
+        return APIError(
+            400,
+            {
+                "error": {
+                    "code": 400,
+                    "status": "INVALID_ARGUMENT",
+                    "message": f'Invalid JSON payload received. Unknown name "cacheControl": {secret_text}',
+                }
+            },
+        )
+
+    @staticmethod
+    def _make_new_adapter(model_name: str = "gemini-4-argon", tracker=None):
+        ad = GeminiAdapter.__new__(GeminiAdapter)
+        ad._model_name = model_name
+        ad._tracker = tracker
+        ad._client = MagicMock()
+        return ad
+
+    def test_t10_location_class_default_and_keyword_only_cache_control_signature(self):
+        import inspect
+        from unittest.mock import patch
+        from src.agents.llm.types import LLMPort
+
+        assert GeminiAdapter._location == ""
+        with patch("google.genai.Client"):
+            init_ad = GeminiAdapter("proj", "us-central1", "gemini-4-argon")
+        assert init_ad._location == "us-central1"
+
+        for cls in (LLMPort, GeminiAdapter):
+            for method_name in ("generate", "generate_stream"):
+                param = inspect.signature(getattr(cls, method_name)).parameters["cache_control"]
+                assert param.kind is inspect.Parameter.KEYWORD_ONLY
+                assert param.default == "default"
+
+    @pytest.mark.asyncio
+    async def test_t7_generate_gemini4_stream_forwards_cache_control_and_attempt2_uses_http_opts_none(
+        self, monkeypatch, caplog
+    ):
+        import logging
+        from src.agents.llm.cache_control import CacheControlController
+
+        monkeypatch.setenv("LLM_CACHE_CONTROL_POLICY", "auto")
+        monkeypatch.setenv("LLM_CACHE_CONTROL_MODE", "OFF")
+        ctrl = CacheControlController(policy="auto", mode="OFF")
+
+        res = Reservation(id="res-g4", tokens=100, timestamp=1.0)
+        tracker = MagicMock(spec=QuotaTracker)
+        tracker.acquire = AsyncMock(return_value=res)
+        tracker.get_stats = MagicMock(return_value={"utilization_pct": 1.0})
+
+        ad = self._make_new_adapter("gemini-4-argon", tracker=tracker)
+        seen_http_opts = []
+
+        async def _fake_stream_open(**kw):
+            cfg = kw["config"]
+            seen_http_opts.append(cfg.http_options)
+            if len(seen_http_opts) == 1:
+                raise self._unknown_cache_control_error("LEAK-MARKER-99")
+
+            async def _ok_stream():
+                yield _chunk(parts=[_part("recovered")], text="recovered", usage=_usage(total=90))
+
+            return _ok_stream()
+
+        ad._client.aio.models.generate_content_stream = AsyncMock(side_effect=_fake_stream_open)
+        ad._close_stream = AsyncMock()
+
+        with (
+            pytest.MonkeyPatch.context() as mp,
+            caplog.at_level(logging.WARNING, logger="src.agents.llm.cache_control"),
+        ):
+            mp.setattr("src.agents.llm.cache_control.get_cache_control_controller", lambda: ctrl)
+            resp = await ad.generate("sys", "hello", cache_control="off")
+
+        assert resp.text == "recovered"
+        assert len(seen_http_opts) == 2
+        assert seen_http_opts[0] is not None
+        assert seen_http_opts[0].extra_body == {"cacheControl": {"mode": "OFF"}}
+        # preserve_sdk_retries=True -> attempt 2 passes http_opts=None so SDK default retry_options survive
+        assert seen_http_opts[1] is None
+        # Attempt-1 open failure had stream_iter=None; outer finally closes only attempt-2's non-None iterator
+        assert ad._close_stream.await_count == 1
+        assert ad._close_stream.await_args_list[0].args[0] is not None
+        # Single _preacquired quota reservation reused across retry
+        tracker.acquire.assert_awaited_once()
+        tracker.record.assert_called_once()
+        tracker.rollback.assert_not_called()
+        # Latch recorded using class default _location == "" -> normalized "global"
+        snap = ctrl.snapshot()
+        assert snap["entries"]["global|gemini-4-argon"]["state"] == "open"
+        # WARN log omits raw str(e)
+        assert not any("LEAK-MARKER-99" in r.getMessage() for r in caplog.records)
+
+    @pytest.mark.asyncio
+    async def test_t7_first_anext_400_closes_failed_iter_and_rebuilds_clean_http_options(self, monkeypatch):
+        from src.agents.llm.cache_control import CacheControlController
+
+        monkeypatch.setenv("LLM_STREAM_SDK_RETRY_ATTEMPTS", "3")
+        ctrl = CacheControlController(policy="auto", mode="OFF")
+
+        res = Reservation(id="res-st", tokens=100, timestamp=1.0)
+        tracker = MagicMock(spec=QuotaTracker)
+        tracker.acquire = AsyncMock(return_value=res)
+        tracker.get_stats = MagicMock(return_value={"utilization_pct": 1.0})
+
+        ad = self._make_new_adapter("gemini-4-argon", tracker=tracker)
+        ad._location = "global"
+        ad._http_timeout_ms = 123456
+        seen_http_opts = []
+        closed_iters = []
+        orig_close = ad._close_stream
+
+        async def _spy_close(it):
+            closed_iters.append(it)
+            await orig_close(it)
+
+        ad._close_stream = _spy_close
+
+        class _FailOnFirstNext:
+            def __aiter__(self):
+                return self
+
+            async def __anext__(self):
+                raise TestGeminiCacheControlOptOut._unknown_cache_control_error()
+
+            async def aclose(self):
+                return None
+
+        fail_iter = _FailOnFirstNext()
+
+        async def _fake_stream_open(**kw):
+            seen_http_opts.append(kw["config"].http_options)
+            if len(seen_http_opts) == 1:
+                return fail_iter
+
+            async def _ok_stream():
+                yield _chunk(parts=[_part("ok")], text="ok", usage=_usage(total=77))
+
+            return _ok_stream()
+
+        ad._client.aio.models.generate_content_stream = AsyncMock(side_effect=_fake_stream_open)
+
+        with pytest.MonkeyPatch.context() as mp:
+            mp.setattr("src.agents.llm.cache_control.get_cache_control_controller", lambda: ctrl)
+            chunks = [c async for c in ad.generate_stream("sys", "hello", cache_control="off")]
+
+        assert any(c.text == "ok" for c in chunks)
+        assert len(seen_http_opts) == 2
+        assert seen_http_opts[0].extra_body == {"cacheControl": {"mode": "OFF"}}
+        assert seen_http_opts[0].timeout == 123456
+        assert seen_http_opts[0].retry_options.attempts == 3
+        # preserve_sdk_retries=False -> attempt 2 rebuilds HttpOptions without extra_body
+        assert seen_http_opts[1] is not None
+        assert seen_http_opts[1].extra_body is None
+        assert seen_http_opts[1].timeout == 123456
+        assert seen_http_opts[1].retry_options.attempts == 3
+        # Failed stream iterator was closed once
+        assert fail_iter in closed_iters
+        tracker.acquire.assert_awaited_once()
+        tracker.record.assert_called_once()
+        tracker.rollback.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_t9_dropping_stream_iterator_before_first_anext_never_leaks_probing(self):
+        from src.agents.llm.cache_control import CacheControlController
+
+        now = [1000.0]
+        ctrl = CacheControlController(
+            policy="auto",
+            mode="OFF",
+            ttl_min_sec=3600,
+            ttl_max_sec=3600,
+            clock=lambda: now[0],
+            wall_clock=lambda: now[0],
+            rng=lambda lo, hi: lo,
+        )
+        ctrl.record_unsupported("global", "gemini-4-argon", probe_id=None)
+        now[0] += 3600.0
+        assert ctrl.snapshot()["entries"]["global|gemini-4-argon"]["state"] == "half_open"
+
+        ad = self._make_new_adapter("gemini-4-argon")
+        ad._location = "global"
+
+        with pytest.MonkeyPatch.context() as mp:
+            mp.setattr("src.agents.llm.cache_control.get_cache_control_controller", lambda: ctrl)
+            gen = ad.generate_stream("sys", "hello", cache_control="off")
+            # Drop iterator without iterating
+            await gen.aclose()
+
+        # Must remain half_open (never entered probing before _stream_chunks try:)
+        assert ctrl.snapshot()["entries"]["global|gemini-4-argon"]["state"] == "half_open"
+
+    @pytest.mark.asyncio
+    async def test_t7_sent_extra_body_guard_and_unary_generate_content_parity(self):
+        from src.agents.llm.cache_control import CacheControlController
+
+        # 1. sent_extra_body guard: when latch is open, 400 Unknown name "cacheControl" does NOT retry
+        ctrl_open = CacheControlController(policy="auto", mode="OFF")
+        ctrl_open.record_unsupported("global", "gemini-4-argon", probe_id=None)
+        ad_open = self._make_new_adapter("gemini-4-argon")
+        ad_open._location = "global"
+        ad_open._client.aio.models.generate_content_stream = AsyncMock(
+            side_effect=self._unknown_cache_control_error()
+        )
+        with pytest.MonkeyPatch.context() as mp:
+            mp.setattr("src.agents.llm.cache_control.get_cache_control_controller", lambda: ctrl_open)
+            with pytest.raises(Exception):
+                _ = [c async for c in ad_open.generate_stream("sys", "hello", cache_control="off")]
+        assert ad_open._client.aio.models.generate_content_stream.await_count == 1
+
+        # 2. Unary generate_content() parity (non-Gemini-4 model)
+        ctrl_unary = CacheControlController(policy="auto", mode="OFF")
+        res = Reservation(id="res-u", tokens=50, timestamp=1.0)
+        tracker = MagicMock(spec=QuotaTracker)
+        tracker.acquire = AsyncMock(return_value=res)
+        tracker.get_stats = MagicMock(return_value={"utilization_pct": 1.0})
+
+        ad_unary = self._make_new_adapter("gemini-2.5-flash", tracker=tracker)
+        ad_unary._location = "us-central1"
+        unary_opts = []
+
+        async def _fake_unary(**kw):
+            unary_opts.append(kw["config"].http_options)
+            if len(unary_opts) == 1:
+                raise self._unknown_cache_control_error()
+            resp = MagicMock()
+            resp.candidates = []
+            resp.function_calls = []
+            resp.text = "unary-ok"
+            resp.usage_metadata = _usage(total=55)
+            return resp
+
+        ad_unary._client.aio.models.generate_content = AsyncMock(side_effect=_fake_unary)
+
+        with pytest.MonkeyPatch.context() as mp:
+            mp.setattr("src.agents.llm.cache_control.get_cache_control_controller", lambda: ctrl_unary)
+            out = await ad_unary.generate("sys", "hello", cache_control="off")
+
+        assert out.text == "unary-ok"
+        assert len(unary_opts) == 2
+        assert unary_opts[0].extra_body == {"cacheControl": {"mode": "OFF"}}
+        assert unary_opts[1] is None
+        tracker.acquire.assert_awaited_once()
+        tracker.record.assert_called_once()
+        assert ctrl_unary.snapshot()["entries"]["us-central1|gemini-2.5-flash"]["state"] == "open"
+
+    @pytest.mark.asyncio
+    async def test_t8_spoofed_or_unrelated_400_does_not_latch_or_retry(self):
+        from google.genai.errors import APIError
+        from src.agents.llm.cache_control import CacheControlController
+
+        ctrl = CacheControlController(policy="auto", mode="OFF")
+        ad = self._make_new_adapter("gemini-4-argon")
+        ad._location = "global"
+        unrelated = APIError(
+            400,
+            {"error": {"code": 400, "status": "INVALID_ARGUMENT", "message": "Invalid temperature"}},
+        )
+        ad._client.aio.models.generate_content_stream = AsyncMock(side_effect=unrelated)
+
+        with pytest.MonkeyPatch.context() as mp:
+            mp.setattr("src.agents.llm.cache_control.get_cache_control_controller", lambda: ctrl)
+            with pytest.raises(APIError):
+                _ = [c async for c in ad.generate_stream("sys", "hello", cache_control="off")]
+
+        assert ad._client.aio.models.generate_content_stream.await_count == 1
+        assert ctrl.snapshot()["entries"].get("global|gemini-4-argon", {}).get("state", "closed") == "closed"
+
+    @pytest.mark.asyncio
+    async def test_t9_cancel_during_half_open_probe_transitions_to_cooldown(self):
+        from src.agents.llm.cache_control import CacheControlController
+
+        now = [1000.0]
+        ctrl = CacheControlController(
+            policy="auto",
+            mode="OFF",
+            ttl_min_sec=3600,
+            ttl_max_sec=3600,
+            cooldown_sec=60.0,
+            clock=lambda: now[0],
+            wall_clock=lambda: now[0],
+            rng=lambda lo, hi: lo,
+        )
+        ctrl.record_unsupported("global", "gemini-4-argon", probe_id=None)
+        now[0] += 3600.0
+
+        ad = self._make_new_adapter("gemini-4-argon")
+        ad._location = "global"
+
+        async def _cancel_open(**kw):
+            raise asyncio.CancelledError()
+
+        ad._client.aio.models.generate_content_stream = AsyncMock(side_effect=_cancel_open)
+
+        with pytest.MonkeyPatch.context() as mp:
+            mp.setattr("src.agents.llm.cache_control.get_cache_control_controller", lambda: ctrl)
+            with pytest.raises(asyncio.CancelledError):
+                _ = [c async for c in ad.generate_stream("sys", "hello", cache_control="off")]
+
+        entry = ctrl.snapshot()["entries"]["global|gemini-4-argon"]
+        assert entry["state"] == "open"
+        assert entry["latched_until"] == pytest.approx(now[0] + 60.0)
+
+
+
+    async def test_streaming_partial_chunk_then_400_does_not_retry(self, monkeypatch, real_adapter):
+        from src.agents.llm.cache_control import CacheControlController
+        from unittest.mock import AsyncMock, MagicMock
+
+        ctrl = CacheControlController(policy="auto")
+        with ctrl._lock:
+            entry = ctrl._touch_or_create("global|gemini-1.5-pro")
+            entry.state = "probing"
+            entry.probe_id = 42
+
+        class MockError(Exception):
+            code = 400
+            message = "Invalid JSON payload received. Unknown name \"cacheControl\""
+
+        class MockStream:
+            def __init__(self):
+                self.calls = 0
+            def __aiter__(self):
+                return self
+            async def __anext__(self):
+                if self.calls == 0:
+                    self.calls += 1
+                    return type("Chunk", (), {"text": "prefix", "candidates": [type("Cand", (), {"content": type("Content", (), {"parts": [type("Part", (), {"text": "prefix"})]})})]})
+                raise MockError("err")
+
+        real_adapter._cache_ctrl = ctrl
+        real_adapter._model_name = "gemini-1.5-pro"
+        real_adapter._location = "global"
+        
+        real_adapter._client = MagicMock()
+        real_adapter._client.aio = MagicMock()
+        real_adapter._client.aio.models = MagicMock()
+        real_adapter._client.aio.models.generate_content_stream = AsyncMock(return_value=MockStream())
+
+        it = real_adapter.generate_stream("sys", "hi", cache_control="off")
+        await it.__anext__() # first chunk
+        try:
+            await it.__anext__() # second throws
+            assert False, "Should raise"
+        except MockError:
+            pass
+
+    async def test_enforce_mode_does_not_retry_on_400_in_unary_and_streaming(self, monkeypatch, real_adapter):
+        from src.agents.llm.cache_control import CacheControlController
+        from unittest.mock import AsyncMock, MagicMock
+
+        ctrl = CacheControlController(policy="enforce")
+        
+        class MockError(Exception):
+            code = 400
+            message = "Invalid JSON payload received. Unknown name \"cacheControl\""
+            
+        real_adapter._cache_ctrl = ctrl
+        real_adapter._model_name = "gemini-1.5-pro"
+        real_adapter._location = "global"
+            
+        real_adapter._client = MagicMock()
+        real_adapter._client.aio = MagicMock()
+        real_adapter._client.aio.models = MagicMock()
+        real_adapter._client.aio.models.generate_content = AsyncMock(side_effect=MockError("err"))
+        
+        class ThrowingStream:
+            def __aiter__(self): return self
+            async def __anext__(self): raise MockError("err")
+        real_adapter._client.aio.models.generate_content_stream = AsyncMock(return_value=ThrowingStream())
+
+        try:
+            await real_adapter.generate("sys", "hi", cache_control="off")
+            assert False, "Should raise"
+        except MockError:
+            pass
+
+        try:
+            it = real_adapter.generate_stream("sys", "hi", cache_control="off")
+            await it.__anext__()
+            assert False, "Should raise"
+        except MockError:
+            pass
+
+    async def test_half_open_probe_success_calls_record_supported_unary(self, monkeypatch, real_adapter):
+        from src.agents.llm.cache_control import CacheControlController
+        from unittest.mock import AsyncMock, MagicMock
+        import time
+
+        ctrl = CacheControlController(policy="auto")
+        key = "global|gemini-1.5-pro"
+        now = time.monotonic()
+        ctrl._clock = lambda: now
+        
+        with ctrl._lock:
+            entry = ctrl._touch_or_create(key)
+            entry.state = "open"
+            entry.latched_until_mono = now - 1.0
+            entry.probe_id = None
+    
+        real_adapter._cache_ctrl = ctrl
+        real_adapter._model_name = "gemini-1.5-pro"
+        real_adapter._location = "global"
+        
+        resp = type("Resp", (), {"text": "ok", "usage_metadata": type("U", (), {"total_token_count": 1, "prompt_token_count": 0, "candidates_token_count": 1, "cached_content_token_count": 0}), "candidates": [type("Cand", (), {"content": type("Content", (), {"parts": [type("Part", (), {"text": "ok"})]})})], "function_calls": None})
+        real_adapter._client = MagicMock()
+        real_adapter._client.aio = MagicMock()
+        real_adapter._client.aio.models = MagicMock()
+        real_adapter._client.aio.models.generate_content = AsyncMock(return_value=resp)
+        
+        await real_adapter.generate("sys", "hi", cache_control="off")
+        assert ctrl._entries[key].state == "closed"
+
+    async def test_half_open_probe_success_calls_record_supported_stream(self, monkeypatch, real_adapter):
+        from src.agents.llm.cache_control import CacheControlController
+        from unittest.mock import AsyncMock, MagicMock
+        import time
+
+        ctrl = CacheControlController(policy="auto")
+        key = "global|gemini-1.5-pro"
+        now = time.monotonic()
+        ctrl._clock = lambda: now
+        
+        with ctrl._lock:
+            entry = ctrl._touch_or_create(key)
+            entry.state = "open"
+            entry.latched_until_mono = now - 1.0
+            entry.probe_id = None
+            
+        real_adapter._cache_ctrl = ctrl
+        real_adapter._model_name = "gemini-1.5-pro"
+        real_adapter._location = "global"
+        
+        class MockStream:
+            def __aiter__(self): return self
+            async def __anext__(self):
+                raise StopAsyncIteration
+                
+        real_adapter._client = MagicMock()
+        real_adapter._client.aio = MagicMock()
+        real_adapter._client.aio.models = MagicMock()
+        real_adapter._client.aio.models.generate_content_stream = AsyncMock(return_value=MockStream())
+        
+        it = real_adapter.generate_stream("sys", "hi", cache_control="off")
+        try:
+            await it.__anext__()
+        except StopAsyncIteration:
+            pass
+            
+        assert ctrl._entries[key].state == "closed"

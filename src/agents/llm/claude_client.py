@@ -14,6 +14,7 @@ from __future__ import annotations
 import logging
 import re
 from collections.abc import AsyncIterator
+from typing import Literal
 
 from .quota_tracker import QuotaTracker, Reservation
 from .types import FunctionCall, LLMChunk, LLMResponse, PRIORITY_NORMAL, PROVIDER_VERTEX_CLAUDE, TokenUsage
@@ -359,6 +360,8 @@ class ClaudeAdapter:
         tool_choice: dict | None = None,
         priority: int = PRIORITY_NORMAL,
         ttfb_timeout_s: float | None = None,
+        *,
+        cache_control: Literal["default", "off"] = "default",
     ) -> LLMResponse:
         # Normalize temperature: 0.0-2.0 -> 0.0-1.0. Drop top_p (Claude rejects both).
         claude_temp = min(temperature / 2.0, 1.0)
@@ -410,6 +413,7 @@ class ClaudeAdapter:
         tool_choice: dict | None = None,
         priority: int = PRIORITY_NORMAL,
         *,
+        cache_control: Literal["default", "off"] = "default",
         _preacquired: list | None = None,
     ) -> AsyncIterator[LLMChunk]:
         return self._stream_chunks(
@@ -437,6 +441,7 @@ class ClaudeAdapter:
         tool_choice: dict | None = None,
         priority: int = PRIORITY_NORMAL,
         *,
+        cache_control: Literal["default", "off"] = "default",
         _preacquired: list | None = None,
     ) -> AsyncIterator[LLMChunk]:
         from unittest.mock import NonCallableMock

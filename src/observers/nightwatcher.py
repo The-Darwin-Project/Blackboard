@@ -941,6 +941,7 @@ class NightwatcherObserver:
                         contents=[{"role": "user", "parts": [{"text": report_prompt}]}],
                         tools=report_tools, temperature=temperature,
                         max_output_tokens=max_tokens, thinking_level=thinking,
+                        cache_control="off",
                     )
                 except LLMStreamTimeoutError as te:
                     consecutive_stream_timeouts += 1
@@ -1056,6 +1057,7 @@ class NightwatcherObserver:
                     contents=[{"role": "user", "parts": [{"text": summary_prompt}]}],
                     tools=summary_tools, temperature=temperature,
                     max_output_tokens=max_tokens, thinking_level=thinking,
+                    cache_control="off",
                 )
             except LLMStreamTimeoutError as te:
                 reason = _describe_stream_timeout_failure(te)

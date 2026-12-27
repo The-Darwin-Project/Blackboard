@@ -71,7 +71,7 @@ import logging
 import math
 import os
 from collections.abc import AsyncIterator
-from typing import Any
+from typing import Any, Literal
 
 from ...utils.prompt_sanitize import strip_control_tokens
 from .quota_tracker import Reservation
@@ -506,6 +506,7 @@ class GeminiAdapter:
     ACLOSE_TIMEOUT_S: float = 5.0
     # Class-level fallbacks for GeminiAdapter.__new__(GeminiAdapter) test fixtures.
     _http_timeout_ms: int = int(DEFAULT_HTTP_TIMEOUT_S * 1000)
+    _location: str = ""
     _model_name: str = ""
     _tracker: Any = None
 
@@ -559,6 +560,7 @@ class GeminiAdapter:
                 ),
             ),
         )
+        self._location = location
         self._model_name = model_name
         self._tracker = quota_tracker
         self._provider_name = "vertex_gemini"
@@ -874,6 +876,8 @@ class GeminiAdapter:
         tool_choice: dict | None = None,
         priority: int = PRIORITY_NORMAL,
         ttfb_timeout_s: float | None = None,
+        *,
+        cache_control: Literal["default", "off"] = "default",
     ) -> LLMResponse:
         """Blocking generateContent call (streams internally on Gemini 4).
 
@@ -939,6 +943,7 @@ class GeminiAdapter:
                     tool_choice=tool_choice,
                     priority=priority,
                     preserve_sdk_retries=True,
+                    cache_control=cache_control,
                     _preacquired=preacquired,
                 )
                 async with contextlib.aclosing(stream_gen) as stream:
@@ -1044,8 +1049,6 @@ class GeminiAdapter:
                 usage=done_chunk.usage if done_chunk else None,
             )
 
-        config = self._build_config(system_prompt, tools, temperature, top_p, resolved_tokens, thinking_level)
-
         estimate = self._estimate_tokens(contents)
         reservation = None
         if self._tracker:
@@ -1054,15 +1057,50 @@ class GeminiAdapter:
             )
 
         reservation_recorded = False
+        ctrl = None
+        probe_id = None
+        probe_settled = False
+        location = getattr(self, "_location", "") or ""
         try:
-            response = await self._client.aio.models.generate_content(
-                model=self._model_name,
-                contents=self._convert_contents(contents),
-                config=config,
-            )
+            send_extra = False
+            if cache_control == "off":
+                from google.genai.types import HttpOptions
+                from .cache_control import get_cache_control_controller
+                from .cache_control_predicate import build_extra_body, is_unsupported_cache_control_error
+                ctrl = getattr(self, "_cache_ctrl", None) or get_cache_control_controller()
+                send_extra, probe_id = ctrl.decide(location, model_name, requested=cache_control)
+            converted_contents = self._convert_contents(contents)
+            attempt_use_extra = send_extra
+            for _attempt in range(2):
+                http_opts = HttpOptions(extra_body=build_extra_body(ctrl.mode)) if attempt_use_extra else None
+                config = self._build_config(
+                    system_prompt, tools, temperature, top_p, resolved_tokens, thinking_level, http_options=http_opts
+                )
+                try:
+                    response = await self._client.aio.models.generate_content(
+                        model=self._model_name,
+                        contents=converted_contents,
+                        config=config,
+                    )
+                    if ctrl is not None and probe_id is not None and not probe_settled:
+                        ctrl.record_supported(location, model_name, probe_id=probe_id)
+                        probe_settled = True
+                    break
+                except (Exception, asyncio.CancelledError) as exc:
+                    if attempt_use_extra and ctrl is not None and is_unsupported_cache_control_error(exc) and ctrl.policy == "auto":
+                        ctrl.record_unsupported(location, model_name, probe_id=probe_id)
+                        probe_settled = True
+                        attempt_use_extra = False
+                        continue
+                    if ctrl is not None and probe_id is not None and not probe_settled:
+                        ctrl.record_non_verdict(location, model_name, probe_id=probe_id)
+                        probe_settled = True
+                    raise
             token_usage = self._record_usage(getattr(response, "usage_metadata", None), estimate, reservation=reservation)
             reservation_recorded = True
         finally:
+            if ctrl is not None and probe_id is not None and not probe_settled:
+                ctrl.clear_probe(location, model_name, probe_id=probe_id)
             if not reservation_recorded and self._tracker and reservation:
                 self._tracker.rollback(reservation)
 
@@ -1160,6 +1198,7 @@ class GeminiAdapter:
         tool_choice: dict | None = None,
         priority: int = PRIORITY_NORMAL,
         *,
+        cache_control: Literal["default", "off"] = "default",
         _preacquired: list | None = None,
     ) -> AsyncIterator[LLMChunk]:
         return self._stream_chunks(
@@ -1173,6 +1212,7 @@ class GeminiAdapter:
             tool_choice=tool_choice,
             priority=priority,
             preserve_sdk_retries=False,
+            cache_control=cache_control,
             _preacquired=_preacquired,
         )
 
@@ -1189,6 +1229,7 @@ class GeminiAdapter:
         priority: int = PRIORITY_NORMAL,
         *,
         preserve_sdk_retries: bool = False,
+        cache_control: Literal["default", "off"] = "default",
         _preacquired: list | None = None,
     ) -> AsyncIterator[LLMChunk]:
         stream_iter = None
@@ -1196,36 +1237,88 @@ class GeminiAdapter:
         reservation_recorded = False
         estimate = 0
         reservation = None
+        ctrl = None
+        probe_id = None
+        probe_settled = False
+        location = getattr(self, "_location", "") or ""
+        model_name = getattr(self, "_model_name", "") or ""
         if _preacquired is not None:
             estimate, reservation = _preacquired[0], _preacquired[1]
             _preacquired[2] = True
         try:
-            http_opts = None
+            http_timeout_ms = getattr(self, "_http_timeout_ms", int(DEFAULT_HTTP_TIMEOUT_S * 1000))
+            stream_attempts = 1
             if not preserve_sdk_retries:
-                from google.genai.types import HttpOptions, HttpRetryOptions
-
-                http_timeout_ms = getattr(self, "_http_timeout_ms", int(DEFAULT_HTTP_TIMEOUT_S * 1000))
                 raw_attempts = os.getenv("LLM_STREAM_SDK_RETRY_ATTEMPTS", "1")
                 try:
                     stream_attempts = min(max(1, int(raw_attempts)), 10)
                 except (ValueError, TypeError, OverflowError):
                     stream_attempts = 1
-                http_opts = HttpOptions(
-                    timeout=http_timeout_ms,
-                    retry_options=HttpRetryOptions(attempts=stream_attempts),
-                )
-            config = self._build_config(
-                system_prompt, tools, temperature, top_p, max_output_tokens, thinking_level, http_options=http_opts
-            )
 
             if _preacquired is None:
                 estimate, reservation, _ = await self.acquire_stream_reservation(contents, priority=priority)
 
-            stream = await self._client.aio.models.generate_content_stream(
-                model=self._model_name,
-                contents=self._convert_contents(contents),
-                config=config,
-            )
+            send_extra = False
+            if cache_control == "off":
+                from .cache_control import get_cache_control_controller
+                from .cache_control_predicate import build_extra_body, is_unsupported_cache_control_error
+                ctrl = getattr(self, "_cache_ctrl", None) or get_cache_control_controller()
+                send_extra, probe_id = ctrl.decide(location, model_name, requested=cache_control)
+
+            if send_extra or not preserve_sdk_retries:
+                from google.genai.types import HttpOptions
+            if not preserve_sdk_retries:
+                from google.genai.types import HttpRetryOptions
+
+            converted_contents = self._convert_contents(contents)
+            first_chunk = None
+            has_first_chunk = False
+            attempt_use_extra = send_extra
+            for _attempt in range(2):
+                if preserve_sdk_retries:
+                    http_opts = HttpOptions(extra_body=build_extra_body(ctrl.mode)) if attempt_use_extra else None
+                else:
+                    extra_kw = {"extra_body": build_extra_body(ctrl.mode)} if attempt_use_extra else {}
+                    http_opts = HttpOptions(
+                        timeout=http_timeout_ms,
+                        retry_options=HttpRetryOptions(attempts=stream_attempts),
+                        **extra_kw,
+                    )
+                config = self._build_config(
+                    system_prompt, tools, temperature, top_p, max_output_tokens, thinking_level, http_options=http_opts
+                )
+                try:
+                    stream = await self._client.aio.models.generate_content_stream(
+                        model=model_name,
+                        contents=converted_contents,
+                        config=config,
+                    )
+                    stream_iter = stream.__aiter__()
+                    try:
+                        first_chunk = await stream_iter.__anext__()
+                        has_first_chunk = True
+                    except StopAsyncIteration:
+                        first_chunk = None
+                        has_first_chunk = False
+                    if ctrl is not None and probe_id is not None and not probe_settled:
+                        ctrl.record_supported(location, model_name, probe_id=probe_id)
+                        probe_settled = True
+                    break
+                except (Exception, asyncio.CancelledError) as exc:
+                    if attempt_use_extra and ctrl is not None and is_unsupported_cache_control_error(exc):
+                        if stream_iter is not None:
+                            await self._close_stream(stream_iter)
+                            stream_iter = None
+                        if ctrl.policy == "auto":
+                            ctrl.record_unsupported(location, model_name, probe_id=probe_id)
+                            probe_settled = True
+                            attempt_use_extra = False
+                            continue
+                    if ctrl is not None and probe_id is not None and not probe_settled:
+                        ctrl.record_non_verdict(location, model_name, probe_id=probe_id)
+                        probe_settled = True
+                    raise
+
             drain_timeout = _parse_drain_timeout(
                 os.getenv("LLM_STREAM_DRAIN_TIMEOUT_SEC"), default=self.DRAIN_TIMEOUT_S
             )
@@ -1241,11 +1334,14 @@ class GeminiAdapter:
             accumulated_stream_text = ""
             stream_text_buffer = ""
             call_syntax_overflowed = False
-            stream_iter = stream.__aiter__()
+            stream_exhausted = not has_first_chunk
             loop = asyncio.get_running_loop()
-            while True:
+            while not stream_exhausted:
                 try:
-                    if pending_fc is None:
+                    if has_first_chunk:
+                        chunk = first_chunk
+                        has_first_chunk = False
+                    elif pending_fc is None:
                         chunk = await stream_iter.__anext__()
                     else:
                         remaining = drain_deadline - loop.time()
@@ -1276,7 +1372,7 @@ class GeminiAdapter:
                     if hasattr(chunk, "usage_metadata") and chunk.usage_metadata:
                         last_usage = chunk.usage_metadata
                     chunk_parts, chunk_thoughts, chunk_grounding = self._read_candidates(chunk)
-                    chunk_fcs = chunk.function_calls or []
+                    chunk_fcs = getattr(chunk, "function_calls", None) or []
                 except (Exception, asyncio.CancelledError) as e:
                     if pending_fc is None:
                         raise
@@ -1449,6 +1545,8 @@ class GeminiAdapter:
         finally:
             # Runs on clean end, drain abort, error, cancel, GeneratorExit and aclose (@ai-rules 15).
             try:
+                if ctrl is not None and probe_id is not None and not probe_settled:
+                    ctrl.clear_probe(location, model_name, probe_id=probe_id)
                 if not reservation_recorded:
                     self._record_usage(last_usage, estimate, reservation=reservation)
             finally:
