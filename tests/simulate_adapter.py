@@ -9,7 +9,7 @@ import os
 import sys
 import time
 from dataclasses import dataclass
-from typing import Optional, Literal
+from typing import Any, Optional, Literal
 
 
 # ============================================================================
@@ -109,6 +109,8 @@ class GeminiAdapter:
         top_p: float = 0.95,
         *,
         cache_control: Literal["default", "off"] = "default",
+        response_mime_type: Optional[str] = None,
+        response_schema: Any = None,
     ) -> LLMResponse:
         from google.genai import types
 
@@ -116,6 +118,10 @@ class GeminiAdapter:
             "temperature": temperature,
             "top_p": top_p,
         }
+        if response_mime_type is not None:
+            config_kwargs["response_mime_type"] = response_mime_type
+        if response_schema is not None:
+            config_kwargs["response_schema"] = response_schema
         if system_prompt:
             config_kwargs["system_instruction"] = system_prompt
         if tools:
@@ -165,6 +171,8 @@ class ClaudeAdapter:
         top_p: float = 0.95,
         *,
         cache_control: Literal["default", "off"] = "default",
+        response_mime_type: Optional[str] = None,
+        response_schema: Any = None,
     ) -> LLMResponse:
         # Claude rejects temperature + top_p together -- use temperature only
         kwargs = {

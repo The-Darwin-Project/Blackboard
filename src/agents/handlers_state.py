@@ -454,6 +454,7 @@ async def handle_classify_event(
         turn=0,
         actor="brain", action="triage",
         thoughts=thoughts,
+        taskForAgent={"domain": domain},
         response_parts=response_parts if _THOUGHT_SIG_V2 else None,
         timestamp=time.time(),
     )
@@ -473,6 +474,7 @@ async def handle_classify_event(
         turn=0,
         actor="brain", action="tool_result",
         evidence=directive,
+        taskForAgent={"domain": domain},
         waitingFor="classify_event",
         response_parts=response_parts if _THOUGHT_SIG_V2 else None,
         timestamp=time.time(),

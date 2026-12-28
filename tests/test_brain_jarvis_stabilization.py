@@ -736,3 +736,77 @@ async def test_cleanup_jarvis_event_state_clears_all_dicts_and_already_closed_ev
     assert brain._waiting_for_jarvis == {}
     assert brain._jarvis_wait_tasks == {}
 
+
+# ---------------------------------------------------------------------------
+# Step 3 (T-6, T-7, D-4): Dual-read jarvis_intent helpers & legacy fallback
+# ---------------------------------------------------------------------------
+
+class TestJarvisIntentDualRead:
+    """Dual-read helpers support both dict and object turns, giving jarvis_intent precedence over text."""
+
+    @pytest.mark.parametrize("as_dict", [False, True])
+    def test_is_turn_stabilization_wake_prefers_jarvis_intent(self, as_dict):
+        from src.utils.jarvis_ack import is_turn_stabilization_wake
+
+        def _mk(thoughts: str | None, intent: str | None):
+            if as_dict:
+                return {"actor": "jarvis", "action": "message", "thoughts": thoughts, "jarvis_intent": intent}
+            return ConversationTurn(
+                turn=1, actor="jarvis", action="message", thoughts=thoughts, jarvis_intent=intent,
+            )
+
+        assert is_turn_stabilization_wake(_mk("System recovered", "stabilization_clear")) is True
+        assert is_turn_stabilization_wake(_mk("[STABILIZATION WAKE] false alarm", "concern")) is False
+        # Legacy jarvis_intent=None falls back to text prefix matching
+        assert is_turn_stabilization_wake(_mk("[STABILIZATION WAKE] TPM 20%", None)) is True
+        assert is_turn_stabilization_wake(_mk("Plain observation", None)) is False
+
+    @pytest.mark.parametrize("as_dict", [False, True])
+    @pytest.mark.parametrize("ack_text", ["ok", "noted"])
+    def test_concern_intent_overrides_ack_pattern_for_dict_and_object_turns(self, as_dict, ack_text):
+        from src.utils.jarvis_ack import is_jarvis_acknowledgment, is_turn_jarvis_ack_or_wake
+
+        assert is_jarvis_acknowledgment(ack_text) is True
+
+        if as_dict:
+            concern_turn = {"actor": "jarvis", "action": "message", "thoughts": ack_text, "jarvis_intent": "concern"}
+            clear_turn = {"actor": "jarvis", "action": "message", "thoughts": "Resume normal work", "jarvis_intent": "stabilization_clear"}
+            legacy_ack_turn = {"actor": "jarvis", "action": "message", "thoughts": ack_text, "jarvis_intent": None}
+            legacy_substantive = {"actor": "jarvis", "action": "message", "thoughts": "Check auth regression", "jarvis_intent": None}
+        else:
+            concern_turn = ConversationTurn(turn=1, actor="jarvis", action="message", thoughts=ack_text, jarvis_intent="concern")
+            clear_turn = ConversationTurn(turn=1, actor="jarvis", action="message", thoughts="Resume normal work", jarvis_intent="stabilization_clear")
+            legacy_ack_turn = ConversationTurn(turn=1, actor="jarvis", action="message", thoughts=ack_text, jarvis_intent=None)
+            legacy_substantive = ConversationTurn(turn=1, actor="jarvis", action="message", thoughts="Check auth regression", jarvis_intent=None)
+
+        assert is_turn_jarvis_ack_or_wake(concern_turn) is False
+        assert is_turn_jarvis_ack_or_wake(clear_turn) is True
+        assert is_turn_jarvis_ack_or_wake(legacy_ack_turn) is True
+        assert is_turn_jarvis_ack_or_wake(legacy_substantive) is False
+
+    @pytest.mark.parametrize("ack_text", ["ok", "noted"])
+    def test_close_blocker_and_respond_gate_respect_jarvis_intent_override(self, ack_text):
+        from src.agents.tool_gates import GateContext, _pred_jarvis_response, has_unevaluated_close_blocker
+
+        concern_turn = ConversationTurn(turn=1, actor="jarvis", action="message", thoughts=ack_text, jarvis_intent="concern")
+        clear_turn = ConversationTurn(turn=1, actor="jarvis", action="message", thoughts="TPM drained, safe", jarvis_intent="stabilization_clear")
+        legacy_ack = ConversationTurn(turn=1, actor="jarvis", action="message", thoughts=ack_text, jarvis_intent=None)
+
+        assert has_unevaluated_close_blocker([concern_turn]) is True
+        assert has_unevaluated_close_blocker([clear_turn]) is False
+        assert has_unevaluated_close_blocker([legacy_ack]) is False
+
+        def _gctx(turns):
+            return GateContext(
+                brain_phase="close", event_source="aligner",
+                context_flags={"brain_has_classified": True, "event_domain": "complicated"},
+                conversation=turns, is_defer_wake=False, iteration=0,
+                has_kargo_context=False, has_github_context=False,
+                unread_notes=0, refresh_budget=5, refresh_count=0,
+                agent_completions=0, jarvis_already_waiting=False, jarvis_wait_count=0,
+            )
+
+        assert _pred_jarvis_response(_gctx([concern_turn])) is False  # respond_to_jarvis NOT stripped
+        assert _pred_jarvis_response(_gctx([clear_turn])) is True     # respond_to_jarvis stripped
+        assert _pred_jarvis_response(_gctx([legacy_ack])) is True     # legacy ack stripped
+

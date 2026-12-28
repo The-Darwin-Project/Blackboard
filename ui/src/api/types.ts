@@ -328,6 +328,7 @@ export interface ConversationTurn {
   approval_id?: string;
   approval_options?: ApprovalOption[];
   approval_resolution?: ApprovalResolution;
+  jarvis_intent?: 'stabilization_clear' | 'concern' | null;
 }
 
 export type EventSource = 'aligner' | 'chat' | 'slack' | 'headhunter' | 'timekeeper' | 'jarvis';

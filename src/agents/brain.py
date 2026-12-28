@@ -1074,6 +1074,9 @@ def _wrap_section(path: str, body: str, tag_type: str = "skill") -> str:
 _FROZEN_ANCHOR_MAX_ENTRIES = 2_000
 _DOMAIN_OUTCOME_RE = re.compile(r"(?:Domain\s+(?:locked|set)|Cynefin)\s*:\s*([a-zA-Z]+)", re.IGNORECASE)
 _PHASE_OUTCOME_RE = re.compile(r"Phase\s*:\s*([a-zA-Z]+)", re.IGNORECASE)
+_FENCE_OPEN_RE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
+_BOT_INSTR_HEADER_RE = re.compile(r"^ {0,3}###[ \t]+(?:DARWIN|Bot)[ \t]+Instructions\b", re.IGNORECASE)
+_H1_H2_HEADER_RE = re.compile(r"^ {0,3}#{1,2}\s+\S")
 
 
 @dataclass(frozen=True)
@@ -1338,6 +1341,10 @@ def _extract_accepted_domain(turn: Any, fc_part: dict | None) -> str | None:
     raw_domain = None
     if isinstance(fc_obj, dict) and isinstance(fc_obj.get("args"), dict):
         raw_domain = fc_obj["args"].get("domain")
+    if not raw_domain and fc_part is None:
+        tfa = getattr(turn, "taskForAgent", None)
+        if isinstance(tfa, dict) and isinstance(tfa.get("domain"), str):
+            raw_domain = tfa["domain"]
     if not raw_domain:
         m = _DOMAIN_OUTCOME_RE.search(text)
         if m:
@@ -1366,6 +1373,10 @@ def _extract_accepted_phase(turn: Any, fc_part: dict | None) -> str | None:
     raw_phase = None
     if isinstance(fc_obj, dict) and isinstance(fc_obj.get("args"), dict):
         raw_phase = fc_obj["args"].get("phase")
+    if not raw_phase and fc_part is None:
+        tfa = getattr(turn, "taskForAgent", None)
+        if isinstance(tfa, dict) and isinstance(tfa.get("phase"), str):
+            raw_phase = tfa["phase"]
     if not raw_phase:
         m = _PHASE_OUTCOME_RE.search(text)
         if m:
@@ -2378,13 +2389,76 @@ class Brain:
 
     @staticmethod
     def _extract_bot_instructions(text: Optional[str]) -> Optional[str]:
-        """Extract Bot or DARWIN Instructions section conforming to protocol."""
+        """Extract Bot or DARWIN Instructions section bounded by sibling H1/H2 outside code fences."""
         if not text:
             return None
-        match = re.search(r"###\s*(DARWIN|Bot)\s+Instructions", text, re.IGNORECASE)
-        if match:
-            return text[match.start():].strip()
-        return None
+        lines = text.splitlines()
+
+        def _match_fence_open(line: str) -> tuple[str, int] | None:
+            m = _FENCE_OPEN_RE.match(line)
+            if not m:
+                return None
+            marker, info = m.group(1), m.group(2)
+            if marker[0] == "`" and "`" in info:
+                return None
+            return (marker[0], len(marker))
+
+        def _is_fence_close(line: str, fence_char: str, fence_len: int) -> bool:
+            lead = len(line) - len(line.lstrip(" "))
+            if lead > 3:
+                return False
+            rest = line[lead:]
+            if not rest.startswith(fence_char * fence_len):
+                return False
+            return rest.lstrip(fence_char).strip(" \t") == ""
+
+        # Pass 1: locate header starting from line 0, ignoring fenced blocks.
+        fence: tuple[str, int] | None = None
+        header_idx: int | None = None
+        for idx, line in enumerate(lines):
+            if fence is not None:
+                if _is_fence_close(line, fence[0], fence[1]):
+                    fence = None
+                continue
+            opened = _match_fence_open(line)
+            if opened is not None:
+                fence = opened
+                continue
+            if _BOT_INSTR_HEADER_RE.match(line):
+                header_idx = idx
+                break
+        if header_idx is None:
+            return None
+
+        # Pass 2: stop at the first H1/H2 outside closed code fences.
+        fence = None
+        post_header_fence_start: int | None = None
+        end_idx = len(lines)
+        for idx in range(header_idx + 1, len(lines)):
+            line = lines[idx]
+            if fence is not None:
+                if _is_fence_close(line, fence[0], fence[1]):
+                    fence = None
+                    post_header_fence_start = None
+                continue
+            opened = _match_fence_open(line)
+            if opened is not None:
+                fence = opened
+                post_header_fence_start = idx
+                continue
+            if _H1_H2_HEADER_RE.match(line):
+                end_idx = idx
+                break
+
+        # If a fence hit EOF unclosed, fall back to scanning from post_header_fence_start + 1
+        # so earlier closed fences stay intact while sibling H1/H2 after the unclosed opener still bounds.
+        if fence is not None and post_header_fence_start is not None:
+            for idx in range(post_header_fence_start + 1, len(lines)):
+                if _H1_H2_HEADER_RE.match(lines[idx]):
+                    end_idx = idx
+                    break
+
+        return "\n".join(lines[header_idx:end_idx]).strip()
 
     @staticmethod
     def _format_merge_evidence(duplicate: EventDocument) -> str:

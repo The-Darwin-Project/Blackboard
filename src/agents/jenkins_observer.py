@@ -92,6 +92,7 @@ from ..models import CIAnalysis, EventEvidence
 from ..skills_catalog import download_skill_md
 from ..state.wip_meta import fetch_active_events_meta, is_automated_wip_event
 from ..utils.pii_redaction import redact_pii
+from ..utils.prompt_sanitize import _CALL_TAG_RE
 
 logger = logging.getLogger(__name__)
 
@@ -245,6 +246,61 @@ def _prepare_console_tail(raw: str) -> str:
 _VALID_TRIAGE_CLASSIFICATIONS = frozenset({"infrastructure", "test", "product"})
 _VALID_TRIAGE_ACTIONS = frozenset({"restart", "investigate", "escalate"})
 
+_TRIAGE_ENTRY_SCHEMA: dict[str, Any] = {
+    "type": "OBJECT",
+    "properties": {
+        "job_name": {"type": "STRING"},
+        "classification": {
+            "type": "STRING",
+            "enum": sorted(_VALID_TRIAGE_CLASSIFICATIONS),
+        },
+        "confidence": {"type": "NUMBER"},
+        "recommended_action": {
+            "type": "STRING",
+            "enum": sorted(_VALID_TRIAGE_ACTIONS),
+        },
+    },
+    "required": ["job_name", "classification", "confidence", "recommended_action"],
+}
+
+_ANALYSIS_SCHEMA: dict[str, Any] = {
+    "type": "OBJECT",
+    "properties": {
+        "summary": {"type": "STRING"},
+        "probable_cause": {"type": "STRING"},
+        "signals": {
+            "type": "ARRAY",
+            "items": {"type": "STRING"},
+        },
+        "suggested_next_step": {"type": "STRING"},
+        "confidence": {"type": "NUMBER"},
+    },
+    "required": ["summary", "probable_cause", "signals", "suggested_next_step", "confidence"],
+}
+
+_TRIAGE_ONLY_SCHEMA: dict[str, Any] = {
+    "type": "OBJECT",
+    "properties": {
+        "triage": {
+            "type": "ARRAY",
+            "items": _TRIAGE_ENTRY_SCHEMA,
+        },
+    },
+    "required": ["triage"],
+}
+
+_TRIAGE_WITH_ANALYSIS_SCHEMA: dict[str, Any] = {
+    "type": "OBJECT",
+    "properties": {
+        "triage": {
+            "type": "ARRAY",
+            "items": _TRIAGE_ENTRY_SCHEMA,
+        },
+        "analysis": _ANALYSIS_SCHEMA,
+    },
+    "required": ["triage"],
+}
+
 _JOB_METADATA_KEEP_KEYS = frozenset({
     "version", "type", "name", "factory", "owner", "team", "tier",
 })
@@ -324,7 +380,7 @@ def _validate_triage_entry(entry: object) -> Optional[dict]:
     if recommended_action not in _VALID_TRIAGE_ACTIONS:
         recommended_action = "investigate"
 
-    job_name = _strip_newlines(str(entry.get("job_name", "")))[:200]
+    job_name = _CALL_TAG_RE.sub("[call:", _strip_newlines(str(entry.get("job_name", ""))))[:200]
 
     return {
         "job_name": job_name,
@@ -362,6 +418,7 @@ def _sanitize_analysis_text(value: object, max_len: int) -> str:
     text = _redact_secrets_in_text(text)
     text = _sanitize_console_tail(text)
     text = _strip_newlines(text)
+    text = _CALL_TAG_RE.sub("[call:", text)
     return text[:max_len]
 
 
@@ -1222,12 +1279,15 @@ class JenkinsObserver:
             prompt = self._build_triage_prompt(
                 failed_jobs, missing_jobs, version, include_analysis=self._analysis_enabled
             )
+            schema = _TRIAGE_WITH_ANALYSIS_SCHEMA if self._analysis_enabled else _TRIAGE_ONLY_SCHEMA
             response = await adapter.generate(
                 system_prompt=self._skills_si,
                 contents=prompt,
                 temperature=float(os.getenv("LLM_TEMPERATURE_JENKINS_OBSERVER", "0.3")),
                 max_output_tokens=int(os.getenv("LLM_MAX_TOKENS_JENKINS_OBSERVER", "4096")),
                 thinking_level=os.getenv("LLM_THINKING_JENKINS_OBSERVER") or "low",
+                response_mime_type="application/json",
+                response_schema=schema,
             )
             from .llm import PROVIDER_VERTEX_GEMINI, record_token_usage
             record_token_usage("jenkins_observer", response.usage if response else None, provider=PROVIDER_VERTEX_GEMINI)
@@ -1335,7 +1395,7 @@ class JenkinsObserver:
         return "\n".join(lines)
 
     def _parse_triage_response(self, text: str) -> tuple[list[dict], Optional[dict]]:
-        """Parse LLM triage JSON response. Tolerant of markdown fences.
+        """Parse LLM triage JSON response (native response_schema enforces raw JSON).
 
         Accepts both the legacy bare-array shape (back-compat: a prior prompt
         version, or a model that ignores the new instruction) and the current
@@ -1352,9 +1412,6 @@ class JenkinsObserver:
         from an attacker-influenceable Jenkins console log).
         """
         text = text.strip()
-        if text.startswith("```"):
-            lines = text.split("\n")
-            text = "\n".join(lines[1:-1] if lines[-1].strip() == "```" else lines[1:])
         try:
             result = json.loads(text)
         except json.JSONDecodeError as e:

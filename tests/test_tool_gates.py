@@ -2522,3 +2522,180 @@ class TestATDDVmer3180RefreshBudgetBucket:
         assert ctx.refresh_budget == 8
 
 
+# ---------------------------------------------------------------------------
+# Step 3 (T-8): Structured taskForAgent metadata precedence & legacy fallback
+# ---------------------------------------------------------------------------
+
+class TestStructuredTurnMetadata:
+    """T-8: Structured taskForAgent fields take precedence over regex fallbacks for obs/domain/phase."""
+
+    @staticmethod
+    def _obs_ns(thoughts=None, task_for_agent=None) -> SimpleNamespace:
+        return SimpleNamespace(
+            actor="brain",
+            action="tool_result",
+            waitingFor="record_observation",
+            thoughts=thoughts,
+            evidence=None,
+            taskForAgent=task_for_agent,
+        )
+
+    @staticmethod
+    def _obs_dict(thoughts=None, task_for_agent=None) -> dict:
+        return {
+            "actor": "brain",
+            "action": "tool_result",
+            "waitingFor": "record_observation",
+            "thoughts": thoughts,
+            "evidence": None,
+            "taskForAgent": task_for_agent,
+        }
+
+    def test_obs_plateau_structured_overrides_regex_for_ns_and_dict(self):
+        from src.agents.tool_gates import _pred_obs_plateau
+
+        turns = [
+            self._obs_ns(
+                thoughts="Recorded observation 'wrong_a' = 1 (point #1, event age 1m)",
+                task_for_agent={"obs_name": "latency", "obs_value": "10 ms"},
+            ),
+            self._obs_dict(
+                thoughts="Recorded observation 'wrong_b' = 2 (point #2, event age 2m)",
+                task_for_agent={"obs_name": "latency", "obs_value": "10 ms"},
+            ),
+            self._obs_ns(
+                thoughts=None,
+                task_for_agent={"obs_name": "latency", "obs_value": "10 ms"},
+            ),
+        ]
+        assert _pred_obs_plateau(_ctx(conversation=turns)) is True
+
+    @pytest.mark.parametrize("falsy_value", ["0", "", 0])
+    def test_obs_plateau_checks_is_not_none_for_falsy_values(self, falsy_value):
+        from src.agents.tool_gates import _pred_obs_plateau
+
+        turns = [
+            self._obs_ns(
+                thoughts="Recorded observation 'ignored' = 99 (point #1, event age 1m)",
+                task_for_agent={"obs_name": "err_count", "obs_value": falsy_value},
+            ),
+            self._obs_dict(
+                thoughts=None,
+                task_for_agent={"obs_name": "err_count", "obs_value": falsy_value},
+            ),
+            self._obs_ns(
+                thoughts="non-matching prose",
+                task_for_agent={"obs_name": "err_count", "obs_value": str(falsy_value)},
+            ),
+        ]
+        assert _pred_obs_plateau(_ctx(conversation=turns)) is True
+
+    def test_obs_plateau_distinguishes_units_10ms_vs_10s(self):
+        from src.agents.tool_gates import _pred_obs_plateau
+
+        prose = "Recorded observation 'latency' = 10 ms (point #1, event age 1m)"
+        turns = [
+            self._obs_ns(thoughts=prose, task_for_agent={"obs_name": "latency", "obs_value": "10 ms"}),
+            self._obs_dict(thoughts=prose, task_for_agent={"obs_name": "latency", "obs_value": "10 s"}),
+            self._obs_ns(thoughts=prose, task_for_agent={"obs_name": "latency", "obs_value": "10 ms"}),
+        ]
+        assert _pred_obs_plateau(_ctx(conversation=turns)) is False
+
+    def test_obs_plateau_mixed_legacy_regex_and_structured_streak(self):
+        from src.agents.tool_gates import _pred_obs_plateau
+
+        turns = [
+            self._obs_ns(
+                thoughts="Recorded observation 'pipeline_duration_m' = 31 (point #1, event age 10m)",
+                task_for_agent=None,
+            ),
+            self._obs_ns(
+                thoughts="non-matching structured turn",
+                task_for_agent={"obs_name": "pipeline_duration_m", "obs_value": "31"},
+            ),
+            self._obs_dict(
+                thoughts=None,
+                task_for_agent={"obs_name": "pipeline_duration_m", "obs_value": "31"},
+            ),
+        ]
+        assert _pred_obs_plateau(_ctx(conversation=turns)) is True
+
+    def test_extract_accepted_domain_prefers_task_for_agent_with_regex_fallback(self):
+        from src.agents.brain import _extract_accepted_domain
+
+        # Triage turn: structured overrides contradictory prose
+        triage_struct = SimpleNamespace(
+            action="triage", waitingFor=None,
+            thoughts="Cynefin: COMPLEX. reasoning", evidence=None,
+            taskForAgent={"domain": "clear"},
+        )
+        assert _extract_accepted_domain(triage_struct, None) == "clear"
+
+        # Nudge (tool_result) turn: structured overrides contradictory prose
+        nudge_struct = SimpleNamespace(
+            action="tool_result", waitingFor="classify_event",
+            thoughts=None, evidence="Domain locked: CLEAR. proceed",
+            taskForAgent={"domain": "chaotic"},
+        )
+        assert _extract_accepted_domain(nudge_struct, None) == "chaotic"
+
+        # Legacy fallback when taskForAgent lacks domain
+        triage_legacy = SimpleNamespace(
+            action="triage", waitingFor=None,
+            thoughts="Cynefin: COMPLICATED. legacy", evidence=None,
+            taskForAgent={},
+        )
+        assert _extract_accepted_domain(triage_legacy, None) == "complicated"
+
+        nudge_legacy = SimpleNamespace(
+            action="tool_result", waitingFor="classify_event",
+            thoughts=None, evidence="Domain set: COMPLEX. legacy",
+            taskForAgent=None,
+        )
+        assert _extract_accepted_domain(nudge_legacy, None) == "complex"
+
+        # Gate rejection stays None even if taskForAgent has domain
+        rejected = SimpleNamespace(
+            action="tool_result", waitingFor="classify_event",
+            thoughts=None, evidence="[GATE] classify_event rejected",
+            taskForAgent={"domain": "clear"},
+        )
+        assert _extract_accepted_domain(rejected, None) is None
+
+    def test_extract_accepted_phase_prefers_task_for_agent_with_regex_fallback(self):
+        from src.agents.brain import _extract_accepted_phase
+
+        # Confirmed branch: structured overrides prose
+        confirmed_struct = SimpleNamespace(
+            action="phase", waitingFor="set_phase",
+            thoughts="Phase: DISPATCH (confirmed). reasoning", evidence=None,
+            taskForAgent={"phase": "verify"},
+        )
+        assert _extract_accepted_phase(confirmed_struct, None) == "verify"
+
+        # Transition branch: structured overrides prose
+        transition_struct = SimpleNamespace(
+            action="phase", waitingFor="set_phase",
+            thoughts="Phase: ESCALATE. reasoning", evidence=None,
+            taskForAgent={"phase": "close"},
+        )
+        assert _extract_accepted_phase(transition_struct, None) == "close"
+
+        # Legacy fallback when taskForAgent lacks phase (lowercase matches _resolve_phase allowlist)
+        legacy_phase = SimpleNamespace(
+            action="phase", waitingFor="set_phase",
+            thoughts="Phase: dispatch. legacy", evidence=None,
+            taskForAgent={},
+        )
+        assert _extract_accepted_phase(legacy_phase, None) == "dispatch"
+
+        # Non-phase action stays None
+        rejected = SimpleNamespace(
+            action="tool_result", waitingFor="set_phase",
+            thoughts="Phase: CLOSE", evidence=None,
+            taskForAgent={"phase": "close"},
+        )
+        assert _extract_accepted_phase(rejected, None) is None
+
+
+
