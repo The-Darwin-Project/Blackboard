@@ -102,35 +102,21 @@ docs/architecture.md
 ui/src/testUtils/**
 ui/src/testSetup.ts
 
-# UI dev-only mock fixtures & dev harness (VMER-2725 PR 3)
-ui/src/components/ops/MockConversationFeed.tsx
+# React JSX component views (.tsx), dev mocks & static UI constants
+# (Keeps TypeScript logic/contracts: ui/src/api/**, ui/src/hooks/**, ui/src/contexts/**,
+# ui/src/lib/**, ui/src/utils/*.ts, ui/src/components/**/*.ts, App.tsx, main.tsx;
+# note: .tsx Cortex render controllers such as PhysicsController/HullLayerController/WebGLContextGuard
+# are intentionally excluded alongside other JSX views while lensAnimator.ts/graphMerge.ts stay indexed)
+ui/src/components/*.tsx
+ui/src/components/**/*.tsx
+ui/src/constants/**
 ui/src/components/ops/mockData.ts
 ui/src/components/cortex/mockCortexData.ts
-ui/src/components/cortex/CortexDevPage.tsx
+ui/src/components/cortex/cortex-constants.ts
+ui/src/components/cortex/NodeDiamondProgram.ts
+ui/src/components/graph/constants.ts
 
-# Non-architectural shell wrappers, static prose/SVG/shader chrome & ANSI util (VMER-2725 PR 4)
+# Non-architectural shell wrappers & XML prompt templates
 gemini-sidecar/*.sh
 gemini-sidecar/git-credential-darwin
-ui/src/components/GuidePage.tsx
-ui/src/components/LoginPage.tsx
-ui/src/components/SourceIcon.tsx
-ui/src/constants/colors.ts
-ui/src/components/cortex/BrainCore.tsx
-ui/src/components/cortex/CortexHeartbeat.tsx
-ui/src/components/cortex/NodeDiamondProgram.ts
-ui/src/utils/stripAnsi.ts
-
-# Non-architectural static constants, canvas chrome & XML prompt templates (VMER-2548)
-ui/src/components/cortex/cortex-constants.ts
-ui/src/components/cortex/PulseEffectsOverlay.tsx
 src/observers/nightwatcher_prompt.py
-
-# Non-architectural UI leaf components, browser utilities & constants (VMER-3180)
-ui/src/components/workspace/WorkspaceEmptyState.tsx
-ui/src/components/cortex/NavigationControls.tsx
-ui/src/components/cortex/PulseTimeline.tsx
-ui/src/utils/clipboard.ts
-ui/src/utils/imageResize.ts
-ui/src/utils/formatTokens.ts
-ui/src/utils/eventFormat.ts
-ui/src/components/graph/constants.ts
