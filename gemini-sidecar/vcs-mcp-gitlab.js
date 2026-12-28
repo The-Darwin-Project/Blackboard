@@ -14,7 +14,7 @@ function getGitlabAgent(origin) {
   const insecureFlag = (process.env.GITLAB_INSECURE_TLS || '').trim();
   if (/^(?:false|0|no|off)$/i.test(sslVerify)) throw new Error('GITLAB_SSL_VERIFY must be a CA bundle path or true, not false');
   const strictEnv = /^(?:true|1|yes|on)$/i.test(sslVerify);
-  const caPath = strictEnv ? '' : (process.env.GITLAB_CA_CERT_PATH || sslVerify).trim();
+  const caPath = (process.env.GITLAB_CA_CERT_PATH || '').trim() || (strictEnv ? '' : sslVerify);
   const strict = strictEnv || /^(?:false|0|no|off)$/i.test(insecureFlag);
   const key = `${origin}|${caPath}|${strict}`;
   if (_scopedAgent && _agentKey === key) return _scopedAgent;

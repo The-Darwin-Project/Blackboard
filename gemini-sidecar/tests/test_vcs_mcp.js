@@ -983,4 +983,42 @@ describe('DarwinVCS GitLab host-scoped TLS client (vcs-mcp-gitlab.js, T-11, T-13
       });
     }
   });
+
+  it('honors GITLAB_CA_CERT_PATH both alone and combined with GITLAB_SSL_VERIFY=true (and trims whitespace)', { skip: !opensslOk }, async () => {
+    const caCertPath = path.join(tmpDir, 'cert.pem');
+    const token = glTok('CaCertPrecedence00');
+    glHandler = (_entry, _req, res) => {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify([{ id: 1, author: { username: 'bot' }, body: 'ok', created_at: '2026-01-03T00:00:00Z', system: false }]));
+    };
+    for (const envOverrides of [
+      { GITLAB_CA_CERT_PATH: caCertPath, GITLAB_SSL_VERIFY: undefined },
+      { GITLAB_CA_CERT_PATH: caCertPath, GITLAB_SSL_VERIFY: 'true' },
+      { GITLAB_CA_CERT_PATH: `  ${caCertPath}  `, GITLAB_SSL_VERIFY: 'true' },
+    ]) {
+      await withEnv({
+        GITLAB_HOST: `https://[::1]:${glServer.port}`,
+        GITLAB_TOKEN: token,
+        GITLAB_INSECURE_TLS: undefined,
+        ...envOverrides,
+      }, async () => {
+        const { handleToolCall } = freshRequire(VCS_MCP_PATH);
+        const res = await handleToolCall('list_mr_notes', { project_id: 'g/p', mr_iid: 1 });
+        assert.notEqual(res.isError, true, `expected success for ${JSON.stringify(envOverrides)}: ${parseToolText(res)}`);
+      });
+    }
+    await withEnv({
+      GITLAB_HOST: `https://[::1]:${glServer.port}`,
+      GITLAB_TOKEN: token,
+      GITLAB_CA_CERT_PATH: '   ',
+      GITLAB_SSL_VERIFY: 'true',
+      GITLAB_INSECURE_TLS: undefined,
+    }, async () => {
+      const { handleToolCall } = freshRequire(VCS_MCP_PATH);
+      const res = await handleToolCall('list_mr_notes', { project_id: 'g/p', mr_iid: 1 });
+      assert.equal(res.isError, true, 'whitespace-only GITLAB_CA_CERT_PATH with GITLAB_SSL_VERIFY=true must reject self-signed cert');
+      assert.doesNotMatch(parseToolText(res), /ENOENT/);
+      assert.match(parseToolText(res), /self[- ]signed|unable to verify|DEPTH_ZERO_SELF_SIGNED_CERT/i);
+    });
+  });
 });

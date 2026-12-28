@@ -120,11 +120,6 @@ ui/src/components/graph/constants.ts
 gemini-sidecar/*.sh
 gemini-sidecar/git-credential-darwin
 src/observers/nightwatcher_prompt.py
-# Non-architectural UI browser utilities (VMER-3180)
-ui/src/utils/clipboard.ts
-ui/src/utils/imageResize.ts
-ui/src/utils/formatTokens.ts
-ui/src/utils/eventFormat.ts
 
 # Non-architectural DarwinVCS internal HTTP/guard leaf helpers (entrypoint vcs-mcp.js stays indexed)
 gemini-sidecar/vcs-mcp-guard.js

@@ -506,7 +506,7 @@ describe('Step 7 (T-12, T-13): merge-guard.js, claude-guard.js & validate-mutati
     const fileRes = mg.classifyTool('mcp__GitHub__create_or_update_file', { owner: 'org', repo: 'r', branch: 'feat/test', path: 'openapi.yaml', content: openapiContent });
     assert.equal(fileRes.guard, false, `create_or_update_file must not false-positive as git_merge: ${JSON.stringify(fileRes)}`);
     assert.equal(fileRes.guardCategory, null);
-    const branchRes = mg.classifyTool('mcp__GitHub__create_branch', { owner: 'org', repo: 'r', branch: 'ready' });
+    const branchRes = mg.classifyTool('mcp__GitHub__create_branch', { owner: 'org', repo: 'r', branch: '/ready' });
     assert.equal(branchRes.guard, false, `create_branch must not false-positive as git_merge: ${JSON.stringify(branchRes)}`);
     assert.equal(branchRes.guardCategory, null);
     const issueWriteRes = mg.classifyTool('mcp__GitHub__issue_write', { owner: 'org', repo: 'r', body: '/lgtm' });
