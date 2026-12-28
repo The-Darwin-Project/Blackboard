@@ -53,18 +53,19 @@ async function getPrSummary(args) {
   const explicitSha = args.head_sha !== undefined ? assertSha(args.head_sha) : null;
   const base = repoBase(args);
   const pr = await ghReq(args.owner, `${base}/pulls/${n}`);
-  const sha = explicitSha || assertSha(pr?.head?.sha);
+  const sha = assertSha(pr?.head?.sha);
+  if (explicitSha && explicitSha.toLowerCase() !== sha.toLowerCase()) throw new Error('head_sha mismatch with live PR HEAD');
   const [checks, status] = await Promise.all([
     ghReq(args.owner, `${base}/commits/${sha}/check-runs?per_page=100`),
-    ghReq(args.owner, `${base}/commits/${sha}/status`),
+    ghReq(args.owner, `${base}/commits/${sha}/status?per_page=100`),
   ]);
-  const runs = checks.check_runs || [], totalRuns = checks.total_count ?? runs.length;
+  const runs = checks.check_runs || [], statuses = status.statuses || [];
   return {
     number: pr.number, title: pr.title, state: pr.state, draft: pr.draft, mergeable: pr.mergeable,
     head_sha: sha, head_ref: pr.head?.ref, base_ref: pr.base?.ref, html_url: pr.html_url,
     check_runs: runs.map((c) => ({ name: c.name, status: c.status, conclusion: c.conclusion })),
-    check_runs_total_count: totalRuns, check_runs_truncated: (checks.total_count || 0) > runs.length,
-    status: { state: status.state, total_count: status.total_count, statuses: status.statuses || [] },
+    check_runs_total_count: checks.total_count ?? runs.length, check_runs_truncated: (checks.total_count || 0) > runs.length,
+    status: { state: status.state, total_count: status.total_count, truncated: (status.total_count || 0) > statuses.length, statuses },
   };
 }
 async function listPrComments(args) {

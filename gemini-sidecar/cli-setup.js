@@ -334,7 +334,7 @@ function registerMCPsAndHooks(settings, cli) {
     settings.hooks.PreToolUse = [{ matcher: '', hooks: [{ type: 'http', url: `${hookUrl}/hooks/pre-tool-use`, timeout: 10 }] }];
     settings.hooks.Stop = [{ hooks: [{ type: 'http', url: `${hookUrl}/hooks/stop`, timeout: 5 }] }];
     settings.hooks.SessionStart = [{ matcher: '', hooks: [{ type: 'http', url: `${hookUrl}/hooks/session-start`, timeout: 10 }] }];
-    console.log(`MCPs (TeamChat + Blackboard + Journal) + hooks registered for ${cli} (role=${role}, peer=${peerPort || 'none'})`);
+    console.log(`MCPs (TeamChat + Blackboard + Journal + VCS) + hooks registered for ${cli} (role=${role}, peer=${peerPort || 'none'})`);
 }
 
 /**

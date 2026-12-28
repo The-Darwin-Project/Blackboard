@@ -976,7 +976,7 @@ const apiShellGuard = (bin, rest, assigned = []) => evaluateApiCall(bin, rest, a
 // Shared VCS quick-action / Prow command guard (imported by vcs-mcp-guard.js).
 const VCS_LINE_SEP_RE = /[\u2028\u2029\u0085\x0b\x0c]/g;
 const VCS_INVISIBLE_RE = /[\x00-\x08\x0e-\x1f\x7f-\x84\x86-\x9f\u00ad\u034f\u061c\u180b-\u180e\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufe00-\ufe0f\ufeff\u{e0000}-\u{e007f}\u{e0100}-\u{e01ef}]/gu;
-const UNSAFE_VCS_CMD_RE = /(?:^|[\r\n])[^\S\r\n]*\/(?:merge|auto_merge|approve|unapprove|submit_review[^\S\r\n]+approve|lgtm|ok-to-test|hold[^\S\r\n]+cancel|remove-hold|unhold|override|rebase|close|reopen|ready|draft|target_branch|cherry[_-]?pick)(?![A-Za-z0-9_-])/i;
+const UNSAFE_VCS_CMD_RE = /(?:^|[\r\n])[^\S\r\n]*\/(?:merge|auto_merge|approve|unapprove|submit_review\s+approve|lgtm|ok-to-test|hold\s+cancel|remove-hold|unhold|override|rebase|close|reopen|ready|draft|target_branch|cherry[_-]?pick)(?![A-Za-z0-9_-])/i;
 const MAX_VCS_STR_LEN = 65536;
 const MAX_VCS_DEPTH = 8;
 

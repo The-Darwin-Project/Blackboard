@@ -37,6 +37,9 @@ const ALLOWED_TEXT_CASES = [
   '@staticmethod',
   '@pytest.mark',
   '/merge-status',
+  '/hold',
+  'note /hold\ncancel',
+  'note /submit_review\napprove',
   '[nit] fix',
   '[link](https://example.com)',
   '"quote"',
@@ -50,10 +53,15 @@ const BLOCKED_TEXT_CASES = [
   '/approve',
   '/unapprove',
   '/submit_review approve',
+  '/submit_review\napprove',
   '/submit_review\u2002approve',
   '/lgtm',
   '/ok-to-test',
   '/hold cancel',
+  '/hold\ncancel',
+  '/hold\r\ncancel',
+  '/hold\rcancel',
+  '/hold\fcancel',
   '/hold\t\u00a0cancel',
   '/remove-hold',
   '\u3000/remove-hold',
@@ -491,6 +499,18 @@ describe('Step 7 (T-12, T-13): merge-guard.js, claude-guard.js & validate-mutati
     assert.equal(listReviews.guard, false);
     assert.equal(listReviews.readok, true);
     assert.equal(listReviews.guardCategory, null);
+  });
+
+  it('Given non-discussion GitHub write tools vs issue_write (M1), When classified, Then file/branch writes avoid git_merge while issue_write /lgtm is guarded', () => {
+    const openapiContent = 'paths:\n  /ready:\n    get: {}\n' + 'x'.repeat(70000);
+    const fileRes = mg.classifyTool('mcp__GitHub__create_or_update_file', { owner: 'org', repo: 'r', branch: 'feat/test', path: 'openapi.yaml', content: openapiContent });
+    assert.equal(fileRes.guard, false, `create_or_update_file must not false-positive as git_merge: ${JSON.stringify(fileRes)}`);
+    assert.equal(fileRes.guardCategory, null);
+    const branchRes = mg.classifyTool('mcp__GitHub__create_branch', { owner: 'org', repo: 'r', branch: 'ready' });
+    assert.equal(branchRes.guard, false, `create_branch must not false-positive as git_merge: ${JSON.stringify(branchRes)}`);
+    assert.equal(branchRes.guardCategory, null);
+    const issueWriteRes = mg.classifyTool('mcp__GitHub__issue_write', { owner: 'org', repo: 'r', body: '/lgtm' });
+    assert.deepEqual(issueWriteRes, { guard: true, readok: false, guardCategory: 'git_merge' });
   });
 });
 

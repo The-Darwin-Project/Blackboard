@@ -72,6 +72,7 @@ Before merging, perform these pre-merge checks IN ORDER:
    If the pipeline/checks are from an older commit, or status is `pending`/`running`/`failed`, do NOT merge. Report the state to FRIDAY.
 3. **CI bot comments**: Read the last 5 MR/PR notes/comments (`DarwinVCS` `list_mr_notes` / `list_pr_comments`). If any CI bot comment contains `CAUTION`, `error`, `Pending approval`, or `waiting for /ok-to-test`, do NOT merge. Report the CI warning to FRIDAY.
 4. **Merge status**: Confirm merge readiness (`merge_status == can_be_merged` on GitLab; `mergeable` clean on GitHub).
+- If `truncated: true` is returned by `list_pr_comments`, `list_mr_notes`, or `get_pr_summary` (`check_runs_truncated` / `status.truncated`), paginate (`page=2`, ...) before clearing a merge gate.
 
 Only merge when ALL checks pass.
 

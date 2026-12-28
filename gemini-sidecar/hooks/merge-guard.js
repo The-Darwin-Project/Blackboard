@@ -1807,7 +1807,8 @@ const READ_VERBS = new Set(['get', 'list', 'read', 'search', 'view', 'find', 'fe
   'log', 'logs', 'events', 'trace', 'diff', 'summary', 'stats', 'lint', 'contributors', 'count', 'compare', 'snapshot']);
 // PR/MR discussion, not code mutation. `review` is deliberately NOT here: *_review_write can APPROVE/submit reviews.
 const SAFE_TOKENS = new Set(['comment', 'note', 'reply']);
-const VCS_TEXT_WRITE = new Set(['comment', 'note', 'reply', 'review', 'create', 'update', 'edit', 'open', 'submit']);
+const VCS_TEXT_WRITE = new Set(['comment', 'note', 'reply', 'review', 'create', 'update', 'edit', 'open', 'submit', 'write']);
+const VCS_NON_DISCUSSION = new Set(['file', 'files', 'branch', 'branches', 'commit', 'commits', 'ref', 'refs', 'tag', 'tags', 'tree', 'blob', 'blobs', 'repo', 'repository', 'fork', 'release', 'workflow', 'secret', 'variable']);
 const HARD_WRITE = new Set(['delete', 'remove', 'merge', 'push', 'revoke', 'destroy', 'drop', 'publish', 'transfer', 'archive', 'fork', 'assign']);
 const WRITE = new Set(['create', 'update', 'write', 'set', 'add', 'run', 'sync', 'trigger', 'cancel', 'retry', 'close', 'reopen',
   'approve', 'upload', 'login', 'bootstrap', 'import', 'edit', 'save', 'amend', 'rebase', 'subscribe', 'unsubscribe', 'send',
@@ -2042,7 +2043,7 @@ function classifyTool(name, args) {
   // ("list_merge_requests") or the call is a read verb.
   const act = tokens.filter((t, i) => !PREFIX_TOKENS.has(t)
     && !(/^(auto)?merge[sd]?$/.test(t) && (readFirst || /^requests?$/.test(tokens[i + 1] || ''))));
-  if (isVcsServer && (act.some((t) => SAFE_TOKENS.has(t)) || (!readFirst && act.some((t) => VCS_TEXT_WRITE.has(t))) || /^(?:post_pr_comment|reply_to_review_comment|post_mr_note)$/i.test(toolPart)) && argsHasUnsafeVcsCommand(args)) {
+  if (isVcsServer && (act.some((t) => SAFE_TOKENS.has(t)) || (!readFirst && act.some((t) => VCS_TEXT_WRITE.has(t)) && !act.some((t) => VCS_NON_DISCUSSION.has(t))) || /^(?:post_pr_comment|reply_to_review_comment|post_mr_note)$/i.test(toolPart)) && argsHasUnsafeVcsCommand(args)) {
     return { guard: true, readok: false, guardCategory: 'git_merge' };
   }
 

@@ -559,7 +559,7 @@ describe('DarwinVCS GitHub multi-org client (vcs-mcp-github.js, T-11, T-13)', ()
       } else if (entry.url.includes('/check-runs')) {
         res.end(JSON.stringify({ total_count: 150, check_runs: [{ name: 'ci', conclusion: 'success' }] }));
       } else if (entry.url.includes('/status')) {
-        res.end(JSON.stringify({ state: 'success', statuses: [{ context: 'gate', state: 'success' }] }));
+        res.end(JSON.stringify({ state: 'success', total_count: 105, statuses: [{ context: 'gate', state: 'success' }] }));
       } else if (entry.url.includes('/issues/') && entry.url.includes('/comments')) {
         res.end(JSON.stringify([{ id: 10, user: { login: 'alice' }, body: 'Looks good', created_at: '2026-01-01T00:00:00Z', updated_at: '2026-01-01T00:00:00Z' }]));
       } else if (entry.url.includes('/pulls/') && entry.url.includes('/comments')) {
@@ -579,10 +579,19 @@ describe('DarwinVCS GitHub multi-org client (vcs-mcp-github.js, T-11, T-13)', ()
       assert.equal(data.check_runs_total_count, 150);
       assert.equal(data.check_runs_truncated, true);
       assert.ok(data.status, 'get_pr_summary must include commit status');
+      assert.equal(data.status.total_count, 105);
+      assert.equal(data.status.truncated, true);
       assert.ok(requests.length >= 3, 'expected PR + check-runs + status calls');
       assert.ok(requests.every((r) => r.auth === `Bearer ${ghTok('ghs', 'OrgAToken111111111')}`));
       assert.ok(requests.some((r) => r.url.includes(`/commits/${VALID_SHA}/check-runs?per_page=100`)));
-      assert.ok(requests.some((r) => r.url.includes(`/commits/${VALID_SHA}/status`)));
+      assert.ok(requests.some((r) => r.url.includes(`/commits/${VALID_SHA}/status?per_page=100`)));
+
+      requests.length = 0;
+      const mismatch = await handleToolCall('get_pr_summary', { owner: 'Org-A', repo: 'repo-1', pull_number: 42, head_sha: 'b'.repeat(40) });
+      assert.equal(mismatch.isError, true, 'mismatched head_sha must be rejected');
+      assert.match(parseToolText(mismatch), /head_sha mismatch/i);
+      const matchedUpper = await handleToolCall('get_pr_summary', { owner: 'Org-A', repo: 'repo-1', pull_number: 42, head_sha: VALID_SHA.toUpperCase() });
+      assert.notEqual(matchedUpper.isError, true, 'matching uppercase head_sha must succeed');
 
       requests.length = 0;
       const comments = await handleToolCall('list_pr_comments', { owner: 'org-b', repo: 'repo-2', pull_number: 7, per_page: 1, page: 2 });
@@ -957,6 +966,20 @@ describe('DarwinVCS GitLab host-scoped TLS client (vcs-mcp-gitlab.js, T-11, T-13
         const res = await handleToolCall('list_mr_notes', { project_id: 'g/p', mr_iid: 1 });
         assert.equal(res.isError, true);
         assert.match(parseToolText(res), /GITLAB_SSL_VERIFY/);
+      });
+    }
+    for (const envOverrides of [
+      { GITLAB_SSL_VERIFY: 'true', GITLAB_INSECURE_TLS: undefined },
+      { GITLAB_SSL_VERIFY: '1', GITLAB_INSECURE_TLS: undefined },
+      { GITLAB_SSL_VERIFY: undefined, GITLAB_INSECURE_TLS: 'False' },
+      { GITLAB_SSL_VERIFY: undefined, GITLAB_INSECURE_TLS: '0' },
+    ]) {
+      await withEnv({ GITLAB_HOST: `https://[::1]:${glServer.port}`, GITLAB_TOKEN: glTok('SslStrictTest0000'), GITLAB_CA_CERT_PATH: undefined, ...envOverrides }, async () => {
+        const { handleToolCall } = freshRequire(VCS_MCP_PATH);
+        const res = await handleToolCall('list_mr_notes', { project_id: 'g/p', mr_iid: 1 });
+        assert.equal(res.isError, true, `expected TLS rejection for ${JSON.stringify(envOverrides)}`);
+        assert.doesNotMatch(parseToolText(res), /ENOENT/);
+        assert.match(parseToolText(res), /self[- ]signed|unable to verify|DEPTH_ZERO_SELF_SIGNED_CERT/i);
       });
     }
   });

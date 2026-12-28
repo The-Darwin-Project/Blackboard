@@ -390,7 +390,7 @@ RUN mkdir -p /home/default/.claude/skills && \
 COPY agents/ /home/default/.claude/agents/
 COPY hooks/validate-reviewer-bash.sh /app/hooks/validate-reviewer-bash.sh
 RUN chmod +x /app/hooks/validate-reviewer-bash.sh && \
-    bash -n /app/hooks/common-patterns.sh /app/hooks/validate-mutations.sh /app/hooks/validate-reviewer-bash.sh
+    for f in /app/hooks/common-patterns.sh /app/hooks/validate-mutations.sh /app/hooks/validate-reviewer-bash.sh; do bash -n "$f" || exit 1; done
 
 # Native Claude Code permission files (engine-enforced permissions.deny), applied per-role
 # via --settings in cli-executor.js -- NOT baked into a shared ~/.claude/settings.json, since

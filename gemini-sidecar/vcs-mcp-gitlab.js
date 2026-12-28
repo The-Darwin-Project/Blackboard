@@ -10,15 +10,16 @@ const { assertProjectId, assertPosInt, validateCommentBody, redactTokens, safeRe
 let _agentKey = '', _scopedAgent = null;
 
 function getGitlabAgent(origin) {
-  const sslVerify = process.env.GITLAB_SSL_VERIFY || '';
-  if (/^(?:false|0|no|off)$/i.test(sslVerify.trim())) throw new Error('GITLAB_SSL_VERIFY must be a CA bundle path, not a boolean');
-  const caPath = process.env.GITLAB_CA_CERT_PATH || sslVerify;
-  const insecureFlag = process.env.GITLAB_INSECURE_TLS || '';
-  const key = `${origin}|${caPath}|${insecureFlag}`;
+  const sslVerify = (process.env.GITLAB_SSL_VERIFY || '').trim();
+  const insecureFlag = (process.env.GITLAB_INSECURE_TLS || '').trim();
+  if (/^(?:false|0|no|off)$/i.test(sslVerify)) throw new Error('GITLAB_SSL_VERIFY must be a CA bundle path or true, not false');
+  const strictEnv = /^(?:true|1|yes|on)$/i.test(sslVerify);
+  const caPath = strictEnv ? '' : (process.env.GITLAB_CA_CERT_PATH || sslVerify).trim();
+  const strict = strictEnv || /^(?:false|0|no|off)$/i.test(insecureFlag);
+  const key = `${origin}|${caPath}|${strict}`;
   if (_scopedAgent && _agentKey === key) return _scopedAgent;
   if (caPath) _scopedAgent = new https.Agent({ ca: fs.readFileSync(caPath, 'utf8'), rejectUnauthorized: true });
-  else if (insecureFlag === 'false') _scopedAgent = new https.Agent({ rejectUnauthorized: true });
-  else _scopedAgent = new https.Agent({ rejectUnauthorized: false });
+  else _scopedAgent = new https.Agent({ rejectUnauthorized: strict });
   _agentKey = key;
   return _scopedAgent;
 }
