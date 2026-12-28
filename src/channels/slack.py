@@ -98,6 +98,7 @@ _INTERNAL_TURNS = frozenset(
         ("brain", "plan"),
         ("system", "notification"),
         ("system", "steering"),
+        ("system", "restart_resume"),
         ("jarvis", "message"), ("jarvis", "evidence"), ("jarvis", "insight"),
         ("dispatcher", "acknowledge"), ("dispatcher", "connected"),
         ("dispatcher", "paused"), ("dispatcher", "failed"),
@@ -172,6 +173,7 @@ class SlackChannel:
         self._thinking_msg: dict[str, tuple[str, str]] = {}  # event_id -> (channel, msg_ts)
         self._dm_context: dict[str, dict] = {}  # event_id -> {channel, thread_ts, user_id, team_id, _last_status_at}
         self._quiet_events: set[str] = set()  # events from @mention -- suppress noise, show only results
+        self._quiet_cache: dict[str, bool] = {}  # negative-only L1 cache for Redis quiet-mode misses
 
         # Tool-driven progress messages (DM only, feature-flagged)
         self._progress_ts: dict[str, str] = {}  # event_id -> Slack message ts
@@ -434,8 +436,9 @@ class SlackChannel:
             title_source="fallback",
             **tenant_kw,
         )
-        if getattr(event_doc, "id", None) in self._quiet_events:
-            self._quiet_events.add(new_event_id)
+        parent_event_id = getattr(event_doc, "id", None)
+        if parent_event_id and await self._is_quiet_event(parent_event_id):
+            await self._mark_quiet_event(new_event_id)
         try:
             spawn_event_namer_task(self._blackboard, self._brain, new_event_id, text, "slack")
         except Exception as e:
@@ -886,7 +889,7 @@ class SlackChannel:
         except Exception as e:
             logger.warning("Failed to spawn event namer task for %s: %s", event_id, e)
         await self._blackboard.set_slack_mapping(channel, thread_ts, event_id)
-        self._quiet_events.add(event_id)
+        await self._mark_quiet_event(event_id)
         await self._safe_react(client, channel, event_ts, "brain")
         logger.info(f"Slack @mention: event {event_id} (quiet) by {user_id} in thread {thread_ts}")
 
@@ -1509,12 +1512,82 @@ class SlackChannel:
     # Unified Block Kit router for all thread types.
     # =========================================================================
 
+    def _get_quiet_events(self) -> set[str]:
+        quiet_events = getattr(self, "_quiet_events", None)
+        if quiet_events is None:
+            quiet_events = set()
+            self._quiet_events = quiet_events
+        return quiet_events
+
+    def _get_quiet_cache(self) -> dict[str, bool]:
+        quiet_cache = getattr(self, "_quiet_cache", None)
+        if quiet_cache is None:
+            quiet_cache = {}
+            self._quiet_cache = quiet_cache
+        return quiet_cache
+
+    def _quiet_ttl(self) -> int:
+        raw_ttl = getattr(self._blackboard, "SLACK_MAPPING_TTL", 86400)
+        if isinstance(raw_ttl, int) and not isinstance(raw_ttl, bool) and raw_ttl > 0:
+            return raw_ttl
+        return 86400
+
+    async def _is_quiet_event(self, event_id: str, is_dm: bool = False) -> bool:
+        if is_dm or not event_id:
+            return False
+        quiet_events = self._get_quiet_events()
+        quiet_cache = self._get_quiet_cache()
+        if event_id in quiet_events:
+            return True
+        if quiet_cache.get(event_id) is False:
+            return False
+        redis = getattr(self._blackboard, "redis", None)
+        if redis is None:
+            return False
+        try:
+            raw = await redis.get(f"darwin:slack:quiet:{event_id}")
+        except Exception as exc:
+            logger.debug("Redis quiet-mode GET failed for %s: %s", event_id, exc)
+            return False
+        if raw in (b"1", "1"):
+            quiet_events.add(event_id)
+            quiet_cache.pop(event_id, None)
+            return True
+        if len(quiet_cache) >= 4096:
+            quiet_cache.clear()
+        quiet_cache[event_id] = False
+        return False
+
+    async def _mark_quiet_event(self, event_id: str) -> None:
+        if not event_id:
+            return
+        self._get_quiet_events().add(event_id)
+        self._get_quiet_cache().pop(event_id, None)
+        redis = getattr(self._blackboard, "redis", None)
+        if redis is not None:
+            try:
+                await redis.set(f"darwin:slack:quiet:{event_id}", "1", ex=self._quiet_ttl())
+            except Exception as exc:
+                logger.debug("Redis quiet-mode SET failed for %s: %s", event_id, exc)
+
+    async def _clear_quiet_event(self, event_id: str) -> None:
+        if not event_id:
+            return
+        self._get_quiet_events().discard(event_id)
+        self._get_quiet_cache().pop(event_id, None)
+        redis = getattr(self._blackboard, "redis", None)
+        if redis is not None:
+            try:
+                await redis.delete(f"darwin:slack:quiet:{event_id}")
+            except Exception as exc:
+                logger.debug("Redis quiet-mode DELETE failed for %s: %s", event_id, exc)
+
     async def broadcast_handler(self, message: dict) -> None:
         """Route Brain broadcasts to Block Kit path for all thread types."""
         msg_type = message.get("type")
         event_id = message.get("event_id", "")
         is_dm = await self._ensure_dm_context(event_id)
-        is_quiet = event_id in self._quiet_events
+        is_quiet = await self._is_quiet_event(event_id, is_dm=is_dm)
 
         if msg_type == "brain_thinking":
             if is_quiet:
@@ -1596,7 +1669,7 @@ class SlackChannel:
                 )
             self._dm_context.pop(event_id, None)
             self._thinking_msg.pop(event_id, None)
-            self._quiet_events.discard(event_id)
+            await self._clear_quiet_event(event_id)
             self._progress_locks.pop(event_id, None)
 
     # =========================================================================

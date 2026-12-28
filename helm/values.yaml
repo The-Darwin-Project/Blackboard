@@ -401,6 +401,9 @@ brain:
   streamTotalTimeoutSec: "1200" # Non-retryable outer runaway streaming sanity ceiling in seconds (LLM_STREAM_TOTAL_TIMEOUT_SEC)
   httpTimeoutSec: "1500" # Underlying Gemini SDK HTTP/aiohttp & X-Server-Timeout cap in seconds; must exceed streamTotalTimeoutSec (LLM_HTTP_TIMEOUT_SEC)
   streamSdkRetryAttempts: "1" # Per-stream SDK retry attempts in [1, 10] (LLM_STREAM_SDK_RETRY_ATTEMPTS; Brain owns outer retries)
+  resumeOnRestart: true # Resume eligible active events across Brain restarts instead of stale-closing (BRAIN_RESUME_ON_RESTART; code default "false"). Note: shutdown hardening (signal hook, intake latch, bounded stop, result preservation) is always active and not gated by this flag.
+  maxRestartResumes: "2" # Max total restart resumes per event lifetime before stale-closing (BRAIN_MAX_RESTART_RESUMES, clamped [1, 10])
+  resumeMaxAgeSec: "3600" # Max age in seconds since last non-resume activity to resume on restart (BRAIN_RESUME_MAX_AGE_SEC, clamped [60, 86400])
 # =============================================================================
 # GitHub App Configuration (for GitOps authentication)
 # =============================================================================

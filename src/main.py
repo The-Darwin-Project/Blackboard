@@ -29,6 +29,7 @@ from pathlib import Path
 from fastapi import Depends, FastAPI, Request, WebSocket
 from fastapi.staticfiles import StaticFiles
 
+from .brain_signal_hooks import install as install_shutdown_hooks, restore as restore_signal_handlers
 from .dependencies import set_agents, set_archivist, set_blackboard, set_brain, set_argocd_observer, set_infra_notify, set_kargo_observer, set_kg_store, set_pulse_tracker, set_registry_and_bridge
 from .models import HealthResponse
 from .routes import (
@@ -109,6 +110,7 @@ async def lifespan(app: FastAPI):
     Initializes Redis connection, Blackboard state, and agents on startup.
     Cleans up connections on shutdown.
     """
+    prev_handlers: dict[int, Any] = {}
     logger.info("Darwin Blackboard starting up...")
     
     # Initialize Redis connection
@@ -194,6 +196,7 @@ async def lifespan(app: FastAPI):
         )
         set_brain(brain)
         app.state.brain = brain
+        prev_handlers = install_shutdown_hooks(brain)
         aligner.set_wip_counter(brain.count_global_wip)
 
         # Dashboard WebSocket adapter (implements BroadcastPort)
@@ -296,7 +299,7 @@ async def lifespan(app: FastAPI):
             app.state.oidc_adapter = oidc_adapter
 
         # Headhunter close signal must exist before Brain startup cleanup runs stale closures
-        # (start_event_loop awaits _cleanup_stale_events first; Slack startup below may yield before Headhunter wiring).
+        # (start_event_loop runs below after all channels/observers/IAM/incident adapters start).
         headhunter_enabled = os.getenv("HEADHUNTER_ENABLED", "false").lower() == "true"
         gitlab_host = os.getenv("GITLAB_HOST", "")
         github_configured = (
@@ -323,10 +326,6 @@ async def lifespan(app: FastAPI):
                 incident_options[opt_key] = [v.strip() for v in raw.split(",") if v.strip()]
         set_incident_options(incident_options)
 
-        # Start Brain event loop
-        asyncio.create_task(brain.start_event_loop())
-        logger.info("Brain event loop started - WebSocket conversation queue active")
-        
         # === SLACK ACCESS GATE (OCP Group-based authorization) ===
         access_gate = None
         if os.getenv("SLACK_ACCESS_ENABLED", "false").lower() == "true":
@@ -350,7 +349,11 @@ async def lifespan(app: FastAPI):
             )
 
         # === IAM POSTGRES + REDIS L1 + OCP GROUP SYNC ===
-        await init_iam_lifespan(redis, access_gate=access_gate)
+        try:
+            await init_iam_lifespan(redis, access_gate=access_gate)
+        except BaseException:
+            restore_signal_handlers(prev_handlers)
+            raise
 
         # === SLACK CHANNEL ===
         # Bidirectional Slack integration via Socket Mode (conditional on env vars)
@@ -553,6 +556,10 @@ async def lifespan(app: FastAPI):
             logger.info("JenkinsObserver started")
         else:
             logger.info("JenkinsObserver disabled (JENKINS_OBSERVER_ENABLED=false)")
+
+        # Start Brain event loop (after channels, IAM, observers, and incident adapter)
+        asyncio.create_task(brain.start_event_loop())
+        logger.info("Brain event loop started - WebSocket conversation queue active")
     
         # === BACKFILL MISSED ARCHIVES (non-blocking, fire-and-forget) ===
         # Skipped when darwin-archivist owns archival (its sweeper/rebuilder converge instead).
@@ -572,6 +579,7 @@ async def lifespan(app: FastAPI):
     
     # Cleanup
     logger.info("Darwin Blackboard shutting down...")
+    restore_signal_handlers(prev_handlers)
     
     # Stop Brain event loop + close agent WebSocket connections
     if redis:

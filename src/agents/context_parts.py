@@ -852,6 +852,13 @@ def turn_to_parts(
             )
         else:
             text = f"[AGENT jarvis]: {raw}" if raw else "[AGENT jarvis]"
+    elif turn.actor == "system" and turn.action == "restart_resume":
+        raw = strip_xml_fences(turn.thoughts or turn.result or "")
+        if raw.startswith("[SYSTEM]:"):
+            raw = raw[len("[SYSTEM]:"):].lstrip()
+        elif raw.startswith("[SYSTEM]"):
+            raw = raw[len("[SYSTEM]"):].lstrip()
+        text = f"[SYSTEM]: {raw}" if raw else "[SYSTEM]"
     else:
         safe_actor = (
             strip_xml_fences(sanitize_prompt_text(turn.actor or "agent", max_len=PROMPT_NAME_MAX_LEN)).strip()

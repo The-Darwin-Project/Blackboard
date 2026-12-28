@@ -1192,3 +1192,45 @@ describe('TurnBubble & TurnAttachments safe viewer (T-6)', () => {
     expect(maliciousImages).toHaveLength(0);
   });
 });
+
+// =============================================================================
+// T-10: system.restart_resume compact RESUMED pill
+// =============================================================================
+describe('TurnBubble: system.restart_resume compact pill (T-10)', () => {
+  it('T-10a: Given a system.restart_resume turn with thoughts, When rendered, Then it displays a compact RESUMED pill instead of the generic actor card', () => {
+    const resumeMsg =
+      'Brain restarted while this event was active (resume 1/2). Inspect current event history first.';
+    renderTurnBubble({
+      actor: 'system',
+      action: 'restart_resume',
+      thoughts: resumeMsg,
+      status: 'processed',
+    });
+
+    expect(screen.queryByTestId('turn-bubble-card')).toBeNull();
+    expect(screen.getByText('RESUMED')).toBeInTheDocument();
+    expect(screen.getByText(resumeMsg)).toBeInTheDocument();
+    for (const title of ['Sent', 'Delivered', 'Evaluated', 'Executed']) {
+      expect(screen.queryByTitle(title)).toBeNull();
+    }
+  });
+
+  it('T-10b: Given a system.restart_resume turn with empty or undefined thoughts, When rendered, Then it still renders the compact RESUMED pill cleanly', () => {
+    const { unmount } = renderTurnBubble({
+      actor: 'system',
+      action: 'restart_resume',
+      thoughts: '',
+    });
+    expect(screen.queryByTestId('turn-bubble-card')).toBeNull();
+    expect(screen.getByText('RESUMED')).toBeInTheDocument();
+    unmount();
+
+    renderTurnBubble({
+      actor: 'system',
+      action: 'restart_resume',
+      thoughts: undefined,
+    });
+    expect(screen.queryByTestId('turn-bubble-card')).toBeNull();
+    expect(screen.getByText('RESUMED')).toBeInTheDocument();
+  });
+});

@@ -217,6 +217,7 @@ class TestTaskTokenPortAndFitness:
             "renew",
             "revoke",
             "revoke_event",
+            "revoke_event_tasks",
             "mint_reg_nonce",
             "consume_reg_nonce",
             "mint_reconnect",

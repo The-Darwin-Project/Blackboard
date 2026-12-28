@@ -2500,6 +2500,9 @@ class TestRound3ReviewRegressions:
                 async def revoke_event(self, event_id: str) -> None:
                     await drv.adapter.revoke_event(event_id)
 
+                async def revoke_event_tasks(self, event_id: str) -> int:
+                    return (await drv.adapter.revoke_event_tasks(event_id)) or 0
+
                 async def mint_reg_nonce(self, event_id: str, role: str) -> str:
                     return await drv.adapter.mint_reg_nonce(event_id, role)
 
