@@ -333,6 +333,7 @@ RUN chmod +x /usr/local/bin/gh /app/git-credential-darwin
 # Install CLI hooks (team inbox + cluster context + exit gate + mutation validation)
 COPY hooks/check-inbox.sh /app/hooks/check-inbox.sh
 COPY hooks/cluster-context.sh /app/hooks/cluster-context.sh
+COPY hooks/common-patterns.sh /app/hooks/common-patterns.sh
 COPY hooks/require-results.sh /app/hooks/require-results.sh
 COPY hooks/validate-mutations.sh /app/hooks/validate-mutations.sh
 COPY hooks/merge-guard.js /app/hooks/merge-guard.js
@@ -340,6 +341,19 @@ COPY hooks/shell-parse.js /app/hooks/shell-parse.js
 COPY hooks/merge-guard-api.js /app/hooks/merge-guard-api.js
 RUN chmod +x /app/hooks/check-inbox.sh /app/hooks/cluster-context.sh \
     /app/hooks/require-results.sh /app/hooks/validate-mutations.sh
+
+# Verify vcs-mcp.js loads cleanly and exports all 7 DarwinVCS tools (after hooks/merge-guard-api.js is copied).
+RUN node -e " \
+      const { TOOLS } = require('./vcs-mcp.js'); \
+      const expected = ['get_pr_summary', 'list_pr_comments', 'post_pr_comment', 'reply_to_review_comment', 'get_mr_summary', 'list_mr_notes', 'post_mr_note']; \
+      const names = (TOOLS || []).map((t) => t.name); \
+      const missing = expected.filter((n) => !names.includes(n)); \
+      if (names.length !== expected.length || missing.length > 0) { \
+        console.error('FATAL: vcs-mcp.js TOOLS mismatch (expected ' + expected.join(', ') + '; got ' + names.join(', ') + ')'); \
+        process.exit(1); \
+      } \
+      console.log('vcs-mcp.js tool contract verified (7 tools)'); \
+    "
 
 # Verify all relative requires in copied .js files resolve at build time.
 # Prevents MODULE_NOT_FOUND runtime crashloops if a module dependency is omitted.
@@ -375,7 +389,8 @@ RUN mkdir -p /home/default/.claude/skills && \
 # Install Claude subagent definitions (code review reviewers) -- Claude-only, no Gemini equivalent
 COPY agents/ /home/default/.claude/agents/
 COPY hooks/validate-reviewer-bash.sh /app/hooks/validate-reviewer-bash.sh
-RUN chmod +x /app/hooks/validate-reviewer-bash.sh
+RUN chmod +x /app/hooks/validate-reviewer-bash.sh && \
+    bash -n /app/hooks/common-patterns.sh /app/hooks/validate-mutations.sh /app/hooks/validate-reviewer-bash.sh
 
 # Native Claude Code permission files (engine-enforced permissions.deny), applied per-role
 # via --settings in cli-executor.js -- NOT baked into a shared ~/.claude/settings.json, since

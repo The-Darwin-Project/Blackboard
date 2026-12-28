@@ -76,7 +76,7 @@ const {
   isProtected, positionals, scanHttpClient,
   isReadMethod,
   httpGuard, ghGlabSubcmdGuard,
-  isGraphqlEndpoint, evaluateApiCall,
+  isGraphqlEndpoint, evaluateApiCall, argsHasUnsafeVcsCommand,
 } = require('./merge-guard-api.js');
 
 const SHELLS = new Set(['bash', 'sh', 'zsh', 'dash', 'ksh', 'ash', 'rbash', 'rksh', 'mksh', 'pdksh', 'fish', 'csh', 'tcsh']);
@@ -1796,9 +1796,13 @@ function shellNeedsGuard(cmd) {
 // MCP / non-shell tool classification (name tokens, not substrings)
 // ---------------------------------------------------------------------------------------------
 const nameTokens = (name) => name.replace(/([a-z0-9])([A-Z])/g, '$1_$2').toLowerCase().split(/[^a-z0-9]+/).filter(Boolean);
+const hasAdjPair = (toks, a, b) => {
+  for (let i = 0; i + 1 < toks.length; i++) if (toks[i] === a && toks[i + 1] === b) return true;
+  return false;
+};
 // Server-name fragments (mcp__GitHub__x, mcp_KubeArchive_x ...). Dropped before looking for the action verb.
 const PREFIX_TOKENS = new Set(['mcp', 'github', 'gitlab', 'glab', 'gh', 'argocd', 'jenkins', 'darwin', 'blackboard', 'journal', 'teamchat', 'playwright', 'kubearchive', 'konflux',
-  'git', 'hub', 'lab', 'argo', 'cd', 'k8s', 'kube', 'archive', 'chat']);
+  'git', 'hub', 'lab', 'argo', 'cd', 'k8s', 'kube', 'archive', 'chat', 'vcs']);
 const READ_VERBS = new Set(['get', 'list', 'read', 'search', 'view', 'find', 'fetch', 'query', 'show', 'describe', 'status', 'top',
   'log', 'logs', 'events', 'trace', 'diff', 'summary', 'stats', 'lint', 'contributors', 'count', 'compare', 'snapshot']);
 // PR/MR discussion, not code mutation. `review` is deliberately NOT here: *_review_write can APPROVE/submit reviews.
@@ -2027,6 +2031,20 @@ function classifyTool(name, args) {
     }
   }
 
+  const prefixed = parts.length >= 3 && /^mcp$/i.test(parts[0]);
+  const serverTokens = prefixed ? nameTokens(parts[1]) : [];
+  const srvCompact = (prefixed ? (parts[1] || '') : '').toLowerCase().replace(/[^a-z0-9]/g, '');
+  const fullNameTokens = nameTokens(name);
+  const isVcsServer = (prefixed && (/^(?:darwin)?vcs$|^github|^gitlab|^gh$|^glab$/.test(srvCompact) || serverTokens.some((t) => t === 'github' || t === 'gitlab' || t === 'vcs' || t === 'gh' || t === 'glab') || hasAdjPair(serverTokens, 'git', 'hub') || hasAdjPair(serverTokens, 'git', 'lab')))
+    || (!prefixed && (fullNameTokens.some((t) => ['pr', 'mr', 'pull', 'github', 'gitlab', 'vcs', 'gh', 'glab', 'darwinvcs'].includes(t)) || hasAdjPair(fullNameTokens, 'git', 'hub') || hasAdjPair(fullNameTokens, 'git', 'lab')));
+  // Action tokens: server-name prefixes dropped, and `merge` dropped when it is only the noun
+  // ("list_merge_requests") or the call is a read verb.
+  const act = tokens.filter((t, i) => !PREFIX_TOKENS.has(t)
+    && !(/^(auto)?merge[sd]?$/.test(t) && (readFirst || /^requests?$/.test(tokens[i + 1] || ''))));
+  if (isVcsServer && (act.some((t) => SAFE_TOKENS.has(t)) || /^(?:post_pr_comment|reply_to_review_comment|post_mr_note)$/i.test(toolPart)) && argsHasUnsafeVcsCommand(args)) {
+    return { guard: true, readok: false, guardCategory: 'git_merge' };
+  }
+
   if (guard) guardCategory = 'git_merge'; // VCS merge / default-branch write / merge-endpoint API call
   // Cluster / delivery MCP tools (k8s, OpenShift, ArgoCD, Helm, Kargo, Tekton): a MUTATING verb is operational. A VCS merge
   // verdict above always wins (git_merge is the stricter, SHA-bound rule).
@@ -2034,8 +2052,6 @@ function classifyTool(name, args) {
   // verb token: the read verb may just be the resource noun (K8s `events_create`, `pods_list_and_delete`).
   const opWrite = tokens.some((t) => OPERATIONAL_WRITE.has(t));
   if (!guard && (!readFirst || opWrite)) {
-    const prefixed = parts.length >= 3 && /^mcp$/i.test(parts[0]);
-    const serverTokens = prefixed ? nameTokens(parts[1]) : [];
     const clusterServer = serverTokens.some((t) => OPERATIONAL_SERVER_TOKENS.has(t)) && !serverTokens.includes('archive');
     // Noun fallback is for UN-prefixed tool names only. A prefixed mcp__<server>__<tool> name is gated by its SERVER, so an unrelated
     // server's `create_pod_label`-style tool is not swept into the sysadmin gate just for sharing cluster vocabulary.
@@ -2043,10 +2059,6 @@ function classifyTool(name, args) {
     if ((clusterServer || clusterNoun) && opWrite && !FAMILY_TOKENS.has(verb)) { guard = true; guardCategory = 'operational'; }
   }
 
-  // Action tokens: server-name prefixes dropped, and `merge` dropped when it is only the noun
-  // ("list_merge_requests") or the call is a read verb.
-  const act = tokens.filter((t, i) => !PREFIX_TOKENS.has(t)
-    && !(/^(auto)?merge[sd]?$/.test(t) && (readFirst || /^requests?$/.test(tokens[i + 1] || ''))));
   // Families are anchored: the tool's FIRST action token must be the family (bb_get_approval, team_send_results),
   // not merely contained somewhere in the name (create_team_discussion).
   const family = FAMILY_TOKENS.has(verb);
@@ -2124,7 +2136,7 @@ function classify(d, opts = {}) {
   if (rawCmd !== null && rawCmd !== undefined && typeof rawCmd !== 'string') return null;
   if (typeof rawCmd === 'string' && rawCmd.includes('\0')) return null;
   const cmd = (rawCmd || '').trim();
-  const args = d.toolCall?.args ?? d.tool_input ?? d.functionCall?.args ?? {};
+  const args = d.toolCall?.args !== undefined ? d.toolCall.args : (d.tool_input !== undefined ? d.tool_input : (d.functionCall?.args !== undefined ? d.functionCall.args : {}));
   if (containsNulByte(d)) return null;
   const isShell = SHELL_TOOLS.has(name.toLowerCase());
   if (isShell) {

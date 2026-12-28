@@ -134,3 +134,8 @@ ui/src/utils/imageResize.ts
 ui/src/utils/formatTokens.ts
 ui/src/utils/eventFormat.ts
 ui/src/components/graph/constants.ts
+
+# Non-architectural DarwinVCS internal HTTP/guard leaf helpers (entrypoint vcs-mcp.js stays indexed)
+gemini-sidecar/vcs-mcp-guard.js
+gemini-sidecar/vcs-mcp-github.js
+gemini-sidecar/vcs-mcp-gitlab.js

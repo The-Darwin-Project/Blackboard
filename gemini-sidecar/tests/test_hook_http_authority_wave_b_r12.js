@@ -18,6 +18,7 @@ const path = require('node:path');
 // Layer 4: SUT Target Paths
 // =============================================================================
 const HOOK_DIR = path.resolve(__dirname, '..', 'hooks');
+const COMMON_PATTERNS = path.join(HOOK_DIR, 'common-patterns.sh');
 const MUTATIONS_HOOK = path.join(HOOK_DIR, 'validate-mutations.sh');
 const REVIEWER_HOOK = path.join(HOOK_DIR, 'validate-reviewer-bash.sh');
 
@@ -73,26 +74,26 @@ class HookProcessDriver {
 
   static extractReviewerHttpAnchorParts() {
     const src = fs.readFileSync(REVIEWER_HOOK, 'utf8');
-    const grepMatch = src.match(/^grep_ere\(\) \{[\s\S]*?^\}/m);
-    const varsMatch = src.match(/^_DQ=[\s\S]*?^GIT_BIN=.*$/m);
-    const anchorMatch = src.match(/^_HTTP_ANCHOR=[\s\S]*?^fi$/m);
-    assert.ok(grepMatch && varsMatch && anchorMatch, 'Expected grep_ere, _DQ..GIT_BIN, and _HTTP_ANCHOR..fi in validate-reviewer-bash.sh');
+    const commonSrc = fs.readFileSync(COMMON_PATTERNS, 'utf8');
+    const grepMatch = commonSrc.match(/^grep_ere\(\) \{[\s\S]*?^\}/m);
+    const varsMatch = commonSrc.match(/^_DQ=[\s\S]*?^_HTTP_ANCHOR=.*$/m);
+    const anchorMatch = src.match(/^_HTTP_MUT_FLAG=0[\s\S]*?^fi$/m);
+    assert.ok(grepMatch && varsMatch && anchorMatch, 'Expected grep_ere and _DQ.._HTTP_ANCHOR in common-patterns.sh, and _HTTP_MUT_FLAG=0..fi in validate-reviewer-bash.sh');
     return { defs: `${grepMatch[0]}\n${varsMatch[0]}`, anchorBlock: anchorMatch[0] };
   }
 
   static extractMutationsHttpAnchorParts() {
     const src = fs.readFileSync(MUTATIONS_HOOK, 'utf8');
-    const grepMatch = src.match(/^grep_ere\(\) \{.*$/m);
-    const gapMatch = src.match(/^_DQ=[\s\S]*?^GIT_GAP=.*$/m);
-    const wrapMatch = src.match(/^_P=[\s\S]*?^GIT_BIN=.*$/m);
-    const stmtMatch = src.match(/^STATEMENT_ANCHOR=.*$/m);
-    const anchorMatch = src.match(/^_HTTP_ANCHOR=[\s\S]*?^fi$/m);
+    const commonSrc = fs.readFileSync(COMMON_PATTERNS, 'utf8');
+    const grepMatch = commonSrc.match(/^grep_ere\(\) \{[\s\S]*?^\}/m);
+    const varsMatch = commonSrc.match(/^_DQ=[\s\S]*?^_HTTP_ANCHOR=.*$/m);
+    const anchorMatch = src.match(/^_HTTP_MUT_FLAG=0[\s\S]*?^fi$/m);
     assert.ok(
-      grepMatch && gapMatch && wrapMatch && stmtMatch && anchorMatch,
-      'Expected grep_ere, _DQ..GIT_GAP, _P..GIT_BIN, STATEMENT_ANCHOR, and _HTTP_ANCHOR..fi in validate-mutations.sh',
+      grepMatch && varsMatch && anchorMatch,
+      'Expected grep_ere and _DQ.._HTTP_ANCHOR in common-patterns.sh, and _HTTP_MUT_FLAG=0..fi in validate-mutations.sh',
     );
     return {
-      defs: `${grepMatch[0]}\n${gapMatch[0]}\n${stmtMatch[0]}\n${wrapMatch[0]}`,
+      defs: `${grepMatch[0]}\n${varsMatch[0]}`,
       anchorBlock: anchorMatch[0],
     };
   }

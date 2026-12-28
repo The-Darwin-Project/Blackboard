@@ -8,9 +8,9 @@ roles: [developer, sysadmin]
 
 Read MR/PR comment threads, understand context, and respond concisely.
 
-Branch cleanly on the active VCS context in the event document:
-- **`gitlab_context`**: use `darwin-gitlab-ops` (GitLab MCP / `glab`) with `project` and MR IID to read MR discussions/notes and post replies.
-- **`github_context`**: use `darwin-github-ops` (`github-mcp-server` / `gh`) with `owner`, `repo`, and `pr_number` to read issue/review comments and reply inline via `POST /repos/{owner}/{repo}/pulls/{n}/comments/{id}/replies` or PR summary comments.
+Branch cleanly on the active VCS context in the event document, preferring **`DarwinVCS` MCP** as the primary zero-heredoc interface for both platforms (available to all top-level roles with `/merge` and Prow command payload blocking):
+- **`gitlab_context`**: use `DarwinVCS` (`get_mr_summary`, `list_mr_notes`, `post_mr_note`) with `project_id` and `mr_iid`; fall back to `darwin-gitlab-ops` (`glab` / GitLab MCP) only when needed.
+- **`github_context`**: use `DarwinVCS` (`get_pr_summary`, `list_pr_comments`, `post_pr_comment`, `reply_to_review_comment`) with `owner`, `repo`, and `pull_number` (plus `comment_id` for inline thread replies); fall back to `darwin-github-ops` (`github-mcp-server` / `gh`) only when needed.
 
 ## Read MR/PR Discussions
 
