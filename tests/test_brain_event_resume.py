@@ -29,8 +29,12 @@ from src.agents.agent_registry import AgentRegistry
 from src.agents.agent_session_store import AgentSessionStore
 from src.agents.brain import Brain, _NON_IDEMPOTENT_TOOLS, _build_event_state_tail_block
 from src.agents.context_parts import turn_to_parts
-from src.agents.dispatch import RETRYABLE_SENTINEL
+from src.agents.dispatch import RETRYABLE_SENTINEL, consume_wake_task, dispatch_to_agent
+from src.agents.handlers_integration import jenkins_retrigger_cooldown_key
+from src.agents.handlers_state import handle_wait_for_agent
 from src.agents.llm.claude_client import ClaudeAdapter
+from src.agents.llm_error_classifier import TRANSIENT_ERROR_TAG
+from src.agents.pod_poison import DispatchMeta
 from src.agents.task_bridge import TaskBridge
 from src.channels.slack import SlackChannel, _INTERNAL_TURNS
 from src.iam import runtime as iam_runtime
@@ -59,6 +63,7 @@ EXPECTED_NON_IDEMPOTENT_TOOLS = frozenset({
     "request_user_approval",
     "message_agent",
     "reply_to_agent",
+    "post_sticky_note",
     "close_event",
 })
 
@@ -271,6 +276,15 @@ class HelmTemplateDriver:
             for entry in brain_c.get("env", [])
             if "value" in entry
         }
+
+    def render_deployment_pod_spec(self, release: str = "darwin") -> dict[str, Any]:
+        cmd = ["helm", "template", release, "helm"]
+        proc = subprocess.run(cmd, cwd=str(REPO_ROOT), capture_output=True, text=True, check=False)
+        assert proc.returncode == 0, f"helm template failed:\n{proc.stderr}"
+        docs = [d for d in yaml.safe_load_all(proc.stdout) if isinstance(d, dict)]
+        deploy = next((d for d in docs if d.get("kind") == "Deployment"), None)
+        assert deploy is not None, "Deployment manifest not rendered"
+        return deploy["spec"]["template"]["spec"]
 
 
 # ---------------------------------------------------------------------------
@@ -725,7 +739,7 @@ async def test_t6_shutdown_stops_scheduler_before_cancelling_active_and_parallel
 
 
 @pytest.mark.asyncio
-async def test_t6_shutdown_idle_and_uncooperative_timeout_and_pre_start_abort() -> None:
+async def test_t6_shutdown_idle_and_uncooperative_timeout_and_pre_start_abort(caplog) -> None:
     """T-6: Idle stop_event_loop does not raise ValueError; uncooperative task times out; pre-start SIGTERM aborts start."""
     drv = BrainLifecycleDriver()
     try:
@@ -759,12 +773,24 @@ async def test_t6_shutdown_idle_and_uncooperative_timeout_and_pre_start_abort() 
         brain3._active_tasks["evt-stubborn"] = stubborn
 
         real_wait = asyncio.wait
+        captured_timeouts: list[Any] = []
 
         async def _fast_wait(fs, *, timeout=None, **kwargs):
+            captured_timeouts.append(timeout)
             return await real_wait(fs, timeout=0.05, **kwargs)
 
-        with patch("src.agents.brain.asyncio.wait", side_effect=_fast_wait):
+        caplog.clear()
+        with (
+            caplog.at_level(logging.WARNING, logger="src.agents.brain"),
+            patch("src.agents.brain.asyncio.wait", side_effect=_fast_wait),
+        ):
             await asyncio.wait_for(brain3.stop_event_loop(), timeout=2.0)
+
+        assert captured_timeouts == [10.0], f"Expected asyncio.wait timeout=10.0, got {captured_timeouts}"
+        assert any(
+            "Shutdown timed out with" in rec.message and "in-flight task(s) still running" in rec.message
+            for rec in caplog.records
+        ), f"Expected shutdown timeout warning log, got: {[r.message for r in caplog.records]}"
 
         release.set()
         await asyncio.gather(stubborn, return_exceptions=True)
@@ -811,10 +837,17 @@ async def test_t6_shutdown_guard_suppresses_run_agent_task_side_effects(scenario
         ):
             await brain._run_agent_task(ev.id, "developer", MagicMock(), "work", "", 1, mode="implement")
 
-        brain._clear_agent_session.assert_not_awaited()
+        if scenario == "poisoned":
+            brain._clear_agent_session.assert_awaited_once()
+        else:
+            brain._clear_agent_session.assert_not_awaited()
         brain._defer_event_safely.assert_not_awaited()
         brain._handle_poisoned_result.assert_not_awaited()
         brain._append_and_broadcast.assert_not_awaited()
+
+        persisted = await drv.bb.get_event(ev.id)
+        assert persisted is not None
+        assert not any(t.actor == "developer" for t in persisted.conversation)
     finally:
         await drv.close()
 
@@ -858,8 +891,15 @@ async def test_t6_shutdown_guard_suppresses_handle_wake_task_side_effects(scenar
             assert ev.id not in brain._active_tasks
             mock_consume.assert_not_awaited()
         brain._handle_poisoned_result.assert_not_awaited()
-        brain._clear_agent_session.assert_not_awaited()
+        if scenario == "post_consume_poisoned":
+            brain._clear_agent_session.assert_awaited_once()
+        else:
+            brain._clear_agent_session.assert_not_awaited()
         brain._append_and_broadcast.assert_not_awaited()
+
+        persisted = await drv.bb.get_event(ev.id)
+        assert persisted is not None
+        assert not any(t.actor == "developer" for t in persisted.conversation)
     finally:
         await drv.close()
 
@@ -1263,9 +1303,10 @@ async def test_t7_slack_internal_turns_and_redis_quiet_persistence_and_cache_gua
 
 
 def test_t8_non_idempotent_tools_contains_all_twelve_locked_tools() -> None:
-    """T-8 (D-2): _NON_IDEMPOTENT_TOOLS contains all 12 locked side-effecting tools."""
+    """T-8 (D-2 / L6): _NON_IDEMPOTENT_TOOLS contains all 12 locked tools plus post_sticky_note."""
     missing = EXPECTED_NON_IDEMPOTENT_TOOLS - _NON_IDEMPOTENT_TOOLS
     assert not missing, f"Missing non-idempotent tools: {sorted(missing)}"
+    assert "post_sticky_note" in _NON_IDEMPOTENT_TOOLS
     assert _NON_IDEMPOTENT_TOOLS == EXPECTED_NON_IDEMPOTENT_TOOLS
 
 
@@ -1502,7 +1543,7 @@ async def test_t6_shutdown_guard_suppresses_real_put_error_disconnect_in_run_age
 
         persisted = await drv.bb.get_event(ev.id)
         assert persisted is not None
-        assert not any(t.actor == "developer" and t.action == "error" for t in persisted.conversation)
+        assert not any(t.actor == "developer" for t in persisted.conversation)
         sess = await drv.session_store.get(ev.id, "developer")
         assert sess is not None and sess.session_id == f"sess-{ev.id}"
     finally:
@@ -1586,7 +1627,7 @@ async def test_t6_shutdown_guard_suppresses_real_put_error_disconnect_in_handle_
 
         persisted = await drv.bb.get_event(ev.id)
         assert persisted is not None
-        assert not any(t.actor == "developer" and t.action == "error" for t in persisted.conversation)
+        assert not any(t.actor == "developer" for t in persisted.conversation)
         sess = await drv.session_store.get(ev.id, "developer")
         assert sess is not None and sess.session_id == f"sess-{ev.id}"
     finally:
@@ -2007,3 +2048,675 @@ async def test_slack_quiet_cache_capped_at_4096() -> None:
     assert await sc._is_quiet_event("evt-new-4097") is False
     assert len(sc._quiet_cache) <= 4096
     assert sc._quiet_cache.get("evt-new-4097") is False
+
+
+# ---------------------------------------------------------------------------
+# Round 2 PR #420 Review Fix Specifications (T2, T3, T5, H1, H2, H3, M1, M2, M5, M7, L6)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_t2_resume_count_one_with_max_two_resumes_and_appends_2_of_2(monkeypatch) -> None:
+    """T2: With BRAIN_MAX_RESTART_RESUMES='2', resume_count==1 resumes and appends 'resume 2/2'."""
+    _configure_resume_env(monkeypatch, enabled="true", max_resumes="2", max_age="3600")
+    drv = BrainLifecycleDriver()
+    try:
+        now = time.time()
+        ev = _make_event(
+            "evt-t2-second",
+            source="headhunter",
+            turns=[
+                ConversationTurn(turn=1, actor="headhunter", action="investigate", thoughts="init", timestamp=now - 120),
+                ConversationTurn(turn=2, actor="brain", action="triage", thoughts="triaged", timestamp=now - 90),
+                _make_resume_turn(3, attempt=1, max_resumes=2, ts=now - 45),
+            ],
+        )
+        await drv.seed_event(ev, with_session=True, with_tokens=True)
+        brain = drv.make_brain()
+
+        await brain._cleanup_stale_events()
+
+        assert await drv.queue_items() == ["evt-t2-second"]
+        persisted = await drv.bb.get_event("evt-t2-second")
+        assert persisted is not None
+        assert persisted.status == EventStatus.ACTIVE
+        resume_turns = [t for t in persisted.conversation if t.actor == "system" and t.action == "restart_resume"]
+        assert len(resume_turns) == 2
+        assert "resume 2/2" in (resume_turns[-1].thoughts or "")
+        assert drv.hh_feedback_calls == []
+    finally:
+        await drv.close()
+
+
+@pytest.mark.asyncio
+async def test_t3_scan_enforces_error_backoff_with_interleaved_restart_resume() -> None:
+    """T3: _scan_active_for_reconcile keeps trailing-error exponential backoff across interleaved restart_resume."""
+    drv = BrainLifecycleDriver()
+    try:
+        now = time.time()
+        ev = _make_event(
+            "evt-t3-backoff",
+            source="headhunter",
+            turns=[
+                ConversationTurn(turn=1, actor="headhunter", action="investigate", thoughts="init", timestamp=now - 120, status=MessageStatus.EVALUATED),
+                ConversationTurn(turn=2, actor="brain", action="error", thoughts="boom 1", timestamp=now - 90, status=MessageStatus.EVALUATED),
+                _make_resume_turn(3, attempt=1, max_resumes=2, ts=now - 60),
+                ConversationTurn(turn=4, actor="brain", action="error", thoughts="boom 2", timestamp=now - 30, status=MessageStatus.EVALUATED),
+                ConversationTurn(turn=5, actor="headhunter", action="comment", thoughts="new", timestamp=now - 10, status=MessageStatus.DELIVERED),
+            ],
+        )
+        # Put resume between the two brain.error turns at the tail
+        ev.conversation.pop()  # remove trailing delivered turn so errors stay trailing
+        await drv.seed_event(ev)
+        brain = drv.make_brain()
+        brain._last_error_retry[ev.id] = now - 10.0  # < 60.0s backoff for 2 trailing errors
+
+        to_enqueue = await brain._scan_active_for_reconcile()
+        assert to_enqueue == []
+    finally:
+        await drv.close()
+
+
+@pytest.mark.asyncio
+async def test_t3_scan_triggers_jarvis_transient_handoff_with_interleaved_restart_resume() -> None:
+    """T3: 3 trailing transient brain.error turns with interleaved restart_resume trigger JARVIS handoff."""
+    drv = BrainLifecycleDriver()
+    try:
+        now = time.time()
+        ev = _make_event(
+            "evt-t3-transient",
+            source="headhunter",
+            turns=[
+                ConversationTurn(turn=1, actor="headhunter", action="investigate", thoughts="init", timestamp=now - 150, status=MessageStatus.EVALUATED),
+                ConversationTurn(turn=2, actor="brain", action="error", thoughts=f"{TRANSIENT_ERROR_TAG}: 503 unavailable", timestamp=now - 120, status=MessageStatus.EVALUATED),
+                ConversationTurn(turn=3, actor="brain", action="error", thoughts=f"{TRANSIENT_ERROR_TAG}: 503 unavailable", timestamp=now - 90, status=MessageStatus.EVALUATED),
+                _make_resume_turn(4, attempt=1, max_resumes=2, ts=now - 60),
+                ConversationTurn(turn=5, actor="brain", action="error", thoughts=f"{TRANSIENT_ERROR_TAG}: 503 unavailable", timestamp=now - 30, status=MessageStatus.EVALUATED),
+            ],
+        )
+        await drv.seed_event(ev)
+        brain = drv.make_brain()
+        brain._handoff_transient_error_to_jarvis = AsyncMock(return_value=True)  # type: ignore[method-assign]
+        brain._escalate_to_human = AsyncMock()  # type: ignore[method-assign]
+
+        to_enqueue = await brain._scan_active_for_reconcile()
+        assert to_enqueue == []
+        brain._handoff_transient_error_to_jarvis.assert_awaited_once()
+        brain._escalate_to_human.assert_not_awaited()
+    finally:
+        await drv.close()
+
+
+@pytest.mark.asyncio
+async def test_t3_scan_triggers_thinking_loop_guard_with_interleaved_restart_resume() -> None:
+    """T3: 2 trailing brain.thoughts turns with interleaved restart_resume trip the thinking loop guard."""
+    drv = BrainLifecycleDriver()
+    try:
+        now = time.time()
+        ev = _make_event(
+            "evt-t3-thoughts",
+            source="headhunter",
+            turns=[
+                ConversationTurn(turn=1, actor="headhunter", action="investigate", thoughts="init", timestamp=now - 200, status=MessageStatus.EVALUATED),
+                ConversationTurn(turn=2, actor="brain", action="thoughts", thoughts="pondering 1", timestamp=now - 150, status=MessageStatus.EVALUATED),
+                _make_resume_turn(3, attempt=1, max_resumes=2, ts=now - 120),
+                ConversationTurn(turn=4, actor="brain", action="thoughts", thoughts="pondering 2", timestamp=now - 90, status=MessageStatus.EVALUATED),
+            ],
+        )
+        await drv.seed_event(ev)
+        brain = drv.make_brain()
+        brain._last_processed[ev.id] = now - 120.0  # > 60s and < 1800s
+
+        to_enqueue = await brain._scan_active_for_reconcile()
+        assert to_enqueue == []
+    finally:
+        await drv.close()
+
+
+@pytest.mark.asyncio
+async def test_t5_resumed_event_popped_from_queue_executes_process_event(monkeypatch) -> None:
+    """T5: A resumed event popped from Redis queue runs process_event cleanly."""
+    _configure_resume_env(monkeypatch, enabled="true", max_resumes="2", max_age="3600")
+    drv = BrainLifecycleDriver()
+    try:
+        ev = _make_event("evt-t5-dequeue", source="headhunter")
+        await drv.seed_event(ev, with_session=True)
+        brain = drv.make_brain()
+        brain._adapter = MagicMock()
+        brain._process_with_llm = AsyncMock(return_value=False)  # type: ignore[method-assign]
+
+        await brain._cleanup_stale_events()
+        popped = await drv.bb.dequeue_event()
+        assert popped == "evt-t5-dequeue"
+
+        await brain.process_event(popped)
+        brain._process_with_llm.assert_awaited_once()
+        persisted = await drv.bb.get_event("evt-t5-dequeue")
+        assert persisted is not None
+        assert any(t.actor == "system" and t.action == "restart_resume" for t in persisted.conversation)
+    finally:
+        await drv.close()
+
+
+@pytest.mark.asyncio
+async def test_t5_requeue_failure_after_append_turn_recovered_by_scan(monkeypatch) -> None:
+    """T5: If _requeue_atomic fails after append_turn, event stays ACTIVE with SENT resume turn and scan enqueues it."""
+    _configure_resume_env(monkeypatch, enabled="true", max_resumes="2", max_age="3600")
+    drv = BrainLifecycleDriver()
+    try:
+        ev = _make_event("evt-t5-requeue-fail", source="headhunter")
+        await drv.seed_event(ev)
+        brain = drv.make_brain()
+
+        orig_pipeline = drv.redis.pipeline
+        orig_lpush = drv.redis.lpush
+
+        def _failing_pipeline(*args, **kwargs):
+            pipe = orig_pipeline(*args, **kwargs)
+            orig_pipe_lpush = pipe.lpush
+            orig_execute = pipe.execute
+            saw_queue_push = False
+
+            def _spy_pipe_lpush(key, *values):
+                nonlocal saw_queue_push
+                if key == drv.bb.EVENT_QUEUE:
+                    saw_queue_push = True
+                return orig_pipe_lpush(key, *values)
+
+            async def _maybe_fail_execute(*e_args, **e_kwargs):
+                if saw_queue_push:
+                    raise RedisError("simulated LPUSH failure")
+                return await orig_execute(*e_args, **e_kwargs)
+
+            pipe.lpush = _spy_pipe_lpush
+            pipe.execute = _maybe_fail_execute
+            return pipe
+
+        drv.redis.pipeline = _failing_pipeline  # type: ignore[method-assign]
+        drv.redis.lpush = AsyncMock(side_effect=RedisError("simulated fallback LPUSH failure"))  # type: ignore[method-assign]
+
+        await brain._cleanup_stale_events()
+
+        # Restore Redis so inspection works cleanly
+        drv.redis.pipeline = orig_pipeline  # type: ignore[method-assign]
+        drv.redis.lpush = orig_lpush  # type: ignore[method-assign]
+
+        assert await drv.queue_items() == []
+        persisted = await drv.bb.get_event("evt-t5-requeue-fail")
+        assert persisted is not None
+        assert persisted.status == EventStatus.ACTIVE
+        resume_turns = [t for t in persisted.conversation if t.actor == "system" and t.action == "restart_resume"]
+        assert len(resume_turns) == 1
+        assert resume_turns[0].status == MessageStatus.SENT
+
+        to_enqueue = await brain._scan_active_for_reconcile()
+        assert to_enqueue == ["evt-t5-requeue-fail"]
+    finally:
+        await drv.close()
+
+
+@pytest.mark.asyncio
+async def test_h1_startup_resume_lists_unreturned_routed_agents_and_omits_returned(monkeypatch) -> None:
+    """H1: Resume notice lists dead pre-restart dispatches only when routed agent has not returned."""
+    _configure_resume_env(monkeypatch, enabled="true", max_resumes="2", max_age="3600")
+    drv = BrainLifecycleDriver()
+    try:
+        now = time.time()
+        ev_dead = _make_event(
+            "evt-h1-dead",
+            source="headhunter",
+            turns=[
+                ConversationTurn(turn=1, actor="headhunter", action="investigate", thoughts="init", timestamp=now - 60),
+                ConversationTurn(turn=2, actor="brain", action="route", selectedAgents=["developer", "qe"], thoughts="dispatch", timestamp=now - 30),
+                ConversationTurn(turn=3, actor="qe", action="execute", result="qe done", timestamp=now - 15),
+            ],
+        )
+        ev_done = _make_event(
+            "evt-h1-done",
+            source="headhunter",
+            turns=[
+                ConversationTurn(turn=1, actor="headhunter", action="investigate", thoughts="init", timestamp=now - 60),
+                ConversationTurn(turn=2, actor="brain", action="route", taskForAgent={"agent": "developer"}, thoughts="dispatch", timestamp=now - 30),
+                ConversationTurn(turn=3, actor="developer", action="execute", result="dev done", timestamp=now - 15),
+            ],
+        )
+        await drv.seed_event(ev_dead)
+        await drv.seed_event(ev_done)
+        brain = drv.make_brain()
+
+        await brain._cleanup_stale_events()
+
+        dead_doc = await drv.bb.get_event("evt-h1-dead")
+        done_doc = await drv.bb.get_event("evt-h1-done")
+        assert dead_doc is not None and done_doc is not None
+
+        dead_resume = [t for t in dead_doc.conversation if t.actor == "system" and t.action == "restart_resume"][-1]
+        assert "Pre-restart dispatch(es) no longer running: developer" in (dead_resume.thoughts or "")
+        assert "qe" not in (dead_resume.thoughts or "").split("no longer running:", 1)[1]
+
+        done_resume = [t for t in done_doc.conversation if t.actor == "system" and t.action == "restart_resume"][-1]
+        assert "Pre-restart dispatch(es) no longer running:" not in (done_resume.thoughts or "")
+    finally:
+        await drv.close()
+
+
+@pytest.mark.asyncio
+async def test_h1_handle_wait_for_agent_reports_unreturned_vs_delivered() -> None:
+    """H1: handle_wait_for_agent distinguishes dead unreturned dispatches from completed agents."""
+    drv = BrainLifecycleDriver()
+    try:
+        now = time.time()
+        ev_dead = _make_event(
+            "evt-h1-wait-dead",
+            turns=[
+                ConversationTurn(turn=1, actor="brain", action="route", selectedAgents=["developer"], thoughts="go", timestamp=now - 30),
+            ],
+        )
+        ev_done = _make_event(
+            "evt-h1-wait-done",
+            turns=[
+                ConversationTurn(turn=1, actor="brain", action="route", selectedAgents=["developer"], thoughts="go", timestamp=now - 30),
+                ConversationTurn(turn=2, actor="developer", action="execute", result="done", timestamp=now - 10),
+            ],
+        )
+        await drv.seed_event(ev_dead)
+        await drv.seed_event(ev_done)
+
+        recorded: dict[str, list[ConversationTurn]] = {"evt-h1-wait-dead": [], "evt-h1-wait-done": []}
+
+        def _make_ctx() -> MagicMock:
+            ctx = MagicMock()
+            ctx.get_active_agent_for_event.return_value = None
+            ctx.get_blackboard.return_value = drv.bb
+
+            async def _rec(eid: str, turn: ConversationTurn) -> None:
+                recorded[eid].append(turn)
+
+            ctx.append_and_broadcast = AsyncMock(side_effect=_rec)
+            return ctx
+
+        ctx = _make_ctx()
+        assert await handle_wait_for_agent(ctx, "evt-h1-wait-dead", {}, None) is False
+        assert await handle_wait_for_agent(ctx, "evt-h1-wait-done", {}, None) is False
+
+        assert "did NOT deliver results" in (recorded["evt-h1-wait-dead"][0].thoughts or "")
+        assert "developer" in (recorded["evt-h1-wait-dead"][0].thoughts or "")
+        assert "already delivered results above" in (recorded["evt-h1-wait-done"][0].thoughts or "")
+    finally:
+        await drv.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("end_mode", ["disconnect", "cancel"])
+async def test_h2_dispatch_to_agent_salvages_callback_on_disconnect_and_cancel(end_mode: str) -> None:
+    """H2: dispatch_to_agent populates meta_out.salvaged_callback on non-retryable disconnect and CancelledError."""
+    registry = AgentRegistry()
+    bridge = TaskBridge()
+    fake_ws = MagicMock()
+    sent_task_id: list[str] = []
+
+    async def _send_json(frame: dict) -> None:
+        sent_task_id.append(frame["task_id"])
+
+    fake_ws.send_json = AsyncMock(side_effect=_send_json)
+    await registry.register(
+        agent_id="dev-h2",
+        role="developer",
+        ws=fake_ws,
+        capabilities=["implement"],
+        cli="claude",
+        model="claude-sonnet-4",
+        ephemeral=False,
+    )
+    meta = DispatchMeta()
+    task = asyncio.create_task(
+        dispatch_to_agent(
+            registry=registry,
+            bridge=bridge,
+            event_id="evt-h2-d",
+            role="developer",
+            task="work",
+            event_md_path="",
+            meta_out=meta,
+        )
+    )
+    for _ in range(20):
+        if sent_task_id:
+            break
+        await asyncio.sleep(0)
+    assert sent_task_id
+    tid = sent_task_id[0]
+    bridge.put(tid, {"type": "partial_result", "content": "saved deliverable via callback"})
+    await asyncio.sleep(0.01)
+
+    if end_mode == "disconnect":
+        bridge.put_error(tid, "Agent disconnected")
+        res, _sid = await task
+        assert res.startswith("Error:")
+        assert meta.salvaged_callback == "saved deliverable via callback"
+    else:
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert meta.salvaged_callback == "saved deliverable via callback"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("end_mode", ["disconnect", "cancel"])
+async def test_h2_consume_wake_task_salvages_callback_on_disconnect_and_cancel(end_mode: str) -> None:
+    """H2: consume_wake_task populates meta_out.salvaged_callback on non-retryable disconnect and CancelledError."""
+    registry = AgentRegistry()
+    bridge = TaskBridge()
+    task_id = f"wake-h2-{end_mode}"
+    bridge.create_queue(task_id)
+    meta = DispatchMeta()
+
+    task = asyncio.create_task(
+        consume_wake_task(
+            bridge=bridge,
+            registry=registry,
+            agent_id="dev-wake-h2",
+            task_id=task_id,
+            event_id="evt-h2-w",
+            role="developer",
+            meta_out=meta,
+        )
+    )
+    await asyncio.sleep(0)
+    bridge.put(task_id, {"type": "partial_result", "content": "saved wake deliverable"})
+    await asyncio.sleep(0.01)
+
+    if end_mode == "disconnect":
+        bridge.put_error(task_id, "Agent disconnected")
+        res, _sid = await task
+        assert res.startswith("Error:")
+        assert meta.salvaged_callback == "saved wake deliverable"
+    else:
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert meta.salvaged_callback == "saved wake deliverable"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("end_mode", ["disconnect", "cancel"])
+async def test_h2_run_agent_task_and_handle_wake_task_persist_salvaged_callback_on_shutdown(end_mode: str) -> None:
+    """H2: _run_agent_task and handle_wake_task persist meta.salvaged_callback on shutdown disconnect & cancel."""
+    drv = BrainLifecycleDriver()
+    try:
+        # 1. _run_agent_task
+        ev1 = _make_event(f"evt-h2-run-{end_mode}")
+        await drv.seed_event(ev1)
+        brain1 = drv.make_brain()
+        brain1._ws_mode = "reverse"
+
+        async def _fake_dispatch(*args, meta_out=None, **kwargs):
+            brain1.mark_shutting_down()
+            if meta_out is not None:
+                meta_out.salvaged_callback = "salvaged run deliverable"
+            if end_mode == "cancel":
+                raise asyncio.CancelledError()
+            return "Error: Agent disconnected", None
+
+        with (
+            patch("src.dependencies.get_registry_and_bridge", return_value=(AgentRegistry(), TaskBridge())),
+            patch("src.agents.brain.dispatch_to_agent", side_effect=_fake_dispatch),
+        ):
+            if end_mode == "cancel":
+                with pytest.raises(asyncio.CancelledError):
+                    await brain1._run_agent_task(ev1.id, "developer", MagicMock(), "work", "", 1, mode="implement")
+            else:
+                await brain1._run_agent_task(ev1.id, "developer", MagicMock(), "work", "", 1, mode="implement")
+
+        doc1 = await drv.bb.get_event(ev1.id)
+        assert doc1 is not None
+        assert any(
+            t.actor == "developer" and t.action == "execute" and "salvaged run deliverable" in (t.result or "")
+            for t in doc1.conversation
+        )
+
+        # 2. handle_wake_task
+        ev2 = _make_event(f"evt-h2-wake-{end_mode}")
+        await drv.seed_event(ev2)
+        brain2 = drv.make_brain()
+
+        async def _fake_consume(*args, meta_out=None, **kwargs):
+            brain2.mark_shutting_down()
+            if meta_out is not None:
+                meta_out.salvaged_callback = "salvaged wake deliverable"
+            if end_mode == "cancel":
+                raise asyncio.CancelledError()
+            return "Error: Agent disconnected", None
+
+        data = {"event_id": ev2.id, "role": "developer", "task_id": f"wake-sal-{end_mode}", "mode": "implement"}
+        with (
+            patch("src.dependencies.get_registry_and_bridge", return_value=(AgentRegistry(), TaskBridge())),
+            patch("src.agents.dispatch.consume_wake_task", side_effect=_fake_consume),
+        ):
+            if end_mode == "cancel":
+                with pytest.raises(asyncio.CancelledError):
+                    await brain2.handle_wake_task(data, "dev-pod-1")
+            else:
+                await brain2.handle_wake_task(data, "dev-pod-1")
+
+        doc2 = await drv.bb.get_event(ev2.id)
+        assert doc2 is not None
+        assert any(
+            t.actor == "developer" and t.action == "execute" and "salvaged wake deliverable" in (t.result or "")
+            for t in doc2.conversation
+        )
+    finally:
+        await drv.close()
+
+
+@pytest.mark.asyncio
+async def test_h3_persist_agent_result_on_shutdown_all_variants() -> None:
+    """H3: _persist_agent_result_on_shutdown handles question, agent_busy, cancel, short message, and plan+jenkins_retrigger."""
+    drv = BrainLifecycleDriver()
+    try:
+        brain = drv.make_brain()
+        brain._scheduler = SimpleNamespace(enqueue=MagicMock())
+
+        # 1. question
+        ev_q = _make_event("evt-h3-q")
+        await drv.seed_event(ev_q)
+        q_payload = json.dumps({"type": "question", "message": "Which branch?", "requestingAgent": "architect"})
+        assert await brain._persist_agent_result_on_shutdown(ev_q.id, "developer", q_payload, "sess-q", ev_q, "implement") is True
+        doc_q = await drv.bb.get_event(ev_q.id)
+        assert doc_q is not None
+        q_turn = doc_q.conversation[-1]
+        assert q_turn.action == "question"
+        assert q_turn.thoughts == "Which branch?"
+        assert q_turn.requestingAgent == "architect"
+        assert (await drv.session_store.get(ev_q.id, "developer")).session_id == "sess-q"
+
+        # 2. agent_busy (is_wake=False persists; is_wake=True skips)
+        ev_b = _make_event("evt-h3-busy")
+        await drv.seed_event(ev_b)
+        b_payload = json.dumps({"type": "agent_busy", "message": "busy right now"})
+        assert await brain._persist_agent_result_on_shutdown(ev_b.id, "developer", b_payload, "sess-b", ev_b, "implement", is_wake=False) is True
+        doc_b = await drv.bb.get_event(ev_b.id)
+        assert doc_b is not None and doc_b.conversation[-1].action == "busy"
+        assert doc_b.conversation[-1].thoughts == "busy right now"
+
+        ev_bw = _make_event("evt-h3-busy-wake")
+        await drv.seed_event(ev_bw)
+        assert await brain._persist_agent_result_on_shutdown(ev_bw.id, "developer", b_payload, "sess-bw", ev_bw, "implement", is_wake=True) is False
+        doc_bw = await drv.bb.get_event(ev_bw.id)
+        assert doc_bw is not None and not any(t.actor == "developer" for t in doc_bw.conversation)
+
+        # 3. Cancelled by Brain -> action="cancel", NO session saved
+        ev_c = _make_event("evt-h3-cancel")
+        await drv.seed_event(ev_c)
+        assert await brain._persist_agent_result_on_shutdown(ev_c.id, "developer", "Cancelled by Brain", "sess-c", ev_c, "implement") is True
+        doc_c = await drv.bb.get_event(ev_c.id)
+        assert doc_c is not None and doc_c.conversation[-1].action == "cancel"
+        assert await drv.session_store.get(ev_c.id, "developer") is None
+
+        # 4. Short mode="message" reply -> no turn persisted, session still saved
+        ev_m = _make_event("evt-h3-short-msg")
+        await drv.seed_event(ev_m)
+        assert await brain._persist_agent_result_on_shutdown(ev_m.id, "developer", "ok thanks", "sess-m", ev_m, "message") is False
+        doc_m = await drv.bb.get_event(ev_m.id)
+        assert doc_m is not None and not any(t.actor == "developer" for t in doc_m.conversation)
+        assert (await drv.session_store.get(ev_m.id, "developer")).session_id == "sess-m"
+
+        # 5. YAML frontmatter plan + jenkins_retrigger -> action="plan", cooldown SET, no broadcast/enqueue
+        ev_p = _make_event("evt-h3-plan")
+        await drv.seed_event(ev_p)
+        plan_md = (
+            "---\n"
+            "reasoning: Fix flake then retrigger\n"
+            "steps:\n"
+            "  - id: s1\n"
+            "    agent: developer\n"
+            "    summary: Check build\n"
+            "jenkins_retrigger:\n"
+            "  build_number: 42\n"
+            "  wrapper_job: wrap-job\n"
+            "---\n"
+            "Plan body here."
+        )
+        assert await brain._persist_agent_result_on_shutdown(ev_p.id, "developer", plan_md, "sess-p", ev_p, "implement") is True
+        doc_p = await drv.bb.get_event(ev_p.id)
+        assert doc_p is not None
+        p_turn = doc_p.conversation[-1]
+        assert p_turn.action == "plan"
+        assert isinstance(p_turn.taskForAgent, dict)
+        assert p_turn.taskForAgent.get("reasoning") == "Fix flake then retrigger"
+        assert p_turn.taskForAgent.get("steps") == [{"id": "s1", "agent": "developer", "summary": "Check build"}]
+        assert await drv.redis.get(jenkins_retrigger_cooldown_key("wrap-job")) == ev_p.id
+        assert drv.broadcasts == []
+        brain._scheduler.enqueue.assert_not_called()
+    finally:
+        await drv.close()
+
+
+@pytest.mark.asyncio
+async def test_m1_wait_for_user_followed_by_aligner_confirm_stays_parked(monkeypatch) -> None:
+    """M1: Event with brain.wait(waitingFor='user') followed by aligner.confirm stays parked."""
+    _configure_resume_env(monkeypatch, enabled="true", max_resumes="2", max_age="3600")
+    drv = BrainLifecycleDriver()
+    try:
+        now = time.time()
+        ev = _make_event(
+            "evt-m1-parked",
+            source="chat",
+            turns=[
+                ConversationTurn(turn=1, actor="user", action="message", thoughts="question", timestamp=now - 120, status=MessageStatus.EVALUATED),
+                ConversationTurn(turn=2, actor="brain", action="wait", waitingFor="user", thoughts="waiting", timestamp=now - 90, status=MessageStatus.EVALUATED),
+                ConversationTurn(turn=3, actor="aligner", action="confirm", thoughts="confirmed", timestamp=now - 60, status=MessageStatus.EVALUATED),
+            ],
+        )
+        await drv.seed_event(ev)
+        brain = drv.make_brain()
+
+        await brain._cleanup_stale_events()
+
+        assert ev.id in brain._waiting_for_user
+        assert await drv.queue_items() == []
+        persisted = await drv.bb.get_event(ev.id)
+        assert persisted is not None
+        assert persisted.status == EventStatus.ACTIVE
+        assert not any(t.actor == "system" and t.action == "restart_resume" for t in persisted.conversation)
+    finally:
+        await drv.close()
+
+
+@pytest.mark.asyncio
+async def test_m2_mark_shutting_down_stops_triggers_and_scan_returns_empty() -> None:
+    """M2: mark_shutting_down() sets _running=False on triggers and _scan_active_for_reconcile returns []."""
+    drv = BrainLifecycleDriver()
+    try:
+        ev = _make_event("evt-m2-scan", source="headhunter")
+        await drv.seed_event(ev)
+        brain = drv.make_brain()
+        t1 = SimpleNamespace(_running=True)
+        t2 = SimpleNamespace(_running=True)
+        brain._scheduler = SimpleNamespace(_running=True, _triggers=[t1, t2])
+
+        brain.mark_shutting_down()
+        assert brain._scheduler._running is False
+        assert t1._running is False
+        assert t2._running is False
+        assert await brain._scan_active_for_reconcile() == []
+    finally:
+        await drv.close()
+
+
+@pytest.mark.asyncio
+async def test_m5_signal_handlers_restored_on_non_iam_startup_failure(monkeypatch) -> None:
+    """M5: Signal handlers are restored when a non-IAM startup component (SlackChannel.start) raises."""
+    from src import main as main_mod
+
+    drv = BrainLifecycleDriver()
+    orig_sigterm = signal.getsignal(signal.SIGTERM)
+    orig_sigint = signal.getsignal(signal.SIGINT)
+    monkeypatch.setenv("AGENT_WS_MODE", "reverse")
+    monkeypatch.setenv("HEADHUNTER_ENABLED", "false")
+    monkeypatch.setenv("SLACK_BOT_TOKEN", "xoxb-test")
+    monkeypatch.setenv("SLACK_APP_TOKEN", "xapp-test")
+    monkeypatch.setenv("SLACK_ACCESS_ENABLED", "false")
+    monkeypatch.setenv("KG_POSTGRES_URL", "")
+    monkeypatch.setenv("JIRA_URL", "")
+    monkeypatch.setenv("PULSE_TRACKING_ENABLED", "false")
+    monkeypatch.setenv("NIGHTWATCHER_ENABLED", "false")
+    monkeypatch.setenv("JENKINS_OBSERVER_ENABLED", "false")
+
+    fake_redis_client = MagicMock(connect=AsyncMock(return_value=drv.redis), disconnect=AsyncMock())
+    fake_slack = MagicMock(start=AsyncMock(side_effect=RuntimeError("Slack boom")), stop=AsyncMock(), broadcast_handler=AsyncMock())
+    try:
+        with ExitStack() as stack:
+            _enter_minimal_lifespan_stack(stack, main_mod, fake_redis_client)
+            stack.enter_context(patch("src.channels.slack.SlackChannel", return_value=fake_slack))
+            with pytest.raises(RuntimeError, match="Slack boom"):
+                async with main_mod.lifespan(main_mod.app):
+                    pass
+
+        assert signal.getsignal(signal.SIGTERM) == orig_sigterm
+        assert signal.getsignal(signal.SIGINT) == orig_sigint
+    finally:
+        signal.signal(signal.SIGTERM, orig_sigterm)
+        signal.signal(signal.SIGINT, orig_sigint)
+        iam_runtime.reset_iam_runtime()
+        await drv.close()
+
+
+def test_m7_helm_renders_termination_grace_period_60() -> None:
+    """M7: helm template darwin helm renders terminationGracePeriodSeconds: 60."""
+    helm = HelmTemplateDriver()
+    pod_spec = helm.render_deployment_pod_spec(release="darwin")
+    assert pod_spec.get("terminationGracePeriodSeconds") == 60
+
+
+@pytest.mark.asyncio
+async def test_m7_stop_event_loop_bounds_hanging_scheduler_stop(caplog) -> None:
+    """M7: stop_event_loop bounds hanging scheduler.stop() with timeout=15.0 and continues cleanup."""
+    drv = BrainLifecycleDriver()
+    try:
+        brain = drv.make_brain()
+        hang = asyncio.Event()
+
+        async def _hang_stop() -> None:
+            await hang.wait()
+
+        brain._scheduler = SimpleNamespace(stop=_hang_stop, _running=True, _triggers=[])
+        captured_wait_for_timeouts: list[Any] = []
+        real_wait_for = asyncio.wait_for
+
+        async def _fast_wait_for(aw, timeout=None):
+            captured_wait_for_timeouts.append(timeout)
+            return await real_wait_for(aw, timeout=0.05)
+
+        caplog.clear()
+        with (
+            caplog.at_level(logging.WARNING, logger="src.agents.brain"),
+            patch("src.agents.brain.asyncio.wait_for", side_effect=_fast_wait_for),
+        ):
+            await brain.stop_event_loop()
+
+        assert captured_wait_for_timeouts == [15.0]
+        assert any("Scheduler stop timed out after 15.0s" in rec.message for rec in caplog.records)
+        hang.set()
+    finally:
+        await drv.close()

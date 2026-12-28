@@ -39,7 +39,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Callable, Literal
+from typing import TYPE_CHECKING, Any, Callable, Literal, Sequence
 
 if TYPE_CHECKING:
     from ..models import EventDocument
@@ -372,6 +372,36 @@ def count_agent_waits_in_dispatch_epoch(conversation: list) -> int:
         ):
             count += 1
     return count
+
+
+def find_unreturned_routed_agents(conversation: Sequence[Any]) -> list[str]:
+    """Return routed agent names that have not yet emitted a terminal/reply turn."""
+    pending: list[str] = []
+    for t in conversation:
+        is_dict = isinstance(t, dict)
+        actor = t.get("actor") if is_dict else getattr(t, "actor", None)
+        action = t.get("action") if is_dict else getattr(t, "action", None)
+        if actor == "brain" and action == "route":
+            selected = t.get("selectedAgents") if is_dict else getattr(t, "selectedAgents", None)
+            routed: list[str] = []
+            if isinstance(selected, list):
+                routed = [a for a in selected if isinstance(a, str) and a]
+            if not routed:
+                task_for = t.get("taskForAgent") if is_dict else getattr(t, "taskForAgent", None)
+                if isinstance(task_for, dict):
+                    agent = task_for.get("agent")
+                    if isinstance(agent, str) and agent:
+                        routed = [agent]
+            for name in routed:
+                if name not in pending:
+                    pending.append(name)
+        elif (
+            actor not in NON_AGENT_ACTORS
+            and action in ("execute", "plan", "error", "cancel", "question", "busy")
+        ):
+            if actor in pending:
+                pending.remove(actor)
+    return pending
 
 
 def _pred_unevaluated_close(ctx: GateContext) -> bool:

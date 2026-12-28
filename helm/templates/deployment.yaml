@@ -23,6 +23,7 @@ spec:
       labels:
         {{- include "darwin.selectorLabels" . | nindent 8 }}
     spec:
+      terminationGracePeriodSeconds: {{ .Values.terminationGracePeriodSeconds | default 60 }}
       {{- $ghSecret := trim (toString ((.Values.github | default dict).existingSecret | default "")) }}
       {{- if or .Values.observer.enabled .Values.slackAccess.enabled .Values.ephemeralAgents.enabled (and .Values.iam.enabled .Values.iam.ocpGroupSync.enabled) }}
       serviceAccountName: {{ .Release.Name }}-brain
