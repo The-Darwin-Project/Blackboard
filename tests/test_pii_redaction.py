@@ -453,3 +453,47 @@ class TestRedactAdditionalSecretFormats:
         redact_secrets_only(payload)
         dt = time.perf_counter() - t0
         assert dt < 0.5
+
+    def test_extended_token_prefixes_quoted_bearer_and_markdown_bold(self):
+        from src.utils.pii_redaction import redact_secrets_only
+
+        cases = [
+            ("github_pat" + "_11ABCDEFG0123456789_abcdefghijklmnop", "[redacted-github-token]"),
+            ("github_pat" + "_" + ("a" * 300), "[redacted-github-token]"),
+            ("glrt" + "-abc123DEF456_7890=", "[redacted-gitlab-token]"),
+            ("glrt" + "-" + ("b" * 300), "[redacted-gitlab-token]"),
+            ("gldt" + "-abc123DEF456_7890=", "[redacted-gitlab-token]"),
+            ("glot" + "-abc123DEF456_7890=", "[redacted-gitlab-token]"),
+            ("glpat" + "-abcdef12345678901234=", "[redacted-gitlab-token]"),
+            ("ATATT3x" + "FfGF0123456789abcdefABCDEF_01234", "[redacted-atlassian-token]"),
+            ("ATATT3x" + ("c" * 300), "[redacted-atlassian-token]"),
+            ("ATATT3x" + "FfGF0123:abc+def/0123456789.xy=", "[redacted-atlassian-token]"),
+            ('Authorization: Bearer "supersecretquotedtoken99"', "Authorization: Bearer [redacted-token]"),
+            ("Authorization: Bearer 'singlequotedtoken99'", "Authorization: Bearer [redacted-token]"),
+            ('Authorization: Basic "dXNlcjpwYXNzMTIzNDU2"', "Authorization: Basic [redacted-token]"),
+            ("Bearer `backtickedtoken99`", "Bearer [redacted-token]"),
+            ("- **Token:** `backticked_secret_99`", "- **Token:** [redacted-secret]"),
+            ("`password`: `backticked_pw_99`", "`password`: `[redacted-secret]`"),
+            ('{"clientSecret": "my_client_secret_99"}', '{"clientSecret": "[redacted-secret]"}'),
+            ('{"accessToken": "my_access_token_99"}', '{"accessToken": "[redacted-secret]"}'),
+            ("- **Secret:** actual_secret_value123", "- **Secret:** [redacted-secret]"),
+        ]
+        for raw, expected in cases:
+            assert redact_secrets_only(raw) == expected, f"Failed for {raw!r}"
+
+        assert redact_secrets_only("Secret: app-auth") == "Secret: app-auth"
+        assert redact_secrets_only("- **Secret:** app-auth") == "- **Secret:** app-auth"
+        assert redact_secrets_only("token count is 5") == "token count is 5"
+        assert redact_secrets_only('Bearer\n"key": 1') == 'Bearer\n"key": 1'
+
+    def test_repeated_unclosed_begin_is_linear_and_redacts(self):
+        import time
+
+        from src.utils.pii_redaction import redact_secrets_only
+
+        payload = "-----BEGIN PRIVATE KEY-----" * 5_000
+        t0 = time.perf_counter()
+        out = redact_secrets_only(payload)
+        dt = time.perf_counter() - t0
+        assert out == "[REDACTED_PRIVATE_KEY]"
+        assert dt < 0.25, f"redact_secrets_only took {dt:.3f}s on repeated unclosed BEGIN"

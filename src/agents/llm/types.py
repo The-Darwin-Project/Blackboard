@@ -1080,6 +1080,44 @@ BRAIN_TOOL_SCHEMAS: list[dict] = [
         },
     },
     {
+        "name": "attach_jira_file",
+        "description": (
+            "Upload a UTF-8 text, markdown, or JSON file attachment to a Jira issue. "
+            "Accepts explicit file text, raw unescaped markdown from the latest deliverable "
+            "turn per specialist, or raw unescaped conversation markdown for the event. "
+            "Scrubs common credential patterns before upload and returns a diagnostic "
+            "result if validation or the Jira upload fails."
+        ),
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "issue_key": {
+                    "type": "string",
+                    "description": "The Jira issue identifier to attach the file to (e.g., PROJ-123)",
+                },
+                "filename": {
+                    "type": "string",
+                    "description": "Basename with .md, .txt, or .json extension (e.g., PROJ-123-darwin-triage.md)",
+                },
+                "content": {
+                    "type": "string",
+                    "description": "Raw UTF-8 file text to upload when source is 'content'",
+                },
+                "source": {
+                    "type": "string",
+                    "enum": ["content", "latest_agent_report", "event_markdown"],
+                    "description": (
+                        "Content source selection: explicit content, raw unescaped markdown "
+                        "from the latest deliverable turn per specialist, or raw unescaped "
+                        "conversation markdown for the event. When omitted, defaults to "
+                        "'content' when content is non-empty, otherwise 'latest_agent_report'."
+                    ),
+                },
+            },
+            "required": ["issue_key", "filename"],
+        },
+    },
+    {
         "name": "create_plan",
         "description": (
             "Chalk a structured plan on the blackboard. Use for COMPLICATED or COMPLEX "

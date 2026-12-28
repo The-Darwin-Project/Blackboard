@@ -7,6 +7,11 @@
 import { describe, it, expect } from 'vitest';
 import { MultiGraph } from 'graphology';
 import {
+  NEURON_DESCRIPTIONS,
+  getExecutiveNeurons,
+  getStructuralEdges,
+} from './cortex-constants';
+import {
   normalizeTopologyType,
   resolveCanonicalPulseId,
   buildMergedGraphData,
@@ -573,6 +578,17 @@ describe('graphMerge & graphSync pure invariants (T-13c)', () => {
       expect(coldAvgMs).toBeLessThan(5);
       expect(cached).toBe(cold);
       expect(cachedAvgMs).toBeLessThan(0.5);
+    });
+  });
+
+  describe('cortex-constants Jira attachment parity (C1-8)', () => {
+    it('registers tool:attach_jira_file in descriptions, executive neurons, and dispatch edges', () => {
+      expect(NEURON_DESCRIPTIONS['tool:attach_jira_file']).toBeTruthy();
+      expect(getExecutiveNeurons().some((n) => n.id === 'tool:attach_jira_file')).toBe(true);
+      expect(getStructuralEdges()).toContainEqual({
+        source: 'phase:dispatch',
+        target: 'tool:attach_jira_file',
+      });
     });
   });
 });

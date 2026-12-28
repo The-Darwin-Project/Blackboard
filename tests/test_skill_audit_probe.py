@@ -1243,11 +1243,25 @@ class TestVmer3180Batch2SystemicWaveAndToolPriors:
             f"{label} missing direct sibling issue read fallback"
         )
 
-    def test_t15_tool_schema_descriptions(self):
+    def test_t15_tool_schema_descriptions(self, loader):
         from src.agents.llm.types import BRAIN_TOOL_SCHEMAS
 
-        assert len(BRAIN_TOOL_SCHEMAS) == 42
+        assert len(BRAIN_TOOL_SCHEMAS) == 43
         by_name = {t["name"]: t for t in BRAIN_TOOL_SCHEMAS}
+
+        # attach_jira_file (T-9): factual schema, no cross-tool names or prescriptive negatives.
+        assert "attach_jira_file" in by_name
+        attach_schema = by_name["attach_jira_file"]
+        attach_desc = attach_schema["description"]
+        self._assert_no_cross_tool_names("attach_jira_file", attach_desc)
+        assert self._PRESCRIPTIVE_NEG_RE.search(attach_desc) is None, (
+            f"attach_jira_file description uses prescriptive/negative phrasing: {attach_desc!r}"
+        )
+        attach_props = attach_schema["input_schema"]["properties"]
+        assert {"issue_key", "filename", "content", "source"} <= set(attach_props)
+        assert attach_schema["input_schema"]["required"] == ["issue_key", "filename"]
+        assert attach_props["source"]["enum"] == ["content", "latest_agent_report", "event_markdown"]
+        assert "always/01-function-rules.md" in loader.get_tool_skills("attach_jira_file")
 
         # select_agent: agent_name description scopes explorer read-only and routes Kargo/write to sysadmin.
         agent_desc = by_name["select_agent"]["input_schema"]["properties"]["agent_name"]["description"]
