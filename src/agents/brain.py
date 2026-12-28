@@ -386,6 +386,7 @@ from .llm import (
     derive_llm_priority,
     resolve_stream_timeouts,
     sanitize_call_syntax,
+    uses_gemini4_wire_protocol,
 )
 from .llm import get_default_role_cli_map
 
@@ -4563,7 +4564,7 @@ class Brain:
         fallback_temp = getattr(self, "temperature", 1.0)
         is_gemini_4 = (
             getattr(self, "provider", "gemini") == "gemini"
-            and "gemini-4" in (getattr(self, "model_name", "") or "").lower()
+            and uses_gemini4_wire_protocol(getattr(self, "model_name", ""))
         )
         if not self._skill_loader:
             fallback_tokens = max(self.max_output_tokens, 65536) if is_gemini_4 else self.max_output_tokens

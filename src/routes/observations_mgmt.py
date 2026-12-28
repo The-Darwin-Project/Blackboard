@@ -169,7 +169,7 @@ async def generate_observations_report(request: Request, body: ReportRequest, _u
     import asyncio
     from ..reports.observations_reporter import generate_report, render_pdf
     from fastapi.responses import Response
-    model = os.getenv("LLM_MODEL_OBSERVATIONS_REPORT", "gemini-4-hydrogen")
+    model = os.getenv("LLM_MODEL_OBSERVATIONS_REPORT", "gemini-helium")
     pred = build_obs_point_pred(request, _user)
     try:
         async with asyncio.timeout(REPORT_TIMEOUT_SECONDS):

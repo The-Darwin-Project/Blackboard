@@ -214,7 +214,7 @@ gcp:
       thinkingLevel: "low"
       maxOutputTokens: "10000"
     timekeeper:
-      model: "gemini-4-hydrogen" # Instruction refinement (lightweight, fast)
+      model: "gemini-helium" # Instruction refinement (lightweight, fast; requires global/us location; rollback: gemini-4-hydrogen)
       temperature: "0.3"
       thinkingLevel: "low"
       maxOutputTokens: "2048"
@@ -224,7 +224,7 @@ gcp:
       thinkingLevel: "medium"
       maxOutputTokens: "16000"
     jenkinsObserver:
-      model: "gemini-4-hydrogen" # CI gating triage (lightweight, fast)
+      model: "gemini-helium" # CI gating triage (lightweight, fast; requires global/us location; rollback: gemini-4-hydrogen)
       temperature: "0.3"
       thinkingLevel: "low"
       maxOutputTokens: "6144" # Raised from 4096 for Phase 1 narrative analysis (summary/probable_cause/signals/suggested_next_step) alongside per-job triage.
@@ -740,7 +740,7 @@ jenkinsObserver:
     retriggerCooldownSeconds: "21600" # 6h — one retrigger per job per cooldown window
   skillsCatalog:
     url: ""
-    skills: "" # Comma-separated skill slugs for observer gemini-4-hydrogen triage. Production values in GitOps overlay.
+    skills: "" # Comma-separated skill slugs for observer gemini-helium triage. Production values in GitOps overlay.
   releaseAi:
     url: ""
     email: "" # Forwarded-Email header value for Release AI RCA queries (RELEASE_AI_EMAIL)
@@ -757,7 +757,7 @@ idleTimeout:
 # Google Search Grounding (function call — isolated generateContent with grounding)
 # =============================================================================
 googleSearch:
-  model: "gemini-4-hydrogen" # Model for isolated grounded search calls
+  model: "gemini-helium" # Model for isolated grounded search calls (requires global/us location; rollback: gemini-4-hydrogen)
 # =============================================================================
 # RAG Engine (Vertex AI RAG grounding — JARVIS MemoryCorpus only in this restore)
 # =============================================================================

@@ -31,6 +31,9 @@ import time
 
 import httpx
 
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
+from src.agents.llm import uses_gemini4_wire_protocol
+
 os.environ.setdefault("GOOGLE_GENAI_USE_VERTEXAI", "true")
 
 PROJECT = os.environ.get("GCP_PROJECT", "")
@@ -199,7 +202,7 @@ async def run_probe(escalations, insights):
         temperature=0.3,
         max_output_tokens=8192,
         tools=[tool],
-        thinking_config=types.ThinkingConfig(thinking_level="MEDIUM") if "gemini-4" in MODEL.lower() else types.ThinkingConfig(thinking_budget=8192),
+        thinking_config=types.ThinkingConfig(thinking_level="MEDIUM") if uses_gemini4_wire_protocol(MODEL) else types.ThinkingConfig(thinking_budget=8192),
     )
 
     for label, include_insights in [("WITHOUT AI Insights", False), ("WITH AI Insights", True)]:
@@ -227,7 +230,7 @@ async def run_probe(escalations, insights):
                 temperature=0.3,
                 max_output_tokens=8192,
                 tools=[tool],
-                thinking_config=types.ThinkingConfig(thinking_level="MEDIUM") if "gemini-4" in MODEL.lower() else types.ThinkingConfig(thinking_budget=8192),
+                thinking_config=types.ThinkingConfig(thinking_level="MEDIUM") if uses_gemini4_wire_protocol(MODEL) else types.ThinkingConfig(thinking_budget=8192),
             ),
         )
         elapsed = round(time.time() - start, 1)
