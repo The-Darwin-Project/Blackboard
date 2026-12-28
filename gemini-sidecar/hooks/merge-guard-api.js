@@ -8,7 +8,8 @@
 //    unambiguous long-option prefix/case canonicalization (ubi9 curl 7.76+ & 8.x), guard merge/ref/contents endpoints.
 // 3. [Export]: isProtected(), positionals(), scanHttpClient(), isReadMethod(), hasOpaqueTarget(),
 //    isUnsafeDynamicApiTarget(), httpGuard(), ghGlabSubcmdGuard(), apiArgScan(), isGqlOpaque(),
-//    isGraphqlEndpoint(), apiShellGuard(), and evaluateApiCall().
+//    isGraphqlEndpoint(), apiShellGuard(), evaluateApiCall(), UNSAFE_VCS_CMD_RE,
+//    textHasUnsafeVcsCommand(), and argsHasUnsafeVcsCommand().
 'use strict';
 
 const { DYN, isSplittable, isExpanded } = require('./shell-parse.js');
@@ -972,8 +973,57 @@ function evaluateApiCall(bin, rest, assigned = [], opts = {}) {
 
 const apiShellGuard = (bin, rest, assigned = []) => evaluateApiCall(bin, rest, assigned, { hasApiPrefix: true }).guard;
 
+// Shared VCS quick-action / Prow command guard (imported by vcs-mcp-guard.js).
+const VCS_LINE_SEP_RE = /[\u2028\u2029\u0085\x0b\x0c]/g;
+const VCS_INVISIBLE_RE = /[\x00-\x08\x0e-\x1f\x7f-\x84\x86-\x9f\u00ad\u034f\u061c\u180b-\u180e\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufe00-\ufe0f\ufeff\u{e0000}-\u{e007f}\u{e0100}-\u{e01ef}]/gu;
+const UNSAFE_VCS_CMD_RE = /(?:^|[\r\n])[^\S\r\n]*\/(?:merge|auto_merge|approve|unapprove|submit_review\s+approve|lgtm|ok-to-test|hold\s+cancel|remove-hold|unhold|override|rebase|close|reopen|ready|draft|target_branch|cherry[_-]?pick)(?![A-Za-z0-9_-])/i;
+const MAX_VCS_STR_LEN = 65536;
+const MAX_VCS_DEPTH = 8;
+
+const canonicalizeVcsText = (s) => s.replace(VCS_LINE_SEP_RE, '\n').replace(VCS_INVISIBLE_RE, '');
+
+function textHasUnsafeVcsCommand(s) {
+  if (typeof s !== 'string' || s.length > MAX_VCS_STR_LEN) return true;
+  return UNSAFE_VCS_CMD_RE.test(canonicalizeVcsText(s));
+}
+
+function argsHasUnsafeVcsCommand(rawArgs, depth = 0, seen = new Set()) {
+  if (depth > MAX_VCS_DEPTH) return true;
+  if (depth === 0 && (rawArgs === null || typeof rawArgs !== 'object' || Array.isArray(rawArgs))) return true;
+  if (typeof rawArgs === 'string') {
+    if (rawArgs.length > MAX_VCS_STR_LEN) return true;
+    const canon = canonicalizeVcsText(rawArgs);
+    if (UNSAFE_VCS_CMD_RE.test(canon)) return true;
+    const trimmed = canon.trim();
+    if (trimmed.startsWith('{') || trimmed.startsWith('[') || trimmed.startsWith('"')) {
+      let parsed;
+      try { parsed = JSON.parse(trimmed); } catch { return false; }
+      return argsHasUnsafeVcsCommand(parsed, depth + 1, seen);
+    }
+    return false;
+  }
+  if (rawArgs === null || typeof rawArgs !== 'object') return false;
+  if (seen.has(rawArgs)) return true;
+  seen.add(rawArgs);
+  try {
+    if (Array.isArray(rawArgs)) {
+      for (let i = 0; i < rawArgs.length; i++) {
+        if (argsHasUnsafeVcsCommand(rawArgs[i], depth + 1, seen)) return true;
+      }
+      return false;
+    }
+    for (const k of Object.keys(rawArgs)) {
+      if (argsHasUnsafeVcsCommand(k, depth + 1, seen) || argsHasUnsafeVcsCommand(rawArgs[k], depth + 1, seen)) return true;
+    }
+    return false;
+  } finally {
+    seen.delete(rawArgs);
+  }
+}
+
 module.exports = {
   isProtected, positionals, scanHttpClient, isReadMethod,
   hasOpaqueTarget, isUnsafeDynamicApiTarget, httpGuard, ghGlabSubcmdGuard,
   apiArgScan, isGqlOpaque, isGraphqlEndpoint, apiShellGuard, evaluateApiCall,
+  UNSAFE_VCS_CMD_RE, textHasUnsafeVcsCommand, argsHasUnsafeVcsCommand,
 };

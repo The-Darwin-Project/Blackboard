@@ -857,6 +857,7 @@ run_test_mock_classifier() {
   tmp_dir="$(mktemp -d)"
   local mock_hook="${tmp_dir}/validate-mutations.sh"
   cp "$HOOK" "$mock_hook"
+  [[ -f "${SCRIPT_DIR}/../hooks/common-patterns.sh" ]] && cp "${SCRIPT_DIR}/../hooks/common-patterns.sh" "${tmp_dir}/common-patterns.sh"
   cat <<EOF > "${tmp_dir}/merge-guard.js"
 #!/usr/bin/env node
 process.stdout.write("${mock_classifier_line}");
@@ -1204,6 +1205,122 @@ run_test_deny_with_reason "H-5d: Write filePath tilde gemini" \
   '{"toolCall":{"name":"Write","args":{"filePath":"~/.gemini/oauth_creds.json"}}}' "explorer"
 run_test_deny_with_reason "H-5e: Edits array" \
   '{"toolCall":{"name":"multi_replace_file_content","args":{"edits":[{"file_path":"~/.claude/settings.json"}]}}}' "explorer"
+
+# =============================================================================
+# T-22: Shared common-patterns.sh DRY & fail-closed sourcing (Step 5 / Plan T-10)
+# =============================================================================
+HOOK_DIR_SRC="${SCRIPT_DIR}/../hooks"
+COMMON_PATTERNS="${HOOK_DIR_SRC}/common-patterns.sh"
+REV_HOOK="${HOOK_DIR_SRC}/validate-reviewer-bash.sh"
+
+# T-22a: Shared file exists, is readable, and passes bash -n
+if [[ -r "$COMMON_PATTERNS" ]] && bash -n "$COMMON_PATTERNS" 2>/dev/null; then
+  echo "PASS [T-22a: common-patterns.sh exists, is readable, and passes bash -n]"
+  ((PASS++))
+else
+  ERRORS+=("FAIL [T-22a]: common-patterns.sh missing, unreadable, or failed bash -n: $COMMON_PATTERNS")
+  ((FAIL++))
+fi
+
+# T-22b: Both validate-mutations.sh and validate-reviewer-bash.sh source common-patterns.sh
+if grep -qE 'source[[:space:]]+.*common-patterns\.sh' "$HOOK" && grep -qE 'source[[:space:]]+.*common-patterns\.sh' "$REV_HOOK"; then
+  echo "PASS [T-22b: validate-mutations.sh and validate-reviewer-bash.sh source common-patterns.sh]"
+  ((PASS++))
+else
+  ERRORS+=("FAIL [T-22b]: expected both validate-mutations.sh and validate-reviewer-bash.sh to source common-patterns.sh")
+  ((FAIL++))
+fi
+
+# Helper: build isolated hook fixture dir WITHOUT common-patterns.sh
+_t22_tmp="$(mktemp -d)"
+cp "$HOOK" "$REV_HOOK" \
+  "${HOOK_DIR_SRC}/merge-guard.js" \
+  "${HOOK_DIR_SRC}/merge-guard-api.js" \
+  "${HOOK_DIR_SRC}/shell-parse.js" \
+  "$_t22_tmp/"
+
+run_test_missing_common_mut() {
+  local name="$1"
+  local input="$2"
+  local role="$3"
+  local spoof_loaded="${4:-0}"
+
+  local output rc=0
+  if [[ "$spoof_loaded" == "1" ]]; then
+    output="$(echo "$input" | _DARWIN_COMMON_PATTERNS_LOADED=1 SIDECAR_PORT=1 AGENT_ROLE="$role" AGENT_CLI="agy" DARWIN_WORK_STYLE=autonomous bash "${_t22_tmp}/validate-mutations.sh" 2>/dev/null)" || rc=$?
+  else
+    output="$(echo "$input" | env -u _DARWIN_COMMON_PATTERNS_LOADED SIDECAR_PORT=1 AGENT_ROLE="$role" AGENT_CLI="agy" DARWIN_WORK_STYLE=autonomous bash "${_t22_tmp}/validate-mutations.sh" 2>/dev/null)" || rc=$?
+  fi
+
+  if [[ "$rc" -ne 0 ]]; then
+    ERRORS+=("FAIL [$name]: expected exit 0 with JSON deny, got rc=$rc (output: $output)")
+    ((FAIL++))
+    return
+  fi
+  if ! echo "$output" | jq empty 2>/dev/null; then
+    ERRORS+=("FAIL [$name]: output is not valid JSON: $output")
+    ((FAIL++))
+    return
+  fi
+  local decision reason
+  decision="$(echo "$output" | jq -r '.decision')"
+  reason="$(echo "$output" | jq -r '.reason // empty')"
+  if [[ "$decision" == "deny" && "$reason" == *"hook internal error"* ]]; then
+    echo "PASS [$name]"
+    ((PASS++))
+  else
+    ERRORS+=("FAIL [$name]: expected decision='deny' with reason containing 'hook internal error', got decision='$decision' reason='$reason'")
+    ((FAIL++))
+  fi
+}
+
+# T-22c: Missing common-patterns.sh fails closed (normal command)
+run_test_missing_common_mut \
+  "T-22c: validate-mutations.sh fails closed when common-patterns.sh missing (normal command)" \
+  '{"toolCall":{"name":"run_command","args":{"CommandLine":"echo hi"}}}' \
+  "explorer" \
+  0
+
+# T-22d: Missing common-patterns.sh fails closed (early NEEDS_GUARD=1 git send-pack path)
+run_test_missing_common_mut \
+  "T-22d: validate-mutations.sh fails closed when common-patterns.sh missing (NEEDS_GUARD=1 send-pack)" \
+  '{"toolCall":{"name":"run_command","args":{"CommandLine":"git send-pack origin main"}}}' \
+  "explorer" \
+  0
+
+# T-22e: Spoofed _DARWIN_COMMON_PATTERNS_LOADED=1 with missing file still fails closed
+run_test_missing_common_mut \
+  "T-22e: spoofed _DARWIN_COMMON_PATTERNS_LOADED=1 with missing common-patterns.sh still fails closed" \
+  '{"toolCall":{"name":"run_command","args":{"CommandLine":"echo hi"}}}' \
+  "explorer" \
+  1
+
+# T-22f: Missing common-patterns.sh fails closed in validate-reviewer-bash.sh (exit 2 + stderr)
+_t22_rev_err=""
+_t22_rev_rc=0
+_t22_rev_err="$(echo '{"tool_input":{"command":"echo hi"}}' | env -u _DARWIN_COMMON_PATTERNS_LOADED bash "${_t22_tmp}/validate-reviewer-bash.sh" 2>&1 >/dev/null)" || _t22_rev_rc=$?
+if [[ "$_t22_rev_rc" -eq 2 && "$_t22_rev_err" == *"Blocked: hook internal error"* ]]; then
+  echo "PASS [T-22f: validate-reviewer-bash.sh fails closed (exit 2) when common-patterns.sh missing]"
+  ((PASS++))
+else
+  ERRORS+=("FAIL [T-22f]: expected rc=2 and stderr containing 'Blocked: hook internal error', got rc=$_t22_rev_rc stderr='$_t22_rev_err'")
+  ((FAIL++))
+fi
+
+rm -rf "$_t22_tmp"
+
+# T-22g / T-22h: $GIT_LIT_OK=1 vs 0 parity through validate-mutations.sh
+run_test \
+  "T-22g: GIT_LIT_OK=1 allows read-only git env literal search" \
+  '{"toolCall":{"name":"run_command","args":{"CommandLine":"grep -n GIT_PAGER hooks/validate-mutations.sh"}}}' \
+  "explorer" \
+  "allow"
+
+run_test_deny_with_reason \
+  "T-22h: GIT_LIT_OK=0 blocks GIT_PAGER env assignment via denylist" \
+  '{"toolCall":{"name":"run_command","args":{"CommandLine":"GIT_PAGER=cat echo ok"}}}' \
+  "explorer" \
+  "matched denylist"
 
 echo "=== Results ==="
 echo "Passed: $PASS"

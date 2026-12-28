@@ -22,12 +22,13 @@ Extract from the event document:
 GitHub tools are pre-configured for multi-org GitHub App authentication. You do not need to manage credentials manually:
 
 - **`gh` CLI wrapper (`/usr/local/bin/gh`)**: resolves the per-org installation token from `/tmp/gh-token-map.json` (mode `0600`) based on the repository remote before execing `.gh-real`, falling back to `GH_TOKEN`. Never read `/tmp/gh-token-map.json` directly (blocked by mutation/permission hooks).
-- **GitHub MCP (`github-mcp-server`)**: auto-configured native GitHub MCP tools (`github-mcp-server`). Prefer MCP tools for structured PR/issue/check reads and API calls; use `gh` / `gh api` as fallback.
+- **DarwinVCS MCP (`DarwinVCS` — primary)**: zero-heredoc stdio MCP server exposing `get_pr_summary` (PR metadata + `check-runs` + commit `status`), `list_pr_comments`, `post_pr_comment`, and `reply_to_review_comment` across all top-level roles using per-org lookup from `/tmp/gh-token-map.json` and blocking `/merge` / Prow commands. Prefer `DarwinVCS` for PR reads, Arrival Comments, and inline replies.
+- **GitHub MCP (`github-mcp-server`)**: auto-configured native GitHub MCP tools (`github-mcp-server`). Use as fallback when an operation is outside `DarwinVCS`'s 7 tools; use `gh` / `gh api` as final fallback.
 - **`git-credential-darwin`**: supplies per-org credentials automatically to `git fetch`, `git clone`, and `git push`.
 
 ## Arrival Comment and No-@mentions
 
-When dispatched to work on a GitHub PR or Issue, post a brief arrival comment announcing your task:
+When dispatched to work on a GitHub PR or Issue, post a brief arrival comment announcing your task (all top-level roles should use `DarwinVCS` `post_pr_comment`):
 
 Format: `Darwin ({role}): {one sentence describing your actual task}`
 
@@ -56,8 +57,8 @@ gh api graphql -f query='mutation($id: ID!) { disablePullRequestAutoMerge(input:
 
 When responding to PR review feedback:
 
-1. Post ONE summary comment on the PR mapping each feedback item `id` to the fixing commit SHA (or explaining why an item was declined / needs clarification).
-2. Post an in-thread reply on each inline review comment. Prefer `github-mcp-server` tools for posting review replies; when falling back to `gh api`, pass the body via a single-quoted heredoc (`-F body=@- <<'EOF'`) rather than double-quoted shell arguments so untrusted backticks or `$(...)` cannot trigger bash expansion:
+1. Post ONE summary comment on the PR (via `DarwinVCS` `post_pr_comment`) mapping each feedback item `id` to the fixing commit SHA (or explaining why an item was declined / needs clarification).
+2. Post an in-thread reply on each inline review comment. Prefer `DarwinVCS` `reply_to_review_comment` (zero-heredoc, payload-guarded) as primary and `github-mcp-server` as secondary; only when falling back to `gh api`, pass the body via a single-quoted heredoc (`-F body=@- <<'EOF'`) rather than double-quoted shell arguments so untrusted backticks or `$(...)` cannot trigger bash expansion:
 
 ```bash
 gh api -X POST /repos/{owner}/{repo}/pulls/{n}/comments/{id}/replies -F body=@- <<'EOF'

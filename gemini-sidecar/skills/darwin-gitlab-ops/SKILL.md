@@ -32,12 +32,17 @@ Git operations to `$GITLAB_HOST` use the pre-configured TLS settings.
 
 ## Tool Preference
 
-GitLab MCP tools are available in your tool list. Prefer them for structured API interactions -- they handle authentication and pagination automatically. CLI and direct API access are available as fallback.
+Prefer **`DarwinVCS` MCP** as the primary zero-heredoc interface for GitLab MR reads and notes (open to all top-level roles with host-scoped TLS and `/merge` + Prow payload blocking):
+- `get_mr_summary` -- MR metadata and latest pipeline
+- `list_mr_notes` -- MR discussion notes
+- `post_mr_note` -- post Arrival Comments and concise MR notes (never shell-quote heredocs)
+
+Use other GitLab MCP tools for operations outside `DarwinVCS`'s scope; use `glab` / direct API access as fallback.
 
 ## Arrival Comment
 
 When dispatched to work on an MR/PR, your first action after reading the
-event context is to post a brief comment on the MR/PR announcing what you
+event context is to post a brief comment on the MR/PR (prefer `DarwinVCS` `post_mr_note` across all top-level roles) announcing what you
 are investigating or doing. This gives visibility to anyone watching the
 MR in GitLab.
 
