@@ -102,11 +102,19 @@ docs/architecture.md
 ui/src/testUtils/**
 ui/src/testSetup.ts
 
-# Non-architectural UI presentation components, browser utilities & static constants
-# (Keep ui/src/api/**, ui/src/hooks/**, ui/src/contexts/**, ui/src/lib/**, App.tsx, main.tsx)
-ui/src/components/**
-ui/src/utils/**
+# React JSX component views (.tsx), dev mocks & static UI constants
+# (Keeps TypeScript logic/contracts: ui/src/api/**, ui/src/hooks/**, ui/src/contexts/**,
+# ui/src/lib/**, ui/src/utils/*.ts, ui/src/components/**/*.ts, App.tsx, main.tsx;
+# note: .tsx Cortex render controllers such as PhysicsController/HullLayerController/WebGLContextGuard
+# are intentionally excluded alongside other JSX views while lensAnimator.ts/graphMerge.ts stay indexed)
+ui/src/components/*.tsx
+ui/src/components/**/*.tsx
 ui/src/constants/**
+ui/src/components/ops/mockData.ts
+ui/src/components/cortex/mockCortexData.ts
+ui/src/components/cortex/cortex-constants.ts
+ui/src/components/cortex/NodeDiamondProgram.ts
+ui/src/components/graph/constants.ts
 
 # Non-architectural shell wrappers & XML prompt templates
 gemini-sidecar/*.sh
