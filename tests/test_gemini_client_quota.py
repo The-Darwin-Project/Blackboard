@@ -1538,6 +1538,117 @@ class TestGeminiHeliumWireProtocolAndDefaults:
         assert imported, f"{rel_path} must import uses_gemini4_wire_protocol"
         assert called, f"{rel_path} must call uses_gemini4_wire_protocol"
 
+    @pytest.mark.asyncio
+    async def test_handlers_lookup_google_web_search_helium_sets_thinking_level_low(self, monkeypatch):
+        from unittest.mock import patch
+        from src.agents.handlers_lookup import handle_google_web_search
+
+        monkeypatch.setenv("GOOGLE_SEARCH_GROUNDING_MODEL", "gemini-helium")
+        monkeypatch.setenv("GCP_PROJECT", "test-proj")
+        monkeypatch.delenv("GCP_LOCATION", raising=False)
+
+        captured: dict = {}
+
+        async def _fake_generate_content(*, model, contents, config):
+            captured["model"] = model
+            captured["config"] = config
+            return SimpleNamespace(text="hello", candidates=[], usage_metadata=None)
+
+        fake_client = MagicMock()
+        fake_client.aio.models.generate_content = AsyncMock(side_effect=_fake_generate_content)
+        mock_acquire = AsyncMock(return_value="res-state")
+        mock_finalize = MagicMock()
+        mock_rollback = MagicMock()
+        ctx = SimpleNamespace(get_blackboard=lambda: None, append_and_broadcast=AsyncMock())
+
+        with (
+            patch("google.genai.Client", return_value=fake_client) as mock_client_cls,
+            patch("src.agents.llm.raw_genai_meter.acquire_raw_genai", mock_acquire),
+            patch("src.agents.llm.raw_genai_meter.finalize_raw_genai", mock_finalize),
+            patch("src.agents.llm.raw_genai_meter.rollback_raw_genai", mock_rollback),
+        ):
+            ok = await handle_google_web_search(ctx, "evt-1", {"query": "test query"}, None)
+
+        assert ok is True
+        mock_client_cls.assert_called_once_with(vertexai=True, project="test-proj", location="global")
+        assert captured["model"] == "gemini-helium"
+        assert captured["config"].thinking_config is not None
+        assert str(captured["config"].thinking_config.thinking_level).endswith("LOW")
+        mock_finalize.assert_called_once()
+        mock_rollback.assert_not_called()
+        ctx.append_and_broadcast.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    async def test_live_api_adapter_google_web_search_helium_sets_thinking_level_low(self, monkeypatch):
+        from unittest.mock import patch
+        from src.adapters.live_api_adapter import LiveAPIAdapter
+
+        monkeypatch.setenv("GOOGLE_SEARCH_GROUNDING_MODEL", "gemini-helium")
+        monkeypatch.setenv("GCP_PROJECT", "test-proj")
+        monkeypatch.delenv("GCP_LOCATION", raising=False)
+
+        captured: dict = {}
+
+        async def _fake_generate_content(*, model, contents, config):
+            captured["model"] = model
+            captured["config"] = config
+            return SimpleNamespace(text="hello", candidates=[], usage_metadata=None)
+
+        fake_client = MagicMock()
+        fake_client.aio.models.generate_content = AsyncMock(side_effect=_fake_generate_content)
+        mock_acquire = AsyncMock(return_value="res-state")
+        mock_finalize = MagicMock()
+        mock_rollback = MagicMock()
+        live_adapter = LiveAPIAdapter.__new__(LiveAPIAdapter)
+
+        with (
+            patch("google.genai.Client", return_value=fake_client) as mock_client_cls,
+            patch("src.agents.llm.raw_genai_meter.acquire_raw_genai", mock_acquire),
+            patch("src.agents.llm.raw_genai_meter.finalize_raw_genai", mock_finalize),
+            patch("src.agents.llm.raw_genai_meter.rollback_raw_genai", mock_rollback),
+        ):
+            result = await live_adapter._tool_google_web_search("test query")
+
+        assert "hello" in result
+        mock_client_cls.assert_called_once_with(vertexai=True, project="test-proj", location="global")
+        assert captured["model"] == "gemini-helium"
+        assert captured["config"].thinking_config is not None
+        assert str(captured["config"].thinking_config.thinking_level).endswith("LOW")
+        mock_finalize.assert_called_once()
+        mock_rollback.assert_not_called()
+
+    def test_event_namer_get_adapter_defaults_location_global(self, monkeypatch):
+        from src.agents import event_namer
+
+        monkeypatch.delenv("GCP_LOCATION", raising=False)
+        monkeypatch.setenv("GCP_PROJECT", "test-proj")
+        monkeypatch.setattr(event_namer, "_adapter_instance", None)
+        mock_create = MagicMock(return_value="adapter-sentinel")
+        monkeypatch.setattr(event_namer, "create_adapter", mock_create)
+
+        result = event_namer.get_adapter()
+
+        assert result == "adapter-sentinel"
+        mock_create.assert_called_once_with("gemini", "test-proj", "global", event_namer.NAMER_MODEL)
+
+    @pytest.mark.asyncio
+    async def test_jenkins_observer_get_llm_adapter_defaults_location_global(self, monkeypatch):
+        from unittest.mock import patch
+        from src.agents.jenkins_observer import JenkinsObserver
+
+        monkeypatch.delenv("GCP_LOCATION", raising=False)
+        monkeypatch.delenv("LLM_MODEL_JENKINS_OBSERVER", raising=False)
+        monkeypatch.setenv("GCP_PROJECT", "test-proj")
+        obs = JenkinsObserver.__new__(JenkinsObserver)
+        obs._llm_adapter = None
+        mock_create = MagicMock(return_value="adapter-sentinel")
+
+        with patch("src.agents.llm.create_adapter", mock_create):
+            result = await obs._get_llm_adapter()
+
+        assert result == "adapter-sentinel"
+        mock_create.assert_called_once_with("gemini", "test-proj", "global", "gemini-helium")
+
 
 class TestPerStreamRetryOptionsAndSyncStreamDelegator:
     """T-6 (Probe 4a): Synchronous generate_stream delegator, per-call HttpRetryOptions(attempts=1),

@@ -597,7 +597,7 @@ class JenkinsObserver:
         if self._llm_adapter is None:
             from .llm import create_adapter
             project = os.getenv("GCP_PROJECT")
-            location = os.getenv("GCP_LOCATION", "us-central1")
+            location = os.getenv("GCP_LOCATION", "global")
             model = os.getenv("LLM_MODEL_JENKINS_OBSERVER", "gemini-helium")
             self._llm_adapter = create_adapter("gemini", project, location, model)
         return self._llm_adapter

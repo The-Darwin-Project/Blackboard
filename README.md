@@ -143,7 +143,7 @@ graph TD
 ```bash
 docker compose up -d                          # Start Redis + Qdrant
 pip install -r requirements.txt
-export REDIS_HOST=localhost GCP_PROJECT=your-project-id GCP_LOCATION=us-central1
+export REDIS_HOST=localhost GCP_PROJECT=your-project-id GCP_LOCATION=global
 uvicorn src.main:app --host 0.0.0.0 --port 8000 --reload
 ```
 

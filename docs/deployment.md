@@ -29,7 +29,7 @@ pip install -r requirements-dev.txt
 # Set required environment variables
 export REDIS_HOST=localhost
 export GCP_PROJECT=your-project-id
-export GCP_LOCATION=us-central1
+export GCP_LOCATION=global
 
 # Run the Brain server
 uvicorn src.main:app --host 0.0.0.0 --port 8000 --reload
@@ -143,7 +143,7 @@ See [helm/README.md](../helm/README.md) for full chart documentation, optional i
 | `TIMEKEEPER_POLL_INTERVAL` | TimeKeeper poll interval (seconds) | `30` |
 | `TIMEKEEPER_MAX_PER_USER` | Max schedules per user | `10` |
 | `TIMEKEEPER_MAX_TOTAL` | Max schedules system-wide | `50` |
-| `LLM_MODEL_TIMEKEEPER` | TimeKeeper refiner model | `gemini-4-hydrogen` |
+| `LLM_MODEL_TIMEKEEPER` | TimeKeeper refiner model | `gemini-helium` |
 
 ### Headhunter (GitLab)
 

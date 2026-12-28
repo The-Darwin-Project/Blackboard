@@ -41,7 +41,7 @@ def get_adapter() -> Any:
     global _adapter_instance
     if _adapter_instance is None:
         project = os.getenv("GCP_PROJECT", "")
-        location = os.getenv("GCP_LOCATION", "us-central1")
+        location = os.getenv("GCP_LOCATION", "global")
         _adapter_instance = create_adapter("gemini", project, location, NAMER_MODEL)
     return _adapter_instance
 
