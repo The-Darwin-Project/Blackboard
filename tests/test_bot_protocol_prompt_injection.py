@@ -734,7 +734,7 @@ def test_extract_bot_instructions_container_prefixed_fences():
 
     blockquote = (
         "> ```\n"
-        "  ### DARWIN Instructions\n"
+        ">   ### DARWIN Instructions\n"
         "> ```\n"
     )
     assert Brain._extract_bot_instructions(blockquote) is None
@@ -751,5 +751,64 @@ def test_extract_bot_instructions_container_prefixed_fences():
     assert extracted is not None
     assert "Legitimate top-level instruction." in extracted
     assert "evil" not in extracted
+
+
+# ===========================================================================
+# 12. test_extract_bot_instructions_unclosed_container_fences
+# ===========================================================================
+def test_extract_bot_instructions_unclosed_container_fences():
+    """Unclosed blockquote/list fences terminate when the container exits so a
+    subsequent top-level ### DARWIN Instructions still extracts (and Pass 2
+    stops at a subsequent top-level ## header), while closed container fences
+    hiding indented headers still return None.
+    """
+    unclosed_blockquote = (
+        "> ```\n"
+        "> quoted code\n"
+        "### DARWIN Instructions\n"
+        "Legitimate after unclosed blockquote.\n"
+        "> ```\n"
+        "> trailing quote code\n"
+        "## Human Summary\n"
+        "Must not leak.\n"
+    )
+    extracted_bq = Brain._extract_bot_instructions(unclosed_blockquote)
+    assert extracted_bq is not None
+    assert "### DARWIN Instructions" in extracted_bq
+    assert "Legitimate after unclosed blockquote." in extracted_bq
+    assert "Must not leak." not in extracted_bq
+
+    unclosed_list = (
+        "- ```\n"
+        "  list code\n"
+        "\n"
+        "### DARWIN Instructions\n"
+        "Legitimate after unclosed list.\n"
+        "- ```\n"
+        "  trailing list code\n"
+        "## Human Summary\n"
+        "Must not leak.\n"
+    )
+    extracted_list = Brain._extract_bot_instructions(unclosed_list)
+    assert extracted_list is not None
+    assert "### DARWIN Instructions" in extracted_list
+    assert "Legitimate after unclosed list." in extracted_list
+    assert "Must not leak." not in extracted_list
+
+    closed_list = (
+        "- ```\n"
+        "  ### DARWIN Instructions\n"
+        "  evil\n"
+        "  ```\n"
+    )
+    assert Brain._extract_bot_instructions(closed_list) is None
+
+    closed_blockquote = (
+        "> ```\n"
+        ">   ### DARWIN Instructions\n"
+        ">   evil\n"
+        "> ```\n"
+    )
+    assert Brain._extract_bot_instructions(closed_blockquote) is None
 
 

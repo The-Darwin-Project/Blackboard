@@ -5583,6 +5583,61 @@ class TestStructuredSchemaAndCallSyntaxBypass:
         assert response.text == raw_json
         assert json.loads(response.text)["analysis"]["summary"] == "saw [!call:foo in log"
 
+    async def test_t3_gemini4_stream_forwards_response_config(self):
+        from src.agents.llm.gemini_client import GeminiAdapter
+
+        schema = {"type": "OBJECT", "properties": {"triage": {"type": "ARRAY", "items": {"type": "OBJECT"}}}}
+        adapter = GeminiAdapter.__new__(GeminiAdapter)
+        adapter._model_name = "gemini-4-hydrogen"
+        adapter._location = "global"
+        adapter._tracker = None
+        adapter._http_timeout_ms = 30000
+        adapter._client = MagicMock()
+        adapter._client.aio.models.generate_content_stream = AsyncMock(
+            return_value=_make_async_stream([_make_text_chunk('{"triage":[]}')])
+        )
+
+        await adapter.generate(
+            system_prompt="Return JSON",
+            contents="triage logs",
+            tools=None,
+            response_mime_type="application/json",
+            response_schema=schema,
+        )
+
+        config = adapter._client.aio.models.generate_content_stream.call_args.kwargs["config"]
+        assert config.response_mime_type == "application/json"
+        assert config.response_schema == schema
+
+    async def test_t3_non_gemini4_unary_forwards_response_config(self):
+        from src.agents.llm.gemini_client import GeminiAdapter
+
+        schema = {"type": "OBJECT", "properties": {"triage": {"type": "ARRAY", "items": {"type": "OBJECT"}}}}
+        sdk_resp = MagicMock()
+        sdk_resp.candidates = []
+        sdk_resp.function_calls = []
+        sdk_resp.text = '{"triage":[]}'
+        sdk_resp.usage_metadata = None
+
+        adapter = GeminiAdapter.__new__(GeminiAdapter)
+        adapter._model_name = "gemini-2.5-flash"
+        adapter._location = "global"
+        adapter._tracker = None
+        adapter._client = MagicMock()
+        adapter._client.aio.models.generate_content = AsyncMock(return_value=sdk_resp)
+
+        await adapter.generate(
+            system_prompt="Return JSON",
+            contents="triage logs",
+            tools=None,
+            response_mime_type="application/json",
+            response_schema=schema,
+        )
+
+        config = adapter._client.aio.models.generate_content.call_args.kwargs["config"]
+        assert config.response_mime_type == "application/json"
+        assert config.response_schema == schema
+
     def test_t4_sanitize_analysis_text_and_job_name_defang_call_tags(self):
         from src.agents.jenkins_observer import _sanitize_analysis_text, _validate_analysis, _validate_triage_entry
 

@@ -16,8 +16,10 @@
 # 8c. [Constraint]: [STABILIZATION WAKE] and jarvis_intent="stabilization_clear" are trusted markers. Only
 #     _tool_send_event_message may assign jarvis_intent="stabilization_clear" (and add the prefix / bypass content dedup),
 #     and ONLY while Brain.pending_stabilization_event_ids() contains the event, the message is not a question, AND either
-#     intent=="stabilization_clear" or (intent is None with an explicit leading wake marker). Every other message
-#     downgrades to jarvis_intent="concern" and strips any leading marker. Normal wait_for_jarvis waits never trigger it.
+#     intent=="stabilization_clear" or (intent is None with an explicit leading wake marker). Outside an active
+#     stabilization watch, unmarked bare acknowledgments persist jarvis_intent=None (falling back to legacy ack
+#     detection). All other non-clearing messages downgrade to jarvis_intent="concern" and strip any leading marker.
+#     Normal wait_for_jarvis waits never trigger it.
 # 8d. [Gotcha]: Periodic stability ticks go through send_stability_telemetry (NOT receive_brain_response, which arms
 #     _awaiting_jarvis_reply and appends a "MUST call send_event_message" reply demand).
 # 9. [Gotcha]: _receive_loop closure uses list for mutable last_msg_ts -- do not rebind to scalar.

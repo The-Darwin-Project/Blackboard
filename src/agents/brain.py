@@ -1079,6 +1079,7 @@ _CONTAINER_PREFIX_RE = re.compile(
     r"^(?:(?: {0,3}>[ \t]?)|(?: {0,3}(?:[-*+]|\d{1,9}[.)])[ \t]+))+"
 )
 _CONTAINER_TOKEN_RE = re.compile(r">|[-*+]|\d{1,9}[.)]")
+_BLOCKQUOTE_PREFIX_RE = re.compile(r"^ {0,3}>")
 _BOT_INSTR_HEADER_RE = re.compile(r"^ {0,3}###[ \t]+(?:DARWIN|Bot)[ \t]+Instructions\b", re.IGNORECASE)
 _H1_H2_HEADER_RE = re.compile(r"^ {0,3}#{1,2}\s+\S")
 
@@ -2451,6 +2452,25 @@ class Brain:
                     return True
             return False
 
+        def _is_container_terminated(
+            line: str,
+            fence_col: int,
+            open_tokens: tuple[str, ...],
+        ) -> bool:
+            if not open_tokens:
+                return False
+            if open_tokens[0] == ">":
+                return _BLOCKQUOTE_PREFIX_RE.match(line) is None
+            if open_tokens[0] == "list":
+                if line.strip() == "":
+                    return False
+                m_prefix = _CONTAINER_PREFIX_RE.match(line)
+                if m_prefix and _prefix_tokens(m_prefix.group(0))[0] == "list":
+                    return False
+                expanded = line.expandtabs(4)
+                return len(expanded) - len(expanded.lstrip(" ")) < fence_col
+            return False
+
         # Pass 1: locate header starting from line 0, ignoring fenced blocks.
         fence: tuple[str, int, int, tuple[str, ...]] | None = None
         header_idx: int | None = None
@@ -2458,7 +2478,10 @@ class Brain:
             if fence is not None:
                 if _is_fence_close(line, *fence):
                     fence = None
-                continue
+                    continue
+                if not _is_container_terminated(line, fence[2], fence[3]):
+                    continue
+                fence = None
             opened = _match_fence_open(line)
             if opened is not None:
                 fence = opened
@@ -2479,7 +2502,11 @@ class Brain:
                 if _is_fence_close(line, *fence):
                     fence = None
                     post_header_fence_start = None
-                continue
+                    continue
+                if not _is_container_terminated(line, fence[2], fence[3]):
+                    continue
+                fence = None
+                post_header_fence_start = None
             opened = _match_fence_open(line)
             if opened is not None:
                 fence = opened
