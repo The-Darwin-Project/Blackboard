@@ -99,6 +99,7 @@ from ..models import _resolve_phase
 from ..utils import redact_pii as _redact_pii
 from ..utils.jarvis_ack import (
     STABILIZATION_WAKE_PREFIX,
+    is_jarvis_acknowledgment,
     is_stabilization_wake,
     safe_score as _safe_score,
     strip_stabilization_wake_prefix,
@@ -1608,7 +1609,16 @@ class LiveAPIAdapter:
         else:
             # Normal flows: the marker and stabilization_clear intent are trusted only during a
             # stabilization handoff, so never persist a spoofed one.
-            jarvis_intent = "concern"
+            # Unmarked bare acknowledgments leave jarvis_intent unset so jarvis_ack falls back
+            # to text matching instead of blocking close_event as a concern.
+            if (
+                intent is None
+                and not is_stabilization_wake(stripped_msg)
+                and is_jarvis_acknowledgment(clean_body)
+            ):
+                jarvis_intent = None
+            else:
+                jarvis_intent = "concern"
             if is_stabilization_wake(message):
                 message = (
                     strip_stabilization_wake_prefix(message)
@@ -2492,7 +2502,7 @@ class LiveAPIAdapter:
                 for eid in pending_stabilization:
                     lines.append(
                         f"  [FRIDAY STABILIZATION HANDOFF for {eid}] — call check_system_stability and wake via "
-                        f"send_event_message(event_id=\"{eid}\", message=\"[STABILIZATION WAKE] System stability restored\")"
+                        f"send_event_message(event_id=\"{eid}\", message=\"[STABILIZATION WAKE] System stability restored\", intent=\"stabilization_clear\")"
                     )
 
             if active_ids:
@@ -2607,7 +2617,7 @@ class LiveAPIAdapter:
                 f"Summary: {summary}\n"
                 f"Snapshot: {json.dumps(snapshot, default=str)}\n"
                 f"Instructions: call check_system_stability and wake via "
-                f"send_event_message(event_id=\"{event_id}\", message=\"[STABILIZATION WAKE] ...\")"
+                f"send_event_message(event_id=\"{event_id}\", message=\"[STABILIZATION WAKE] ...\", intent=\"stabilization_clear\")"
             )
             await self._session.send(input=_redact_pii(prompt), end_of_turn=True)
             return True

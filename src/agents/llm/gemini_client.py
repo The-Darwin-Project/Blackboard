@@ -1027,7 +1027,10 @@ class GeminiAdapter:
                     self._tracker.rollback(preacquired[1])
 
             visible_text = "".join(visible_chunks) if visible_chunks else None
-            clean_text = visible_text if skip_call_syntax else sanitize_call_syntax(visible_text, warn=False)
+            if skip_call_syntax:
+                clean_text = (strip_control_tokens(visible_text) or None) if visible_text else None
+            else:
+                clean_text = sanitize_call_syntax(visible_text, warn=False)
             assembled_raw_parts = done_chunk.raw_parts if done_chunk else None
             if (
                 done_chunk is not None

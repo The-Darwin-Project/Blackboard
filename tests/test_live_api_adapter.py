@@ -1533,6 +1533,46 @@ class TestStabilizationWake:
         assert persisted == "Should we roll back the deployment first?"
         assert not persisted.startswith("[STABILIZATION WAKE]")
 
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("msg", ["ok", "noted"])
+    async def test_non_waiter_unmarked_bare_ack_leaves_jarvis_intent_none(self, msg):
+        from src.utils.jarvis_ack import is_turn_jarvis_ack_or_wake
+
+        adapter, bb = _send_adapter(_stab_brain(normal=["evt-1"]), dedup=False)
+        await adapter._tool_send_event_message("evt-1", msg)
+        turn = bb.append_turn.call_args[0][1]
+        assert turn.thoughts == msg
+        assert turn.jarvis_intent is None
+        assert adapter._write_shadow.call_args[0][2]["jarvis_intent"] is None
+        assert is_turn_jarvis_ack_or_wake(turn) is True
+        adapter._check_content_dedup.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    async def test_non_waiter_explicit_concern_on_bare_ack_stays_concern(self):
+        from src.utils.jarvis_ack import is_turn_jarvis_ack_or_wake
+
+        adapter, bb = _send_adapter(_stab_brain(normal=["evt-1"]), dedup=False)
+        await adapter._tool_send_event_message("evt-1", "ok", intent="concern")
+        turn = bb.append_turn.call_args[0][1]
+        assert turn.thoughts == "ok"
+        assert turn.jarvis_intent == "concern"
+        assert adapter._write_shadow.call_args[0][2]["jarvis_intent"] == "concern"
+        assert is_turn_jarvis_ack_or_wake(turn) is False
+        adapter._check_content_dedup.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    async def test_active_waiter_unmarked_bare_ack_fails_safe_to_concern(self):
+        from src.utils.jarvis_ack import is_turn_jarvis_ack_or_wake
+
+        adapter, bb = _send_adapter(_stab_brain(stabilization=["evt-1"]), dedup=False)
+        await adapter._tool_send_event_message("evt-1", "ok")
+        turn = bb.append_turn.call_args[0][1]
+        assert turn.thoughts == "ok"
+        assert turn.jarvis_intent == "concern"
+        assert adapter._write_shadow.call_args[0][2]["jarvis_intent"] == "concern"
+        assert is_turn_jarvis_ack_or_wake(turn) is False
+        adapter._check_content_dedup.assert_awaited_once()
+
 
 class TestStabilizationWatch:
     @staticmethod
