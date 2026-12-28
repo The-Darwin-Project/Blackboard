@@ -4,12 +4,12 @@
 - cluster-only mode — file stats not available
 
 ## Summary
-- 7802 nodes · 20190 edges · 251 communities (143 shown, 108 thin omitted)
+- 7802 nodes · 20191 edges · 251 communities (143 shown, 108 thin omitted)
 - Extraction: 91% EXTRACTED · 9% INFERRED · 0% AMBIGUOUS · INFERRED: 1783 edges (avg confidence: 0.9)
 - Token cost: 0 input · 0 output
 
 ## Graph Freshness
-- Built from commit: `50a9eff2`
+- Built from commit: `b469b08e`
 - Run `git rev-parse HEAD` and compare to check if the graph is stale.
 - Run `graphify update .` after code changes (no API cost).
 
@@ -868,4 +868,4 @@ _Questions this graph is uniquely positioned to answer:_
 - **Should `queue.py` be split into smaller, more focused modules?**
   _Cohesion score 0.023668639053254437 - nodes in this community are weakly interconnected._
 - **Why does `Brain` connect `Brain` to `BlackboardState`, `typing`, `JarvisPeerPort`, `brain.py`, `infer_tenant_stamp`, `ConversationTurn`, `.enforce_domain_override`, `AgentSessionStore`, `dependencies.py`, `EventDocument`, `main.py`, `dispatch.py`, `._process_with_llm`, `iam/models.py`, `reports.py`, `ReconcileScheduler`, `PrincipalContext`, `DashboardWSAdapter`, `._resolve_llm_params`, `._cleanup_stale_events`, `._format_merge_evidence`, `dashboard_ws.py`, `.start_event_loop`, `._detect_repetition_collapse`, `extract_jira_context`, `BrainSkillLoader`, `src/models.py`, `._escalation_blocked`, `handlers_lookup.py`, `attachments.py`, `.next_turn_number`, `FlowCollector`, `_safe_int_env`, `.set_headhunter_close_signal`, `PulseBatch`, `.get_ephemeral_provisioner`, `ReflexSearcher`, `IdleTimeoutManager`?**
-  _High betweenness centrality (0.051) - this node is a cross-community bridge._
+  _High betweenness centrality (0.050) - this node is a cross-community bridge._
