@@ -101,6 +101,7 @@ from .types import (
     scan_call_syntax,
     split_stream_call_syntax,
     strip_trailing_partial_control_token,
+    uses_gemini4_wire_protocol,
     warn_on_timeout_misordering,
 )
 
@@ -111,7 +112,7 @@ logger = logging.getLogger(__name__)
 _GEMINI_UNARY_MAX_OUTPUT_TOKENS = 32768
 _GEMINI_4_MAX_OUTPUT_TOKENS = 65536
 # Register new XHIGH-capable Gemini 4 models here (Brain _phase.yaml currently uses <= high; Neon XHIGH is forward-plumbed).
-_GEMINI_4_XHIGH_MODELS = ("hydrogen", "neon")
+_GEMINI_4_XHIGH_MODELS = ("hydrogen", "neon", "helium")
 _UNSET_MAX_OUTPUT_TOKENS: Any = object()
 
 # Synthetic turn texts used to keep the Gemini wire protocol valid (strict user/model alternation).
@@ -661,13 +662,14 @@ class GeminiAdapter:
             max_output_tokens = 65000
 
         model_lower = (getattr(self, "_model_name", "") or "").lower()
-        if "gemini-4" in model_lower:
+        is_gemini_4 = uses_gemini4_wire_protocol(model_lower)
+        if is_gemini_4:
             max_output_tokens = min(max_output_tokens, _GEMINI_4_MAX_OUTPUT_TOKENS)
         elif any(pat in model_lower for pat in ("gemini-1.5", "gemini-2.0")):
             max_output_tokens = min(max_output_tokens, 8192)
 
         thinking_kwargs: dict = {"include_thoughts": True}
-        if "gemini-4" in model_lower:
+        if is_gemini_4:
             raw_level = (thinking_level or "").strip().upper()
             if raw_level in ("MINIMAL", "NONE"):
                 thinking_kwargs["thinking_level"] = "LOW"
@@ -886,7 +888,7 @@ class GeminiAdapter:
         clamps unary generate_content to _GEMINI_UNARY_MAX_OUTPUT_TOKENS (32768).
         """
         model_name = getattr(self, "_model_name", "") or ""
-        is_gemini_4 = "gemini-4" in model_name.lower()
+        is_gemini_4 = uses_gemini4_wire_protocol(model_name)
         ceiling = _GEMINI_4_MAX_OUTPUT_TOKENS if is_gemini_4 else _GEMINI_UNARY_MAX_OUTPUT_TOKENS
 
         if max_output_tokens is _UNSET_MAX_OUTPUT_TOKENS:

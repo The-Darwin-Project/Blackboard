@@ -214,7 +214,7 @@ async def refine_instructions(
         try:
             from ..agents.llm import create_adapter
 
-            model = os.getenv("LLM_MODEL_TIMEKEEPER", "gemini-4-hydrogen")
+            model = os.getenv("LLM_MODEL_TIMEKEEPER", "gemini-helium")
             adapter = create_adapter(
                 provider="gemini",
                 project=os.getenv("GCP_PROJECT", ""),

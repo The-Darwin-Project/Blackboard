@@ -1722,7 +1722,7 @@ class LiveAPIAdapter:
         if not query.strip():
             return "Error: query required"
         query = _redact_pii(query.strip())[:500]
-        model = os.getenv("GOOGLE_SEARCH_GROUNDING_MODEL", "gemini-4-hydrogen")
+        model = os.getenv("GOOGLE_SEARCH_GROUNDING_MODEL", "gemini-helium")
         project = os.getenv("GCP_PROJECT", "")
         location = os.getenv("GCP_LOCATION", "global")
         try:
@@ -1735,9 +1735,9 @@ class LiveAPIAdapter:
                 "temperature": 0.1,
                 "max_output_tokens": 2048,
             }
-            if "gemini-4" in (model or "").lower():
+            from ..agents.llm import PRIORITY_HIGH, uses_gemini4_wire_protocol
+            if uses_gemini4_wire_protocol(model):
                 config_kwargs["thinking_config"] = types.ThinkingConfig(thinking_level="LOW")
-            from ..agents.llm import PRIORITY_HIGH
             from ..agents.llm.raw_genai_meter import acquire_raw_genai, finalize_raw_genai, rollback_raw_genai
             res_state = await acquire_raw_genai(query, priority=PRIORITY_HIGH)
             finalized = False

@@ -1,7 +1,7 @@
 # BlackBoard/src/agents/jenkins_observer.py
 # @ai-rules:
 # 1. [Pattern]: Poll-driven event creation — _drain_once() fires every poll interval,
-#    checks Jenkins for failed/missing/unstable CI gating jobs, triages with gemini-4-hydrogen.
+#    checks Jenkins for failed/missing/unstable CI gating jobs, triages with gemini-helium.
 #    Phases are split into named helpers (_poll_and_stage, _recheck_and_filter,
 #    _consolidate_floods, _process_candidates) -- mirrors Aligner._drain_once's structure.
 # 2. [Pattern]: TimeKeeper lifecycle — start()/stop() own an asyncio.Task running _poll_loop().
@@ -65,7 +65,7 @@
 """
 JenkinsObserver: CI gating reconciliation daemon.
 
-Polls Jenkins for failed/missing gating jobs, triages with gemini-4-hydrogen,
+Polls Jenkins for failed/missing gating jobs, triages with gemini-helium,
 creates events with source="aligner" + subject_type="ci_gating" for FRIDAY.
 """
 from __future__ import annotations
@@ -593,12 +593,12 @@ class JenkinsObserver:
         self._skills_loaded_at = time.time()
 
     async def _get_llm_adapter(self):
-        """Lazy-load a Gemini adapter via the shared factory for gemini-4-hydrogen triage."""
+        """Lazy-load a Gemini adapter via the shared factory for gemini-helium triage."""
         if self._llm_adapter is None:
             from .llm import create_adapter
             project = os.getenv("GCP_PROJECT")
             location = os.getenv("GCP_LOCATION", "us-central1")
-            model = os.getenv("LLM_MODEL_JENKINS_OBSERVER", "gemini-4-hydrogen")
+            model = os.getenv("LLM_MODEL_JENKINS_OBSERVER", "gemini-helium")
             self._llm_adapter = create_adapter("gemini", project, location, model)
         return self._llm_adapter
 
@@ -1171,7 +1171,7 @@ class JenkinsObserver:
     async def _triage_and_build_evidence(
         self, signals: list[tuple[str, dict]]
     ) -> EventEvidence:
-        """Run gemini-4-hydrogen triage on failed jobs and build structured evidence."""
+        """Run gemini-helium triage on failed jobs and build structured evidence."""
         failed_jobs = []
         missing_jobs = []
         version = signals[0][1].get("version", "") if signals else ""
@@ -1288,7 +1288,7 @@ class JenkinsObserver:
         *,
         include_analysis: bool = True,
     ) -> str:
-        """Build a triage prompt for gemini-4-hydrogen.
+        """Build a triage prompt for gemini-helium.
 
         include_analysis gates the narrative-analysis instructions/JSON-schema
         below JENKINS_OBSERVER_ANALYSIS_ENABLED: when the kill switch is off,

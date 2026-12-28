@@ -126,6 +126,12 @@ PROVIDER_ENMAAS: str = "enmaas"
 DEFAULT_SIDECAR_CLI: str = "claude"
 
 
+def uses_gemini4_wire_protocol(model_name: str | None) -> bool:
+    """Return True for Gemini 4 wire-protocol models (gemini-4* and gemini-helium*)."""
+    m = (model_name or "").strip().lower()
+    return "gemini-4" in m or "gemini-helium" in m
+
+
 def get_default_role_cli_map() -> dict[str, str]:
     """Return default role -> sidecar CLI mapping (reads EPHEMERAL_CLI_EXPLORER)."""
     return {"explorer": os.getenv("EPHEMERAL_CLI_EXPLORER", "claude")}

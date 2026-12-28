@@ -17,7 +17,7 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-NAMER_MODEL = os.getenv("LLM_MODEL_EVENT_NAMER", "gemini-4-hydrogen")
+NAMER_MODEL = os.getenv("LLM_MODEL_EVENT_NAMER", "gemini-helium")
 NAMER_TIMEOUT_SECONDS = 10.0
 NAMER_CONCURRENCY = int(os.getenv("EVENT_NAMER_CONCURRENCY", "4"))
 NAMER_MAX_PENDING = int(os.getenv("EVENT_NAMER_MAX_PENDING", "50"))  # backlog cap; excess events keep fallback title
