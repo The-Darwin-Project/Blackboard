@@ -595,7 +595,11 @@ def _count_trailing_brain_turns(conversation: list[Any], *, action: str) -> tupl
     return len(turns), turns
 
 
-def _find_unanswered_user_park(conversation: list[Any]) -> Any | None:
+def _find_unanswered_user_park(
+    conversation: list[Any],
+    *,
+    allow_headhunter_evidence: bool = True,
+) -> Any | None:
     """Walk backward to find an unanswered brain wait/response turn parked on the user."""
     for t in reversed(conversation):
         actor = t.get("actor") if isinstance(t, dict) else getattr(t, "actor", None)
@@ -604,6 +608,13 @@ def _find_unanswered_user_park(conversation: list[Any]) -> Any | None:
         if waiting_for == "user" and action in ("wait", "response"):
             return t
         if actor in ("user", "brain"):
+            return None
+        if allow_headhunter_evidence and actor == "headhunter" and action == "evidence":
+            return None
+        if (
+            actor not in NON_AGENT_ACTORS
+            and action in ("execute", "plan", "error", "cancel", "question", "busy")
+        ):
             return None
     return None
 
@@ -8864,7 +8875,10 @@ class Brain:
                                 logger.info(f"Exempting unread-user-turn event from stale cleanup: {eid}")
                                 continue
                         # Exempt wait_for_user parks and restore in-memory _waiting_for_user + _last_processed
-                        park_turn = _find_unanswered_user_park(event.conversation)
+                        park_turn = _find_unanswered_user_park(
+                            event.conversation,
+                            allow_headhunter_evidence=(event.status != EventStatus.WAITING_APPROVAL),
+                        )
                         if park_turn is not None:
                             wait_ts = (
                                 park_turn.get("timestamp")

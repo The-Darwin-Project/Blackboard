@@ -14,7 +14,7 @@ image:
   tag: "f6cf68a" # Updated by CI to commit SHA
   pullPolicy: IfNotPresent
 replicaCount: 1
-terminationGracePeriodSeconds: 60
+terminationGracePeriodSeconds: 75
 # =============================================================================
 # Redis State Store -- standalone Deployment + Service
 # =============================================================================

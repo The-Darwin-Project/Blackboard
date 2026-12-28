@@ -27,7 +27,12 @@ from redis.exceptions import RedisError
 from src.adapters.task_token_redis import TaskTokenRedisAdapter
 from src.agents.agent_registry import AgentRegistry
 from src.agents.agent_session_store import AgentSessionStore
-from src.agents.brain import Brain, _NON_IDEMPOTENT_TOOLS, _build_event_state_tail_block
+from src.agents.brain import (
+    Brain,
+    _NON_IDEMPOTENT_TOOLS,
+    _build_event_state_tail_block,
+    _find_unanswered_user_park,
+)
 from src.agents.context_parts import turn_to_parts
 from src.agents.dispatch import RETRYABLE_SENTINEL, consume_wake_task, dispatch_to_agent
 from src.agents.handlers_integration import jenkins_retrigger_cooldown_key
@@ -2623,6 +2628,116 @@ async def test_m1_wait_for_user_followed_by_aligner_confirm_stays_parked(monkeyp
         await drv.close()
 
 
+# ---------------------------------------------------------------------------
+# Round 3 PR #420 Review Fix Specifications (P3, P5)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_p3_wait_for_user_followed_by_headhunter_evidence_resumes(monkeypatch) -> None:
+    """P3: brain.wait(waitingFor='user') followed by headhunter.evidence is NOT parked and resumes on restart."""
+    _configure_resume_env(monkeypatch, enabled="true", max_resumes="2", max_age="3600")
+    drv = BrainLifecycleDriver()
+    try:
+        now = time.time()
+        turns = [
+            ConversationTurn(turn=1, actor="user", action="message", thoughts="check PR", timestamp=now - 120, status=MessageStatus.EVALUATED),
+            ConversationTurn(turn=2, actor="brain", action="wait", waitingFor="user", thoughts="waiting", timestamp=now - 90, status=MessageStatus.EVALUATED),
+            ConversationTurn(turn=3, actor="headhunter", action="evidence", thoughts="new CI evidence", timestamp=now - 60, status=MessageStatus.EVALUATED),
+        ]
+        assert _find_unanswered_user_park(turns) is None
+
+        ev = _make_event("evt-p3-hh-evidence", source="headhunter", turns=turns)
+        await drv.seed_event(ev)
+        brain = drv.make_brain()
+
+        await brain._cleanup_stale_events()
+
+        assert ev.id not in brain._waiting_for_user
+        assert await drv.queue_items() == [ev.id]
+        persisted = await drv.bb.get_event(ev.id)
+        assert persisted is not None
+        assert persisted.status == EventStatus.ACTIVE
+        assert any(t.actor == "system" and t.action == "restart_resume" for t in persisted.conversation)
+    finally:
+        await drv.close()
+
+
+def test_p3_find_unanswered_user_park_respects_allow_headhunter_evidence_false() -> None:
+    """P3: allow_headhunter_evidence=False keeps the park turn on headhunter.evidence (WAITING_APPROVAL boundary)."""
+    now = time.time()
+    wait_turn = ConversationTurn(
+        turn=2, actor="brain", action="wait", waitingFor="user", thoughts="approve?", timestamp=now - 90, status=MessageStatus.EVALUATED,
+    )
+    turns = [
+        ConversationTurn(turn=1, actor="user", action="message", thoughts="deploy", timestamp=now - 120, status=MessageStatus.EVALUATED),
+        wait_turn,
+        ConversationTurn(turn=3, actor="headhunter", action="evidence", thoughts="new evidence", timestamp=now - 60, status=MessageStatus.EVALUATED),
+    ]
+    assert _find_unanswered_user_park(turns, allow_headhunter_evidence=False) is wait_turn
+    assert _find_unanswered_user_park(turns, allow_headhunter_evidence=True) is None
+
+
+@pytest.mark.asyncio
+async def test_p3_wait_for_user_followed_by_developer_execute_resumes(monkeypatch) -> None:
+    """P3: brain.wait(waitingFor='user') followed by developer.execute is NOT parked and resumes on restart."""
+    _configure_resume_env(monkeypatch, enabled="true", max_resumes="2", max_age="3600")
+    drv = BrainLifecycleDriver()
+    try:
+        now = time.time()
+        turns = [
+            ConversationTurn(turn=1, actor="user", action="message", thoughts="fix bug", timestamp=now - 120, status=MessageStatus.EVALUATED),
+            ConversationTurn(turn=2, actor="brain", action="wait", waitingFor="user", thoughts="waiting", timestamp=now - 90, status=MessageStatus.EVALUATED),
+            ConversationTurn(turn=3, actor="developer", action="execute", result="patch applied", timestamp=now - 60, status=MessageStatus.EVALUATED),
+        ]
+        assert _find_unanswered_user_park(turns) is None
+
+        ev = _make_event("evt-p3-dev-execute", source="chat", turns=turns)
+        await drv.seed_event(ev)
+        brain = drv.make_brain()
+
+        await brain._cleanup_stale_events()
+
+        assert ev.id not in brain._waiting_for_user
+        assert await drv.queue_items() == [ev.id]
+        persisted = await drv.bb.get_event(ev.id)
+        assert persisted is not None
+        assert persisted.status == EventStatus.ACTIVE
+        assert any(t.actor == "system" and t.action == "restart_resume" for t in persisted.conversation)
+    finally:
+        await drv.close()
+
+
+@pytest.mark.asyncio
+async def test_p3_t4m_wait_for_user_followed_by_evaluated_user_message_not_parked(monkeypatch) -> None:
+    """P3 (T4m): brain.wait(waitingFor='user') followed by evaluated user.message is NOT parked and resumes."""
+    _configure_resume_env(monkeypatch, enabled="true", max_resumes="2", max_age="3600")
+    drv = BrainLifecycleDriver()
+    try:
+        now = time.time()
+        turns = [
+            ConversationTurn(turn=1, actor="user", action="message", thoughts="first question", timestamp=now - 120, status=MessageStatus.EVALUATED),
+            ConversationTurn(turn=2, actor="brain", action="wait", waitingFor="user", thoughts="waiting", timestamp=now - 90, status=MessageStatus.EVALUATED),
+            ConversationTurn(turn=3, actor="user", action="message", thoughts="answered already", timestamp=now - 60, status=MessageStatus.EVALUATED),
+        ]
+        assert _find_unanswered_user_park(turns) is None
+
+        ev = _make_event("evt-p3-user-eval", source="chat", turns=turns)
+        await drv.seed_event(ev)
+        brain = drv.make_brain()
+
+        await brain._cleanup_stale_events()
+
+        assert ev.id not in brain._waiting_for_user
+        assert await drv.queue_items() == [ev.id]
+        persisted = await drv.bb.get_event(ev.id)
+        assert persisted is not None
+        assert persisted.status == EventStatus.ACTIVE
+        assert any(t.actor == "system" and t.action == "restart_resume" for t in persisted.conversation)
+    finally:
+        await drv.close()
+
+
 @pytest.mark.asyncio
 async def test_m2_mark_shutting_down_stops_triggers_and_scan_returns_empty() -> None:
     """M2: mark_shutting_down() sets _running=False on triggers and _scan_active_for_reconcile returns []."""
@@ -2682,11 +2797,13 @@ async def test_m5_signal_handlers_restored_on_non_iam_startup_failure(monkeypatc
         await drv.close()
 
 
-def test_m7_helm_renders_termination_grace_period_60() -> None:
-    """M7: helm template darwin helm renders terminationGracePeriodSeconds: 60."""
+def test_m7_helm_renders_termination_grace_period_75() -> None:
+    """M7 / P5: helm renders terminationGracePeriodSeconds: 75 and Dockerfile sets graceful shutdown 25s (5+25+15+10=55 < 75)."""
     helm = HelmTemplateDriver()
     pod_spec = helm.render_deployment_pod_spec(release="darwin")
-    assert pod_spec.get("terminationGracePeriodSeconds") == 60
+    assert pod_spec.get("terminationGracePeriodSeconds") == 75
+    dockerfile_text = (REPO_ROOT / "Dockerfile").read_text(encoding="utf-8")
+    assert '"--timeout-graceful-shutdown", "25"' in dockerfile_text
 
 
 @pytest.mark.asyncio
