@@ -210,6 +210,10 @@ REQUIRED_GRAPHIFYIGNORE_PATTERNS = [
     "docs/architecture.md",
     "ui/src/testUtils/**",
     "ui/src/testSetup.ts",
+    # React JSX component views & static UI constants
+    "ui/src/components/*.tsx",
+    "ui/src/components/**/*.tsx",
+    "ui/src/constants/**",
 ]
 
 
@@ -246,6 +250,39 @@ class TestT2GraphifyignoreBounding:
         warning = scan_result.get("warning")
         if warning and "Large corpus" not in warning:
             pytest.fail(f"Unexpected detect warning: {warning}")
+
+    def test_t2_detect_keeps_ui_architectural_boundaries(self, graphify_runtime: None) -> None:
+        """Verify .graphifyignore keeps UI logic/contracts while excluding .tsx component views."""
+        from graphify.detect import detect
+
+        scan_result = detect(REPO_ROOT)
+        root = REPO_ROOT.resolve()
+        indexed = {
+            (Path(p) if Path(p).is_absolute() else root / p).resolve().relative_to(root).as_posix()
+            for p in scan_result["files"]["code"]
+        }
+
+        required_paths = (
+            "ui/src/api/client.ts",
+            "ui/src/api/types.ts",
+            "ui/src/api/iam.ts",
+            "ui/src/App.tsx",
+            "ui/src/main.tsx",
+            "ui/src/utils/workspaceScope.ts",
+            "ui/src/utils/streamReducers.ts",
+            "ui/src/components/cortex/graphMerge.ts",
+            "ui/src/components/cortex/lensAnimator.ts",
+        )
+        missing = [p for p in required_paths if p not in indexed]
+        assert not missing, f"Expected UI architectural files to remain indexed, missing: {missing}"
+
+        for prefix in ("ui/src/hooks/", "ui/src/contexts/", "ui/src/lib/"):
+            assert any(p.startswith(prefix) for p in indexed), (
+                f"Expected at least one indexed file under {prefix!r}"
+            )
+
+        leaked_tsx = sorted(p for p in indexed if p.startswith("ui/src/components/") and p.endswith(".tsx"))
+        assert leaked_tsx == [], f"Expected zero .tsx files under ui/src/components/ to be indexed, got: {leaked_tsx}"
 
 
 class TestVmer3027DocsParity:
