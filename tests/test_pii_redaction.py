@@ -497,3 +497,27 @@ class TestRedactAdditionalSecretFormats:
         dt = time.perf_counter() - t0
         assert out == "[REDACTED_PRIVATE_KEY]"
         assert dt < 0.25, f"redact_secrets_only took {dt:.3f}s on repeated unclosed BEGIN"
+
+    def test_bot_fix_k8s_exemption_punctuation_openshift_gitlab_and_marker_preservation(self):
+        from src.utils.pii_redaction import redact_secrets_only
+
+        redacted_cases = [
+            ("secret: 550e8400-e29b-41d4-a716-446655440000", "secret:[redacted-secret]"),
+            ("client_secret: 550e8400-e29b-41d4-a716-446655440000", "client_secret:[redacted-secret]"),
+            ("db-secret: my-prod-pass-1234", "db-secret:[redacted-secret]"),
+            ("secret: dead-beef-cafe-babe", "secret:[redacted-secret]"),
+            ("password: abc)def?123", "password:[redacted-secret]"),
+            ('"password": "p(a)s[s]?123"', '"password": "[redacted-secret]"'),
+            ("sha256" + "~" + ("A" * 43), "[redacted-openshift-token]"),
+            ("glcbt" + "-abc123DEF456_7890=", "[redacted-gitlab-token]"),
+            ("glptt" + "-abc123DEF456_7890=", "[redacted-gitlab-token]"),
+            ("gloas" + "-abc123DEF456_7890=", "[redacted-gitlab-token]"),
+            ("client-key-data: LS0tLS1CRUdJTiBSU0EgUFJJVkFURSBLRVktLS0tLQ==", "client-key-data:[redacted-secret]"),
+        ]
+        for raw, expected in redacted_cases:
+            assert redact_secrets_only(raw) == expected, f"Failed for {raw!r}"
+
+        assert redact_secrets_only("Secret: app-auth") == "Secret: app-auth"
+        assert redact_secrets_only("- **Secret:** app-auth") == "- **Secret:** app-auth"
+        assert redact_secrets_only("token=[redacted-github-token]") == "token=[redacted-github-token]"
+        assert redact_secrets_only("token=[redacted-email]") == "token=[redacted-email]"

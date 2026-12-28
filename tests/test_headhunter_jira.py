@@ -2338,5 +2338,59 @@ class TestRound2JiraRegressionChecks:
             assert "proceed with closing comment" in thoughts_empty
             mock_client_cls.assert_not_called()
 
+    @pytest.mark.asyncio
+    async def test_bot_fix_substantial_report_protected_and_overflow_uses_most_recent(self, monkeypatch):
+        """Bot-fix: substantial (>=1000-char) report not overwritten by tiny (<200-char) ack; overflow uses last_body."""
+        from src.agents.handlers_integration import _MAX_ATTACHMENT_BYTES, handle_attach_jira_file
+        from src.models import ConversationTurn
+
+        _set_jira_env(monkeypatch)
+        big_report = "# Full Architect Analysis\n" + ("evidence line\n" * 90)
+        assert len(big_report) >= 1000
+        tiny_ack = "Done, see above."
+        assert len(tiny_ack) < 200
+
+        evt_ack = _make_jira_event(
+            "PROJ-3256",
+            conversation=[
+                ConversationTurn(turn=1, actor="architect", action="execute", plan=big_report),
+                ConversationTurn(turn=2, actor="architect", action="execute", result=tiny_ack),
+            ],
+        )
+        ctx_ack = _make_jira_ctx(event=evt_ack)
+        with patch("src.agents.handlers_integration.httpx.AsyncClient") as mock_client_cls:
+            mock_client = AsyncMock()
+            mock_client.post = AsyncMock(return_value=_attachment_ok_resp("2003", "r.md"))
+            mock_client_cls.return_value.__aenter__.return_value = mock_client
+            assert await handle_attach_jira_file(
+                ctx_ack, "evt-botfix-ack", {"issue_key": "PROJ-3256", "filename": "r.md"}, None,
+            ) is True
+        uploaded_ack = mock_client.post.call_args.kwargs["files"]["file"][1].decode("utf-8")
+        assert uploaded_ack == big_report
+        assert tiny_ack not in uploaded_ack
+
+        # Overflow: architect ran first, sysadmin second, architect posted updated >=1000-char report third
+        half_plus = (_MAX_ATTACHMENT_BYTES // 2) + 10_000
+        final_arch = "F" * half_plus
+        evt_overflow = _make_jira_event(
+            "PROJ-3256",
+            conversation=[
+                ConversationTurn(turn=1, actor="architect", action="execute", plan="A" * 1200),
+                ConversationTurn(turn=2, actor="sysadmin", action="execute", result="S" * half_plus),
+                ConversationTurn(turn=3, actor="architect", action="execute", plan=final_arch),
+            ],
+        )
+        ctx_ov = _make_jira_ctx(event=evt_overflow)
+        with patch("src.agents.handlers_integration.httpx.AsyncClient") as mock_client_cls:
+            mock_client = AsyncMock()
+            mock_client.post = AsyncMock(return_value=_attachment_ok_resp("2004", "r.md"))
+            mock_client_cls.return_value.__aenter__.return_value = mock_client
+            assert await handle_attach_jira_file(
+                ctx_ov, "evt-botfix-ov", {"issue_key": "PROJ-3256", "filename": "r.md"}, None,
+            ) is True
+        uploaded_ov = mock_client.post.call_args.kwargs["files"]["file"][1].decode("utf-8")
+        assert uploaded_ov == final_arch
+        assert "S" not in uploaded_ov
+
 
 

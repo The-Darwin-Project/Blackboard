@@ -450,6 +450,7 @@ def _extract_raw_attachment_markdown(event: object, source: str) -> str:
     conversation = getattr(event, "conversation", None) or []
     if source == "latest_agent_report":
         by_actor: dict[str, str] = {}
+        last_body = ""
         for turn in conversation:
             actor = getattr(turn, "actor", None)
             action = getattr(turn, "action", None)
@@ -458,7 +459,11 @@ def _extract_raw_attachment_markdown(event: object, source: str) -> str:
             for field_name in ("plan", "result", "evidence", "thoughts"):
                 val = getattr(turn, field_name, None)
                 if isinstance(val, str) and val.strip():
+                    existing = by_actor.get(actor)
+                    if existing is not None and len(existing) >= 1000 and len(val) < 200:
+                        break
                     by_actor[actor] = val
+                    last_body = val
                     break
         if not by_actor:
             return ""
@@ -467,7 +472,7 @@ def _extract_raw_attachment_markdown(event: object, source: str) -> str:
             return deliverables[0][1]
         joined = "\n\n---\n\n".join(f"<!-- {actor} -->\n{body}" for actor, body in deliverables)
         if len(joined.encode("utf-8")) > _MAX_ATTACHMENT_BYTES:
-            return deliverables[-1][1]
+            return last_body
         return joined
 
     max_bytes = 2 * _MAX_ATTACHMENT_BYTES

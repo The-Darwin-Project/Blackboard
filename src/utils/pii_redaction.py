@@ -46,8 +46,9 @@ _GITHUB_TOKEN_RE = re.compile(r"(?<![A-Za-z0-9_])gh[pousr]_[A-Za-z0-9]{36,}+(?![
 _GITHUB_FINE_GRAINED_RE = re.compile(r"(?<![A-Za-z0-9_])github_pat_[A-Za-z0-9_]{20,}+(?![A-Za-z0-9_])")
 _SLACK_TOKEN_RE = re.compile(r"(?<![A-Za-z0-9])xox[baprs]-[A-Za-z0-9-]{10,}+(?![A-Za-z0-9-])")
 _GITLAB_TOKEN_RE = re.compile(r"(?<![A-Za-z0-9_-])glpat-[A-Za-z0-9_\-=]{14,}+(?![A-Za-z0-9_\-=])")
-_GITLAB_EXTRA_TOKEN_RE = re.compile(r"(?<![A-Za-z0-9_-])gl[rdo]t-[A-Za-z0-9_\-=]{8,}+(?![A-Za-z0-9_\-=])")
+_GITLAB_EXTRA_TOKEN_RE = re.compile(r"(?<![A-Za-z0-9_-])gl(?:[rdo]t|cbt|ptt|oas)-[A-Za-z0-9_\-=]{8,}+(?![A-Za-z0-9_\-=])")
 _ATLASSIAN_TOKEN_RE = re.compile(r"(?<![A-Za-z0-9_-])ATATT3x[A-Za-z0-9_\-=:+/.]{16,}+(?![A-Za-z0-9_\-=:+/.])")
+_OPENSHIFT_TOKEN_RE = re.compile(r"(?<![A-Za-z0-9_-])sha256~[A-Za-z0-9_-]{32,}+(?![A-Za-z0-9_-])")
 _ANTHROPIC_KEY_RE = re.compile(r"(?<![A-Za-z0-9_-])sk-ant-[A-Za-z0-9_-]{16,}+(?![A-Za-z0-9_-])")
 _STRIPE_KEY_RE = re.compile(r"(?<![A-Za-z0-9_-])sk_(?:live|test)_[A-Za-z0-9]{16,}+(?![A-Za-z0-9_-])")
 _OPENAI_KEY_RE = re.compile(r"(?<![A-Za-z0-9_-])sk-(?:(?:proj|svcacct|admin|None)-[A-Za-z0-9_-]{16,}+|[A-Za-z0-9]{20,}+)(?![A-Za-z0-9_-])")
@@ -59,7 +60,8 @@ _BASIC_AUTH_RE = re.compile(
     r"\bBasic[ \t]++(?:\"([A-Za-z0-9+/]{8,}={0,2})\"|'([A-Za-z0-9+/]{8,}={0,2})'|`([A-Za-z0-9+/]{8,}={0,2})`|([A-Za-z0-9+/]{8,}={0,2}))(?![A-Za-z0-9+/=])",
     re.IGNORECASE,
 )
-_K8S_NAME_RE = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)+$")
+_K8S_NAME_RE = re.compile(r"^[a-z]{2,20}(?:-[a-z]{2,20}){1,3}$")
+_HEX_ONLY_RE = re.compile(r"^[0-9a-f-]+$")
 _SECRET_KEYWORD_RE = re.compile(r"(?:secret|password|passwd|token|key|pass)", re.IGNORECASE)
 _BASIC_PROSE_RE = re.compile(r"[A-Za-z][a-z]{7,}")
 # Catch-all for "key=value"/"key: value" secrets (api_key, token, secret, password, ...).
@@ -72,11 +74,11 @@ _BASIC_PROSE_RE = re.compile(r"[A-Za-z][a-z]{7,}")
 # Value charset widened (space excluded -- unbounded on the right with no terminator --
 # but common password punctuation included) per codereview finding on charset coverage.
 _KEYED_SECRET_RE = re.compile(
-    r"(?<![A-Za-z0-9])(api[ _-]?key|access[_-]?key|secret[_-]?key|private[_-]?key"
+    r"(?<![A-Za-z0-9])(api[ _-]?key|access[_-]?key|secret[_-]?key|private[_-]?key|client[_-]key[_-]data"
     r"|(?:client|access|auth|refresh|session|db|api)(?:Secret|Token|Password|Key)"
     r"|secret|password|passwd|token|authorization)"
     r"([\"'`]?)([ \t]*+(?:\*{1,2})?[:=](?:\*{1,2})?[ \t]*+)"
-    r"(?:\"([A-Za-z0-9\-._~+/!@#$%^&*=:]{8,}+)\"|'([A-Za-z0-9\-._~+/!@#$%^&*=:]{8,}+)'|`([A-Za-z0-9\-._~+/!@#$%^&*=:]{8,}+)`|([A-Za-z0-9\-._~+/!@#$%^&*]{8,}+=*+))",
+    r"(?:\"([^\s\"'`]{8,}+)\"|'([^\s\"'`]{8,}+)'|`([^\s\"'`]{8,}+)`|(?!\[redacted-|\[REDACTED)([A-Za-z0-9\-._~+/!@#$%^&*?()[\]{}]{8,}+=*+))",
     re.IGNORECASE,
 )
 # URL basic-auth credentials (scheme://user:password@host). The whole userinfo is dropped
@@ -141,9 +143,11 @@ def _redact_token_secrets(text: str) -> str:
         unquoted_val = m.group(7)
         if (
             key.lower() == "secret"
+            and (m.start() == 0 or m.string[m.start() - 1] not in ("_", "-"))
             and ":" in sep
             and unquoted_val
             and _K8S_NAME_RE.fullmatch(unquoted_val)
+            and not _HEX_ONLY_RE.fullmatch(unquoted_val)
             and not _SECRET_KEYWORD_RE.search(unquoted_val)
         ):
             return m.group(0)
@@ -158,6 +162,7 @@ def _redact_token_secrets(text: str) -> str:
     text = _GITLAB_TOKEN_RE.sub("[redacted-gitlab-token]", text)
     text = _GITLAB_EXTRA_TOKEN_RE.sub("[redacted-gitlab-token]", text)
     text = _ATLASSIAN_TOKEN_RE.sub("[redacted-atlassian-token]", text)
+    text = _OPENSHIFT_TOKEN_RE.sub("[redacted-openshift-token]", text)
     text = _ANTHROPIC_KEY_RE.sub("[redacted-anthropic-key]", text)
     text = _STRIPE_KEY_RE.sub("[redacted-stripe-key]", text)
     text = _OPENAI_KEY_RE.sub("[redacted-openai-key]", text)
