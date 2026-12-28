@@ -380,7 +380,10 @@ def _validate_triage_entry(entry: object) -> Optional[dict]:
     if recommended_action not in _VALID_TRIAGE_ACTIONS:
         recommended_action = "investigate"
 
-    job_name = _CALL_TAG_RE.sub("[call:", _strip_newlines(str(entry.get("job_name", ""))))[:200]
+    job_name = _CALL_TAG_RE.sub(
+        "[call:",
+        _strip_newlines(_redact_secrets_in_text(redact_pii(str(entry.get("job_name", ""))))),
+    )[:200]
 
     return {
         "job_name": job_name,

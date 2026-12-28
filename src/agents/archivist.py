@@ -67,6 +67,7 @@ from typing import TYPE_CHECKING, Any
 
 from ..iam.authz_tenancy import infer_tenant_stamp, is_private_casual_general
 from ..iam.runtime import is_tenancy_enforced
+from ..utils.pii_redaction import redact_pii
 from ..utils.prompt_sanitize import _CALL_TAG_RE
 
 if TYPE_CHECKING:
@@ -81,9 +82,9 @@ KNOWLEDGE_COLLECTION = "darwin_knowledge"
 VALID_SCOPES = {"convention", "ownership", "historical", "relationship"}
 
 def _defang_call_tags(value: Any) -> Any:
-    """Recursively defang synthetic [!call: tags in parsed JSON leaves."""
+    """Recursively redact PII/secrets and defang synthetic [!call: tags in parsed JSON leaves."""
     if isinstance(value, str):
-        return _CALL_TAG_RE.sub("[call:", value)
+        return _CALL_TAG_RE.sub("[call:", redact_pii(value))
     if isinstance(value, list):
         return [_defang_call_tags(item) for item in value]
     if isinstance(value, dict):
@@ -604,6 +605,7 @@ class Archivist:
                 except json.JSONDecodeError:
                     logger.warning(f"Archive summary parse failed for {event.id}, using fallback")
                     summary = {"symptom": event.event.reason, "root_cause": "unknown", "fix_action": "unknown"}
+            summary = _defang_call_tags(summary)
 
             summary.setdefault("service", event.service)
             summary.setdefault("turns", len(event.conversation))

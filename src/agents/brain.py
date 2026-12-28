@@ -1075,6 +1075,10 @@ _FROZEN_ANCHOR_MAX_ENTRIES = 2_000
 _DOMAIN_OUTCOME_RE = re.compile(r"(?:Domain\s+(?:locked|set)|Cynefin)\s*:\s*([a-zA-Z]+)", re.IGNORECASE)
 _PHASE_OUTCOME_RE = re.compile(r"Phase\s*:\s*([a-zA-Z]+)", re.IGNORECASE)
 _FENCE_OPEN_RE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
+_CONTAINER_PREFIX_RE = re.compile(
+    r"^(?:(?: {0,3}>[ \t]?)|(?: {0,3}(?:[-*+]|\d{1,9}[.)])[ \t]+))+"
+)
+_CONTAINER_TOKEN_RE = re.compile(r">|[-*+]|\d{1,9}[.)]")
 _BOT_INSTR_HEADER_RE = re.compile(r"^ {0,3}###[ \t]+(?:DARWIN|Bot)[ \t]+Instructions\b", re.IGNORECASE)
 _H1_H2_HEADER_RE = re.compile(r"^ {0,3}#{1,2}\s+\S")
 
@@ -2394,30 +2398,65 @@ class Brain:
             return None
         lines = text.splitlines()
 
-        def _match_fence_open(line: str) -> tuple[str, int] | None:
-            m = _FENCE_OPEN_RE.match(line)
+        def _prefix_tokens(prefix: str) -> tuple[str, ...]:
+            return tuple(
+                ">" if tok == ">" else "list"
+                for tok in _CONTAINER_TOKEN_RE.findall(prefix)
+            )
+
+        def _match_fence_open(line: str) -> tuple[str, int, int, tuple[str, ...]] | None:
+            m_prefix = _CONTAINER_PREFIX_RE.match(line)
+            if m_prefix:
+                prefix = m_prefix.group(0)
+                prefix_col = len(prefix.expandtabs(4))
+                candidate = line[m_prefix.end():]
+                tokens = _prefix_tokens(prefix)
+            else:
+                prefix_col = 0
+                candidate = line
+                tokens = ()
+            m = _FENCE_OPEN_RE.match(candidate)
             if not m:
                 return None
             marker, info = m.group(1), m.group(2)
             if marker[0] == "`" and "`" in info:
                 return None
-            return (marker[0], len(marker))
+            lead_in_cand = len(candidate) - len(candidate.lstrip(" "))
+            return (marker[0], len(marker), prefix_col + lead_in_cand, tokens)
 
-        def _is_fence_close(line: str, fence_char: str, fence_len: int) -> bool:
-            lead = len(line) - len(line.lstrip(" "))
-            if lead > 3:
-                return False
-            rest = line[lead:]
-            if not rest.startswith(fence_char * fence_len):
-                return False
-            return rest.lstrip(fence_char).strip(" \t") == ""
+        def _is_fence_close(
+            line: str,
+            fence_char: str,
+            fence_len: int,
+            fence_col: int,
+            open_tokens: tuple[str, ...],
+        ) -> bool:
+            candidates: list[tuple[str, int]] = [(line, 0)]
+            if open_tokens:
+                m_prefix = _CONTAINER_PREFIX_RE.match(line)
+                if m_prefix:
+                    prefix = m_prefix.group(0)
+                    cand_tokens = _prefix_tokens(prefix)
+                    if open_tokens[:len(cand_tokens)] == cand_tokens:
+                        candidates.append((line[m_prefix.end():], len(prefix.expandtabs(4))))
+            for cand, prefix_col in candidates:
+                lead = len(cand) - len(cand.lstrip(" "))
+                max_lead = max(3, fence_col - prefix_col + 3)
+                if lead > max_lead:
+                    continue
+                rest = cand[lead:]
+                if not rest.startswith(fence_char * fence_len):
+                    continue
+                if rest.lstrip(fence_char).strip(" \t") == "":
+                    return True
+            return False
 
         # Pass 1: locate header starting from line 0, ignoring fenced blocks.
-        fence: tuple[str, int] | None = None
+        fence: tuple[str, int, int, tuple[str, ...]] | None = None
         header_idx: int | None = None
         for idx, line in enumerate(lines):
             if fence is not None:
-                if _is_fence_close(line, fence[0], fence[1]):
+                if _is_fence_close(line, *fence):
                     fence = None
                 continue
             opened = _match_fence_open(line)
@@ -2437,7 +2476,7 @@ class Brain:
         for idx in range(header_idx + 1, len(lines)):
             line = lines[idx]
             if fence is not None:
-                if _is_fence_close(line, fence[0], fence[1]):
+                if _is_fence_close(line, *fence):
                     fence = None
                     post_header_fence_start = None
                 continue

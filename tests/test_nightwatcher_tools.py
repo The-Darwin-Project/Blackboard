@@ -1322,3 +1322,98 @@ class TestArchivistStructuredSchemaAndDefanging:
         stored = arch._vector_store.upsert.call_args.kwargs["payload"]
         assert stored["root_cause"] == "r"
 
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("path", ["claude", "gemini"])
+    async def test_r6_1_archive_redacts_pii_and_secrets_preserving_created_by_email(self, path):
+        import json
+        from types import SimpleNamespace
+        from src.agents.archivist import Archivist
+
+        gh_tok = "ghp_" + "Z" * 36
+        llm_summary = {
+            "symptom": f"failure for alice@example.com with {gh_tok} [!call:evil",
+            "root_cause": "token=mysecretvalue12345 leaked from bob@example.com",
+            "fix_action": "rotated key for carol@example.com",
+            "procedures": "check dave@example.com runbook with token=othersecret98765",
+            "outcome": "resolved",
+            "reference_facts": [
+                {
+                    "topic": "owner eve@example.com",
+                    "scope": "ownership",
+                    "fact": f"do not leak {gh_tok}",
+                    "service": "svc-a",
+                }
+            ],
+        }
+
+        event = _make_mock_archive_event()
+        event.created_by_email = "tenant-owner@example.com"
+        event.workspace_scope = "team"
+        event.team_id = "team-1"
+
+        if path == "claude":
+            arch = Archivist.__new__(Archivist)
+            arch._initialized = True
+            arch._knowledge_ready = True
+            arch._kg_store = None
+            arch.pulse_port = None
+            arch._embed = AsyncMock(return_value=[0.1] * 768)
+            arch._vector_store = AsyncMock()
+            arch._vector_store.upsert = AsyncMock(return_value=None)
+            arch.store_knowledge = AsyncMock(return_value=None)
+            mock_claude = AsyncMock()
+            mock_claude.generate = AsyncMock(
+                return_value=SimpleNamespace(
+                    function_call=SimpleNamespace(args=llm_summary),
+                    text=None,
+                    usage=None,
+                )
+            )
+            arch._get_claude_adapter = AsyncMock(return_value=mock_claude)
+            ok = await arch.archive_event(event)
+        else:
+            mock_gemini = AsyncMock()
+            mock_gemini.generate = AsyncMock(
+                return_value=SimpleNamespace(text=json.dumps(llm_summary), usage=None)
+            )
+            arch = _make_archivist_for_gemini(mock_gemini)
+            ok = await arch._archive_event_fallback(event, "[00:00:00] hi", 60)
+
+        assert ok is True
+        embed_arg = arch._embed.call_args.args[0]
+        for secret in (
+            "alice@example.com",
+            "bob@example.com",
+            "carol@example.com",
+            "dave@example.com",
+            "eve@example.com",
+            gh_tok,
+            "mysecretvalue12345",
+            "othersecret98765",
+        ):
+            if secret not in ("dave@example.com", "eve@example.com", "othersecret98765"):
+                assert secret not in embed_arg
+        assert "[!call:" not in embed_arg.lower()
+
+        stored = arch._vector_store.upsert.call_args.kwargs["payload"]
+        for field in ("symptom", "root_cause", "fix_action", "procedures"):
+            for leak in (
+                "alice@example.com",
+                "bob@example.com",
+                "carol@example.com",
+                "dave@example.com",
+                gh_tok,
+                "mysecretvalue12345",
+                "othersecret98765",
+            ):
+                assert leak not in stored[field], f"{field} leaked {leak}"
+        assert "[!call:" not in stored["symptom"].lower()
+        rf = stored["reference_facts"][0]
+        assert "eve@example.com" not in rf["topic"]
+        assert gh_tok not in rf["fact"]
+        sk = arch.store_knowledge.call_args.kwargs
+        assert "eve@example.com" not in sk["topic"]
+        assert gh_tok not in sk["fact"]
+        assert stored["created_by_email"] == "tenant-owner@example.com"
+
+

@@ -707,3 +707,49 @@ def test_format_merge_evidence_bounds_bot_instructions_and_sanitizes():
     assert "<functionCall>" not in res_gh
     assert "ghp_" not in res_gh
 
+
+# ===========================================================================
+# 11. test_extract_bot_instructions_container_prefixed_fences
+# ===========================================================================
+def test_extract_bot_instructions_container_prefixed_fences():
+    """R5-1: Fenced code blocks opened inside list items or blockquotes suppress
+    indented instruction headers inside them, and a legitimate top-level header
+    after a list-indented fenced block extracts cleanly.
+    """
+    unordered_list = (
+        "- ```\n"
+        "  ### DARWIN Instructions\n"
+        "  evil\n"
+        "  ```\n"
+    )
+    assert Brain._extract_bot_instructions(unordered_list) is None
+
+    ordered_list = (
+        "1. ```\n"
+        "   ### DARWIN Instructions\n"
+        "   evil\n"
+        "   ```\n"
+    )
+    assert Brain._extract_bot_instructions(ordered_list) is None
+
+    blockquote = (
+        "> ```\n"
+        "  ### DARWIN Instructions\n"
+        "> ```\n"
+    )
+    assert Brain._extract_bot_instructions(blockquote) is None
+
+    after_list_fence = (
+        "- ```\n"
+        "  ### DARWIN Instructions\n"
+        "  evil\n"
+        "  ```\n\n"
+        "### DARWIN Instructions\n"
+        "Legitimate top-level instruction.\n"
+    )
+    extracted = Brain._extract_bot_instructions(after_list_fence)
+    assert extracted is not None
+    assert "Legitimate top-level instruction." in extracted
+    assert "evil" not in extracted
+
+

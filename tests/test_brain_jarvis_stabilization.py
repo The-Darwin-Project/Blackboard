@@ -388,7 +388,9 @@ async def test_close_and_broadcast_cleans_stabilization_state(make_brain):
     brain._jarvis_recovery_rounds["evt-1"] = 2
     _register_wait(brain)
     _start_loop(brain, "evt-1", timeout_s=30.0)
-    brain.agents["_archivist_memory"] = AsyncMock()
+    archivist = MagicMock(spec=["archive_event"])
+    archivist.archive_event = AsyncMock()
+    brain.agents["_archivist_memory"] = archivist
 
     await brain._close_and_broadcast("evt-1", "Closed", None)
     await asyncio.sleep(0)

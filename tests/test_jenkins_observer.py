@@ -5587,3 +5587,32 @@ class TestStructuredSchemaAndCallSyntaxBypass:
         assert "[ ! call :" not in analysis["probable_cause"].lower()
         assert "[!call:" not in analysis["suggested_next_step"].lower()
         assert "[!call:" not in analysis["signals"][0].lower()
+
+    def test_t4_triage_job_name_redacts_pii_and_secrets_before_truncation(self):
+        from src.agents.jenkins_observer import _validate_triage_entry
+
+        gh_tok = "ghp_" + "A" * 36
+        # Straddle the 200-char boundary (171..211) so redaction after truncation would leak a prefix,
+        # while the shorter [redacted-github-token] marker still fits within 200 chars.
+        straddling = "j" * 170 + f" {gh_tok}"
+        entry_tok = _validate_triage_entry({
+            "job_name": straddling,
+            "classification": "infrastructure",
+            "confidence": 0.8,
+            "recommended_action": "investigate",
+        })
+        assert entry_tok is not None
+        assert "ghp_" not in entry_tok["job_name"]
+        assert "[redacted-github-token]" in entry_tok["job_name"]
+
+        entry_email_keyed = _validate_triage_entry({
+            "job_name": "ci alice@example.com token=supersecretvalue99 job",
+            "classification": "test",
+            "confidence": 0.7,
+            "recommended_action": "escalate",
+        })
+        assert entry_email_keyed is not None
+        assert "alice@example.com" not in entry_email_keyed["job_name"]
+        assert "[redacted-email]" in entry_email_keyed["job_name"]
+        assert "supersecretvalue99" not in entry_email_keyed["job_name"]
+
