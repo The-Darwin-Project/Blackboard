@@ -34,7 +34,7 @@ import os
 import re
 from typing import TYPE_CHECKING
 
-from src.utils.jarvis_ack import is_jarvis_acknowledgment
+from src.utils.jarvis_ack import is_turn_jarvis_ack_or_wake
 from src.utils.pii_redaction import redact_secrets_only
 from src.utils.prompt_sanitize import (
     PROMPT_NAME_MAX_LEN,
@@ -840,7 +840,7 @@ def turn_to_parts(
     elif turn.actor == "jarvis" and turn.action == "message":
         raw = turn.thoughts or turn.result or ""
         raw = strip_xml_fences(raw)
-        if is_jarvis_acknowledgment(raw):
+        if is_turn_jarvis_ack_or_wake(turn):
             text = f"[AGENT jarvis]: {raw}" if raw else "[AGENT jarvis]"
         elif "?" in raw or any(
             raw.lower().lstrip().startswith(prefix)

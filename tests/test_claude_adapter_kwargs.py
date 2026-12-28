@@ -499,5 +499,100 @@ class TestClaudeAdapterCacheControlParity:
         assert "cache_control" not in adapter._client.messages.stream.call_args.kwargs
 
 
+class TestStructuredOutputSchemaParity:
+    """Step 2 (T-3 / T-5): response_mime_type + response_schema parity and Gemini _build_config guards."""
+
+    def test_llm_port_gemini_and_claude_accept_response_mime_and_schema(self) -> None:
+        import inspect
+        from src.agents.llm.gemini_client import GeminiAdapter
+        from src.agents.llm.types import LLMPort
+
+        for target in (LLMPort.generate, GeminiAdapter.generate, ClaudeAdapter.generate):
+            params = inspect.signature(target).parameters
+            assert "response_mime_type" in params, f"{target} missing response_mime_type"
+            assert params["response_mime_type"].default is None
+            assert "response_schema" in params, f"{target} missing response_schema"
+            assert params["response_schema"].default is None
+
+    @pytest.mark.asyncio
+    async def test_claude_generate_accepts_response_schema_as_noop(self) -> None:
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock, MagicMock
+
+        adapter = _make_adapter("claude-sonnet-4-5")
+        adapter._client = MagicMock()
+        adapter._client.messages.create = AsyncMock(
+            return_value=SimpleNamespace(
+                content=[SimpleNamespace(type="text", text='{"ok": true}')],
+                usage=SimpleNamespace(input_tokens=10, output_tokens=5),
+            )
+        )
+
+        resp = await adapter.generate(
+            "sys",
+            "hello",
+            response_mime_type="application/json",
+            response_schema={"type": "OBJECT", "properties": {"ok": {"type": "BOOLEAN"}}},
+        )
+        assert resp.text == '{"ok": true}'
+        sent = adapter._client.messages.create.call_args.kwargs
+        assert "response_mime_type" not in sent
+        assert "response_schema" not in sent
+
+    def test_gemini_build_config_passes_response_mime_type_and_schema(self) -> None:
+        from src.agents.llm.gemini_client import GeminiAdapter
+
+        adapter = GeminiAdapter.__new__(GeminiAdapter)
+        adapter._model_name = "gemini-4-hydrogen"
+        schema = {"type": "OBJECT", "properties": {"triage": {"type": "ARRAY", "items": {"type": "STRING"}}}}
+
+        cfg = adapter._build_config(
+            "sys",
+            None,
+            0.3,
+            0.95,
+            1024,
+            response_mime_type="application/json",
+            response_schema=schema,
+        )
+        assert cfg.response_mime_type == "application/json"
+        assert cfg.response_schema is not None
+
+    def test_gemini_build_config_raises_when_schema_without_mime_type(self) -> None:
+        from src.agents.llm.gemini_client import GeminiAdapter
+
+        adapter = GeminiAdapter.__new__(GeminiAdapter)
+        adapter._model_name = "gemini-4-hydrogen"
+
+        with pytest.raises(ValueError):
+            adapter._build_config(
+                "sys",
+                None,
+                0.3,
+                0.95,
+                1024,
+                response_schema={"type": "OBJECT", "properties": {}},
+            )
+
+    def test_gemini_build_config_raises_when_both_schema_and_json_schema_set(self) -> None:
+        from src.agents.llm.gemini_client import GeminiAdapter
+
+        adapter = GeminiAdapter.__new__(GeminiAdapter)
+        adapter._model_name = "gemini-4-hydrogen"
+
+        with pytest.raises(ValueError):
+            adapter._build_config(
+                "sys",
+                None,
+                0.3,
+                0.95,
+                1024,
+                response_mime_type="application/json",
+                response_schema={"type": "OBJECT", "properties": {}},
+                response_json_schema={"type": "object", "properties": {}},
+            )
+
+
+
 
 

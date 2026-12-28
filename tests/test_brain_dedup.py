@@ -231,6 +231,154 @@ class TestFormatMergeEvidence:
         extracted = Brain._extract_bot_instructions("Intro\n### Darwin  Instructions\n- rule 1")
         assert extracted == "### Darwin  Instructions\n- rule 1"
 
+    def test_extract_bot_instructions_stops_at_sibling_h1_h2(self):
+        """T-9: Stops at sibling H1/H2 outside code fences, excluding ## Human Summary."""
+        md = (
+            "## Overview\n\n"
+            "### DARWIN Instructions\n"
+            "- On pipeline success: wait for review.\n\n"
+            "## Human Summary\n"
+            "Do not include this sibling section.\n"
+        )
+        extracted = Brain._extract_bot_instructions(md)
+        assert extracted == (
+            "### DARWIN Instructions\n"
+            "- On pipeline success: wait for review."
+        )
+        assert "Human Summary" not in extracted
+
+    def test_extract_bot_instructions_stops_at_h1(self):
+        md = (
+            "### Bot Instructions\n"
+            "- Rule A\n"
+            "# Next Top Heading\n"
+            "Outside.\n"
+        )
+        extracted = Brain._extract_bot_instructions(md)
+        assert extracted == "### Bot Instructions\n- Rule A"
+
+    def test_extract_bot_instructions_preserves_nested_h3_and_h4(self):
+        """T-9: Nested ### Hard Constraints and #### Sub remain inside ### DARWIN Instructions."""
+        md = (
+            "### DARWIN Instructions\n"
+            "Intro line.\n\n"
+            "### Hard Constraints\n"
+            "- Never force-push.\n\n"
+            "#### Sub\n"
+            "- Keep commit trailer.\n\n"
+            "## Sibling Notes\n"
+            "Should be excluded.\n"
+        )
+        extracted = Brain._extract_bot_instructions(md)
+        assert "### Hard Constraints" in extracted
+        assert "#### Sub" in extracted
+        assert "Keep commit trailer." in extracted
+        assert "Sibling Notes" not in extracted
+
+    def test_extract_bot_instructions_ignores_fenced_header_before_real_header(self):
+        """T-9: Ignores ### DARWIN Instructions inside a code fence before the real header."""
+        md = (
+            "Example:\n"
+            "```markdown\n"
+            "### DARWIN Instructions\n"
+            "- fake example\n"
+            "```\n\n"
+            "### DARWIN Instructions\n"
+            "- real rule\n\n"
+            "## Footer\n"
+            "Excluded.\n"
+        )
+        extracted = Brain._extract_bot_instructions(md)
+        assert extracted == "### DARWIN Instructions\n- real rule"
+        assert "fake example" not in extracted
+        assert "Footer" not in extracted
+
+    def test_extract_bot_instructions_ignores_h2_inside_closed_fence_and_checks_fence_rules(self):
+        """T-9: CommonMark fence rules: matching char, len >= opener, trailing whitespace, reject backtick info string."""
+        # Valid 4-backtick fence containing ``` (too short) and ## Fake
+        md_closed = (
+            "### DARWIN Instructions\n"
+            "````markdown\n"
+            "## Fake Inside Fence\n"
+            "```\n"
+            "~~~ \n"
+            "````   \n"
+            "- after closed fence\n"
+            "## Real Sibling\n"
+            "Excluded.\n"
+        )
+        extracted = Brain._extract_bot_instructions(md_closed)
+        assert "## Fake Inside Fence" in extracted
+        assert "- after closed fence" in extracted
+        assert "Real Sibling" not in extracted
+
+        # Backtick inside backtick info string is NOT a fence opener
+        md_info_bt = (
+            "### DARWIN Instructions\n"
+            "```foo`bar\n"
+            "## Real Sibling After Inline Code\n"
+            "Excluded.\n"
+        )
+        extracted_bt = Brain._extract_bot_instructions(md_info_bt)
+        assert extracted_bt == "### DARWIN Instructions\n```foo`bar"
+        assert "Real Sibling After Inline Code" not in extracted_bt
+
+        # Closing fence with trailing non-whitespace does NOT close the fence
+        md_non_ws_close = (
+            "### DARWIN Instructions\n"
+            "~~~\n"
+            "~~~ not-a-close\n"
+            "## Still Inside Tilde Fence\n"
+            "~~~\n"
+            "- after tilde fence\n"
+            "## After Real Close\n"
+            "Excluded.\n"
+        )
+        extracted_tilde = Brain._extract_bot_instructions(md_non_ws_close)
+        assert "## Still Inside Tilde Fence" in extracted_tilde
+        assert "- after tilde fence" in extracted_tilde
+        assert "After Real Close" not in extracted_tilde
+
+    def test_extract_bot_instructions_unclosed_fence_falls_back_after_fence_start(self):
+        """T-9: Unclosed fence scans from post_header_fence_start + 1 without truncating earlier closed fences or swallowing sibling ##."""
+        md = (
+            "### DARWIN Instructions\n"
+            "```\n"
+            "## Inside Earlier Closed Fence\n"
+            "```\n"
+            "- middle rule\n"
+            "```python\n"
+            "x = 1\n"
+            "## Sibling After Unclosed Fence\n"
+            "Excluded.\n"
+        )
+        extracted = Brain._extract_bot_instructions(md)
+        assert "## Inside Earlier Closed Fence" in extracted
+        assert "- middle rule" in extracted
+        assert "```python" in extracted
+        assert "x = 1" in extracted
+        assert "Sibling After Unclosed Fence" not in extracted
+
+    def test_extract_bot_instructions_crlf_and_case_insensitive(self):
+        """T-9: Handles CRLF line endings and re.IGNORECASE header matching."""
+        md = (
+            "## Intro\r\n"
+            "### Darwin  Instructions\r\n"
+            "- Rule 1\r\n"
+            "### Nested Details\r\n"
+            "- Rule 2\r\n"
+            "## Human Summary\r\n"
+            "Excluded.\r\n"
+        )
+        extracted = Brain._extract_bot_instructions(md)
+        assert extracted == (
+            "### Darwin  Instructions\n"
+            "- Rule 1\n"
+            "### Nested Details\n"
+            "- Rule 2"
+        )
+        assert "Human Summary" not in extracted
+
     def test_no_evidence_safe(self):
         event = MagicMock()
         event.id = "evt-noevidence"

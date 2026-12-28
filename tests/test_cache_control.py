@@ -439,25 +439,6 @@ class TestCallerCacheControlPolicyT11:
         assert spy.calls[0]["kwargs"].get("cache_control") == "off"
 
     @pytest.mark.asyncio
-    async def test_aligner_configure_filter_requests_cache_control_off(self):
-        from src.agents.aligner import Aligner
-
-        aligner = Aligner.__new__(Aligner)
-        aligner.temperature = 0.2
-        aligner.filter_rules = []
-        spy = _SpyLLMPort([
-            LLMResponse(
-                text='{"name":"maint","ignore_errors":true,"ignore_metrics":false,"duration_minutes":10,"service":null}',
-                usage=TokenUsage(),
-            )
-        ])
-        aligner._get_adapter = AsyncMock(return_value=spy)
-
-        rule = await aligner.configure_filter("ignore errors for 10m")
-        assert rule is not None
-        assert spy.calls[0]["kwargs"].get("cache_control") == "off"
-
-    @pytest.mark.asyncio
     async def test_nightwatcher_loops_keep_default_and_report_summary_opt_out(self):
         from unittest.mock import patch
         from src.observers.nightwatcher import NightwatcherObserver

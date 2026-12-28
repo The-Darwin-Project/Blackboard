@@ -13,9 +13,13 @@
 #     stabilization watches, and replays active events plus events
 #     in a stabilization handoff (Brain.pending_stabilization_event_ids) via _replay_pending_context, then sends
 #     SESSION_STARTUP_PROTOCOL directing JARVIS to rebuild context from handoff notes before monitoring. All errors non-fatal.
-# 8c. [Constraint]: [STABILIZATION WAKE] is a trusted marker. send_event_message adds it (and bypasses content dedup) ONLY
-#     while Brain.pending_stabilization_event_ids() contains the event; otherwise any leading marker is stripped. Normal
-#     wait_for_jarvis waits (pending_jarvis_event_ids) never trigger the rewrite.
+# 8c. [Constraint]: [STABILIZATION WAKE] and jarvis_intent="stabilization_clear" are trusted markers. Only
+#     _tool_send_event_message may assign jarvis_intent="stabilization_clear" (and add the prefix / bypass content dedup),
+#     and ONLY while Brain.pending_stabilization_event_ids() contains the event, the message is not a question, AND either
+#     intent=="stabilization_clear" or (intent is None with an explicit leading wake marker). Outside an active
+#     stabilization watch, unmarked bare acknowledgments persist jarvis_intent=None (falling back to legacy ack
+#     detection). All other non-clearing messages downgrade to jarvis_intent="concern" and strip any leading marker.
+#     Normal wait_for_jarvis waits never trigger it.
 # 8d. [Gotcha]: Periodic stability ticks go through send_stability_telemetry (NOT receive_brain_response, which arms
 #     _awaiting_jarvis_reply and appends a "MUST call send_event_message" reply demand).
 # 9. [Gotcha]: _receive_loop closure uses list for mutable last_msg_ts -- do not rebind to scalar.
@@ -97,6 +101,7 @@ from ..models import _resolve_phase
 from ..utils import redact_pii as _redact_pii
 from ..utils.jarvis_ack import (
     STABILIZATION_WAKE_PREFIX,
+    is_jarvis_acknowledgment,
     is_stabilization_wake,
     safe_score as _safe_score,
     strip_stabilization_wake_prefix,
@@ -1107,8 +1112,11 @@ class LiveAPIAdapter:
                 elif name == "search_deep_memory":
                     return await self._tool_search_deep_memory(args.get("query", ""))
                 elif name == "send_event_message":
+                    send_kwargs: dict[str, Any] = {}
+                    if "intent" in args:
+                        send_kwargs["intent"] = args["intent"]
                     return await self._tool_send_event_message(
-                        args.get("event_id", ""), args.get("message", ""),
+                        args.get("event_id", ""), args.get("message", ""), **send_kwargs,
                     )
                 elif name == "propose_enhancement":
                     return await self._tool_propose_enhancement(
@@ -1553,7 +1561,16 @@ class LiveAPIAdapter:
         except Exception:
             pass
 
-    async def _tool_send_event_message(self, event_id: str, message: str) -> str:
+    async def _tool_send_event_message(
+        self, event_id: str, message: str, *, intent: str | None = None,
+    ) -> str:
+        """Persist a JARVIS message turn.
+
+        Security invariant: ``jarvis_intent="stabilization_clear"`` may ONLY be
+        assigned by this method, and only when the event is an active stabilization
+        waiter, the message is not a question, and intent explicitly clears (or
+        legacy intent=None carries an explicit leading wake marker).
+        """
         if not event_id or not message:
             return "Error: event_id and message required"
         event = await self._blackboard.get_event(event_id)
@@ -1566,19 +1583,49 @@ class LiveAPIAdapter:
         # Re-enable if JARVIS spams: rate_err = await self._check_rate_limit(event_id, current_turn)
         # if rate_err: return rate_err
 
+        stripped_msg = message.strip()
+        clean_body = strip_stabilization_wake_prefix(stripped_msg)
+        normalized_tail = clean_body.rstrip().rstrip("*_\"'").rstrip()
+        is_question = normalized_tail.endswith(("?", "\uff1f"))
+
         if self._is_stabilization_waiter(event_id):
-            # Active FRIDAY->JARVIS stabilization handoff: wake messages bypass dedup.
-            # Substantive questions (ending in '?' without an explicit wake prefix) are preserved as real concerns
-            # so tool_gates do not treat a genuine JARVIS question as an acknowledgment.
-            stripped_msg = message.strip()
-            if is_stabilization_wake(stripped_msg):
-                message = f"{STABILIZATION_WAKE_PREFIX} {strip_stabilization_wake_prefix(stripped_msg)}".strip()
-            elif not stripped_msg.endswith("?"):
-                message = f"{STABILIZATION_WAKE_PREFIX} {stripped_msg}"
+            can_clear = (
+                not is_question
+                and (
+                    intent == "stabilization_clear"
+                    or (intent is None and is_stabilization_wake(stripped_msg))
+                )
+            )
+            if can_clear:
+                jarvis_intent = "stabilization_clear"
+                message = f"{STABILIZATION_WAKE_PREFIX} {clean_body}".strip()
+            else:
+                jarvis_intent = "concern"
+                if is_stabilization_wake(message):
+                    message = (
+                        strip_stabilization_wake_prefix(message)
+                        or "JARVIS flagged a stabilization concern with no details."
+                    )
+                if await self._check_content_dedup(event_id, message):
+                    return f"Blocked: identical message already sent for {event_id} within the last hour."
         else:
-            # Normal flows: the marker is trusted only during a stabilization handoff, so never persist a spoofed one.
+            # Normal flows: the marker and stabilization_clear intent are trusted only during a
+            # stabilization handoff, so never persist a spoofed one.
+            # Unmarked bare acknowledgments leave jarvis_intent unset so jarvis_ack falls back
+            # to text matching instead of blocking close_event as a concern.
+            if (
+                intent is None
+                and not is_stabilization_wake(stripped_msg)
+                and is_jarvis_acknowledgment(clean_body)
+            ):
+                jarvis_intent = None
+            else:
+                jarvis_intent = "concern"
             if is_stabilization_wake(message):
-                message = strip_stabilization_wake_prefix(message) or "Stabilization wake received with no active stabilization watch."
+                message = (
+                    strip_stabilization_wake_prefix(message)
+                    or "Stabilization wake received with no active stabilization watch."
+                )
             if await self._check_content_dedup(event_id, message):
                 return f"Blocked: identical message already sent for {event_id} within the last hour."
 
@@ -1586,7 +1633,9 @@ class LiveAPIAdapter:
         source = event.source
 
         if self._shadow:
-            await self._write_shadow(event_id, "send_event_message", {"message": message})
+            await self._write_shadow(
+                event_id, "send_event_message", {"message": message, "jarvis_intent": jarvis_intent},
+            )
             return f"[SHADOW] Message queued for {event_id} (source={source})"
 
         from ..models import ConversationTurn, EventStatus
@@ -1595,6 +1644,7 @@ class LiveAPIAdapter:
             actor="jarvis",
             action="message",
             thoughts=message,
+            jarvis_intent=jarvis_intent,
         )
         await self._blackboard.append_turn(event_id, turn)
         # Wake FRIDAY: clear in-memory wait + hold_watch + transition deferred->active + thaw if frozen
@@ -1608,7 +1658,9 @@ class LiveAPIAdapter:
         await self._blackboard.transition_event_status(
             event_id, from_status="deferred", to_status=EventStatus.ACTIVE,
         )
-        await self._write_shadow(event_id, "send_event_message", {"message": message})
+        await self._write_shadow(
+            event_id, "send_event_message", {"message": message, "jarvis_intent": jarvis_intent},
+        )
         if event.status == EventStatus.WAITING_APPROVAL:
             return f"Note recorded on {event_id} as turn {current_turn + 1} (event remains parked waiting_approval for user decision)"
         return f"Message delivered to {event_id} (source={source}) as turn {current_turn + 1}"
@@ -2452,7 +2504,7 @@ class LiveAPIAdapter:
                 for eid in pending_stabilization:
                     lines.append(
                         f"  [FRIDAY STABILIZATION HANDOFF for {eid}] — call check_system_stability and wake via "
-                        f"send_event_message(event_id=\"{eid}\", message=\"[STABILIZATION WAKE] System stability restored\")"
+                        f"send_event_message(event_id=\"{eid}\", message=\"[STABILIZATION WAKE] System stability restored\", intent=\"stabilization_clear\")"
                     )
 
             if active_ids:
@@ -2567,7 +2619,7 @@ class LiveAPIAdapter:
                 f"Summary: {summary}\n"
                 f"Snapshot: {json.dumps(snapshot, default=str)}\n"
                 f"Instructions: call check_system_stability and wake via "
-                f"send_event_message(event_id=\"{event_id}\", message=\"[STABILIZATION WAKE] ...\")"
+                f"send_event_message(event_id=\"{event_id}\", message=\"[STABILIZATION WAKE] ...\", intent=\"stabilization_clear\")"
             )
             await self._session.send(input=_redact_pii(prompt), end_of_turn=True)
             return True

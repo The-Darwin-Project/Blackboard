@@ -71,7 +71,7 @@ import logging
 import math
 import os
 from collections.abc import AsyncIterator
-from typing import Any, Literal
+from typing import Any, Literal, Optional
 
 from ...utils.prompt_sanitize import strip_control_tokens
 from .quota_tracker import Reservation
@@ -654,6 +654,9 @@ class GeminiAdapter:
         thinking_level: str = "",
         *,
         http_options: Any = None,
+        response_mime_type: Optional[str] = None,
+        response_schema: Any = None,
+        response_json_schema: Any = None,
     ):
         """Build GenerateContentConfig from method args."""
         from google.genai import types
@@ -697,6 +700,16 @@ class GeminiAdapter:
         }
         if http_options is not None:
             kwargs["http_options"] = http_options
+        if response_schema is not None and not response_mime_type:
+            raise ValueError("response_schema requires response_mime_type to be set")
+        if response_schema is not None and response_json_schema is not None:
+            raise ValueError("response_schema and response_json_schema are mutually exclusive")
+        if response_mime_type is not None:
+            kwargs["response_mime_type"] = response_mime_type
+        if response_schema is not None:
+            kwargs["response_schema"] = response_schema
+        if response_json_schema is not None:
+            kwargs["response_json_schema"] = response_json_schema
         if system_prompt:
             kwargs["system_instruction"] = system_prompt
         if tools is not None:
@@ -880,6 +893,8 @@ class GeminiAdapter:
         ttfb_timeout_s: float | None = None,
         *,
         cache_control: Literal["default", "off"] = "default",
+        response_mime_type: Optional[str] = None,
+        response_schema: Any = None,
     ) -> LLMResponse:
         """Blocking generateContent call (streams internally on Gemini 4).
 
@@ -887,6 +902,7 @@ class GeminiAdapter:
         with adaptive timeouts so thinking heartbeats prevent HTTP stalls. On earlier Gemini models,
         clamps unary generate_content to _GEMINI_UNARY_MAX_OUTPUT_TOKENS (32768).
         """
+        skip_call_syntax = tools is None and response_mime_type == "application/json"
         model_name = getattr(self, "_model_name", "") or ""
         is_gemini_4 = uses_gemini4_wire_protocol(model_name)
         ceiling = _GEMINI_4_MAX_OUTPUT_TOKENS if is_gemini_4 else _GEMINI_UNARY_MAX_OUTPUT_TOKENS
@@ -946,6 +962,9 @@ class GeminiAdapter:
                     priority=priority,
                     preserve_sdk_retries=True,
                     cache_control=cache_control,
+                    response_mime_type=response_mime_type,
+                    response_schema=response_schema,
+                    skip_call_syntax=skip_call_syntax,
                     _preacquired=preacquired,
                 )
                 async with contextlib.aclosing(stream_gen) as stream:
@@ -1010,7 +1029,10 @@ class GeminiAdapter:
                     self._tracker.rollback(preacquired[1])
 
             visible_text = "".join(visible_chunks) if visible_chunks else None
-            clean_text = sanitize_call_syntax(visible_text, warn=False)
+            if skip_call_syntax:
+                clean_text = (strip_control_tokens(visible_text) or None) if visible_text else None
+            else:
+                clean_text = sanitize_call_syntax(visible_text, warn=False)
             assembled_raw_parts = done_chunk.raw_parts if done_chunk else None
             if (
                 done_chunk is not None
@@ -1076,7 +1098,15 @@ class GeminiAdapter:
             for _attempt in range(2):
                 http_opts = HttpOptions(extra_body=build_extra_body(ctrl.mode)) if attempt_use_extra else None
                 config = self._build_config(
-                    system_prompt, tools, temperature, top_p, resolved_tokens, thinking_level, http_options=http_opts
+                    system_prompt,
+                    tools,
+                    temperature,
+                    top_p,
+                    resolved_tokens,
+                    thinking_level,
+                    http_options=http_opts,
+                    response_mime_type=response_mime_type,
+                    response_schema=response_schema,
                 )
                 try:
                     response = await self._client.aio.models.generate_content(
@@ -1116,7 +1146,7 @@ class GeminiAdapter:
 
         if response.function_calls:
             fc = response.function_calls[0]
-            clean_text = sanitize_call_syntax(raw_text) if raw_text else raw_text
+            clean_text = raw_text if (skip_call_syntax or not raw_text) else sanitize_call_syntax(raw_text)
             return LLMResponse(
                 function_call=FunctionCall(name=fc.name, args=fc.args or {}),
                 text=clean_text or None,
@@ -1124,7 +1154,10 @@ class GeminiAdapter:
                 usage=token_usage,
             )
 
-        fallback_fc, clean_text = _extract_call_syntax(raw_text, tools=tools)
+        if skip_call_syntax:
+            fallback_fc, clean_text = None, raw_text
+        else:
+            fallback_fc, clean_text = _extract_call_syntax(raw_text, tools=tools)
         if fallback_fc:
             return LLMResponse(
                 function_call=fallback_fc,
@@ -1232,8 +1265,14 @@ class GeminiAdapter:
         *,
         preserve_sdk_retries: bool = False,
         cache_control: Literal["default", "off"] = "default",
+        response_mime_type: Optional[str] = None,
+        response_schema: Any = None,
+        skip_call_syntax: bool = False,
         _preacquired: list | None = None,
     ) -> AsyncIterator[LLMChunk]:
+        skip_call_syntax = skip_call_syntax or (
+            tools is None and response_mime_type == "application/json"
+        )
         stream_iter = None
         last_usage = None
         reservation_recorded = False
@@ -1287,7 +1326,15 @@ class GeminiAdapter:
                         **extra_kw,
                     )
                 config = self._build_config(
-                    system_prompt, tools, temperature, top_p, max_output_tokens, thinking_level, http_options=http_opts
+                    system_prompt,
+                    tools,
+                    temperature,
+                    top_p,
+                    max_output_tokens,
+                    thinking_level,
+                    http_options=http_opts,
+                    response_mime_type=response_mime_type,
+                    response_schema=response_schema,
                 )
                 try:
                     stream = await self._client.aio.models.generate_content_stream(
@@ -1444,7 +1491,12 @@ class GeminiAdapter:
                 if chunk.text and not call_syntax_overflowed:
                     accumulated_stream_text += chunk.text
                     stream_text_buffer += chunk.text
-                    to_yield, stream_text_buffer, overflowed = split_stream_call_syntax(stream_text_buffer)
+                    if skip_call_syntax:
+                        to_yield = strip_control_tokens(stream_text_buffer)
+                        stream_text_buffer = ""
+                        overflowed = False
+                    else:
+                        to_yield, stream_text_buffer, overflowed = split_stream_call_syntax(stream_text_buffer)
                     if overflowed:
                         # Oversized unterminated [!call: tail: drop it (never stream it, never execute it)
                         # and ignore all further text for this response (@ai-rules 16).
@@ -1474,7 +1526,10 @@ class GeminiAdapter:
                 # complete it, so drop a trailing partial token instead of flushing "<end_of_" to the user.
                 stream_text_buffer = strip_trailing_partial_control_token(strip_control_tokens(stream_text_buffer))
                 if stream_text_buffer:
-                    clean_tail, _, held_fragment = scan_call_syntax(stream_text_buffer)
+                    if skip_call_syntax:
+                        clean_tail, held_fragment = stream_text_buffer, ""
+                    else:
+                        clean_tail, _, held_fragment = scan_call_syntax(stream_text_buffer)
                     if held_fragment:
                         unterminated_logged = True
                         logger.warning(
@@ -1520,7 +1575,7 @@ class GeminiAdapter:
             if all_parts:
                 all_parts = _sanitize_candidate_parts(all_parts)
 
-            if pending_fc is None and accumulated_stream_text and not call_syntax_overflowed:
+            if pending_fc is None and accumulated_stream_text and not call_syntax_overflowed and not skip_call_syntax:
                 fallback_fc, _ = _extract_call_syntax(
                     accumulated_stream_text, tools=tools, warn_unterminated=not unterminated_logged
                 )

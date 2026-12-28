@@ -1315,7 +1315,6 @@ class TestBrainDefaultModelMatchesHelm:
         assert values["googleSearch"]["model"] == "gemini-helium"
 
         code_checks = [
-            ("src/agents/aligner.py", r'os\.getenv\(\s*"LLM_MODEL_ALIGNER"\s*,\s*"([^"]+)"\s*\)', "gemini-4-argon"),
             ("src/agents/archivist.py", r'os\.getenv\(\s*"LLM_MODEL_ARCHIVIST"\s*,\s*"([^"]+)"\s*\)', "gemini-4-argon"),
             ("src/agents/headhunter.py", r'os\.getenv\(\s*"LLM_MODEL_HEADHUNTER"\s*,\s*"([^"]+)"\s*\)', "gemini-4-argon"),
             ("src/observers/nightwatcher.py", r'os\.getenv\(\s*"LLM_MODEL_NIGHTWATCHER"\s*,\s*"([^"]+)"\s*\)', "gemini-4-argon"),
