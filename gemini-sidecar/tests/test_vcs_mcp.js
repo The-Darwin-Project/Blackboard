@@ -557,11 +557,13 @@ describe('DarwinVCS GitHub multi-org client (vcs-mcp-github.js, T-11, T-13)', ()
       if (entry.url.endsWith('/pulls/42')) {
         res.end(JSON.stringify({ number: 42, title: 'Fix TLS', head: { sha: VALID_SHA } }));
       } else if (entry.url.includes('/check-runs')) {
-        res.end(JSON.stringify({ check_runs: [{ name: 'ci', conclusion: 'success' }] }));
+        res.end(JSON.stringify({ total_count: 150, check_runs: [{ name: 'ci', conclusion: 'success' }] }));
       } else if (entry.url.includes('/status')) {
         res.end(JSON.stringify({ state: 'success', statuses: [{ context: 'gate', state: 'success' }] }));
-      } else if (entry.url.endsWith('/comments')) {
-        res.end(JSON.stringify([{ id: 10, body: 'Looks good' }]));
+      } else if (entry.url.includes('/issues/') && entry.url.includes('/comments')) {
+        res.end(JSON.stringify([{ id: 10, user: { login: 'alice' }, body: 'Looks good', created_at: '2026-01-01T00:00:00Z', updated_at: '2026-01-01T00:00:00Z' }]));
+      } else if (entry.url.includes('/pulls/') && entry.url.includes('/comments')) {
+        res.end(JSON.stringify([{ id: 20, user: { login: 'bob' }, body: 'R'.repeat(4050), path: 'src/a.js', original_line: 12, created_at: '2026-01-02T00:00:00Z', updated_at: '2026-01-02T00:00:00Z' }]));
       } else {
         res.end(JSON.stringify({ id: 99 }));
       }
@@ -574,16 +576,31 @@ describe('DarwinVCS GitHub multi-org client (vcs-mcp-github.js, T-11, T-13)', ()
       const data = parseToolJson(summary);
       assert.equal(data.pr?.number ?? data.number, 42);
       assert.ok(data.check_runs || data.checkRuns, 'get_pr_summary must include check-runs');
+      assert.equal(data.check_runs_total_count, 150);
+      assert.equal(data.check_runs_truncated, true);
       assert.ok(data.status, 'get_pr_summary must include commit status');
       assert.ok(requests.length >= 3, 'expected PR + check-runs + status calls');
       assert.ok(requests.every((r) => r.auth === `Bearer ${ghTok('ghs', 'OrgAToken111111111')}`));
-      assert.ok(requests.some((r) => r.url.includes(`/commits/${VALID_SHA}/check-runs`)));
+      assert.ok(requests.some((r) => r.url.includes(`/commits/${VALID_SHA}/check-runs?per_page=100`)));
       assert.ok(requests.some((r) => r.url.includes(`/commits/${VALID_SHA}/status`)));
 
       requests.length = 0;
-      const comments = await handleToolCall('list_pr_comments', { owner: 'org-b', repo: 'repo-2', pull_number: 7 });
+      const comments = await handleToolCall('list_pr_comments', { owner: 'org-b', repo: 'repo-2', pull_number: 7, per_page: 1, page: 2 });
       assert.notEqual(comments.isError, true);
+      assert.equal(requests.length, 2);
       assert.ok(requests.every((r) => r.auth === `Bearer ${ghTok('ghs', 'OrgBToken222222222')}`));
+      assert.ok(requests.some((r) => r.url.includes('/issues/7/comments?per_page=1&page=2')));
+      assert.ok(requests.some((r) => r.url.includes('/pulls/7/comments?per_page=1&page=2&sort=created&direction=desc')));
+      const commentsData = parseToolJson(comments);
+      assert.equal(commentsData.page, 2);
+      assert.equal(commentsData.per_page, 1);
+      assert.equal(commentsData.truncated, true);
+      assert.equal(commentsData.issue_comments[0].id, 10);
+      assert.equal(commentsData.issue_comments[0].user, 'alice');
+      assert.equal(commentsData.review_comments[0].id, 20);
+      assert.equal(commentsData.review_comments[0].path, 'src/a.js');
+      assert.equal(commentsData.review_comments[0].line, 12);
+      assert.ok(commentsData.review_comments[0].body.endsWith('... [truncated]'));
 
       requests.length = 0;
       const posted = await handleToolCall('post_pr_comment', {
@@ -649,8 +666,10 @@ describe('DarwinVCS GitHub multi-org client (vcs-mcp-github.js, T-11, T-13)', ()
       const { handleToolCall } = freshRequire(VCS_MCP_PATH);
       const res = await handleToolCall('list_pr_comments', { owner: 'some-org', repo: 'r', pull_number: 5 });
       assert.notEqual(res.isError, true);
-      assert.equal(requests.length, 1);
-      assert.equal(requests[0].auth, `Bearer ${ghTok('ghs', 'LegacyDefault77777')}`);
+      assert.equal(requests.length, 2);
+      assert.ok(requests.some((r) => r.url.includes('/issues/5/comments?per_page=50&page=1')));
+      assert.ok(requests.some((r) => r.url.includes('/pulls/5/comments?per_page=50&page=1&sort=created&direction=desc')));
+      assert.ok(requests.every((r) => r.auth === `Bearer ${ghTok('ghs', 'LegacyDefault77777')}`));
     });
   });
 
@@ -707,7 +726,8 @@ describe('DarwinVCS GitHub multi-org client (vcs-mcp-github.js, T-11, T-13)', ()
       const { handleToolCall } = freshRequire(VCS_MCP_PATH);
       const res = await handleToolCall('list_pr_comments', { owner: 'org-a', repo: 'r', pull_number: 1 });
       assert.equal(res.isError, true);
-      assert.equal(requests.length, 1, 'redirect must not be followed');
+      assert.equal(requests.length, 2, 'redirect must not be followed (only initial issue + review requests)');
+      assert.ok(requests.every((r) => !r.url.includes('collect')), 'must not follow redirect location');
       assert.ok(!parseToolText(res).includes(ghTok('ghs', 'NoRedirectToken123')));
     });
   });
@@ -765,13 +785,13 @@ describe('DarwinVCS GitLab host-scoped TLS client (vcs-mcp-gitlab.js, T-11, T-13
     glHandler = (entry, _req, res) => {
       res.writeHead(200, { 'Content-Type': 'application/json' });
       if (entry.url.includes('/notes') && entry.method === 'GET') {
-        res.end(JSON.stringify([{ id: 1, body: 'note-1' }]));
+        res.end(JSON.stringify([{ id: 1, author: { username: 'reviewer' }, body: 'N'.repeat(4050), created_at: '2026-01-03T00:00:00Z', system: false }]));
       } else if (entry.url.includes('/notes') && entry.method === 'POST') {
         res.end(JSON.stringify({ id: 2, body: JSON.parse(entry.body).body }));
       } else if (entry.url.includes('/pipelines')) {
         res.end(JSON.stringify([{ id: 55, status: 'success' }]));
       } else {
-        res.end(JSON.stringify({ iid: 12, title: 'Self-signed MR', head_pipeline: { id: 55, status: 'success' } }));
+        res.end(JSON.stringify({ iid: 12, title: 'Self-signed MR', merge_status: 'can_be_merged', head_pipeline: { id: 55, status: 'success' } }));
       }
     };
 
@@ -781,8 +801,17 @@ describe('DarwinVCS GitLab host-scoped TLS client (vcs-mcp-gitlab.js, T-11, T-13
         const { handleToolCall } = freshRequire(VCS_MCP_PATH);
         const s = await handleToolCall('get_mr_summary', { project_id: 'group/proj', mr_iid: 12 });
         assert.notEqual(s.isError, true, `get_mr_summary failed for ${hostForm}: ${parseToolText(s)}`);
-        const n = await handleToolCall('list_mr_notes', { project_id: 'group/proj', mr_iid: 12 });
+        assert.equal(parseToolJson(s).merge_status, 'can_be_merged');
+        const n = await handleToolCall('list_mr_notes', { project_id: 'group/proj', mr_iid: 12, per_page: 1, page: 3 });
         assert.notEqual(n.isError, true, `list_mr_notes failed for ${hostForm}`);
+        assert.ok(requests.some((r) => r.url.includes('/notes?per_page=1&page=3&sort=desc')));
+        const notesData = parseToolJson(n);
+        assert.equal(notesData.page, 3);
+        assert.equal(notesData.per_page, 1);
+        assert.equal(notesData.truncated, true);
+        assert.equal(notesData.notes[0].author, 'reviewer');
+        assert.equal(notesData.notes[0].system, false);
+        assert.ok(notesData.notes[0].body.endsWith('... [truncated]'));
         const p = await handleToolCall('post_mr_note', { project_id: 'group/proj', mr_iid: 12, body: '@staticmethod ok /merge-status' });
         assert.notEqual(p.isError, true, `post_mr_note failed for ${hostForm}`);
         assert.ok(requests.every((r) => r.token === token));
@@ -909,5 +938,26 @@ describe('DarwinVCS GitLab host-scoped TLS client (vcs-mcp-gitlab.js, T-11, T-13
       assert.equal(res.isError, true);
       assert.match(parseToolText(res), /5\s*MiB|size|limit|large|too big|cap/i);
     });
+  });
+
+  it('settles cleanly with Invalid JSON (HTTP 200) on non-JSON 200 OK HTML and rejects boolean GITLAB_SSL_VERIFY', { skip: !opensslOk }, async () => {
+    glHandler = (_entry, _req, res) => {
+      res.writeHead(200, { 'Content-Type': 'text/html' });
+      res.end('<html><body>login</body></html>');
+    };
+    await withEnv({ GITLAB_HOST: `https://[::1]:${glServer.port}`, GITLAB_TOKEN: glTok('HtmlTestToken0000'), GITLAB_SSL_VERIFY: undefined, GITLAB_CA_CERT_PATH: undefined }, async () => {
+      const { handleToolCall } = freshRequire(VCS_MCP_PATH);
+      const res = await handleToolCall('list_mr_notes', { project_id: 'g/p', mr_iid: 1 });
+      assert.equal(res.isError, true);
+      assert.match(parseToolText(res), /Invalid JSON \(HTTP 200\)/);
+    });
+    for (const badVal of ['false', '0', 'no', 'off']) {
+      await withEnv({ GITLAB_HOST: `https://[::1]:${glServer.port}`, GITLAB_TOKEN: glTok('SslFlagTest0000'), GITLAB_SSL_VERIFY: badVal, GITLAB_CA_CERT_PATH: undefined }, async () => {
+        const { handleToolCall } = freshRequire(VCS_MCP_PATH);
+        const res = await handleToolCall('list_mr_notes', { project_id: 'g/p', mr_iid: 1 });
+        assert.equal(res.isError, true);
+        assert.match(parseToolText(res), /GITLAB_SSL_VERIFY/);
+      });
+    }
   });
 });

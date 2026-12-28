@@ -49,10 +49,14 @@ const BLOCKED_TEXT_CASES = [
   '/auto_merge',
   '/approve',
   '/unapprove',
+  '/submit_review approve',
+  '/submit_review\u2002approve',
   '/lgtm',
   '/ok-to-test',
   '/hold cancel',
   '/hold\t\u00a0cancel',
+  '/remove-hold',
+  '\u3000/remove-hold',
   '/unhold',
   '/override',
   '/rebase',
@@ -312,7 +316,7 @@ describe('Step 7 (T-13): merge-guard-api.js exports, parity matrix & ReDoS guard
   });
 
   it('Given Unicode whitespace quick-action obfuscations, When checked by argsHasUnsafeVcsCommand and merge-guard classifyTool, Then all are blocked', () => {
-    const unicodePayloads = ['\u2002/merge', '\u3000/merge', '\u2003/lgtm', '\n\u2009/approve', '/hold\u2002cancel'];
+    const unicodePayloads = ['\u2002/merge', '\u3000/merge', '\u2003/lgtm', '\n\u2009/approve', '/hold\u2002cancel', '/submit_review approve', '/submit_review\u2002approve', '/remove-hold', '\u3000/remove-hold'];
     for (const body of unicodePayloads) {
       assert.equal(mgApi.argsHasUnsafeVcsCommand({ body }), true, `argsHasUnsafeVcsCommand missed ${JSON.stringify(body)}`);
       const res = mg.classifyTool('mcp__DarwinVCS__post_pr_comment', { owner: 'org', repo: 'r', pull_number: 1, body });
@@ -473,6 +477,20 @@ describe('Step 7 (T-12, T-13): merge-guard.js, claude-guard.js & validate-mutati
       assert.equal(res.guard, false, `${tool} must not be guarded as git_merge`);
       assert.equal(res.guardCategory, null, `${tool} guardCategory must be null`);
     }
+  });
+
+  it('Given GitHub review tools, When create_pull_request_review carries /lgtm or /approve it is guarded as git_merge while list_pull_request_reviews and benign text stay clean', () => {
+    for (const body of ['/lgtm', '/approve', '/submit_review\u2002approve', '\u3000/remove-hold']) {
+      const res = mg.classifyTool('mcp__GitHub__create_pull_request_review', { owner: 'org', repo: 'r', pull_number: 1, body });
+      assert.deepEqual(res, { guard: true, readok: false, guardCategory: 'git_merge' }, `create_pull_request_review missed ${JSON.stringify(body)}`);
+    }
+    const benignReview = mg.classifyTool('mcp__GitHub__create_pull_request_review', { owner: 'org', repo: 'r', pull_number: 1, body: 'Looks clean, one nit.' });
+    assert.equal(benignReview.guard, false);
+    assert.equal(benignReview.guardCategory, null);
+    const listReviews = mg.classifyTool('mcp__GitHub__list_pull_request_reviews', { owner: 'org', repo: 'r', pull_number: 1, body: '/approve' });
+    assert.equal(listReviews.guard, false);
+    assert.equal(listReviews.readok, true);
+    assert.equal(listReviews.guardCategory, null);
   });
 });
 

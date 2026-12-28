@@ -4,17 +4,15 @@
 // 2. [Constraint]: Zero npm deps. Never mutate NODE_TLS_REJECT_UNAUTHORIZED; refuse 3xx redirects.
 'use strict';
 
-const fs = require('fs');
-const path = require('path');
-const https = require('https');
-const {
-  assertProjectId, assertPosInt, validateCommentBody, redactTokens, safeReadSecretFile, httpsJson, noCtrl,
-} = require('./vcs-mcp-guard');
+const fs = require('fs'), path = require('path'), https = require('https');
+const { assertProjectId, assertPosInt, validateCommentBody, redactTokens, safeReadSecretFile, httpsJson, noCtrl, clipBody } = require('./vcs-mcp-guard');
 
 let _agentKey = '', _scopedAgent = null;
 
 function getGitlabAgent(origin) {
-  const caPath = process.env.GITLAB_CA_CERT_PATH || '';
+  const sslVerify = process.env.GITLAB_SSL_VERIFY || '';
+  if (/^(?:false|0|no|off)$/i.test(sslVerify.trim())) throw new Error('GITLAB_SSL_VERIFY must be a CA bundle path, not a boolean');
+  const caPath = process.env.GITLAB_CA_CERT_PATH || sslVerify;
   const insecureFlag = process.env.GITLAB_INSECURE_TLS || '';
   const key = `${origin}|${caPath}|${insecureFlag}`;
   if (_scopedAgent && _agentKey === key) return _scopedAgent;
@@ -75,17 +73,19 @@ async function getMrSummary(args) {
     glReq(`/api/v4/projects/${pid}/merge_requests/${iid}/pipelines?per_page=1`),
   ]);
   return {
-    iid: mr.iid, title: mr.title, state: mr.state, draft: mr.draft, sha: mr.sha,
+    iid: mr.iid, title: mr.title, state: mr.state, draft: mr.draft, merge_status: mr.merge_status, sha: mr.sha,
     source_branch: mr.source_branch, target_branch: mr.target_branch, web_url: mr.web_url,
     latest_pipeline: Array.isArray(pipelines) && pipelines[0] ? pipelines[0] : null,
   };
 }
-
 async function listMrNotes(args) {
-  const pid = assertProjectId(args.project_id);
-  const iid = assertPosInt(args.mr_iid, 'mr_iid');
+  const pid = assertProjectId(args.project_id), iid = assertPosInt(args.mr_iid, 'mr_iid');
   const lim = args.per_page === undefined ? 50 : Math.min(assertPosInt(args.per_page, 'per_page'), 100);
-  return glReq(`/api/v4/projects/${pid}/merge_requests/${iid}/notes?per_page=${lim}&sort=asc`);
+  const page = args.page === undefined ? 1 : assertPosInt(args.page, 'page');
+  const raw = await glReq(`/api/v4/projects/${pid}/merge_requests/${iid}/notes?per_page=${lim}&page=${page}&sort=desc`);
+  const rawNotes = Array.isArray(raw) ? raw : [];
+  const notes = rawNotes.map((n) => ({ id: n.id, author: n.author?.username, body: clipBody(n.body), created_at: n.created_at, system: Boolean(n.system) }));
+  return { notes, page, per_page: lim, truncated: rawNotes.length >= lim };
 }
 
 async function postMrNote(args) {

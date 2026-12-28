@@ -22,11 +22,11 @@ const GL_MR = { project_id: S('GitLab project path (group/repo) or numeric ID st
 
 const TOOLS = [
   tool('get_pr_summary', 'Get GitHub PR metadata, check-runs, and commit status.', GH_PR, ['owner', 'repo', 'pull_number'], true),
-  tool('list_pr_comments', 'List GitHub PR issue and review comments.', { ...GH_PR, per_page: I('Max per type (1-100)') }, ['owner', 'repo', 'pull_number'], true),
+  tool('list_pr_comments', 'List GitHub PR issue and review comments.', { ...GH_PR, per_page: I('Max per type (1-100)'), page: I('Page number (default 1)') }, ['owner', 'repo', 'pull_number'], true),
   tool('post_pr_comment', 'Post a benign GitHub PR comment (blocks /merge and Prow commands).', { ...GH_PR, body: S('Comment markdown') }, ['owner', 'repo', 'pull_number', 'body'], false),
   tool('reply_to_review_comment', 'Reply to a GitHub PR review comment (blocks /merge and Prow commands).', { ...GH_PR, comment_id: I('Review comment ID'), body: S('Reply markdown') }, ['owner', 'repo', 'pull_number', 'comment_id', 'body'], false),
   tool('get_mr_summary', 'Get GitLab MR metadata and latest pipeline.', GL_MR, ['project_id', 'mr_iid'], true),
-  tool('list_mr_notes', 'List GitLab MR notes.', { ...GL_MR, per_page: I('Max notes (1-100)') }, ['project_id', 'mr_iid'], true),
+  tool('list_mr_notes', 'List GitLab MR notes.', { ...GL_MR, per_page: I('Max notes (1-100)'), page: I('Page number (default 1)') }, ['project_id', 'mr_iid'], true),
   tool('post_mr_note', 'Post a benign GitLab MR note (blocks /merge and Prow commands).', { ...GL_MR, body: S('Note markdown') }, ['project_id', 'mr_iid', 'body'], false),
 ];
 

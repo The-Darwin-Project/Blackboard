@@ -5,7 +5,7 @@
 'use strict';
 
 const {
-  FORBIDDEN_KEYS, isPlainObj, hasOwn, noCtrl, assertSeg, assertSha, assertPosInt,
+  FORBIDDEN_KEYS, isPlainObj, hasOwn, noCtrl, clipBody, assertSeg, assertSha, assertPosInt,
   validateCommentBody, redactTokens, safeReadSecretFile, httpsJson,
 } = require('./vcs-mcp-guard');
 
@@ -55,21 +55,32 @@ async function getPrSummary(args) {
   const pr = await ghReq(args.owner, `${base}/pulls/${n}`);
   const sha = explicitSha || assertSha(pr?.head?.sha);
   const [checks, status] = await Promise.all([
-    ghReq(args.owner, `${base}/commits/${sha}/check-runs`),
+    ghReq(args.owner, `${base}/commits/${sha}/check-runs?per_page=100`),
     ghReq(args.owner, `${base}/commits/${sha}/status`),
   ]);
+  const runs = checks.check_runs || [], totalRuns = checks.total_count ?? runs.length;
   return {
     number: pr.number, title: pr.title, state: pr.state, draft: pr.draft, mergeable: pr.mergeable,
     head_sha: sha, head_ref: pr.head?.ref, base_ref: pr.base?.ref, html_url: pr.html_url,
-    check_runs: (checks.check_runs || []).map((c) => ({ name: c.name, status: c.status, conclusion: c.conclusion })),
+    check_runs: runs.map((c) => ({ name: c.name, status: c.status, conclusion: c.conclusion })),
+    check_runs_total_count: totalRuns, check_runs_truncated: (checks.total_count || 0) > runs.length,
     status: { state: status.state, total_count: status.total_count, statuses: status.statuses || [] },
   };
 }
-
 async function listPrComments(args) {
-  const n = assertPosInt(args.pull_number, 'pull_number');
+  const n = assertPosInt(args.pull_number, 'pull_number'), base = repoBase(args);
   const lim = args.per_page === undefined ? 50 : Math.min(assertPosInt(args.per_page, 'per_page'), 100);
-  return ghReq(args.owner, `${repoBase(args)}/issues/${n}/comments?per_page=${lim}`);
+  const page = args.page === undefined ? 1 : assertPosInt(args.page, 'page');
+  const [issues, reviews] = await Promise.all([
+    ghReq(args.owner, `${base}/issues/${n}/comments?per_page=${lim}&page=${page}`),
+    ghReq(args.owner, `${base}/pulls/${n}/comments?per_page=${lim}&page=${page}&sort=created&direction=desc`),
+  ]);
+  const issueArr = Array.isArray(issues) ? issues : [], reviewArr = Array.isArray(reviews) ? reviews : [];
+  return {
+    issue_comments: issueArr.map((c) => ({ id: c.id, user: c.user?.login, body: clipBody(c.body), created_at: c.created_at, updated_at: c.updated_at })),
+    review_comments: reviewArr.map((c) => ({ id: c.id, user: c.user?.login, body: clipBody(c.body), path: c.path, line: c.line ?? c.original_line, created_at: c.created_at, updated_at: c.updated_at })),
+    page, per_page: lim, truncated: issueArr.length >= lim || reviewArr.length >= lim,
+  };
 }
 
 async function postPrComment(args) {

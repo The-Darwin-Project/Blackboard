@@ -15,7 +15,7 @@ const SEG_RE = /^[A-Za-z0-9_.-]+$/;
 const SHA_RE = /^[0-9a-f]{40}$/i;
 
 const isPlainObj = (v) => Boolean(v) && typeof v === 'object' && !Array.isArray(v), hasOwn = (o, k) => Object.prototype.hasOwnProperty.call(o, k);
-const noCtrl = (s) => typeof s === 'string' && !/[\r\n\0]/.test(s);
+const noCtrl = (s) => typeof s === 'string' && !/[\r\n\0]/.test(s), clipBody = (s, max = 4000) => { const t = String(s ?? ''); return t.length > max ? `${t.slice(0, max)}... [truncated]` : t; };
 
 function assertSeg(val, label) {
   if (!noCtrl(val) || !val || val === '.' || val === '..' || !SEG_RE.test(val)) throw new Error(`Invalid ${label}`);
@@ -69,12 +69,13 @@ function httpsJson(urlObj, { method = 'GET', headers = {}, body, agent, timeout 
   const payload = body === undefined ? null : Buffer.from(JSON.stringify(body));
   const hdrs = payload ? { ...headers, 'Content-Type': 'application/json', 'Content-Length': payload.length } : headers;
   return new Promise((resolve, reject) => {
-    let done = false;
-    const fail = (err) => { if (!done) { done = true; reject(new Error(redactTokens(err.message || err, secrets))); } };
+    let done = false, timer;
+    const fail = (err) => { if (!done) { done = true; clearTimeout(timer); reject(new Error(redactTokens(err.message || err, secrets))); } };
     const req = https.request(urlObj, { method, headers: hdrs, agent, timeout }, (res) => {
       const code = res.statusCode || 0;
       if (code >= 300 && code < 400) { res.resume(); return fail(new Error(`Redirect refused (HTTP ${code}) on ${urlObj.pathname}`)); }
       const chunks = []; let total = 0;
+      res.on('error', fail); res.on('aborted', () => fail(new Error(`Response aborted on ${urlObj.pathname}`)));
       res.on('data', (c) => {
         total += c.length;
         if (total > MAX_BYTES) { req.destroy(); fail(new Error(`Response exceeded 5 MiB on ${urlObj.pathname}`)); }
@@ -84,13 +85,14 @@ function httpsJson(urlObj, { method = 'GET', headers = {}, body, agent, timeout 
         if (done) return;
         const raw = Buffer.concat(chunks).toString('utf8');
         if (code < 200 || code >= 300) return fail(new Error(`HTTP ${code} on ${urlObj.pathname}`));
-        try { done = true; resolve(raw ? JSON.parse(raw) : {}); } catch { fail(new Error(`Invalid JSON (HTTP ${code}) on ${urlObj.pathname}`)); }
+        try { const parsed = raw ? JSON.parse(raw) : {}; done = true; clearTimeout(timer); resolve(parsed); } catch { fail(new Error(`Invalid JSON (HTTP ${code}) on ${urlObj.pathname}`)); }
       });
     });
+    timer = setTimeout(() => { req.destroy(); fail(new Error(`Request timeout on ${urlObj.pathname}`)); }, timeout); timer.unref?.();
     req.on('timeout', () => { req.destroy(); fail(new Error(`Request timeout on ${urlObj.pathname}`)); });
     req.on('error', fail);
     if (payload) req.write(payload);
     req.end();
   });
 }
-module.exports = { FORBIDDEN_KEYS, isPlainObj, hasOwn, noCtrl, assertSeg, assertProjectId, assertSha, assertPosInt, hasUnsafeVcsCommand, validateCommentBody, redactTokens, safeReadSecretFile, httpsJson };
+module.exports = { FORBIDDEN_KEYS, isPlainObj, hasOwn, noCtrl, clipBody, assertSeg, assertProjectId, assertSha, assertPosInt, hasUnsafeVcsCommand, validateCommentBody, redactTokens, safeReadSecretFile, httpsJson };
