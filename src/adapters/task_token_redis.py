@@ -73,7 +73,7 @@ class TaskTokenRedisAdapter(TaskTokenReconnectMixin):
         pipe.delete(f"{_TOK}{dig}", f"{_BY_TASK}{task_id}")
         if eid: pipe.srem(f"{_BY_EVT}{eid}", f"{dig}:{task_id}")
         await pipe.execute()
-    async def revoke_event(self, event_id: str) -> None:
+    async def revoke_event_tasks(self, event_id: str) -> None:
         if not event_id: return
         tok_m = await self._redis.smembers(f"{_BY_EVT}{event_id}") or set()
         pipe = self._redis.pipeline()
@@ -83,7 +83,9 @@ class TaskTokenRedisAdapter(TaskTokenReconnectMixin):
             if tid: pipe.delete(f"{_BY_TASK}{tid}")
         pipe.delete(f"{_BY_EVT}{event_id}")
         await pipe.execute()
-        await self._revoke_rec_for_event(event_id)
+    async def revoke_event(self, event_id: str) -> None:
+        await self.revoke_event_tasks(event_id)
+        if event_id: await self._revoke_rec_for_event(event_id)
     async def mint_reg_nonce(self, event_id: str, role: str) -> str:
         nonce = secrets.token_urlsafe(32)
         await self._redis.set(f"{_NONCE}{sha256_hex(nonce)}", json.dumps({"event_id": event_id, "role": role}), ex=REG_NONCE_TTL_S)

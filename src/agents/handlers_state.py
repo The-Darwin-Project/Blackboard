@@ -32,7 +32,7 @@ from typing import TYPE_CHECKING
 
 from ..models import ConversationTurn, EventStatus, EventType, WRITE_IN_OPTION_ID, _resolve_domain, _resolve_phase
 from ..utils.prompt_sanitize import strip_xml_fences
-from .tool_gates import count_agent_waits_in_dispatch_epoch, has_unevaluated_close_blocker
+from .tool_gates import count_agent_waits_in_dispatch_epoch, find_unreturned_routed_agents, has_unevaluated_close_blocker
 
 _OPTION_ID_RE = re.compile(r"\A[a-zA-Z0-9_-]{1,64}\Z")
 
@@ -236,17 +236,32 @@ async def handle_wait_for_agent(
 ) -> bool:
     if not ctx.get_active_agent_for_event(event_id):
         logger.info("wait_for_agent rejected: no active agent for %s", event_id)
-        turn = ConversationTurn(
-            turn=0,
-            actor="brain",
-            action="tool_result",
-            thoughts=(
+        try:
+            event = await ctx.get_blackboard().get_event(event_id)
+        except Exception:
+            event = None
+        dead_agents = find_unreturned_routed_agents(event.conversation) if event else []
+        if dead_agents:
+            thoughts = (
+                f"No agent is currently running for this event. Prior dispatch(es) ({', '.join(dead_agents)}) "
+                "did NOT deliver results (interrupted before completion) and are no longer running. "
+                "Do NOT assume prior work completed. To continue: (1) inspect current state/side effects "
+                "and dispatch a fresh agent with select_agent if needed, or (2) defer the event with "
+                "defer_event to wait for an external process."
+            )
+        else:
+            thoughts = (
                 "No agent is currently running for this event. "
                 "The agent already delivered results above. To continue: "
                 "(1) dispatch another agent with select_agent, or "
                 "(2) defer the event with defer_event to wait for an "
                 "external process."
-            ),
+            )
+        turn = ConversationTurn(
+            turn=0,
+            actor="brain",
+            action="tool_result",
+            thoughts=thoughts,
             waitingFor="wait_for_agent",
             response_parts=response_parts,
         )

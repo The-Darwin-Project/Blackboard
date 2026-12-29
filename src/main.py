@@ -29,6 +29,7 @@ from pathlib import Path
 from fastapi import Depends, FastAPI, Request, WebSocket
 from fastapi.staticfiles import StaticFiles
 
+from .brain_signal_hooks import install as install_shutdown_hooks, restore as restore_signal_handlers
 from .dependencies import set_agents, set_archivist, set_blackboard, set_brain, set_argocd_observer, set_infra_notify, set_kargo_observer, set_kg_store, set_pulse_tracker, set_registry_and_bridge
 from .models import HealthResponse
 from .routes import (
@@ -109,6 +110,7 @@ async def lifespan(app: FastAPI):
     Initializes Redis connection, Blackboard state, and agents on startup.
     Cleans up connections on shutdown.
     """
+    prev_handlers: dict[int, Any] = {}
     logger.info("Darwin Blackboard starting up...")
     
     # Initialize Redis connection
@@ -194,377 +196,382 @@ async def lifespan(app: FastAPI):
         )
         set_brain(brain)
         app.state.brain = brain
-        aligner.set_wip_counter(brain.count_global_wip)
+        prev_handlers = install_shutdown_hooks(brain)
+        try:
+            aligner.set_wip_counter(brain.count_global_wip)
 
-        # Dashboard WebSocket adapter (implements BroadcastPort)
-        # kargo_observer may not exist yet; attached after Kargo init below
-        from .adapters.dashboard_ws import DashboardWSAdapter
-        dashboard_adapter = DashboardWSAdapter(brain=brain, blackboard=blackboard, auth_enabled=(DEX_ENABLED or TRUSTED_PROXY_ENABLED))
-        dashboard_adapter.set_iam_resolver(resolve_principal_from_user)
-        brain.register_channel(dashboard_adapter)
-        app.state.dashboard_adapter = dashboard_adapter
-        logger.info("Brain orchestrator initialized with Dashboard WS adapter")
+            # Dashboard WebSocket adapter (implements BroadcastPort)
+            # kargo_observer may not exist yet; attached after Kargo init below
+            from .adapters.dashboard_ws import DashboardWSAdapter
+            dashboard_adapter = DashboardWSAdapter(brain=brain, blackboard=blackboard, auth_enabled=(DEX_ENABLED or TRUSTED_PROXY_ENABLED))
+            dashboard_adapter.set_iam_resolver(resolve_principal_from_user)
+            brain.register_channel(dashboard_adapter)
+            app.state.dashboard_adapter = dashboard_adapter
+            logger.info("Brain orchestrator initialized with Dashboard WS adapter")
 
-        # === PULSE TRACKING (Cognitive Recall Graph -- Layer 1) ===
-        if os.getenv("PULSE_TRACKING_ENABLED", "false").lower() == "true":
-            from .memory.pulse_tracker import PulseTracker
-            pulse_tracker = PulseTracker(redis=redis, broadcast=brain.broadcast)
-            archivist.pulse_port = pulse_tracker
-            brain.pulse_port = pulse_tracker
-            app.state.pulse_tracker = pulse_tracker
-            set_pulse_tracker(pulse_tracker)
-            logger.info("PulseTracker enabled (cognitive recall graph Layer 1)")
+            # === PULSE TRACKING (Cognitive Recall Graph -- Layer 1) ===
+            if os.getenv("PULSE_TRACKING_ENABLED", "false").lower() == "true":
+                from .memory.pulse_tracker import PulseTracker
+                pulse_tracker = PulseTracker(redis=redis, broadcast=brain.broadcast)
+                archivist.pulse_port = pulse_tracker
+                brain.pulse_port = pulse_tracker
+                app.state.pulse_tracker = pulse_tracker
+                set_pulse_tracker(pulse_tracker)
+                logger.info("PulseTracker enabled (cognitive recall graph Layer 1)")
 
-            # === CORTEX OBSERVER (Cognitive Recall Graph -- Layer 2) ===
-            if os.getenv("SYSTEM2_ENABLED", "false").lower() == "true":
-                from .adapters.live_api_adapter import LiveAPIAdapter
-                live_adapter = LiveAPIAdapter(
+                # === CORTEX OBSERVER (Cognitive Recall Graph -- Layer 2) ===
+                if os.getenv("SYSTEM2_ENABLED", "false").lower() == "true":
+                    from .adapters.live_api_adapter import LiveAPIAdapter
+                    live_adapter = LiveAPIAdapter(
+                        blackboard=blackboard,
+                        archivist=archivist,
+                        pulse_tracker=pulse_tracker,
+                        broadcast=dashboard_adapter,
+                        brain=brain,
+                    )
+                    pulse_tracker.add_observer(live_adapter)
+                    brain.set_live_adapter(live_adapter)
+                    app.state.live_adapter = live_adapter
+                    logger.info("Cortex observer registered (on-demand, will activate on first pulse, shadow=%s)",
+                                os.getenv("SYSTEM2_SHADOW", "true"))
+                else:
+                    logger.info("Cortex observer disabled (SYSTEM2_ENABLED=false)")
+            else:
+                logger.info("PulseTracker disabled (PULSE_TRACKING_ENABLED=false)")
+
+            # Initialize Agent Registry + TaskBridge (Phase A -- additive, no dispatch changes yet)
+            agent_registry = AgentRegistry()
+            task_bridge = TaskBridge()
+            agent_registry.set_task_orphaned_callback(task_bridge.put_error)
+            app.state.agent_registry = agent_registry
+            app.state.task_bridge = task_bridge
+            set_registry_and_bridge(agent_registry, task_bridge)
+            task_token_port = TaskTokenRedisAdapter(redis)
+            set_task_token_port(task_token_port)
+            app.state.task_token_port = task_token_port
+            logger.info("AgentRegistry + TaskBridge initialized")
+
+            el_url = os.getenv("TEKTON_EVENTLISTENER_URL", "")
+            if el_url:
+                from .agents.ephemeral_provisioner import EphemeralProvisioner
+
+                health_port = None
+                try:
+                    from .adapters.spawn_health import KubernetesSpawnHealthAdapter
+                    health_port = KubernetesSpawnHealthAdapter(
+                        namespace=os.getenv("POD_NAMESPACE", "darwin"),
+                    )
+                except Exception:
+                    logger.warning("SpawnHealthAdapter unavailable — provisioner will use blind wait", exc_info=True)
+
+                nonce_secret_port = None
+                try:
+                    from .adapters.k8s_nonce_secret import K8sNonceSecretAdapter
+                    nonce_secret_port = K8sNonceSecretAdapter(
+                        namespace=os.getenv("POD_NAMESPACE", "darwin"),
+                    )
+                except Exception:
+                    logger.warning("K8sNonceSecretAdapter unavailable — registration nonces will not use K8s Secrets", exc_info=True)
+
+                provisioner = EphemeralProvisioner(
+                    registry=agent_registry,
+                    event_listener_url=el_url,
+                    health_port=health_port,
+                    deadline_sec=float(os.getenv("EPHEMERAL_SPAWN_DEADLINE_SEC", "300")),
+                    poll_interval_sec=float(os.getenv("EPHEMERAL_POLL_INTERVAL_SEC", "10")),
+                    stall_timeout_sec=float(os.getenv("EPHEMERAL_STALL_TIMEOUT_SEC", "60")),
+                    token_port=task_token_port,
+                    nonce_secret_port=nonce_secret_port,
+                )
+                agent_registry.set_ephemeral_registered_callback(provisioner.on_ephemeral_registered)
+                brain.set_ephemeral_provisioner(provisioner)
+                logger.info(
+                    "EphemeralProvisioner initialized (url=%s, health_port=%s)",
+                    el_url, type(health_port).__name__ if health_port else "None",
+                )
+
+            # === DEX OIDC Key Adapter ===
+            if DEX_ENABLED:
+                from .adapters.oidc_adapter import OIDCKeyAdapter
+                dex_internal_url = os.getenv("DEX_INTERNAL_URL", "")
+                oidc_adapter = OIDCKeyAdapter(f"{dex_internal_url}/dex/keys")
+                await oidc_adapter.start()
+                set_oidc_adapter(oidc_adapter)
+                app.state.oidc_adapter = oidc_adapter
+
+            # Headhunter close signal must exist before Brain startup cleanup runs stale closures
+            # (start_event_loop runs below after all channels/observers/IAM/incident adapters start).
+            headhunter_enabled = os.getenv("HEADHUNTER_ENABLED", "false").lower() == "true"
+            gitlab_host = os.getenv("GITLAB_HOST", "")
+            github_configured = (
+                os.getenv("HEADHUNTER_GITHUB_ENABLED", "false").lower() == "true"
+                and bool(os.getenv("GITHUB_APP_ID"))
+            )
+            should_start_headhunter = (headhunter_enabled and bool(gitlab_host)) or github_configured
+            headhunter_close_signal: asyncio.Event | None = None
+            if should_start_headhunter:
+                headhunter_close_signal = asyncio.Event()
+                brain.set_headhunter_close_signal(headhunter_close_signal)
+
+            # Lock Jira incident enum options into BRAIN_TOOL_SCHEMAS BEFORE Brain starts
+            # its event loop so Brain's first cached wire_tools includes configured enums.
+            from .agents.llm.types import set_incident_options
+            incident_options: dict[str, list[str]] = {}
+            for env_key, opt_key in (
+                ("JIRA_INCIDENT_PLATFORMS", "platforms"),
+                ("JIRA_INCIDENT_PRIORITIES", "priorities"),
+                ("JIRA_INCIDENT_STATUSES", "statuses"),
+            ):
+                raw = os.getenv(env_key, "")
+                if raw:
+                    incident_options[opt_key] = [v.strip() for v in raw.split(",") if v.strip()]
+            set_incident_options(incident_options)
+
+            # === SLACK ACCESS GATE (OCP Group-based authorization) ===
+            access_gate = None
+            if os.getenv("SLACK_ACCESS_ENABLED", "false").lower() == "true":
+                from .slack_gate import SlackAccessGate
+                groups = [g.strip() for g in os.getenv("SLACK_ACCESS_GROUPS", "").split(",") if g.strip()]
+                maintainers = {m.strip() for m in os.getenv("SLACK_ACCESS_MAINTAINER_EMAILS", "").split(",") if m.strip()}
+                email_domain = os.getenv("SLACK_ACCESS_EMAIL_DOMAIN", "")
+                if not maintainers:
+                    logger.warning(
+                        "SLACK_ACCESS_ENABLED=true but SLACK_ACCESS_MAINTAINER_EMAILS is empty. "
+                        "If K8s API is unavailable, ALL Slack users will be denied (no maintainer bypass)."
+                    )
+                access_gate = SlackAccessGate(
+                    groups, maintainers, email_domain,
+                    int(os.getenv("SLACK_ACCESS_SYNC_INTERVAL", "300")),
+                )
+                await access_gate.start()
+                logger.info(
+                    "Slack access gate enabled (%d groups, %d maintainers, domain=%s, healthy=%s)",
+                    len(groups), len(maintainers), email_domain or "direct", access_gate._healthy,
+                )
+
+            # === IAM POSTGRES + REDIS L1 + OCP GROUP SYNC ===
+            await init_iam_lifespan(redis, access_gate=access_gate)
+
+            # === SLACK CHANNEL ===
+            # Bidirectional Slack integration via Socket Mode (conditional on env vars)
+            slack_bot_token = os.getenv("SLACK_BOT_TOKEN", "")
+            slack_app_token = os.getenv("SLACK_APP_TOKEN", "")
+            if slack_bot_token and slack_app_token:
+                from .channels.slack import SlackChannel
+                slack = SlackChannel(
+                    bot_token=slack_bot_token,
+                    app_token=slack_app_token,
+                    infra_channel=os.getenv("SLACK_INFRA_CHANNEL", ""),
+                    mr_fallback_channel=os.getenv("SLACK_MR_CHANNEL", ""),
                     blackboard=blackboard,
-                    archivist=archivist,
-                    pulse_tracker=pulse_tracker,
-                    broadcast=dashboard_adapter,
                     brain=brain,
+                    access_gate=access_gate,
                 )
-                pulse_tracker.add_observer(live_adapter)
-                brain.set_live_adapter(live_adapter)
-                app.state.live_adapter = live_adapter
-                logger.info("Cortex observer registered (on-demand, will activate on first pulse, shadow=%s)",
-                            os.getenv("SYSTEM2_SHADOW", "true"))
+                brain.register_channel(slack.broadcast_handler)
+                await slack.start()
+                app.state.slack = slack
+                set_infra_notify(slack.post_infra_alert)
+                if is_iam_enabled() and is_auth_enabled():
+                    from .channels.slack_iam_notifier import SlackIamNotifier
+                    set_iam_notifier(SlackIamNotifier(slack, redis))
+                    logger.info("SlackIamNotifier registered")
+                logger.info("Slack channel started (Socket Mode)")
             else:
-                logger.info("Cortex observer disabled (SYSTEM2_ENABLED=false)")
-        else:
-            logger.info("PulseTracker disabled (PULSE_TRACKING_ENABLED=false)")
-        
-        # Initialize Agent Registry + TaskBridge (Phase A -- additive, no dispatch changes yet)
-        agent_registry = AgentRegistry()
-        task_bridge = TaskBridge()
-        agent_registry.set_task_orphaned_callback(task_bridge.put_error)
-        app.state.agent_registry = agent_registry
-        app.state.task_bridge = task_bridge
-        set_registry_and_bridge(agent_registry, task_bridge)
-        task_token_port = TaskTokenRedisAdapter(redis)
-        set_task_token_port(task_token_port)
-        app.state.task_token_port = task_token_port
-        logger.info("AgentRegistry + TaskBridge initialized")
+                logger.info("Slack channel disabled (SLACK_BOT_TOKEN/SLACK_APP_TOKEN not set)")
 
-        el_url = os.getenv("TEKTON_EVENTLISTENER_URL", "")
-        if el_url:
-            from .agents.ephemeral_provisioner import EphemeralProvisioner
-
-            health_port = None
-            try:
-                from .adapters.spawn_health import KubernetesSpawnHealthAdapter
-                health_port = KubernetesSpawnHealthAdapter(
-                    namespace=os.getenv("POD_NAMESPACE", "darwin"),
+            # === HEADHUNTER (VCS Todo/PR Poller) ===
+            headhunter = None
+            headhunter_task = None
+            if should_start_headhunter:
+                from .agents.headhunter import start_headhunter_task
+                headhunter, headhunter_task = start_headhunter_task(
+                    blackboard,
+                    brain,
+                    headhunter_close_signal,
+                    gitlab_enabled=headhunter_enabled,
                 )
-            except Exception:
-                logger.warning("SpawnHealthAdapter unavailable — provisioner will use blind wait", exc_info=True)
-
-            nonce_secret_port = None
-            try:
-                from .adapters.k8s_nonce_secret import K8sNonceSecretAdapter
-                nonce_secret_port = K8sNonceSecretAdapter(
-                    namespace=os.getenv("POD_NAMESPACE", "darwin"),
-                )
-            except Exception:
-                logger.warning("K8sNonceSecretAdapter unavailable — registration nonces will not use K8s Secrets", exc_info=True)
-
-            provisioner = EphemeralProvisioner(
-                registry=agent_registry,
-                event_listener_url=el_url,
-                health_port=health_port,
-                deadline_sec=float(os.getenv("EPHEMERAL_SPAWN_DEADLINE_SEC", "300")),
-                poll_interval_sec=float(os.getenv("EPHEMERAL_POLL_INTERVAL_SEC", "10")),
-                stall_timeout_sec=float(os.getenv("EPHEMERAL_STALL_TIMEOUT_SEC", "60")),
-                token_port=task_token_port,
-                nonce_secret_port=nonce_secret_port,
-            )
-            agent_registry.set_ephemeral_registered_callback(provisioner.on_ephemeral_registered)
-            brain.set_ephemeral_provisioner(provisioner)
-            logger.info(
-                "EphemeralProvisioner initialized (url=%s, health_port=%s)",
-                el_url, type(health_port).__name__ if health_port else "None",
-            )
-        
-        # === DEX OIDC Key Adapter ===
-        if DEX_ENABLED:
-            from .adapters.oidc_adapter import OIDCKeyAdapter
-            dex_internal_url = os.getenv("DEX_INTERNAL_URL", "")
-            oidc_adapter = OIDCKeyAdapter(f"{dex_internal_url}/dex/keys")
-            await oidc_adapter.start()
-            set_oidc_adapter(oidc_adapter)
-            app.state.oidc_adapter = oidc_adapter
-
-        # Headhunter close signal must exist before Brain startup cleanup runs stale closures
-        # (start_event_loop awaits _cleanup_stale_events first; Slack startup below may yield before Headhunter wiring).
-        headhunter_enabled = os.getenv("HEADHUNTER_ENABLED", "false").lower() == "true"
-        gitlab_host = os.getenv("GITLAB_HOST", "")
-        github_configured = (
-            os.getenv("HEADHUNTER_GITHUB_ENABLED", "false").lower() == "true"
-            and bool(os.getenv("GITHUB_APP_ID"))
-        )
-        should_start_headhunter = (headhunter_enabled and bool(gitlab_host)) or github_configured
-        headhunter_close_signal: asyncio.Event | None = None
-        if should_start_headhunter:
-            headhunter_close_signal = asyncio.Event()
-            brain.set_headhunter_close_signal(headhunter_close_signal)
-
-        # Lock Jira incident enum options into BRAIN_TOOL_SCHEMAS BEFORE Brain starts
-        # its event loop so Brain's first cached wire_tools includes configured enums.
-        from .agents.llm.types import set_incident_options
-        incident_options: dict[str, list[str]] = {}
-        for env_key, opt_key in (
-            ("JIRA_INCIDENT_PLATFORMS", "platforms"),
-            ("JIRA_INCIDENT_PRIORITIES", "priorities"),
-            ("JIRA_INCIDENT_STATUSES", "statuses"),
-        ):
-            raw = os.getenv(env_key, "")
-            if raw:
-                incident_options[opt_key] = [v.strip() for v in raw.split(",") if v.strip()]
-        set_incident_options(incident_options)
-
-        # Start Brain event loop
-        asyncio.create_task(brain.start_event_loop())
-        logger.info("Brain event loop started - WebSocket conversation queue active")
-        
-        # === SLACK ACCESS GATE (OCP Group-based authorization) ===
-        access_gate = None
-        if os.getenv("SLACK_ACCESS_ENABLED", "false").lower() == "true":
-            from .slack_gate import SlackAccessGate
-            groups = [g.strip() for g in os.getenv("SLACK_ACCESS_GROUPS", "").split(",") if g.strip()]
-            maintainers = {m.strip() for m in os.getenv("SLACK_ACCESS_MAINTAINER_EMAILS", "").split(",") if m.strip()}
-            email_domain = os.getenv("SLACK_ACCESS_EMAIL_DOMAIN", "")
-            if not maintainers:
-                logger.warning(
-                    "SLACK_ACCESS_ENABLED=true but SLACK_ACCESS_MAINTAINER_EMAILS is empty. "
-                    "If K8s API is unavailable, ALL Slack users will be denied (no maintainer bypass)."
-                )
-            access_gate = SlackAccessGate(
-                groups, maintainers, email_domain,
-                int(os.getenv("SLACK_ACCESS_SYNC_INTERVAL", "300")),
-            )
-            await access_gate.start()
-            logger.info(
-                "Slack access gate enabled (%d groups, %d maintainers, domain=%s, healthy=%s)",
-                len(groups), len(maintainers), email_domain or "direct", access_gate._healthy,
-            )
-
-        # === IAM POSTGRES + REDIS L1 + OCP GROUP SYNC ===
-        await init_iam_lifespan(redis, access_gate=access_gate)
-
-        # === SLACK CHANNEL ===
-        # Bidirectional Slack integration via Socket Mode (conditional on env vars)
-        slack_bot_token = os.getenv("SLACK_BOT_TOKEN", "")
-        slack_app_token = os.getenv("SLACK_APP_TOKEN", "")
-        if slack_bot_token and slack_app_token:
-            from .channels.slack import SlackChannel
-            slack = SlackChannel(
-                bot_token=slack_bot_token,
-                app_token=slack_app_token,
-                infra_channel=os.getenv("SLACK_INFRA_CHANNEL", ""),
-                mr_fallback_channel=os.getenv("SLACK_MR_CHANNEL", ""),
-                blackboard=blackboard,
-                brain=brain,
-                access_gate=access_gate,
-            )
-            brain.register_channel(slack.broadcast_handler)
-            await slack.start()
-            app.state.slack = slack
-            set_infra_notify(slack.post_infra_alert)
-            if is_iam_enabled() and is_auth_enabled():
-                from .channels.slack_iam_notifier import SlackIamNotifier
-                set_iam_notifier(SlackIamNotifier(slack, redis))
-                logger.info("SlackIamNotifier registered")
-            logger.info("Slack channel started (Socket Mode)")
-        else:
-            logger.info("Slack channel disabled (SLACK_BOT_TOKEN/SLACK_APP_TOKEN not set)")
-        
-        # === HEADHUNTER (VCS Todo/PR Poller) ===
-        headhunter = None
-        headhunter_task = None
-        if should_start_headhunter:
-            from .agents.headhunter import start_headhunter_task
-            headhunter, headhunter_task = start_headhunter_task(
-                blackboard,
-                brain,
-                headhunter_close_signal,
-                gitlab_enabled=headhunter_enabled,
-            )
-            platforms = []
-            if headhunter_enabled and gitlab_host:
-                platforms.append("GitLab")
-            if github_configured:
-                platforms.append("GitHub")
-            logger.info(f"Headhunter started ({', '.join(platforms)})")
-        else:
-            if headhunter_enabled and not gitlab_host and not github_configured:
-                logger.warning("HEADHUNTER_ENABLED=true but no VCS platform configured -- Headhunter disabled")
+                platforms = []
+                if headhunter_enabled and gitlab_host:
+                    platforms.append("GitLab")
+                if github_configured:
+                    platforms.append("GitHub")
+                logger.info(f"Headhunter started ({', '.join(platforms)})")
             else:
-                logger.info("Headhunter disabled (HEADHUNTER_ENABLED=false and HEADHUNTER_GITHUB_ENABLED=false)")
-        
-        # === KARGO OBSERVER ===
-        kargo_observer = None
-        if KARGO_OBSERVER_ENABLED:
-            async def kargo_failure_callback(**kwargs) -> Optional[str]:
-                return await aligner.handle_failed_promotion(**kwargs)
+                if headhunter_enabled and not gitlab_host and not github_configured:
+                    logger.warning("HEADHUNTER_ENABLED=true but no VCS platform configured -- Headhunter disabled")
+                else:
+                    logger.info("Headhunter disabled (HEADHUNTER_ENABLED=false and HEADHUNTER_GITHUB_ENABLED=false)")
 
-            async def kargo_recovery_callback(**kwargs) -> None:
-                await aligner.handle_promotion_recovery(**kwargs)
+            # === KARGO OBSERVER ===
+            kargo_observer = None
+            if KARGO_OBSERVER_ENABLED:
+                async def kargo_failure_callback(**kwargs) -> Optional[str]:
+                    return await aligner.handle_failed_promotion(**kwargs)
 
-            async def kargo_broadcast_callback() -> None:
-                await brain.broadcast({
-                    "type": "kargo_stages_update",
-                    "stages": kargo_observer.get_failed_stages(),
-                })
+                async def kargo_recovery_callback(**kwargs) -> None:
+                    await aligner.handle_promotion_recovery(**kwargs)
 
-            kargo_observer = KargoObserver(
-                blackboard=blackboard,
-                failure_callback=kargo_failure_callback,
-                recovery_callback=kargo_recovery_callback,
-                broadcast_callback=kargo_broadcast_callback,
-            )
-            brain.agents["_kargo_observer"] = kargo_observer
-            await kargo_observer.start()
-            dashboard_adapter.set_kargo_observer(kargo_observer)
-            set_kargo_observer(kargo_observer)
-            logger.info("KargoObserver started for promotion state watching")
-        else:
-            logger.info("KargoObserver disabled (KARGO_OBSERVER_ENABLED=false)")
+                async def kargo_broadcast_callback() -> None:
+                    await brain.broadcast({
+                        "type": "kargo_stages_update",
+                        "stages": kargo_observer.get_failed_stages(),
+                    })
 
-        # === ARGOCD OBSERVER ===
-        # Sole discovery, health, and sync source -- replaces KubernetesObserver.
-        argocd_observer = None
-        if ARGOCD_OBSERVER_ENABLED:
-            async def argocd_anomaly_callback(
-                target: str, anomaly_type: str, metadata: dict,
-            ) -> None:
-                scope = "sync" if metadata.get("subject_type") == "system" else "health"
-                key = f"{target}|{scope}"
-                await blackboard.stage_aligner_signal(key, {**metadata, "anomaly_type": anomaly_type})
-
-            async def argocd_recovery_callback(
-                target: str, message: str, scope: str,
-            ) -> None:
-                await aligner.handle_recovery(target, message, scope)
-
-            async def argocd_broadcast_callback() -> None:
-                await brain.broadcast({
-                    "type": "argocd_health_update",
-                    "applications": argocd_observer.get_degraded_applications(),
-                })
-
-            argocd_observer = ArgoCDObserver(
-                blackboard=blackboard,
-                anomaly_callback=argocd_anomaly_callback,
-                recovery_callback=argocd_recovery_callback,
-                broadcast_callback=argocd_broadcast_callback,
-            )
-            brain.agents["_argocd_observer"] = argocd_observer
-            await argocd_observer.start()
-            await aligner.start()
-            dashboard_adapter.set_argocd_observer(argocd_observer)
-            set_argocd_observer(argocd_observer)
-            logger.info("ArgoCDObserver + Aligner poll loop started")
-        else:
-            logger.info("ArgoCDObserver disabled (ARGOCD_OBSERVER_ENABLED=false)")
-
-        # === TIMEKEEPER OBSERVER ===
-        timekeeper_observer = None
-        if is_auth_enabled() and TIMEKEEPER_ENABLED:
-            timekeeper_observer = TimeKeeperObserver(blackboard=blackboard)
-            await timekeeper_observer.start()
-            logger.info("TimeKeeperObserver started (Auth + TIMEKEEPER enabled)")
-        elif TIMEKEEPER_ENABLED and not is_auth_enabled():
-            logger.warning("TIMEKEEPER_ENABLED=true but auth is disabled -- TimeKeeper requires auth, disabled")
-        else:
-            logger.info("TimeKeeperObserver disabled (TIMEKEEPER_ENABLED=false)")
-        
-        # === JIRA INCIDENT ADAPTER ===
-        incident_adapter = None
-        jira_url = os.getenv("JIRA_URL", "").rstrip("/")
-        jira_email = os.getenv("JIRA_EMAIL", "")
-        jira_token = os.getenv("JIRA_API_TOKEN", "")
-        jira_project = os.getenv("JIRA_INCIDENT_PROJECT_KEY", "")
-        if jira_url and jira_email and jira_token and jira_project:
-            from .adapters.jira_incident import JiraIncidentAdapter
-            platforms_raw = os.getenv("JIRA_INCIDENT_PLATFORMS", "")
-            platforms = [p.strip() for p in platforms_raw.split(",") if p.strip()] if platforms_raw else []
-            incident_adapter = JiraIncidentAdapter(
-                base_url=jira_url, email=jira_email, api_token=jira_token,
-                project_key=jira_project, platforms=platforms,
-            )
-            logger.info("JiraIncidentAdapter initialized (project=%s)", jira_project)
-        else:
-            logger.info("JiraIncidentAdapter not configured (missing JIRA_URL/EMAIL/TOKEN/PROJECT_KEY)")
-
-        brain._incident_adapter = incident_adapter
-        app.state.incident_adapter = incident_adapter
-
-        # === NIGHTWATCHER OBSERVER ===
-        nightwatcher_enabled = os.getenv("NIGHTWATCHER_ENABLED", "false").lower() == "true"
-        nightwatcher_observer = None
-        if nightwatcher_enabled:
-            from .observers.nightwatcher import NightwatcherObserver
-            slack_inst = getattr(app.state, 'slack', None)
-            nightwatcher_observer = NightwatcherObserver(
-                blackboard=blackboard,
-                registry=agent_registry,
-                bridge=task_bridge,
-                provisioner=brain.get_ephemeral_provisioner(),
-                incident_adapter=incident_adapter,
-                archivist=archivist,
-                slack_notify=slack_inst.post_nightwatcher_summary if slack_inst else None,
-                broadcast=brain.broadcast,
-            )
-            await nightwatcher_observer.start()
-            logger.info("NightwatcherObserver started")
-        else:
-            logger.info("NightwatcherObserver disabled (NIGHTWATCHER_ENABLED=false)")
-
-        # === JENKINS OBSERVER (CI gating reconcile) ===
-        jenkins_observer = None
-        if os.getenv("JENKINS_OBSERVER_ENABLED", "false").lower() == "true":
-            from .agents.jenkins_observer import JenkinsObserver
-            from .adapters.jenkins import JenkinsAdapter
-
-            jenkins_url = os.getenv("JENKINS_URL", "")
-            jenkins_user = os.getenv("JENKINS_USER", "")
-            jenkins_token = os.getenv("JENKINS_TOKEN", "")
-            jenkins_adapter = None
-            if jenkins_url and jenkins_user and jenkins_token:
-                jenkins_adapter = JenkinsAdapter(
-                    base_url=jenkins_url,
-                    user=jenkins_user,
-                    token=jenkins_token,
-                    timeout=float(os.getenv("JENKINS_TIMEOUT", "15")),
-                    verify_tls=os.getenv("JENKINS_INSECURE_TLS", "false").lower() != "true",
-                    breaker_threshold=int(os.getenv("JENKINS_CIRCUIT_BREAKER_THRESHOLD", "3")),
-                    breaker_cooldown_seconds=float(os.getenv("JENKINS_CIRCUIT_BREAKER_COOLDOWN", "300")),
+                kargo_observer = KargoObserver(
+                    blackboard=blackboard,
+                    failure_callback=kargo_failure_callback,
+                    recovery_callback=kargo_recovery_callback,
+                    broadcast_callback=kargo_broadcast_callback,
                 )
-            jenkins_observer = JenkinsObserver(
-                blackboard=blackboard,
-                jenkins_adapter=jenkins_adapter,
-            )
-            jenkins_observer.set_wip_counter(brain.count_global_wip)
-            if not jenkins_adapter:
-                logger.warning("JenkinsObserver started WITHOUT adapter (missing JENKINS_URL/USER/TOKEN) — will no-op until config is complete")
-            await jenkins_observer.start()
-            brain.agents["_jenkins_observer"] = jenkins_observer
-            logger.info("JenkinsObserver started")
-        else:
-            logger.info("JenkinsObserver disabled (JENKINS_OBSERVER_ENABLED=false)")
-    
-        # === BACKFILL MISSED ARCHIVES (non-blocking, fire-and-forget) ===
-        # Skipped when darwin-archivist owns archival (its sweeper/rebuilder converge instead).
-        async def _backfill_on_startup():
-            await asyncio.sleep(10)
-            await archivist.backfill_archives(blackboard)
-            await archivist.backfill_knowledge_graph(blackboard)
+                brain.agents["_kargo_observer"] = kargo_observer
+                await kargo_observer.start()
+                dashboard_adapter.set_kargo_observer(kargo_observer)
+                set_kargo_observer(kargo_observer)
+                logger.info("KargoObserver started for promotion state watching")
+            else:
+                logger.info("KargoObserver disabled (KARGO_OBSERVER_ENABLED=false)")
 
-        if worker_external:
-            logger.info("Archive backfill delegated to darwin-archivist (ARCHIVIST_WORKER_EXTERNAL=true)")
-        else:
-            asyncio.create_task(_backfill_on_startup())
+            # === ARGOCD OBSERVER ===
+            # Sole discovery, health, and sync source -- replaces KubernetesObserver.
+            argocd_observer = None
+            if ARGOCD_OBSERVER_ENABLED:
+                async def argocd_anomaly_callback(
+                    target: str, anomaly_type: str, metadata: dict,
+                ) -> None:
+                    scope = "sync" if metadata.get("subject_type") == "system" else "health"
+                    key = f"{target}|{scope}"
+                    await blackboard.stage_aligner_signal(key, {**metadata, "anomaly_type": anomaly_type})
+
+                async def argocd_recovery_callback(
+                    target: str, message: str, scope: str,
+                ) -> None:
+                    await aligner.handle_recovery(target, message, scope)
+
+                async def argocd_broadcast_callback() -> None:
+                    await brain.broadcast({
+                        "type": "argocd_health_update",
+                        "applications": argocd_observer.get_degraded_applications(),
+                    })
+
+                argocd_observer = ArgoCDObserver(
+                    blackboard=blackboard,
+                    anomaly_callback=argocd_anomaly_callback,
+                    recovery_callback=argocd_recovery_callback,
+                    broadcast_callback=argocd_broadcast_callback,
+                )
+                brain.agents["_argocd_observer"] = argocd_observer
+                await argocd_observer.start()
+                await aligner.start()
+                dashboard_adapter.set_argocd_observer(argocd_observer)
+                set_argocd_observer(argocd_observer)
+                logger.info("ArgoCDObserver + Aligner poll loop started")
+            else:
+                logger.info("ArgoCDObserver disabled (ARGOCD_OBSERVER_ENABLED=false)")
+
+            # === TIMEKEEPER OBSERVER ===
+            timekeeper_observer = None
+            if is_auth_enabled() and TIMEKEEPER_ENABLED:
+                timekeeper_observer = TimeKeeperObserver(blackboard=blackboard)
+                await timekeeper_observer.start()
+                logger.info("TimeKeeperObserver started (Auth + TIMEKEEPER enabled)")
+            elif TIMEKEEPER_ENABLED and not is_auth_enabled():
+                logger.warning("TIMEKEEPER_ENABLED=true but auth is disabled -- TimeKeeper requires auth, disabled")
+            else:
+                logger.info("TimeKeeperObserver disabled (TIMEKEEPER_ENABLED=false)")
+
+            # === JIRA INCIDENT ADAPTER ===
+            incident_adapter = None
+            jira_url = os.getenv("JIRA_URL", "").rstrip("/")
+            jira_email = os.getenv("JIRA_EMAIL", "")
+            jira_token = os.getenv("JIRA_API_TOKEN", "")
+            jira_project = os.getenv("JIRA_INCIDENT_PROJECT_KEY", "")
+            if jira_url and jira_email and jira_token and jira_project:
+                from .adapters.jira_incident import JiraIncidentAdapter
+                platforms_raw = os.getenv("JIRA_INCIDENT_PLATFORMS", "")
+                platforms = [p.strip() for p in platforms_raw.split(",") if p.strip()] if platforms_raw else []
+                incident_adapter = JiraIncidentAdapter(
+                    base_url=jira_url, email=jira_email, api_token=jira_token,
+                    project_key=jira_project, platforms=platforms,
+                )
+                logger.info("JiraIncidentAdapter initialized (project=%s)", jira_project)
+            else:
+                logger.info("JiraIncidentAdapter not configured (missing JIRA_URL/EMAIL/TOKEN/PROJECT_KEY)")
+
+            brain._incident_adapter = incident_adapter
+            app.state.incident_adapter = incident_adapter
+
+            # === NIGHTWATCHER OBSERVER ===
+            nightwatcher_enabled = os.getenv("NIGHTWATCHER_ENABLED", "false").lower() == "true"
+            nightwatcher_observer = None
+            if nightwatcher_enabled:
+                from .observers.nightwatcher import NightwatcherObserver
+                slack_inst = getattr(app.state, 'slack', None)
+                nightwatcher_observer = NightwatcherObserver(
+                    blackboard=blackboard,
+                    registry=agent_registry,
+                    bridge=task_bridge,
+                    provisioner=brain.get_ephemeral_provisioner(),
+                    incident_adapter=incident_adapter,
+                    archivist=archivist,
+                    slack_notify=slack_inst.post_nightwatcher_summary if slack_inst else None,
+                    broadcast=brain.broadcast,
+                )
+                await nightwatcher_observer.start()
+                logger.info("NightwatcherObserver started")
+            else:
+                logger.info("NightwatcherObserver disabled (NIGHTWATCHER_ENABLED=false)")
+
+            # === JENKINS OBSERVER (CI gating reconcile) ===
+            jenkins_observer = None
+            if os.getenv("JENKINS_OBSERVER_ENABLED", "false").lower() == "true":
+                from .agents.jenkins_observer import JenkinsObserver
+                from .adapters.jenkins import JenkinsAdapter
+
+                jenkins_url = os.getenv("JENKINS_URL", "")
+                jenkins_user = os.getenv("JENKINS_USER", "")
+                jenkins_token = os.getenv("JENKINS_TOKEN", "")
+                jenkins_adapter = None
+                if jenkins_url and jenkins_user and jenkins_token:
+                    jenkins_adapter = JenkinsAdapter(
+                        base_url=jenkins_url,
+                        user=jenkins_user,
+                        token=jenkins_token,
+                        timeout=float(os.getenv("JENKINS_TIMEOUT", "15")),
+                        verify_tls=os.getenv("JENKINS_INSECURE_TLS", "false").lower() != "true",
+                        breaker_threshold=int(os.getenv("JENKINS_CIRCUIT_BREAKER_THRESHOLD", "3")),
+                        breaker_cooldown_seconds=float(os.getenv("JENKINS_CIRCUIT_BREAKER_COOLDOWN", "300")),
+                    )
+                jenkins_observer = JenkinsObserver(
+                    blackboard=blackboard,
+                    jenkins_adapter=jenkins_adapter,
+                )
+                jenkins_observer.set_wip_counter(brain.count_global_wip)
+                if not jenkins_adapter:
+                    logger.warning("JenkinsObserver started WITHOUT adapter (missing JENKINS_URL/USER/TOKEN) — will no-op until config is complete")
+                await jenkins_observer.start()
+                brain.agents["_jenkins_observer"] = jenkins_observer
+                logger.info("JenkinsObserver started")
+            else:
+                logger.info("JenkinsObserver disabled (JENKINS_OBSERVER_ENABLED=false)")
+
+            # Start Brain event loop (after channels, IAM, observers, and incident adapter)
+            asyncio.create_task(brain.start_event_loop())
+            logger.info("Brain event loop started - WebSocket conversation queue active")
+
+            # === BACKFILL MISSED ARCHIVES (non-blocking, fire-and-forget) ===
+            # Skipped when darwin-archivist owns archival (its sweeper/rebuilder converge instead).
+            async def _backfill_on_startup():
+                await asyncio.sleep(10)
+                await archivist.backfill_archives(blackboard)
+                await archivist.backfill_knowledge_graph(blackboard)
+
+            if worker_external:
+                logger.info("Archive backfill delegated to darwin-archivist (ARCHIVIST_WORKER_EXTERNAL=true)")
+            else:
+                asyncio.create_task(_backfill_on_startup())
+        except BaseException:
+            restore_signal_handlers(prev_handlers)
+            raise
 
     logger.info("Darwin Blackboard ready")
     
@@ -572,6 +579,7 @@ async def lifespan(app: FastAPI):
     
     # Cleanup
     logger.info("Darwin Blackboard shutting down...")
+    restore_signal_handlers(prev_handlers)
     
     # Stop Brain event loop + close agent WebSocket connections
     if redis:

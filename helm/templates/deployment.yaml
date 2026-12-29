@@ -23,6 +23,7 @@ spec:
       labels:
         {{- include "darwin.selectorLabels" . | nindent 8 }}
     spec:
+      terminationGracePeriodSeconds: {{ .Values.terminationGracePeriodSeconds | default 75 }}
       {{- $ghSecret := trim (toString ((.Values.github | default dict).existingSecret | default "")) }}
       {{- if or .Values.observer.enabled .Values.slackAccess.enabled .Values.ephemeralAgents.enabled (and .Values.iam.enabled .Values.iam.ocpGroupSync.enabled) }}
       serviceAccountName: {{ .Release.Name }}-brain
@@ -192,6 +193,12 @@ spec:
               value: {{ if and (hasKey .Values.brain "httpTimeoutSec") (not (kindIs "invalid" .Values.brain.httpTimeoutSec)) (ne (toString .Values.brain.httpTimeoutSec) "") }}{{ .Values.brain.httpTimeoutSec | quote }}{{ else }}"1500"{{ end }}
             - name: LLM_STREAM_SDK_RETRY_ATTEMPTS
               value: {{ if and (hasKey .Values.brain "streamSdkRetryAttempts") (not (kindIs "invalid" .Values.brain.streamSdkRetryAttempts)) (ne (toString .Values.brain.streamSdkRetryAttempts) "") }}{{ .Values.brain.streamSdkRetryAttempts | quote }}{{ else }}"1"{{ end }}
+            - name: BRAIN_RESUME_ON_RESTART
+              value: {{ if and (hasKey .Values.brain "resumeOnRestart") (not (kindIs "invalid" .Values.brain.resumeOnRestart)) (ne (toString .Values.brain.resumeOnRestart) "") }}{{ .Values.brain.resumeOnRestart | quote }}{{ else }}"true"{{ end }}
+            - name: BRAIN_MAX_RESTART_RESUMES
+              value: {{ if and (hasKey .Values.brain "maxRestartResumes") (not (kindIs "invalid" .Values.brain.maxRestartResumes)) (ne (toString .Values.brain.maxRestartResumes) "") }}{{ .Values.brain.maxRestartResumes | quote }}{{ else }}"2"{{ end }}
+            - name: BRAIN_RESUME_MAX_AGE_SEC
+              value: {{ if and (hasKey .Values.brain "resumeMaxAgeSec") (not (kindIs "invalid" .Values.brain.resumeMaxAgeSec)) (ne (toString .Values.brain.resumeMaxAgeSec) "") }}{{ .Values.brain.resumeMaxAgeSec | quote }}{{ else }}"3600"{{ end }}
             - name: BRAIN_THOUGHT_SIG_V2
               value: {{ if and (hasKey .Values.brain "thoughtSigV2") (not (kindIs "invalid" .Values.brain.thoughtSigV2)) (ne (toString .Values.brain.thoughtSigV2) "") }}{{ .Values.brain.thoughtSigV2 | quote }}{{ else }}"true"{{ end }}
             {{- end }}

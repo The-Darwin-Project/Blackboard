@@ -107,6 +107,7 @@ class _FailingTaskTokenPort:
     async def renew(self, token: str) -> None: raise RedisError("redis unavailable")
     async def revoke(self, task_id: str) -> None: return None
     async def revoke_event(self, event_id: str) -> None: return None
+    async def revoke_event_tasks(self, event_id: str) -> int: return 0
     async def mint_reg_nonce(self, event_id: str, role: str) -> str: return "unused"
     async def consume_reg_nonce(self, nonce: str) -> tuple[str, str] | None: return None
     async def mint_reconnect(self, agent_id: str, event_id: str, role: str) -> str: return "unused"
@@ -698,6 +699,7 @@ class _RenewSpyOrFailPort:
 
     async def revoke(self, task_id: str) -> None: await self._inner.revoke(task_id)
     async def revoke_event(self, event_id: str) -> None: await self._inner.revoke_event(event_id)
+    async def revoke_event_tasks(self, event_id: str) -> int: return (await self._inner.revoke_event_tasks(event_id)) or 0
     async def mint_reg_nonce(self, event_id: str, role: str) -> str: return await self._inner.mint_reg_nonce(event_id, role)
     async def consume_reg_nonce(self, nonce: str) -> tuple[str, str] | None: return await self._inner.consume_reg_nonce(nonce)
     async def mint_reconnect(self, agent_id: str, event_id: str, role: str) -> str: return await self._inner.mint_reconnect(agent_id, event_id, role)
@@ -872,6 +874,11 @@ class _MissingTokenPortSpy:
     async def revoke_event(self, event_id: str) -> None:
         if self._inner is not None:
             await self._inner.revoke_event(event_id)
+
+    async def revoke_event_tasks(self, event_id: str) -> int:
+        if self._inner is not None:
+            return (await self._inner.revoke_event_tasks(event_id)) or 0
+        return 0
 
     async def mint_reg_nonce(self, event_id: str, role: str) -> str:
         return await self._inner.mint_reg_nonce(event_id, role) if self._inner is not None else "unused"

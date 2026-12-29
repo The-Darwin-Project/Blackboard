@@ -19,7 +19,11 @@
 #     the [STABILIZATION WAKE] rewrite/dedup bypass in LiveAPIAdapter. _clear_jarvis_wait clears both; _jarvis_recovery_rounds
 #     (round cap 2) is cleaned in _close_and_broadcast. Timer registration is re-validated after every await (token check).
 # 8. [Pattern]: _event_to_markdown is a backward-compat wrapper for src/utils/event_markdown.event_to_markdown.
-# 9. [Pattern]: Use _append_and_broadcast() for all turn persistence. Direct append_turn only for probe-mode (line ~517).
+# 9. [Pattern]: Use _append_and_broadcast() for all turn persistence. 3 intentional direct append_turn sites:
+#    (a) probe-mode (line ~517), (b) startup system.restart_resume before requeue (_resume_event_on_startup),
+#    and (c) shutdown _persist_agent_result_on_shutdown (broadcast=False). Shutdown/resume invariants:
+#    _shutting_down latch halts trigger/scan/dequeue intake; resume calls revoke_event_tasks (keeps event
+#    tokens usable if re-dispatched) while stale-close calls revoke_event (full revocation).
 # 10. [Constraint]: defer_event is blocked when _waiting_for_user -- prevents defer→re-activate→close leak. Automated nudge escalation also sets _waiting_for_user.
 # 11. [Constraint]: Resync scan has_unread + deferred re-activation paths skip enqueueing when _waiting_for_user.
 # 12. [Pattern]: LLM adapter layer (.llm subpackage) -- Brain uses generate_stream(), tool schemas in llm/types.py.
@@ -369,7 +373,7 @@ from .dispatch import dispatch_to_agent, send_cancel, RETRYABLE_SENTINEL
 from .pod_poison import DispatchMeta, MAX_POISON_RECYCLES, POISON_RECYCLE_DELAY_S, POISON_PRUNE_FALLBACK_DELAY_S, MAX_TRACKED_EVENTS
 from .event_state_tail import format_event_state_tail
 from .tenant_tail import event_session_tenant_kwargs, format_tenant_overlay, is_cross_event_visible, is_private_casual_general
-from .tool_gates import INFRA_DEFER_MARKER, NON_AGENT_ACTORS
+from .tool_gates import INFRA_DEFER_MARKER, NON_AGENT_ACTORS, find_unreturned_routed_agents
 from .prefix_builder import (
     GLOBAL_CORE_EXTRA_PATHS,
     build_global_core_si,
@@ -571,6 +575,63 @@ def _parse_positive_int_env(name: str, raw: Any, default: int) -> int:
     except (ValueError, TypeError, OverflowError):
         logger.warning("Invalid %s=%r; using default %d", name, raw, default)
         return default
+
+
+_MAX_TRAILING_BRAIN_ERRORS = 3
+_MAX_TRAILING_BRAIN_THOUGHTS = 2
+
+
+def _count_trailing_brain_turns(conversation: list[Any], *, action: str) -> tuple[int, list[Any]]:
+    """Count contiguous trailing brain.<action> turns, skipping system.restart_resume."""
+    turns: list[Any] = []
+    for t in reversed(conversation):
+        act = t.action if hasattr(t, "action") else (t.get("action") if isinstance(t, dict) else None)
+        actor = t.actor if hasattr(t, "actor") else (t.get("actor") if isinstance(t, dict) else None)
+        if actor == "system" and act == "restart_resume":
+            continue
+        if actor == "brain" and act == action:
+            turns.append(t)
+        else:
+            break
+    return len(turns), turns
+
+
+def _find_unanswered_user_park(
+    conversation: list[Any],
+    *,
+    allow_headhunter_evidence: bool = True,
+) -> Any | None:
+    """Walk backward to find an unanswered brain wait/response turn parked on the user."""
+    for t in reversed(conversation):
+        actor = t.get("actor") if isinstance(t, dict) else getattr(t, "actor", None)
+        action = t.get("action") if isinstance(t, dict) else getattr(t, "action", None)
+        waiting_for = t.get("waitingFor") if isinstance(t, dict) else getattr(t, "waitingFor", None)
+        if waiting_for == "user" and action in ("wait", "response"):
+            return t
+        if actor in ("user", "brain"):
+            return None
+        if allow_headhunter_evidence and actor == "headhunter" and action == "evidence":
+            return None
+        if (
+            actor not in NON_AGENT_ACTORS
+            and action in ("execute", "plan", "error", "cancel", "question", "busy")
+        ):
+            return None
+    return None
+
+
+def _resume_config() -> tuple[bool, int, int]:
+    """Read and clamp restart-resume settings from environment."""
+    enabled = os.environ.get("BRAIN_RESUME_ON_RESTART", "false").strip().lower() in ("true", "1", "yes")
+    max_resumes = min(
+        10,
+        max(1, _parse_positive_int_env("BRAIN_MAX_RESTART_RESUMES", os.environ.get("BRAIN_MAX_RESTART_RESUMES", "2"), 2)),
+    )
+    max_age_sec = min(
+        86400,
+        max(60, _parse_positive_int_env("BRAIN_RESUME_MAX_AGE_SEC", os.environ.get("BRAIN_RESUME_MAX_AGE_SEC", "3600"), 3600)),
+    )
+    return enabled, max_resumes, max_age_sec
 
 
 def _strip_tool_names(text: str) -> str:
@@ -1005,7 +1066,21 @@ def _compute_processed_up_to(
 # a crash, the replay padding below must not claim "execution interrupted" for
 # these -- that phrasing reads as "nothing happened, safe to retry" and can
 # cause the LLM to re-dispatch/re-defer a call whose side effect already ran.
-_NON_IDEMPOTENT_TOOLS = frozenset({"select_agent", "ask_agent_for_state", "defer_event"})
+_NON_IDEMPOTENT_TOOLS = frozenset({
+    "select_agent",
+    "ask_agent_for_state",
+    "defer_event",
+    "report_incident",
+    "comment_jira_issue",
+    "transition_jira_issue",
+    "notify_user_slack",
+    "retrigger_jenkins_build",
+    "request_user_approval",
+    "message_agent",
+    "reply_to_agent",
+    "post_sticky_note",
+    "close_event",
+})
 
 
 class _BatchContext:
@@ -1564,7 +1639,7 @@ async def _build_event_state_tail_block(
             (
                 t
                 for t in reversed(event.conversation or [])
-                if t.actor not in ("brain", "user", "aligner", "headhunter", "dispatcher")
+                if t.actor not in NON_AGENT_ACTORS
             ),
             None,
         )
@@ -1904,6 +1979,9 @@ class _BrainToolContext:
         t = asyncio.create_task(task_coro)
         if not parallel:
             self._b._active_tasks[event_id] = t
+        else:
+            self._b._parallel_tasks.add(t)
+            t.add_done_callback(self._b._parallel_tasks.discard)
 
     async def dispatch_handler(self, name, event_id, args, response_parts) -> bool:
         return await self._b._execute_function_call(event_id, name, args, response_parts)
@@ -2114,8 +2192,8 @@ class Brain:
     ALL decision logic lives in system prompt (brain_skills/) + function declarations.
     Python code only polls, serializes, calls LLM, and executes the result.
     """
-    
 
+    _shutting_down: bool = False
 
     def __init__(
         self,
@@ -2129,8 +2207,10 @@ class Brain:
         if broadcast:
             self._broadcast_targets.append(broadcast)
         self._running = False
+        self._shutting_down: bool = False
         self._llm_available = False
         self._active_tasks: dict[str, asyncio.Task] = {}  # event_id -> running task
+        self._parallel_tasks: set[asyncio.Task] = set()  # parallel task strong refs
         self._active_event_sources: dict[str, str] = {}  # event_id -> source for sync stability WIP
         self._graph_enrich_tasks: set[asyncio.Task] = set()  # strong refs -- event loop only holds weak refs
         self._enriched_turns: set[tuple[str, int]] = set()  # (event_id, turn_idx) -- pruned on event close
@@ -2623,6 +2703,9 @@ class Brain:
                 Only pass from the event loop scan where the event was
                 just fetched. All other callers should use the default None.
         """
+        if self._shutting_down:
+            logger.debug("shutdown: suppressing process_event intake for %s", event_id)
+            return
         async with self._event_locks[event_id]:
             await self._process_event_inner(event_id, prefetched_event)
 
@@ -4797,7 +4880,7 @@ class Brain:
             return "high", 0.6
 
         recent = event.conversation[-3:]
-        has_agent_result = any(t.actor not in ("brain", "user", "aligner", "headhunter", "dispatcher") for t in recent)
+        has_agent_result = any(t.actor not in NON_AGENT_ACTORS for t in recent)
         last_is_user = recent[-1].actor == "user"
 
         if has_agent_result:
@@ -4837,7 +4920,7 @@ class Brain:
         flags["is_intermediate"] = is_intermediate
 
         flags["has_agent_result"] = any(
-            t.actor not in ("brain", "user", "aligner", "headhunter", "dispatcher") for t in event.conversation
+            t.actor not in NON_AGENT_ACTORS for t in event.conversation
         )
         recent = event.conversation[-3:] if event.conversation else []
         flags["last_is_user"] = bool(recent and recent[-1].actor == "user")
@@ -5155,7 +5238,7 @@ class Brain:
 
             last_agent = next(
                 (t for t in reversed(event.conversation)
-                 if t.actor not in ("brain", "user", "aligner", "headhunter", "dispatcher")),
+                 if t.actor not in NON_AGENT_ACTORS),
                 None,
             )
             if not last_agent:
@@ -5298,7 +5381,7 @@ class Brain:
         """
         last_agent_turn = next(
             (t for t in reversed(event.conversation)
-             if t.actor not in ("brain", "user", "aligner", "headhunter", "dispatcher")),
+             if t.actor not in NON_AGENT_ACTORS),
             None,
         )
         if not last_agent_turn:
@@ -6171,6 +6254,9 @@ class Brain:
 
             current_task = asyncio.current_task()
             meta = DispatchMeta()
+            if self._shutting_down:
+                logger.debug("shutdown: suppressing handle_wake_task registration for %s/%s", event_id, role)
+                return
             self._active_tasks[event_id] = current_task
             if hasattr(self, "_active_event_sources") and self._active_tasks.get(event_id) is current_task:
                 self._active_event_sources[event_id] = event_source
@@ -6196,6 +6282,20 @@ class Brain:
                     meta_out=meta,
                 )
 
+                if self._shutting_down:
+                    await self._persist_agent_result_on_shutdown(
+                        event_id,
+                        role,
+                        result,
+                        session_id,
+                        evt,
+                        wake_mode,
+                        poisoned=bool(getattr(meta, "poisoned", False)),
+                        salvaged_callback=getattr(meta, "salvaged_callback", None),
+                        is_wake=True,
+                    )
+                    logger.info("shutdown: suppressing post-consume actions for %s/%s", event_id, role)
+                    return
                 if getattr(meta, "poisoned", False):
                     await self._handle_poisoned_result(event_id, role, result, meta, parallel=False)
                     return
@@ -6265,7 +6365,33 @@ class Brain:
                     if self._scheduler:
                         self._scheduler.enqueue(event_id)
 
+            except asyncio.CancelledError:
+                if self._shutting_down and getattr(meta, "salvaged_callback", None):
+                    try:
+                        await asyncio.shield(
+                            self._persist_agent_result_on_shutdown(
+                                event_id,
+                                role,
+                                None,
+                                None,
+                                evt,
+                                wake_mode,
+                                poisoned=bool(getattr(meta, "poisoned", False)),
+                                salvaged_callback=meta.salvaged_callback,
+                                is_wake=True,
+                            )
+                        )
+                    except BaseException as exc:
+                        logger.warning(
+                            "shutdown: failed to persist salvaged wake callback for %s/%s: %s",
+                            event_id, role, exc,
+                        )
+                raise
             except Exception as e:
+                if self._shutting_down:
+                    logger.info("shutdown: suppressing wake error handling for %s/%s", event_id, role)
+                    logger.debug("shutdown: suppressing wake exception for %s/%s: %s", event_id, role, e, exc_info=True)
+                    return
                 logger.error("Wake task failed: %s for %s: %s", role, event_id, e, exc_info=True)
                 turn = ConversationTurn(
                     turn=(await self._next_turn_number(event_id)),
@@ -6370,7 +6496,15 @@ class Brain:
         if not await self._is_event_closed(event_id) and self._scheduler:
             self._scheduler.enqueue(event_id)
 
-    async def _append_agent_deliverable_turn(self, event_id: str, agent_name: str, result_str: str, *, is_cancel: bool = False) -> None:
+    async def _append_agent_deliverable_turn(
+        self,
+        event_id: str,
+        agent_name: str,
+        result_str: str,
+        *,
+        is_cancel: bool = False,
+        broadcast: bool = True,
+    ) -> None:
         # Parse plan frontmatter for ANY agent with reasoning: in frontmatter
         # (loosened from architect-only; reasoning: guard mirrors MCP enforcement)
         body, plan_steps, fm = None, None, {}
@@ -6414,15 +6548,19 @@ class Brain:
             if assessment:
                 task_for_agent["assessment"] = assessment
 
+        turn_num = (await self._next_turn_number(event_id)) if broadcast else 0
         turn = ConversationTurn(
-            turn=(await self._next_turn_number(event_id)),
+            turn=turn_num,
             actor=agent_name,
             action="cancel" if is_cancel else ("plan" if has_structured_plan else "execute"),
             result=result_for_turn,
             plan=body if has_structured_plan else None,
             taskForAgent=task_for_agent,
         )
-        await self._append_and_broadcast(event_id, turn)
+        if broadcast:
+            await self._append_and_broadcast(event_id, turn)
+        else:
+            await self.blackboard.append_turn(event_id, turn)
         logger.info(
             f"Agent task {'cancelled' if is_cancel else 'plan' if has_structured_plan else 'completed'}: "
             f"{agent_name} for {event_id}"
@@ -6606,6 +6744,118 @@ class Brain:
                 event_id, agent_name, exc,
             )
 
+    async def _persist_agent_result_on_shutdown(
+        self,
+        event_id: str,
+        agent_name: str,
+        result: Any,
+        session_id: Optional[str],
+        evt: Optional[EventDocument],
+        mode: str,
+        *,
+        poisoned: bool = False,
+        salvaged_callback: Any = None,
+        is_wake: bool = False,
+    ) -> bool:
+        """Persist a genuine successful agent deliverable and session during shutdown."""
+        if poisoned:
+            try:
+                await self._clear_agent_session(event_id, agent_name)
+            except Exception as exc:
+                logger.warning(
+                    "shutdown: failed to clear poisoned session for %s/%s: %s",
+                    event_id, agent_name, exc,
+                )
+            return False
+
+        raw_str = str(result).strip() if result else ""
+        if not raw_str or result == RETRYABLE_SENTINEL or raw_str == RETRYABLE_SENTINEL or raw_str.startswith("Error:"):
+            salvaged = str(salvaged_callback).strip() if salvaged_callback else ""
+            if salvaged and salvaged != RETRYABLE_SENTINEL and not salvaged.startswith("Error:"):
+                effective_raw = salvaged
+            else:
+                return False
+        else:
+            effective_raw = raw_str
+        result_str = effective_raw
+
+        async def _persist_session() -> None:
+            if not session_id:
+                return
+            session_kw = event_session_tenant_kwargs(evt)
+            try:
+                await self._get_session_store().put(
+                    event_id,
+                    agent_name,
+                    session_id,
+                    mode=mode or "",
+                    **session_kw,
+                )
+            except Exception as exc:
+                logger.warning(
+                    "shutdown: failed to persist session for %s/%s (%s)",
+                    event_id, agent_name, type(exc).__name__,
+                )
+
+        try:
+            data = json.loads(effective_raw)
+        except (json.JSONDecodeError, TypeError):
+            data = None
+
+        if isinstance(data, dict) and data.get("type") == "question":
+            try:
+                turn = ConversationTurn(
+                    turn=0,
+                    actor=agent_name,
+                    action="question",
+                    thoughts=data.get("message", ""),
+                    requestingAgent=data.get("requestingAgent", ""),
+                )
+                await self.blackboard.append_turn(event_id, turn)
+            except Exception as exc:
+                logger.warning("shutdown: failed to persist question turn for %s/%s: %s", event_id, agent_name, exc)
+                return False
+            await _persist_session()
+            logger.info("shutdown: persisted agent question turn for %s/%s", event_id, agent_name)
+            return True
+
+        if isinstance(data, dict) and data.get("type") == "agent_busy":
+            if is_wake:
+                return False
+            try:
+                turn = ConversationTurn(
+                    turn=0,
+                    actor=agent_name,
+                    action="busy",
+                    thoughts=data.get("message", f"{agent_name} is busy after retries"),
+                )
+                await self.blackboard.append_turn(event_id, turn)
+            except Exception as exc:
+                logger.warning("shutdown: failed to persist busy turn for %s/%s: %s", event_id, agent_name, exc)
+                return False
+            await _persist_session()
+            logger.info("shutdown: persisted agent busy turn for %s/%s", event_id, agent_name)
+            return True
+
+        if mode == "message":
+            has_deliverable = result_str.lstrip().startswith("---") or len(result_str) > 100
+            if not has_deliverable:
+                await _persist_session()
+                return False
+
+        is_cancel = result_str == "Cancelled by Brain"
+        try:
+            await self._append_agent_deliverable_turn(
+                event_id, agent_name, result_str, is_cancel=is_cancel, broadcast=False,
+            )
+        except Exception as exc:
+            logger.warning("shutdown: failed to persist result turn for %s/%s: %s", event_id, agent_name, exc)
+            return False
+        if not is_cancel:
+            await _persist_session()
+        logger.info("shutdown: persisted genuine agent result for %s/%s", event_id, agent_name)
+        return True
+
     async def _run_agent_task(
         self,
         event_id: str,
@@ -6625,6 +6875,9 @@ class Brain:
         On completion: appends result turn, broadcasts, triggers next Brain decision.
         Tracks bidirectional message status for the brain.route turn.
         """
+        if self._shutting_down:
+            logger.debug("shutdown: suppressing _run_agent_task intake for %s/%s", event_id, agent_name)
+            return
         current_task = asyncio.current_task()
         sema_acquired = False
         try:
@@ -6999,7 +7252,33 @@ class Brain:
                             workspace_scope=tok_scope,
                             created_by_email=tok_email,
                         )
+                    except asyncio.CancelledError:
+                        if self._shutting_down and getattr(meta, "salvaged_callback", None):
+                            try:
+                                await asyncio.shield(
+                                    self._persist_agent_result_on_shutdown(
+                                        event_id,
+                                        agent_name,
+                                        None,
+                                        None,
+                                        evt,
+                                        mode,
+                                        poisoned=bool(getattr(meta, "poisoned", False)),
+                                        salvaged_callback=meta.salvaged_callback,
+                                        is_wake=False,
+                                    )
+                                )
+                            except BaseException as exc:
+                                logger.warning(
+                                    "shutdown: failed to persist salvaged callback for %s/%s: %s",
+                                    event_id, agent_name, exc,
+                                )
+                        raise
                     except (RedisError, TimeoutError, OSError) as exc:
+                        if self._shutting_down:
+                            logger.info("shutdown: suppressing token-store error handling for %s/%s", event_id, agent_name)
+                            logger.debug("shutdown: suppressing exception for %s/%s: %s", event_id, agent_name, exc, exc_info=True)
+                            return
                         if parallel:
                             logger.warning(
                                 "Parallel dispatch_to_agent token store error for %s/%s (%s) -- skipping defer",
@@ -7018,6 +7297,19 @@ class Brain:
                         await self._defer_event_safely(
                             event_id, backoff, f"Task token store unavailable ({type(exc).__name__})",
                         )
+                        return
+                    if self._shutting_down:
+                        await self._persist_agent_result_on_shutdown(
+                            event_id,
+                            agent_name,
+                            result,
+                            session_id,
+                            evt,
+                            mode,
+                            poisoned=bool(getattr(meta, "poisoned", False)),
+                            salvaged_callback=getattr(meta, "salvaged_callback", None),
+                        )
+                        logger.info("shutdown: suppressing post-dispatch actions for %s/%s", event_id, agent_name)
                         return
                     if getattr(meta, "poisoned", False):
                         await self._handle_poisoned_result(event_id, agent_name, result, meta, parallel=parallel)
@@ -7049,6 +7341,18 @@ class Brain:
                         work_style=work_style,
                     )
 
+            if self._shutting_down:
+                await self._persist_agent_result_on_shutdown(
+                    event_id,
+                    agent_name,
+                    result,
+                    session_id,
+                    evt,
+                    mode,
+                    poisoned=False,
+                )
+                logger.info("shutdown: suppressing post-dispatch actions for %s/%s", event_id, agent_name)
+                return
             if result == RETRYABLE_SENTINEL:
                 if hasattr(self, "_poison_recycle_until") and event_id in self._poison_recycle_until and time.monotonic() < self._poison_recycle_until[event_id]:
                     if not parallel:
@@ -7236,6 +7540,10 @@ class Brain:
                 logger.info(f"Skipping re-entry for {event_id}: event closed while agent ran")
 
         except Exception as e:
+            if self._shutting_down:
+                logger.info("shutdown: suppressing agent error handling for %s/%s", event_id, agent_name)
+                logger.debug("shutdown: suppressing exception for %s/%s: %s", event_id, agent_name, e, exc_info=True)
+                return
             logger.error(f"Agent task failed: {agent_name} for {event_id}: {e}", exc_info=True)
             turn = ConversationTurn(
                 turn=(await self._next_turn_number(event_id)),
@@ -8461,6 +8769,110 @@ class Brain:
     # Event Loop
     # =========================================================================
 
+    def _is_eligible_for_restart_resume(
+        self, event: EventDocument, *, max_resumes: int, max_age_sec: int,
+    ) -> tuple[bool, int]:
+        """Check whether an active event qualifies for restart-resume instead of stale closure."""
+        trailing_errors, _ = _count_trailing_brain_turns(event.conversation, action="error")
+        trailing_thoughts, _ = _count_trailing_brain_turns(event.conversation, action="thoughts")
+        last_non_resume_turn = None
+        for t in reversed(event.conversation):
+            actor = t.actor if hasattr(t, "actor") else (t.get("actor") if isinstance(t, dict) else None)
+            act = t.action if hasattr(t, "action") else (t.get("action") if isinstance(t, dict) else None)
+            if actor == "system" and act == "restart_resume":
+                continue
+            last_non_resume_turn = t
+            break
+
+        def _valid_ts(val: Any) -> bool:
+            return (
+                isinstance(val, (int, float))
+                and not isinstance(val, bool)
+                and math.isfinite(val)
+                and val > 0
+            )
+
+        last_ts = getattr(last_non_resume_turn, "timestamp", None) if last_non_resume_turn is not None else None
+        if last_ts is None and isinstance(last_non_resume_turn, dict):
+            last_ts = last_non_resume_turn.get("timestamp")
+        if not _valid_ts(last_ts):
+            last_ts = (
+                getattr(event, "last_dispatched_at", None)
+                or getattr(event, "processing_started_at", None)
+                or getattr(event, "queued_at", None)
+            )
+        now = time.time()
+        ts_fresh = _valid_ts(last_ts) and (now - last_ts) <= max_age_sec
+        resume_count = sum(
+            1 for t in event.conversation
+            if (t.actor if hasattr(t, "actor") else (t.get("actor") if isinstance(t, dict) else None)) == "system"
+            and (t.action if hasattr(t, "action") else (t.get("action") if isinstance(t, dict) else None)) == "restart_resume"
+        )
+        eligible = (
+            trailing_errors < _MAX_TRAILING_BRAIN_ERRORS
+            and trailing_thoughts < _MAX_TRAILING_BRAIN_THOUGHTS
+            and ts_fresh
+            and resume_count < max_resumes
+        )
+        return eligible, resume_count
+
+    async def _resume_event_on_startup(
+        self,
+        eid: str,
+        event: EventDocument,
+        *,
+        resume_count: int,
+        max_resumes: int,
+        requeue_fn: Callable[[str, str], Any],
+    ) -> bool:
+        """Revoke pre-restart task tokens, append system.restart_resume turn, and requeue."""
+        if (tok_port := get_task_token_port()) is not None:
+            try:
+                await tok_port.revoke_event_tasks(eid)
+            except Exception as tok_exc:
+                logger.warning(f"Failed to revoke task tokens on resume for {eid}: {tok_exc}")
+        resume_thoughts = (
+            f"Brain restarted while this event was active (resume {resume_count + 1}/{max_resumes}). "
+            "Inspect current event history, linked PR/Jira/Slack state, and any pending agent work "
+            "BEFORE acting. Do NOT blindly retry mutating actions (comments, transitions, notifications, "
+            "rebuilds, closes, or agent dispatches) that may have already executed before the restart."
+        )
+        dead_agents = find_unreturned_routed_agents(event.conversation)
+        if dead_agents:
+            resume_thoughts += (
+                " Pre-restart dispatch(es) no longer running: "
+                + ", ".join(dead_agents)
+                + " (do NOT call wait_for_agent; verify side effects and issue a fresh select_agent dispatch if work is still needed)."
+            )
+        resume_turn = ConversationTurn(
+            turn=0,
+            actor="system",
+            action="restart_resume",
+            thoughts=resume_thoughts,
+        )
+        # Intentional @ai-rules #9 startup deviation: persist directly via append_turn
+        # before requeue so Slack/UI do not broadcast before requeue succeeds.
+        turn_num = None
+        try:
+            turn_num = await self.blackboard.append_turn(eid, resume_turn)
+        except Exception as exc:
+            logger.warning(f"Resume append_turn failed for {eid}; falling through to stale close: {exc}")
+        if isinstance(turn_num, int) and not isinstance(turn_num, bool) and turn_num > 0:
+            if not (is_tenancy_enforced() and infer_tenant_stamp(event).workspace_scope == "private"):
+                try:
+                    await self.blackboard.append_journal(
+                        event.service,
+                        f"[{eid}] Resumed after Brain restart ({resume_count + 1}/{max_resumes})",
+                    )
+                except Exception as e:
+                    logger.warning(f"Startup resume journal append failed for {eid} (non-fatal): {e}")
+            # ResyncTrigger recovers requeue failures via the persisted SENT restart_resume turn.
+            await requeue_fn(eid, "restart-resume")
+            return True
+        if turn_num is not None:
+            logger.warning(f"Resume append_turn returned invalid turn_num={turn_num!r} for {eid}; falling through to stale close")
+        return False
+
     async def _cleanup_stale_events(self) -> None:
         """
         Startup cleanup: close stale events from a previous Brain instance.
@@ -8538,15 +8950,25 @@ class Brain:
             except Exception as exc:
                 logger.warning(f"Failed to re-queue {label} event {requeue_eid}: {exc}")
 
+        resume_enabled, max_resumes, max_age_sec = _resume_config()
         stale_count = 0
         try:
             for eid in active_ids:
+                if self._shutting_down:
+                    return
+                active = getattr(self, "_active_tasks", {})
+                if eid in active and not active[eid].done():
+                    logger.info(f"Startup cleanup: skipping {eid} (live active task)")
+                    continue
                 try:
                     event = await self.blackboard.get_event(eid)
                     if not event:
                         # Orphaned ID in active set -- remove it
                         await self.blackboard.redis.srem(self.blackboard.EVENT_ACTIVE, eid)
                         stale_count += 1
+                        continue
+                    if getattr(event.status, "value", event.status) == "closed":
+                        await self.blackboard.redis.srem(self.blackboard.EVENT_ACTIVE, eid)
                         continue
 
                     # Close only ACTIVE events that had in-flight agent work. Deferred events
@@ -8599,13 +9021,32 @@ class Brain:
                                 logger.info(f"Exempting unread-user-turn event from stale cleanup: {eid}")
                                 continue
                         # Exempt wait_for_user parks and restore in-memory _waiting_for_user + _last_processed
-                        last_turn = event.conversation[-1]
-                        if last_turn.waitingFor == "user" and last_turn.action in ("wait", "response"):
-                            wait_ts = last_turn.timestamp or time.time()
+                        park_turn = _find_unanswered_user_park(
+                            event.conversation,
+                            allow_headhunter_evidence=(event.status != EventStatus.WAITING_APPROVAL),
+                        )
+                        if park_turn is not None:
+                            wait_ts = (
+                                park_turn.get("timestamp")
+                                if isinstance(park_turn, dict)
+                                else getattr(park_turn, "timestamp", None)
+                            ) or time.time()
                             self._waiting_for_user[eid] = wait_ts
                             self._last_processed[eid] = wait_ts
                             logger.info(f"Exempting wait_for_user park from stale cleanup: {eid}")
                             continue
+                        if resume_enabled and getattr(event.status, "value", event.status) == "active" and event.source != "jarvis":
+                            eligible, resume_count = self._is_eligible_for_restart_resume(
+                                event, max_resumes=max_resumes, max_age_sec=max_age_sec,
+                            )
+                            if eligible and await self._resume_event_on_startup(
+                                eid,
+                                event,
+                                resume_count=resume_count,
+                                max_resumes=max_resumes,
+                                requeue_fn=_requeue_atomic,
+                            ):
+                                continue
                         self.cleanup_jarvis_event_state(eid)
                         self._recall_lessons.pop(eid, None)
                         stale_summary = (
@@ -8676,8 +9117,9 @@ class Brain:
                 except Exception as exc:
                     logger.warning(f"Startup stale cleanup failed for {eid} (non-fatal): {exc}")
         finally:
-            for eid in exempted_unread_eids:
-                await _requeue_atomic(eid, "unread-user-turn")
+            if not self._shutting_down:
+                for eid in exempted_unread_eids:
+                    await _requeue_atomic(eid, "unread-user-turn")
 
         if stale_count:
             logger.info(f"Startup cleanup: closed {stale_count} stale events from previous instance")
@@ -8745,6 +9187,8 @@ class Brain:
         from ..scheduling import ReconcileScheduler
         from ..scheduling.triggers import QueueTrigger, ResyncTrigger, StalenessGuard
 
+        if self._shutting_down:
+            return
         self._running = True
         await self._cleanup_stale_events()
         await self._recover_hold_watch_orphans()
@@ -8758,8 +9202,13 @@ class Brain:
             on_error=self._on_reconcile_error,
         )
 
+        async def _dequeue_if_running() -> Optional[str]:
+            if self._shutting_down:
+                return None
+            return await self.blackboard.dequeue_event()
+
         self._scheduler.register_trigger(QueueTrigger(
-            dequeue_fn=self.blackboard.dequeue_event,
+            dequeue_fn=_dequeue_if_running,
         ))
         self._scheduler.register_trigger(ResyncTrigger(
             scan_fn=self._scan_active_for_reconcile,
@@ -8820,6 +9269,8 @@ class Brain:
         set_flow_collector(self._flow_collector)
         await self._flow_collector.start()
 
+        if not self._running or self._shutting_down:
+            return
         logger.info("Brain event loop started (ReconcileScheduler, workers=%d)", self._scheduler._worker_count)
         await self._scheduler.start()
 
@@ -8963,11 +9414,20 @@ class Brain:
             return
         logger.info("StateWatcher woke %s: %s -> %s (%dm)", event_id, old_state, new_state, elapsed // 60)
 
+    def mark_shutting_down(self) -> None:
+        """Async-signal-safe shutdown latch (pure bool writes only)."""
+        self._running = False
+        self._shutting_down = True
+        if self._scheduler is not None:
+            self._scheduler._running = False
+            for trigger in getattr(self._scheduler, "_triggers", ()):
+                trigger._running = False
+
     async def stop_event_loop(self) -> None:
         """Stop the event loop."""
         from ..dependencies import set_flow_collector
 
-        self._running = False
+        self.mark_shutting_down()
         if self._flow_collector:
             await self._flow_collector.stop()
             self._flow_collector = None
@@ -8975,7 +9435,25 @@ class Brain:
         if self._state_watcher:
             await self._state_watcher.stop()
         if self._scheduler:
-            await self._scheduler.stop()
+            try:
+                await asyncio.wait_for(self._scheduler.stop(), timeout=15.0)
+            except asyncio.TimeoutError:
+                logger.warning("Scheduler stop timed out after 15.0s; proceeding to cancel in-flight tasks")
+        in_flight = [
+            t for t in (*getattr(self, "_active_tasks", {}).values(), *getattr(self, "_parallel_tasks", ()))
+            if not t.done()
+        ]
+        for task in in_flight:
+            task.cancel()
+        if in_flight:
+            done, pending = await asyncio.wait(in_flight, timeout=10.0)
+            for task in done:
+                if not task.cancelled():
+                    exc = task.exception()
+                    if exc is not None:
+                        logger.debug(f"In-flight task ended during shutdown with error: {exc!r}")
+            if pending:
+                logger.warning(f"Shutdown timed out with {len(pending)} in-flight task(s) still running")
         logger.info("Brain event loop stopped")
 
     # =========================================================================
@@ -8989,6 +9467,8 @@ class Brain:
         orphan handling, defer re-activation. Pure decision logic
         delegates to the validated _scan_logic pattern from Probe B.
         """
+        if self._shutting_down:
+            return []
         active_status_map = await self.blackboard.get_active_events_with_status()
         active = list(active_status_map.keys())
 
@@ -9198,17 +9678,12 @@ class Brain:
                 continue
 
             # Trailing error turn gate (exponential backoff & human escalation)
-            trailing_errors = 0
-            for t in reversed(event.conversation):
-                act = t.action if hasattr(t, "action") else (t.get("action") if isinstance(t, dict) else None)
-                actor = t.actor if hasattr(t, "actor") else (t.get("actor") if isinstance(t, dict) else None)
-                if actor == "brain" and act == "error":
-                    trailing_errors += 1
-                else:
-                    break
+            trailing_errors, trailing_error_turns = _count_trailing_brain_turns(
+                event.conversation, action="error",
+            )
 
             if trailing_errors > 0:
-                if trailing_errors >= 3:
+                if trailing_errors >= _MAX_TRAILING_BRAIN_ERRORS:
                     if eid not in self._escalated_error_events:
                         # Re-check right before acting: a worker/lock may have become active across the scan's awaits.
                         if self._escalation_blocked(eid):
@@ -9216,7 +9691,7 @@ class Brain:
                             continue
                         if (
                             event.source not in ("chat", "slack", "jarvis")
-                            and all(self._is_transient_llm_error_turn(t) for t in event.conversation[-trailing_errors:])
+                            and all(self._is_transient_llm_error_turn(t) for t in trailing_error_turns)
                         ):
                             summary = f"Event {eid} halted with {trailing_errors} transient errors."
                             if await self._handoff_transient_error_to_jarvis(
@@ -9294,16 +9769,11 @@ class Brain:
                 time_since = time.time() - self._last_processed.get(eid, 0)
                 if not is_waiting and time_since > 60:
                     # Thinking loop guard: if trailing 2+ turns are brain.thoughts
-                    trailing_thoughts = 0
-                    for t in reversed(event.conversation):
-                        act = t.action if hasattr(t, "action") else (t.get("action") if isinstance(t, dict) else None)
-                        actor = t.actor if hasattr(t, "actor") else (t.get("actor") if isinstance(t, dict) else None)
-                        if actor == "brain" and act == "thoughts":
-                            trailing_thoughts += 1
-                        else:
-                            break
+                    trailing_thoughts, _ = _count_trailing_brain_turns(
+                        event.conversation, action="thoughts",
+                    )
 
-                    if trailing_thoughts >= 2:
+                    if trailing_thoughts >= _MAX_TRAILING_BRAIN_THOUGHTS:
                         bypass_count = self._thinking_bypass_count.get(eid, 0)
                         if bypass_count >= 3:
                             if eid not in self._escalated_thinking_events:

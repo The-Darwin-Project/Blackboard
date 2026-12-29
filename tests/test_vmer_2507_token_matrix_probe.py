@@ -109,19 +109,25 @@ class _ProtoTaskTokenStore:
         pipe.delete(f"darwin:task_token_by_task:{task_id}")
         await pipe.execute()
 
-    async def revoke_event(self, event_id: str) -> None:
+    async def revoke_event_tasks(self, event_id: str) -> int:
         by_event = f"darwin:task_token_by_event:{event_id}"
         members = await self.redis.smembers(by_event)
         pipe = self.redis.pipeline()
+        count = 0
         for m in members:
             entry = m.decode() if isinstance(m, bytes) else m
             digest, _, tid = entry.partition(":")
             if digest:
                 pipe.delete(f"darwin:task_token:{digest}")
+                count += 1
             if tid:
                 pipe.delete(f"darwin:task_token_by_task:{tid}")
         pipe.delete(by_event)
         await pipe.execute()
+        return count
+
+    async def revoke_event(self, event_id: str) -> None:
+        await self.revoke_event_tasks(event_id)
 
     async def mint_reg_nonce(self, event_id: str, role: str, *, ttl_s: int = NONCE_TTL_S) -> str:
         raw = secrets.token_urlsafe(24)
