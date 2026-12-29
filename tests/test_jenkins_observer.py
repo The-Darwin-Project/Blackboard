@@ -993,6 +993,244 @@ class TestT16cSkillsSuccessPath:
 
 
 # =========================================================================
+# VMER-3283: Skills Catalog URL normalization, pre-parsed slugs & INFO log
+# =========================================================================
+
+def _make_skill_zip(slug: str, body: str) -> bytes:
+    """Build an in-memory ZIP containing <slug>/SKILL.md."""
+    import io
+    import zipfile
+
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as zf:
+        zf.writestr(f"{slug}/SKILL.md", body)
+    return buf.getvalue()
+
+
+def _mock_async_http(get_mock: AsyncMock) -> MagicMock:
+    """Build an httpx.AsyncClient patch target wrapping a mocked get handler."""
+    mock_client = AsyncMock()
+    mock_client.get = get_mock
+    mock_cls = MagicMock()
+    mock_cls.return_value.__aenter__ = AsyncMock(return_value=mock_client)
+    mock_cls.return_value.__aexit__ = AsyncMock(return_value=False)
+    return mock_cls
+
+
+class TestSkillsCatalogNormalization:
+    """VMER-3283 step-1 (T-1..T-6): Trailing-slash normalization, blank/empty
+    short-circuits, partial/full failure preservation, and INFO load log."""
+
+    async def test_t1_single_trailing_slash_normalizes_and_logs_info(self, caplog):
+        """T-1: Given trailing single slash URL and 1 valid slug, When refreshing,
+        Then canonical URL is requested, skill loads, and INFO logs 1/1."""
+        skill_body = "# Skill One\n\nSingle trailing slash test."
+        resp = MagicMock(status_code=200, content=_make_skill_zip("s1", skill_body))
+        get_mock = AsyncMock(return_value=resp)
+        mock_cls = _mock_async_http(get_mock)
+
+        env = _env_vars(SKILLS_CATALOG_URL="https://catalog.example/", SKILLS_CATALOG_SKILLS="s1")
+        with patch.dict("os.environ", env), patch("httpx.AsyncClient", mock_cls):
+            from src.agents.jenkins_observer import JenkinsObserver
+
+            obs = JenkinsObserver(blackboard=_mock_blackboard())
+            obs._skills_loaded_at = 0
+            with caplog.at_level(logging.INFO, logger="src.agents.jenkins_observer"):
+                await obs._ensure_skills_loaded()
+
+        get_mock.assert_awaited_once_with("https://catalog.example/api/v1/skills/s1/download")
+        assert skill_body in obs._skills_si
+        assert any(
+            r.levelname == "INFO"
+            and "JenkinsObserver: Loaded 1/1 catalog skill(s) from https://catalog.example"
+            in r.message
+            for r in caplog.records
+        ), f"Expected INFO load summary, got: {[r.message for r in caplog.records]}"
+
+    async def test_t2_multiple_trailing_slashes_and_whitespace_stripped(self):
+        """T-2: Given whitespace-padded URL with multiple trailing slashes,
+        When refreshing, Then noise is stripped before requesting archive."""
+        skill_body = "# Skill One\n\nMulti-slash whitespace test."
+        resp = MagicMock(status_code=200, content=_make_skill_zip("s1", skill_body))
+        get_mock = AsyncMock(return_value=resp)
+        mock_cls = _mock_async_http(get_mock)
+
+        env = _env_vars(
+            SKILLS_CATALOG_URL="  https://catalog.example///  ",
+            SKILLS_CATALOG_SKILLS="s1",
+        )
+        with patch.dict("os.environ", env), patch("httpx.AsyncClient", mock_cls):
+            from src.agents.jenkins_observer import JenkinsObserver
+
+            obs = JenkinsObserver(blackboard=_mock_blackboard())
+            obs._skills_loaded_at = 0
+            await obs._ensure_skills_loaded()
+
+        get_mock.assert_awaited_once_with("https://catalog.example/api/v1/skills/s1/download")
+        assert skill_body in obs._skills_si
+
+    @pytest.mark.parametrize("raw_url", ["", "   ", "/", "///", "http://", "https://", "https:///"])
+    async def test_t3_blank_or_slash_only_url_skips_http_and_marks_loaded(self, raw_url):
+        """T-3: Given empty, whitespace-only, or slash-only URL,
+        When refreshing, Then zero HTTP calls occur and _skills_loaded_at > 0."""
+        get_mock = AsyncMock()
+        mock_cls = _mock_async_http(get_mock)
+
+        env = _env_vars(SKILLS_CATALOG_URL=raw_url, SKILLS_CATALOG_SKILLS="s1")
+        with patch.dict("os.environ", env), patch("httpx.AsyncClient", mock_cls):
+            from src.agents.jenkins_observer import JenkinsObserver
+
+            obs = JenkinsObserver(blackboard=_mock_blackboard())
+            obs._skills_loaded_at = 0
+            await obs._ensure_skills_loaded()
+
+        mock_cls.assert_not_called()
+        get_mock.assert_not_called()
+        assert obs._skills_loaded_at > 0
+
+    async def test_t4_partial_load_reports_exact_fraction_and_warns_missing(self, caplog):
+        """T-4: Given 2 slugs where 'ok' returns 200 and 'missing' returns 404,
+        When refreshing, Then 'ok' loads, INFO logs 1/2 + base URL, and 'missing' warns."""
+        ok_body = "# OK Skill\n\nAvailable guidance."
+        ok_resp = MagicMock(status_code=200, content=_make_skill_zip("ok", ok_body))
+        missing_resp = MagicMock(status_code=404, content=b"")
+
+        async def _dispatch_get(url: str):
+            if "/ok/" in url:
+                return ok_resp
+            return missing_resp
+
+        get_mock = AsyncMock(side_effect=_dispatch_get)
+        mock_cls = _mock_async_http(get_mock)
+
+        env = _env_vars(
+            SKILLS_CATALOG_URL="https://catalog.example",
+            SKILLS_CATALOG_SKILLS=" ok , , missing , ",
+        )
+        with patch.dict("os.environ", env), patch("httpx.AsyncClient", mock_cls):
+            from src.agents.jenkins_observer import JenkinsObserver
+
+            obs = JenkinsObserver(blackboard=_mock_blackboard())
+            obs._skills_loaded_at = 0
+            with caplog.at_level(logging.INFO, logger="src.agents.jenkins_observer"):
+                await obs._ensure_skills_loaded()
+
+        assert get_mock.await_count == 2
+        assert [c.args[0] for c in get_mock.await_args_list] == [
+            "https://catalog.example/api/v1/skills/ok/download",
+            "https://catalog.example/api/v1/skills/missing/download",
+        ]
+        assert ok_body in obs._skills_si
+        assert any(
+            r.levelname == "INFO"
+            and "1/2" in r.message
+            and "https://catalog.example" in r.message
+            for r in caplog.records
+        ), f"Expected INFO containing '1/2' and base URL, got: {[r.message for r in caplog.records]}"
+        assert any(
+            r.levelname == "WARNING" and "missing" in r.message and "404" in r.message
+            for r in caplog.records
+        ), f"Expected WARNING for missing slug 404, got: {[r.message for r in caplog.records]}"
+
+    async def test_t5_all_failed_cold_start_preserves_fallback_and_no_loaded_info(self, caplog):
+        """T-5a: Given cold start and all configured skills returning 404,
+        When refreshing, Then fallback guidance is preserved and no INFO 'Loaded ' is logged."""
+        resp_404 = MagicMock(status_code=404, content=b"")
+        get_mock = AsyncMock(return_value=resp_404)
+        mock_cls = _mock_async_http(get_mock)
+
+        env = _env_vars(SKILLS_CATALOG_URL="https://catalog.example", SKILLS_CATALOG_SKILLS="bad")
+        with patch.dict("os.environ", env), patch("httpx.AsyncClient", mock_cls):
+            from src.agents.jenkins_observer import _FALLBACK_SI, JenkinsObserver
+
+            obs = JenkinsObserver(blackboard=_mock_blackboard())
+            obs._skills_loaded_at = 0
+            with caplog.at_level(logging.INFO, logger="src.agents.jenkins_observer"):
+                await obs._ensure_skills_loaded()
+
+        assert obs._skills_si == _FALLBACK_SI
+        assert not any(
+            r.levelname == "INFO" and "Loaded " in r.message for r in caplog.records
+        )
+        assert any(
+            r.levelname == "WARNING" and "0/1" in r.message for r in caplog.records
+        ), f"Expected WARNING containing '0/1', got: {[r.message for r in caplog.records]}"
+        assert obs._skills_loaded_at > 0
+
+    async def test_t5_all_failed_warm_reload_preserves_custom_si_and_no_loaded_info(self, caplog):
+        """T-5b: Given warm reload with previously loaded _skills_si and all fetches failing,
+        When refreshing, Then previous custom _skills_si is preserved and no INFO 'Loaded ' is logged."""
+        custom_si = "# Previously Loaded Skill\n\nKeep me on transient outage."
+        get_mock = AsyncMock(side_effect=RuntimeError("catalog unreachable"))
+        mock_cls = _mock_async_http(get_mock)
+
+        env = _env_vars(SKILLS_CATALOG_URL="https://catalog.example", SKILLS_CATALOG_SKILLS="bad")
+        with patch.dict("os.environ", env), patch("httpx.AsyncClient", mock_cls):
+            from src.agents.jenkins_observer import JenkinsObserver
+
+            obs = JenkinsObserver(blackboard=_mock_blackboard())
+            obs._skills_si = custom_si
+            obs._skills_loaded_at = 0
+            with caplog.at_level(logging.INFO, logger="src.agents.jenkins_observer"):
+                await obs._ensure_skills_loaded()
+
+        assert obs._skills_si == custom_si
+        assert not any(
+            r.levelname == "INFO" and "Loaded " in r.message for r in caplog.records
+        )
+        assert any(
+            r.levelname == "WARNING" and "0/1" in r.message for r in caplog.records
+        ), f"Expected WARNING containing '0/1', got: {[r.message for r in caplog.records]}"
+        assert obs._skills_loaded_at > 0
+
+    @pytest.mark.parametrize("raw_skills", ["", " , , "])
+    async def test_t6_empty_or_comma_only_skills_skips_http_client(self, raw_skills):
+        """T-6: Given empty or comma-only SKILLS_CATALOG_SKILLS with valid URL,
+        When refreshing, Then httpx.AsyncClient is never constructed/entered and TTL is recorded."""
+        get_mock = AsyncMock()
+        mock_cls = _mock_async_http(get_mock)
+
+        env = _env_vars(
+            SKILLS_CATALOG_URL="https://catalog.example",
+            SKILLS_CATALOG_SKILLS=raw_skills,
+        )
+        with patch.dict("os.environ", env), patch("httpx.AsyncClient", mock_cls):
+            from src.agents.jenkins_observer import JenkinsObserver
+
+            obs = JenkinsObserver(blackboard=_mock_blackboard())
+            obs._skills_loaded_at = 0
+            await obs._ensure_skills_loaded()
+
+        mock_cls.assert_not_called()
+        mock_cls.return_value.__aenter__.assert_not_called()
+        assert obs._skills_loaded_at > 0
+
+    async def test_info_log_redacts_url_credentials_query_and_fragment(self, caplog):
+        """Log URL sanitization strips userinfo (including '@' in password), query, and fragment."""
+        resp = MagicMock(status_code=200, content=_make_skill_zip("s1", "# S1\n\nBody."))
+        get_mock = AsyncMock(return_value=resp)
+        mock_cls = _mock_async_http(get_mock)
+
+        env = _env_vars(
+            SKILLS_CATALOG_URL="https://user:p@ss@catalog.example/prefix?token=secret#frag",
+            SKILLS_CATALOG_SKILLS="s1",
+        )
+        with patch.dict("os.environ", env), patch("httpx.AsyncClient", mock_cls):
+            from src.agents.jenkins_observer import JenkinsObserver
+
+            obs = JenkinsObserver(blackboard=_mock_blackboard())
+            obs._skills_loaded_at = 0
+            with caplog.at_level(logging.INFO, logger="src.agents.jenkins_observer"):
+                await obs._ensure_skills_loaded()
+
+        info_msgs = [r.message for r in caplog.records if r.levelname == "INFO"]
+        assert len(info_msgs) == 1
+        assert "https://catalog.example/prefix" in info_msgs[0]
+        for leaked in ("user", "p@ss", "secret", "frag"):
+            assert leaked not in info_msgs[0], f"Leaked {leaked!r} in INFO log: {info_msgs[0]!r}"
+
+
+# =========================================================================
 # T-17: Kill-switch prevents construction
 # =========================================================================
 

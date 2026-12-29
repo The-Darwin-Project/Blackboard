@@ -624,18 +624,20 @@ class JenkinsObserver:
         """Lazy-fetch Skills Catalog SKILL.md texts from ZIP downloads. Never raises."""
         if time.time() - self._skills_loaded_at < self._skills_ttl:
             return
-        catalog_url = os.getenv("SKILLS_CATALOG_URL", "")
+        catalog_url = os.getenv("SKILLS_CATALOG_URL", "").strip().rstrip("/")
         skills_csv = os.getenv("SKILLS_CATALOG_SKILLS", "")
-        if not catalog_url:
+        if not catalog_url or re.fullmatch(r"[a-zA-Z][a-zA-Z0-9+.-]*:", catalog_url):
+            self._skills_loaded_at = time.time()
+            return
+
+        slugs = [s.strip() for s in skills_csv.split(",") if s.strip()]
+        if not slugs:
             self._skills_loaded_at = time.time()
             return
 
         parts: list[str] = []
         async with httpx.AsyncClient(timeout=10, verify=False) as client:
-            for slug in skills_csv.split(","):
-                slug = slug.strip()
-                if not slug:
-                    continue
+            for slug in slugs:
                 try:
                     resp = await client.get(f"{catalog_url}/api/v1/skills/{slug}/download")
                     if resp.status_code != 200:
@@ -648,8 +650,25 @@ class JenkinsObserver:
                         logger.warning("JenkinsObserver: No SKILL.md in ZIP for slug '%s'", slug)
                 except Exception as e:
                     logger.warning("JenkinsObserver: Catalog fetch failed for slug '%s' (%s)", slug, e)
+        safe_log_url = (
+            re.sub(r"://[^/]+@", "://", catalog_url.split("#", 1)[0].split("?", 1)[0])
+            .replace("\r", "")
+            .replace("\n", "")
+        )
         if parts:
             self._skills_si = "\n\n---\n\n".join(parts)
+            logger.info(
+                "JenkinsObserver: Loaded %d/%d catalog skill(s) from %s",
+                len(parts),
+                len(slugs),
+                safe_log_url,
+            )
+        else:
+            logger.warning(
+                "JenkinsObserver: Loaded 0/%d catalog skill(s) from %s; retaining prior/fallback SI",
+                len(slugs),
+                safe_log_url,
+            )
         self._skills_loaded_at = time.time()
 
     async def _get_llm_adapter(self):

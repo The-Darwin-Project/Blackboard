@@ -743,6 +743,9 @@ jenkinsObserver:
     circuitBreakerThreshold: "3"
     circuitBreakerCooldown: "300" # seconds before the breaker auto-unlatches for a retry
     retriggerCooldownSeconds: "21600" # 6h — one retrigger per job per cooldown window
+  # NOTE: skillsCatalog.url is shared across BOTH Brain's JenkinsObserver
+  # (deployment.yaml) AND all ephemeral Tekton agents (tekton-eventlistener.yaml)
+  # via the darwin.skillsCatalogEnv helper — changing it affects both consumers.
   skillsCatalog:
     url: ""
     skills: "" # Comma-separated skill slugs for observer gemini-helium triage. Production values in GitOps overlay.
