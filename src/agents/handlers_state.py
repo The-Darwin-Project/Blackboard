@@ -172,6 +172,34 @@ async def handle_request_user_approval(
             parsed_target = parse_vcs_target_url(target_url)
             if parsed_target is None:
                 return await _reject_approval_request(ctx, event_id, f"Invalid or non-allowlisted VCS target_url: {target_url!r}")
+            if lookup_event is not None:
+                ev_plat, ev_repo, ev_mr, ev_url = extract_evidence_vcs(
+                    getattr(getattr(lookup_event, "event", None), "evidence", None)
+                )
+                if ev_plat is not None and (ev_mr or ev_url):
+                    ep_parsed = parse_vcs_target_url(ev_url) if isinstance(ev_url, str) and ev_url.strip() else None
+                    ep = ep_parsed["platform"] if ep_parsed else ev_plat
+                    er = (
+                        f"{ep_parsed['owner']}/{ep_parsed['repo']}"
+                        if ep == "github"
+                        else ep_parsed["project_path"]
+                    ) if ep_parsed else ev_repo
+                    em = ep_parsed["mr_id"] if ep_parsed else ev_mr
+                    c_plat = parsed_target["platform"]
+                    c_repo = (
+                        f"{parsed_target['owner']}/{parsed_target['repo']}"
+                        if c_plat == "github"
+                        else parsed_target["project_path"]
+                    )
+                    c_mr = parsed_target["mr_id"]
+                    if (
+                        ep != c_plat
+                        or (em and c_mr and str(em) != str(c_mr))
+                        or (er and c_repo and not str(er).isdigit() and str(er).lower() != c_repo.lower())
+                    ):
+                        return await _reject_approval_request(
+                            ctx, event_id, f"target_url {target_url!r} contradicts existing event VCS evidence."
+                        )
         elif pre_park_event is not None and getattr(pre_park_event, "pending_approval", None) is not None:
             ev_obj = getattr(getattr(lookup_event, "event", None), "evidence", None)
             if extract_evidence_vcs(ev_obj)[0] is None and not _is_vcs_backed_event(lookup_event):
@@ -213,7 +241,15 @@ async def handle_request_user_approval(
         ev_plat, ev_repo, ev_mr, ev_url = extract_evidence_vcs(
             getattr(getattr(lookup_event, "event", None), "evidence", None)
         )
-        t_plat, t_repo, t_mr, t_url = ev_plat, ev_repo, (live_mr_id or ev_mr), ev_url
+        t_plat, t_repo, t_mr = ev_plat, ev_repo, (live_mr_id or ev_mr)
+        ev_parsed = parse_vcs_target_url(ev_url) if isinstance(ev_url, str) and ev_url.strip() else None
+        if ev_parsed is not None:
+            t_url = ev_parsed["target_url"]
+        elif ev_plat == "github" and ev_repo and t_mr:
+            gh_canon = parse_vcs_target_url(f"https://github.com/{ev_repo}/pull/{t_mr}")
+            t_url = gh_canon["target_url"] if gh_canon else None
+        else:
+            t_url = None
 
     approval_id = str(uuid.uuid4())
     pending = PendingApproval(

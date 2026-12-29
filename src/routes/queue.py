@@ -216,7 +216,7 @@ async def _fetch_live_active_events(blackboard: BlackboardState) -> list[EventDo
     return live_events
 
 
-def _serialize_summary_row(event: EventDocument, *, include_active_fields: bool = False, include_approval_sha: bool = False, include_token_total: bool = False) -> dict:
+def _serialize_summary_row(event: EventDocument, *, include_active_fields: bool = False, include_approval_sha: bool = False, include_token_total: bool = False, include_approval_details: bool = True) -> dict:
     row: dict[str, Any] = {
         "id": event.id, "title": getattr(event, "title", None), "title_source": getattr(event, "title_source", None),
         "source": event.source, "service": event.service, "subject_type": getattr(event, "subject_type", "service"),
@@ -227,16 +227,17 @@ def _serialize_summary_row(event: EventDocument, *, include_active_fields: bool 
     if include_active_fields: row.update({"unread_notes": getattr(event, "unread_notes", 0) or 0, "subscription_active": _has_active_subscription(event.id)})
     if include_active_fields or include_token_total: row["token_total"] = event.token_usage.get("total_tokens") if event.token_usage else None
     if include_active_fields or include_approval_sha:
-        pa = getattr(event, "pending_approval", None)
         row["approval_requested_sha"] = getattr(event, "approval_requested_sha", None)
-        row["approved_mr_id"] = getattr(event, "approved_mr_id", None)
-        row["approved_mr_sha"] = getattr(event, "approved_mr_sha", None)
-        row["pending_approval"] = pa.model_dump() if isinstance(pa, PendingApproval) else (pa if isinstance(pa, dict) else None)
+        if include_approval_details:
+            pa = getattr(event, "pending_approval", None)
+            row["approved_mr_id"] = getattr(event, "approved_mr_id", None)
+            row["approved_mr_sha"] = getattr(event, "approved_mr_sha", None)
+            row["pending_approval"] = pa.model_dump() if isinstance(pa, PendingApproval) else (pa if isinstance(pa, dict) else None)
     return row
 
 
-async def _build_active_row(blackboard: BlackboardState, event: EventDocument) -> dict:
-    row = _serialize_summary_row(event, include_active_fields=True)
+async def _build_active_row(blackboard: BlackboardState, event: EventDocument, *, include_approval_details: bool = True) -> dict:
+    row = _serialize_summary_row(event, include_active_fields=True, include_approval_details=include_approval_details)
     if event.status == EventStatus.DEFERRED: row.update(await _defer_timeline_fields(blackboard, event.id, event))
     return row
 
@@ -256,7 +257,7 @@ async def list_active_events_sidecar(request: Request, blackboard: BlackboardSta
     claims = getattr(getattr(request, "state", None), "task_token_claims", None)
     if caller is not None and (claims is not None or getattr(caller, "resolution", None) == "task_token"):
         visible = [e for e in visible if infer_tenant_stamp(e).workspace_scope != "private" or task_token_allows_private_event(claims, caller, getattr(e, "id", None))]
-    return [await _build_active_row(blackboard, ev) for ev in visible]
+    return [await _build_active_row(blackboard, ev, include_approval_details=(caller is not None)) for ev in visible]
 
 
 @router.get("/waiting_approval")

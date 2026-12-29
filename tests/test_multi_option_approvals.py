@@ -858,6 +858,7 @@ class _ApprovalStep3Driver:
         subject_type: str = "service",
         github_issue_context: dict | None = None,
         github_context: dict | None = None,
+        gitlab_context: dict | None = None,
     ) -> EventDocument:
         evt = EventDocument(
             id=event_id,
@@ -874,6 +875,7 @@ class _ApprovalStep3Driver:
                     severity="info",
                     github_issue_context=github_issue_context,
                     github_context=github_context,
+                    gitlab_context=gitlab_context,
                 ),
             ),
         )
@@ -1647,3 +1649,342 @@ def test_c1_4_build_approval_resolution_and_turn_reject_steer_preserves_target_c
     assert res.target_repo == "org/repo"
     assert user_turn.approved_mr_id is None
     assert user_turn.approved_mr_sha is None
+
+
+# =============================================================================
+# Darwin Review Red-First ATDD Regressions (HIGH 2, HIGH 3a/MEDIUM 1, MEDIUM 4)
+# =============================================================================
+
+
+@pytest.mark.asyncio
+async def test_high2a_chat_park_then_approve_roundtrip_with_target_url(blackboard, mock_brain):
+    """HIGH 2(a): Chat event with canonical target_url parks via handle_request_user_approval
+    and approves via execute_approval_decision (using real resolve_live_head_sha)."""
+    from src.models import ApprovalOption
+    from src.routes.approval_decision import execute_approval_decision
+    from src.routes.approval_decision_helpers import DecisionRequest
+
+    driver = _ApprovalStep3Driver(blackboard)
+    driver.ctx.append_and_broadcast = AsyncMock(side_effect=blackboard.append_turn)
+    await driver.seed_chat_or_issue("evt-high2a-chat")
+    opts = [
+        ApprovalOption(id="o1", label="Merge PR", effect="approve").model_dump(),
+        ApprovalOption(id="o2", label="Reject", effect="reject").model_dump(),
+    ]
+    live_sha = "aa11bb22cc33dd44"
+    target_url = "https://github.com/org/repo/pull/5"
+
+    with patch(
+        "src.utils.vcs_approval._resolve_github_head",
+        new_callable=AsyncMock,
+        return_value=("5", live_sha),
+    ) as m_gh_head:
+        reinvoke = await driver.request_approval(
+            "evt-high2a-chat",
+            {
+                "plan_summary": "Merge PR #5",
+                "options": opts,
+                "category": "git_merge",
+                "target_url": target_url,
+            },
+        )
+        assert reinvoke is False
+
+        parked = await blackboard.get_event("evt-high2a-chat")
+        assert parked.pending_approval is not None
+        assert parked.pending_approval.target_url == target_url
+        assert parked.approval_requested_sha == live_sha
+
+        user = src.auth.UserContext(user_id="u1", email="ops@redhat.com", display_name="Ops")
+        outcome = await execute_approval_decision(
+            blackboard=blackboard,
+            brain=mock_brain,
+            event_id="evt-high2a-chat",
+            user=user,
+            auth_enabled=False,
+            req=DecisionRequest(
+                approval_id=parked.pending_approval.approval_id,
+                option_id="o1",
+            ),
+        )
+
+    assert outcome.kind == "ok"
+    assert m_gh_head.await_count == 2
+    updated = await blackboard.get_event("evt-high2a-chat")
+    assert updated.approved_mr_id == "5"
+    assert updated.approved_mr_sha == live_sha
+
+
+@pytest.mark.asyncio
+async def test_high2b_non_canonical_github_pr_url_canonicalized_on_park_and_approves(blackboard, mock_brain):
+    """HIGH 2(b): Event with github_context pr_url having '/files' suffix parks with canonical
+    pending_approval.target_url and execute_approval_decision approves via real resolve_live_head_sha."""
+    from src.models import ApprovalOption
+    from src.routes.approval_decision import execute_approval_decision
+    from src.routes.approval_decision_helpers import DecisionRequest
+
+    driver = _ApprovalStep3Driver(blackboard)
+    driver.ctx.append_and_broadcast = AsyncMock(side_effect=blackboard.append_turn)
+    await driver.seed_chat_or_issue(
+        "evt-high2b-gh",
+        source="headhunter",
+        subject_type="github_pr",
+        github_context={
+            "owner": "org",
+            "repo": "repo",
+            "pr_number": 5,
+            "pr_url": "https://github.com/org/repo/pull/5/files",
+        },
+    )
+    opts = [
+        ApprovalOption(id="o1", label="Merge PR", effect="approve").model_dump(),
+        ApprovalOption(id="o2", label="Reject", effect="reject").model_dump(),
+    ]
+    live_sha = "bb22cc33dd44ee55"
+
+    with patch(
+        "src.utils.vcs_approval._resolve_github_head",
+        new_callable=AsyncMock,
+        return_value=("5", live_sha),
+    ):
+        reinvoke = await driver.request_approval(
+            "evt-high2b-gh",
+            {"plan_summary": "Merge PR #5", "options": opts, "category": "git_merge"},
+        )
+        assert reinvoke is False
+
+        parked = await blackboard.get_event("evt-high2b-gh")
+        assert parked.pending_approval is not None
+        assert parked.pending_approval.target_url == "https://github.com/org/repo/pull/5"
+
+        user = src.auth.UserContext(user_id="u1", email="ops@redhat.com", display_name="Ops")
+        outcome = await execute_approval_decision(
+            blackboard=blackboard,
+            brain=mock_brain,
+            event_id="evt-high2b-gh",
+            user=user,
+            auth_enabled=False,
+            req=DecisionRequest(
+                approval_id=parked.pending_approval.approval_id,
+                option_id="o1",
+            ),
+        )
+
+    assert outcome.kind == "ok"
+    updated = await blackboard.get_event("evt-high2b-gh")
+    assert updated.approved_mr_id == "5"
+    assert updated.approved_mr_sha == live_sha
+
+
+@pytest.mark.asyncio
+async def test_high2c_foreign_gitlab_evidence_url_drops_target_url_and_approves_via_evidence(
+    blackboard, mock_brain
+):
+    """HIGH 2(c): Event with unparseable/foreign gitlab_context target_url parks with
+    pending_approval.target_url is None and execute_approval_decision resolves via EventEvidence."""
+    from src.models import ApprovalOption
+    from src.routes.approval_decision import execute_approval_decision
+    from src.routes.approval_decision_helpers import DecisionRequest
+
+    driver = _ApprovalStep3Driver(blackboard)
+    driver.ctx.append_and_broadcast = AsyncMock(side_effect=blackboard.append_turn)
+    await driver.seed_chat_or_issue(
+        "evt-high2c-gl",
+        source="headhunter",
+        subject_type="gitlab_mr",
+        gitlab_context={
+            "project_id": 42,
+            "mr_iid": 7,
+            "target_url": "https://foreign.example/g/p/-/merge_requests/7/diffs",
+        },
+    )
+    opts = [
+        ApprovalOption(id="o1", label="Merge MR", effect="approve").model_dump(),
+        ApprovalOption(id="o2", label="Reject", effect="reject").model_dump(),
+    ]
+    live_sha = "cc33dd44ee55ff66"
+
+    with patch(
+        "src.utils.vcs_approval._resolve_gitlab_head",
+        new_callable=AsyncMock,
+        return_value=("7", live_sha),
+    ) as m_gl_head:
+        reinvoke = await driver.request_approval(
+            "evt-high2c-gl",
+            {"plan_summary": "Merge MR !7", "options": opts, "category": "git_merge"},
+        )
+        assert reinvoke is False
+
+        parked = await blackboard.get_event("evt-high2c-gl")
+        assert parked.pending_approval is not None
+        assert parked.pending_approval.target_url is None
+
+        user = src.auth.UserContext(user_id="u1", email="ops@redhat.com", display_name="Ops")
+        outcome = await execute_approval_decision(
+            blackboard=blackboard,
+            brain=mock_brain,
+            event_id="evt-high2c-gl",
+            user=user,
+            auth_enabled=False,
+            req=DecisionRequest(
+                approval_id=parked.pending_approval.approval_id,
+                option_id="o1",
+            ),
+        )
+
+    assert outcome.kind == "ok"
+    assert m_gl_head.await_count == 2
+    updated = await blackboard.get_event("evt-high2c-gl")
+    assert updated.approved_mr_id == "7"
+    assert updated.approved_mr_sha == live_sha
+
+
+@pytest.mark.asyncio
+async def test_high3a_medium1_target_url_contradicts_existing_evidence_pr(blackboard):
+    """HIGH 3a / MEDIUM 1: Reactive GitHub PR event refuses contradicting target_url pre-park,
+    allows matching target_url, and GitHub Issue event allows PR target_url."""
+    from src.models import ApprovalOption
+
+    opts = [
+        ApprovalOption(id="o1", label="Merge", effect="approve").model_dump(),
+        ApprovalOption(id="o2", label="Reject", effect="reject").model_dump(),
+    ]
+
+    # 1. Contradicting target_url on reactive GitHub PR event -> refuse pre-park
+    driver_bad = _ApprovalStep3Driver(blackboard)
+    await driver_bad.seed_chat_or_issue(
+        "evt-high3a-contradict",
+        source="headhunter",
+        subject_type="github_pr",
+        github_context={"owner": "org", "repo": "repo-a", "pr_number": 10},
+    )
+    blackboard.park_for_approval = AsyncMock(wraps=blackboard.park_for_approval)
+
+    with patch(
+        "src.utils.vcs_approval._resolve_github_head",
+        new_callable=AsyncMock,
+        return_value=("99", "deadbeef9999"),
+    ):
+        reinvoke_bad = await driver_bad.request_approval(
+            "evt-high3a-contradict",
+            {
+                "plan_summary": "Merge wrong PR",
+                "options": opts,
+                "category": "git_merge",
+                "target_url": "https://github.com/org/repo-b/pull/99",
+            },
+        )
+
+    assert reinvoke_bad is True
+    blackboard.park_for_approval.assert_not_awaited()
+    turn_bad = driver_bad.last_appended_turn()
+    assert turn_bad.action == "tool_result"
+    assert "contradicts" in (turn_bad.thoughts or "").lower()
+
+    # 2. Matching target_url on same reactive GitHub PR event -> succeeds
+    driver_match = _ApprovalStep3Driver(blackboard)
+    await driver_match.seed_chat_or_issue(
+        "evt-high3a-match",
+        source="headhunter",
+        subject_type="github_pr",
+        github_context={"owner": "org", "repo": "repo-a", "pr_number": 10},
+    )
+    with patch(
+        "src.utils.vcs_approval._resolve_github_head",
+        new_callable=AsyncMock,
+        return_value=("10", "aaaa10101010"),
+    ):
+        reinvoke_match = await driver_match.request_approval(
+            "evt-high3a-match",
+            {
+                "plan_summary": "Merge matching PR",
+                "options": opts,
+                "category": "git_merge",
+                "target_url": "https://github.com/org/repo-a/pull/10",
+            },
+        )
+    assert reinvoke_match is False
+
+    # 3. GitHub Issue event with target_url pointing to another repo PR -> still succeeds
+    driver_issue = _ApprovalStep3Driver(blackboard)
+    await driver_issue.seed_chat_or_issue(
+        "evt-high3a-issue",
+        source="headhunter",
+        subject_type="github_issue",
+        github_issue_context={"owner": "org", "repo": "repo-a", "issue_number": 1},
+    )
+    with patch(
+        "src.utils.vcs_approval._resolve_github_head",
+        new_callable=AsyncMock,
+        return_value=("99", "bbbb99999999"),
+    ):
+        reinvoke_issue = await driver_issue.request_approval(
+            "evt-high3a-issue",
+            {
+                "plan_summary": "Merge fix PR for issue",
+                "options": opts,
+                "category": "git_merge",
+                "target_url": "https://github.com/org/repo-b/pull/99",
+            },
+        )
+    assert reinvoke_issue is False
+
+
+@pytest.mark.asyncio
+async def test_medium4_legacy_pending_category_none_preserves_approved_category_none(blackboard, mock_brain):
+    """MEDIUM 4: Pre-deploy PendingApproval(category=None) on a VCS-backed event succeeds
+    and preserves approved_category is None and approval_resolution.category is None."""
+    from src.models import ApprovalOption, PendingApproval
+    from src.routes.approval_decision import execute_approval_decision
+    from src.routes.approval_decision_helpers import DecisionRequest
+
+    sha = "1122334455667788"
+    opts = [
+        ApprovalOption(id="o1", label="Approve", effect="approve"),
+        ApprovalOption(id="o2", label="Reject", effect="reject"),
+    ]
+    evt = _make_event("evt-medium4-legacy", status=EventStatus.WAITING_APPROVAL, source="headhunter")
+    evt.event.evidence.github_context = {"owner": "org", "repo": "repo", "pr_number": 5, "head_sha": sha}
+    evt.approval_requested_sha = sha
+    evt.pending_approval = PendingApproval(
+        approval_id="apv-legacy-none",
+        summary="Deploy or merge",
+        options=opts,
+        requested_sha=sha,
+        category=None,
+    )
+    evt.conversation = [
+        ConversationTurn(
+            turn=1,
+            actor="brain",
+            action="request_approval",
+            pendingApproval=True,
+            approval_id="apv-legacy-none",
+            approval_options=opts,
+        )
+    ]
+    await _seed_event(blackboard, evt)
+
+    user = src.auth.UserContext(user_id="u1", email="ops@redhat.com", display_name="Ops")
+    with patch(
+        "src.utils.vcs_approval._resolve_github_head",
+        new_callable=AsyncMock,
+        return_value=("5", sha),
+    ):
+        outcome = await execute_approval_decision(
+            blackboard=blackboard,
+            brain=mock_brain,
+            event_id="evt-medium4-legacy",
+            user=user,
+            auth_enabled=False,
+            req=DecisionRequest(approval_id="apv-legacy-none", option_id="o1"),
+        )
+
+    assert outcome.kind == "ok"
+    assert outcome.request_turn is not None
+    assert outcome.request_turn.approval_resolution is not None
+    assert outcome.request_turn.approval_resolution.category is None
+    updated = await blackboard.get_event("evt-medium4-legacy")
+    assert updated.approved_category is None
+    assert updated.conversation[0].approval_resolution is not None
+    assert updated.conversation[0].approval_resolution.category is None

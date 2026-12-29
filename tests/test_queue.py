@@ -3232,6 +3232,76 @@ class TestStep3ApprovalQueueRoutes:
         assert wait_row["pending_approval"]["requested_sha"] == sha
 
     @pytest.mark.asyncio
+    async def test_step3_queue_active_sidecar_gates_approval_fields_by_d8_caller(self):
+        """Given an active event with approval metadata
+        When GET /queue/active/sidecar is called headerless (resolve_d8_caller -> None)
+        Then rows keep approval_requested_sha and omit pending_approval, approved_mr_id, and approved_mr_sha;
+        When called as an authenticated PrincipalContext
+        Then rows include pending_approval, approved_mr_id, and approved_mr_sha."""
+        from src.iam.models import PrincipalContext
+        from src.models import ApprovalOption, EventStatus, PendingApproval
+
+        target_url = "https://github.com/org/repo/pull/99"
+        sha = "deadbeef12345678"
+        opts = [ApprovalOption(id="o1", label="Merge", effect="approve")]
+
+        evt = _make_event_document("evt-q-sidecar", created_by_email="maintainer@redhat.com")
+        evt.workspace_scope = "global"
+        evt.workspace_id = "global"
+        evt.status = EventStatus.ACTIVE
+        evt.approval_requested_sha = sha
+        evt.approved_by = "maintainer@redhat.com"
+        evt.approved_mr_id = "99"
+        evt.approved_mr_sha = sha
+        evt.approved_category = "git_merge"
+        evt.pending_approval = PendingApproval(
+            approval_id="apv-q-sidecar",
+            summary="Merge PR #99",
+            options=opts,
+            requested_sha=sha,
+            category="git_merge",
+            target_url=target_url,
+            target_platform="github",
+            target_repo="org/repo",
+            target_mr_id="99",
+        )
+
+        mock_bb = AsyncMock()
+        mock_bb.get_active_events = AsyncMock(return_value=["evt-q-sidecar"])
+        mock_bb.get_event = AsyncMock(return_value=evt)
+        driver = HeadhunterQueueProtocolDriver(mock_bb)
+
+        with patch("src.routes.queue.resolve_d8_caller", AsyncMock(return_value=None)):
+            anon_resp = await driver.request("GET", "/queue/active/sidecar")
+        assert anon_resp.status_code == 200
+        anon_rows = anon_resp.json()
+        assert len(anon_rows) == 1
+        anon_row = anon_rows[0]
+        assert anon_row["approval_requested_sha"] == sha
+        assert "pending_approval" not in anon_row
+        assert "approved_mr_id" not in anon_row
+        assert "approved_mr_sha" not in anon_row
+
+        principal = PrincipalContext(
+            user_id="maintainer",
+            email="maintainer@redhat.com",
+            is_platform_admin=True,
+            default_scope="global",
+        )
+        with patch("src.routes.queue.resolve_d8_caller", AsyncMock(return_value=principal)):
+            auth_resp = await driver.request("GET", "/queue/active/sidecar")
+        assert auth_resp.status_code == 200
+        auth_rows = auth_resp.json()
+        assert len(auth_rows) == 1
+        auth_row = auth_rows[0]
+        assert auth_row["approval_requested_sha"] == sha
+        assert auth_row["approved_mr_id"] == "99"
+        assert auth_row["approved_mr_sha"] == sha
+        assert auth_row["pending_approval"] is not None
+        assert auth_row["pending_approval"]["category"] == "git_merge"
+        assert auth_row["pending_approval"]["target_mr_id"] == "99"
+
+    @pytest.mark.asyncio
     async def test_step3_post_decision_returns_approved_mr_and_approval_binding(self):
         """T-4: POST /queue/{event_id}/decision propagates approved_mr_id, approved_mr_sha, and approval_binding."""
         import fakeredis.aioredis

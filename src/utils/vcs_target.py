@@ -24,8 +24,9 @@ def _pos_id(s: str) -> str | None:
 
 def _split_https_url(url: str) -> tuple[str, str] | None:
     raw = url.strip() if isinstance(url, str) else ""
-    if not raw or any(ch.isspace() or ch in "@?#" for ch in raw): return None
-    parts = urllib.parse.urlsplit(raw)
+    if not raw or any(ch.isspace() or ch in "@?#[]" for ch in raw): return None
+    try: parts = urllib.parse.urlsplit(raw)
+    except ValueError: return None
     host = (parts.hostname or "").lower()
     if parts.scheme.lower() != "https" or not parts.netloc or parts.query or parts.fragment or parts.username is not None or parts.password is not None or not host or "[" in parts.netloc or "]" in parts.netloc:
         return None

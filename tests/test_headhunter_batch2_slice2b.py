@@ -1231,6 +1231,7 @@ class TestT10ThreeChannelApprovalHardeningAndActiveDrift:
         bb.stamp_event.assert_awaited_once()
         assert bb.stamp_event.call_args.kwargs["approved_mr_sha"] == SHA_3
         assert bb.stamp_event.call_args.kwargs["approval_requested_sha"] is None
+        assert bb.stamp_event.call_args.kwargs["approved_category"] == "git_merge"
         bb.append_turn.assert_awaited_once()
         appended_turn = bb.append_turn.call_args.args[1]
         assert appended_turn.approval_binding is not None

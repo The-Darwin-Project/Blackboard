@@ -79,7 +79,8 @@ def build_approval_resolution_and_turn(
         approval_id=current_apv, outcome="write_in" if is_writein else "option", option_id=selected["id"],
         option_label=selected["label"], effect=selected["effect"], write_in_text=clean_msg if is_writein else None,
         resolved_by=label or ident or "system", resolved_at=time.time(), approved_mr_id=mr_id,
-        approved_mr_sha=mr_sha, target_url=target_url, target_repo=target_repo, category=binding.get("category"),
+        approved_mr_sha=mr_sha, target_url=target_url, target_repo=target_repo,
+        category=(getattr(pending, "category", None) if pending is not None else None),
     )
     user_turn = ConversationTurn(
         turn=len(event.conversation) + 1, actor="user", action=action, thoughts=clean_msg, image=img, source=source,

@@ -1854,3 +1854,13 @@ class TestVcsTargetReviewRegressions:
         assert binding["vcs"] is not None
         assert binding["vcs"]["sha"] == OTHER_SHA
         assert binding["vcs"]["mr_id"] == "99"
+
+    def test_malformed_ipv6_bracket_urls_return_none_without_value_error(self):
+        """Given malformed or raw IPv6 bracket URLs
+        When parse_vcs_target_url or parse_github_pr_url validates them
+        Then each returns None cleanly without raising ValueError."""
+        from src.utils.vcs_target import parse_github_pr_url, parse_vcs_target_url
+
+        assert parse_vcs_target_url("https://[abc") is None
+        assert parse_github_pr_url("https://[abc/org/repo/pull/1") is None
+        assert parse_vcs_target_url("https://[::1]/org/repo/pull/1") is None

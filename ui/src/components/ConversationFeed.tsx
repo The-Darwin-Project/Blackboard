@@ -11,6 +11,7 @@ import { useEventDocument, useQueueInvalidation } from '../hooks/useQueue';
 import { useWSMessage } from '../contexts/WebSocketContext';
 import { closeEvent, dispatchOpsError, enforceCasualDomain, getEventReport } from '../api/client';
 import { nonEmptyStr } from '../utils/eventFormat';
+import { parseHttpUrl } from '../utils/safeOpen';
 import type { ApprovalBinding, ConversationTurn } from '../api/types';
 import TurnBubble, { StatusBadge } from './TurnBubble';
 import MarkdownViewer from './MarkdownViewer';
@@ -24,6 +25,26 @@ function _escHtml(s: string): string {
     .replace(/>/g, '&gt;')
     .replace(/"/g, '&quot;')
     .replace(/'/g, '&#39;');
+}
+
+const _VCS_SEG_RE = /^[A-Za-z0-9_.-]+$/;
+
+function parseGithubPrTarget(url: string): { platform: string; repo: string; mrId: string; url: string } | null {
+  if (/[\s@?#[\]]/.test(url)) return null;
+  const parsed = parseHttpUrl(url);
+  if (!parsed || parsed.protocol !== 'https:' || parsed.host.toLowerCase() !== 'github.com') return null;
+  if (parsed.username || parsed.password || parsed.search || parsed.hash) return null;
+  const path = parsed.pathname.endsWith('/') ? parsed.pathname.slice(0, -1) : parsed.pathname;
+  const segs = path.split('/');
+  if (segs.length !== 5 || segs[0] !== '' || segs[3] !== 'pull') return null;
+  const [, owner, repo, , rawId] = segs;
+  if (!owner || !repo || owner === '.' || owner === '..' || repo === '.' || repo === '..') return null;
+  if (!_VCS_SEG_RE.test(owner) || !_VCS_SEG_RE.test(repo)) return null;
+  if (!/^[0-9]{1,18}$/.test(rawId)) return null;
+  const idNum = BigInt(rawId);
+  if (idNum <= 0n) return null;
+  const mrId = idNum.toString();
+  return { platform: 'github', repo: `${owner}/${repo}`, mrId, url: `https://github.com/${owner}/${repo}/pull/${mrId}` };
 }
 
 function eventToMarkdown(event: { id: string; source: string; status: string; service: string; subject_type?: string; event: { reason: string; evidence: unknown; timeDate: string }; conversation: ConversationTurn[] }): string {
@@ -98,7 +119,7 @@ export function ConversationFeed({ eventId, onInvalidateActive, onClose, onOpenC
   const fallbackBinding = useMemo<ApprovalBinding | null>(() => {
     if (!selectedEvent) return null;
     const pending = selectedEvent.pending_approval;
-    const ev = selectedEvent.event?.evidence as Record<string, unknown> | undefined;
+    const ev = selectedEvent.event?.evidence as unknown as Record<string, unknown> | undefined;
     const gh = ev?.github_context as Record<string, unknown> | undefined;
     const gl = ev?.gitlab_context as Record<string, unknown> | undefined;
     const kc = ev?.kargo_context as Record<string, unknown> | undefined;
@@ -110,7 +131,7 @@ export function ConversationFeed({ eventId, onInvalidateActive, onClose, onOpenC
       evPlat = 'github';
       const o = nonEmptyStr(gh.owner);
       const r = nonEmptyStr(gh.repo);
-      evRepo = o && r ? `${o}/${r}` : (r ?? null);
+      evRepo = o && r ? `${o}/${r}` : null;
       const prNum = gh.pr_number ?? gh.number;
       evMr = prNum != null && String(prNum) ? String(prNum) : null;
       evUrl = nonEmptyStr(gh.pr_url) ?? nonEmptyStr(gh.target_url) ?? null;
@@ -124,13 +145,18 @@ export function ConversationFeed({ eventId, onInvalidateActive, onClose, onOpenC
       evPlat = 'gitlab';
       evUrl = nonEmptyStr(kc.mr_url) ?? null;
     }
-    const pUrl = pending?.target_url?.trim() || null;
+    const pUrl = nonEmptyStr(pending?.target_url?.trim()) ?? null;
     const cat = pending?.category ?? selectedEvent.approved_category ?? (pUrl || evPlat ? 'git_merge' : 'general');
     if (cat !== 'git_merge' && !pUrl) return null;
-    const platform = nonEmptyStr(pending?.target_platform) ?? evPlat;
-    const repo = nonEmptyStr(pending?.target_repo) ?? evRepo;
-    const mrId = nonEmptyStr(pending?.target_mr_id) ?? evMr;
-    const targetUrl = pUrl ?? evUrl;
+    const parsedTarget = pUrl ? parseGithubPrTarget(pUrl) : null;
+    const fbPlat = pUrl ? (parsedTarget?.platform ?? null) : evPlat;
+    const fbRepo = pUrl ? (parsedTarget?.repo ?? null) : evRepo;
+    const fbMr = pUrl ? (parsedTarget?.mrId ?? null) : evMr;
+    const fbUrl = pUrl ? (parsedTarget?.url ?? pUrl) : evUrl;
+    const platform = nonEmptyStr(pending?.target_platform) ?? fbPlat;
+    const repo = nonEmptyStr(pending?.target_repo) ?? fbRepo;
+    const mrId = nonEmptyStr(pending?.target_mr_id) ?? fbMr;
+    const targetUrl = fbUrl;
     const sha = (pending?.requested_sha ?? selectedEvent.approval_requested_sha ?? selectedEvent.approved_mr_sha)?.trim() || null;
     const vcs = (platform || repo || mrId || targetUrl || sha)
       ? { platform, repo, mr_id: mrId, target_url: targetUrl, sha }

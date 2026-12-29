@@ -26,7 +26,7 @@ import WaitingBell from './WaitingBell';
 import { ApprovalBindingBanner } from './approval/ApprovalBindingBanner';
 import { ApprovalResolvedSummary } from './approval/ApprovalResolvedSummary';
 import { eventMenuItems } from './ops/sidebarMenus';
-import type { ConversationTurn, EventDocument, MessageStatus } from '../api/types';
+import type { ConversationTurn, EventDocument, EventEvidence, MessageStatus } from '../api/types';
 
 // =============================================================================
 // Layer 3: Protocol Driver & Helpers
@@ -1900,5 +1900,109 @@ describe('Approval Hardening & Fallback Binding (C9-2, C9-3, C6-4, C9-4, R1-5, C
     expect(screen.getByText(/Unbound merge approval: no verified target PR\/MR commit SHA/i)).toBeInTheDocument();
     expect(approveRadio).toBeDisabled();
     expect(screen.getByLabelText('Reject merge')).not.toBeDisabled();
+  });
+
+  async function renderConversationFeedForEvent(mockEventDoc: EventDocument) {
+    getEventDocument.mockResolvedValue(mockEventDoc);
+    const qc = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    return render(
+      <QueryClientProvider client={qc}>
+        <ConversationFeed eventId={mockEventDoc.id} onInvalidateActive={vi.fn()} />
+      </QueryClientProvider>,
+    );
+  }
+
+  it('HIGH-5a: Given a pre-deploy parked turn lacking turn.approval_binding with ownerless github_context and approval_requested_sha, When ConversationFeed renders, Then it shows Unbound merge approval and disables Approve plan without rendering only-repo#5', async () => {
+    await renderConversationFeedForEvent({
+      id: 'evt-high5-ownerless-gh',
+      source: 'chat',
+      status: 'waiting_approval',
+      service: 'checkout-service',
+      approval_requested_sha: 'deadbeef12345678',
+      event: {
+        reason: 'Pre-deploy merge approval',
+        timeDate: '2026-12-29T16:30:00Z',
+        evidence: {
+          display_text: 'PR pending merge',
+          source_type: 'chat',
+          domain: 'complicated',
+          severity: 'warning',
+          github_context: { repo: 'only-repo', pr_number: 5 } as EventEvidence['github_context'],
+        },
+      },
+      conversation: [
+        {
+          turn: 1,
+          actor: 'brain',
+          action: 'request_approval',
+          timestamp: 1700000000,
+          pendingApproval: true,
+          approval_id: 'apv-high5-ownerless',
+        },
+      ],
+    });
+
+    const approveRadio = await waitFor(() => screen.getByLabelText('Approve plan'));
+    expect(screen.getByText(/Unbound merge approval: no verified target PR\/MR commit SHA/i)).toBeInTheDocument();
+    expect(approveRadio).toBeDisabled();
+    expect(screen.getByLabelText('Reject plan')).not.toBeDisabled();
+    expect(screen.queryByText(/only-repo#5/)).toBeNull();
+  });
+
+  it('HIGH-5b: Given a pre-deploy parked turn lacking turn.approval_binding with pending_approval.target_url and stale gitlab_context evidence, When ConversationFeed renders, Then it links github.com/org/repo/pull/42 and does not mix old/gl into the banner', async () => {
+    await renderConversationFeedForEvent({
+      id: 'evt-high5-stale-gl',
+      source: 'chat',
+      status: 'waiting_approval',
+      service: 'checkout-service',
+      event: {
+        reason: 'Pre-deploy merge approval',
+        timeDate: '2026-12-29T16:35:00Z',
+        evidence: {
+          display_text: 'PR pending merge',
+          source_type: 'chat',
+          domain: 'complicated',
+          severity: 'warning',
+          gitlab_context: { project_path: 'old/gl', mr_iid: 9 } as EventEvidence['gitlab_context'],
+        },
+      },
+      pending_approval: {
+        approval_id: 'apv-high5-stale-gl',
+        summary: 'Merge PR #42',
+        category: 'git_merge',
+        target_url: 'https://github.com/org/repo/pull/42',
+        requested_sha: 'deadbeef12345678',
+        options: [
+          { id: 'opt-app', label: 'Approve merge', effect: 'approve' },
+          { id: 'opt-rej', label: 'Reject merge', effect: 'reject' },
+        ],
+      },
+      conversation: [
+        {
+          turn: 1,
+          actor: 'brain',
+          action: 'request_approval',
+          timestamp: 1700000000,
+          pendingApproval: true,
+          approval_id: 'apv-high5-stale-gl',
+          approval_options: [
+            { id: 'opt-app', label: 'Approve merge', effect: 'approve' },
+            { id: 'opt-rej', label: 'Reject merge', effect: 'reject' },
+          ],
+        },
+      ],
+    });
+
+    await waitFor(() => expect(screen.getByLabelText('Approve merge')).toBeInTheDocument());
+    const targetLink = screen.getByRole('link') as HTMLAnchorElement;
+    expect(targetLink).toBeInTheDocument();
+    expect(targetLink.href).toBe('https://github.com/org/repo/pull/42');
+    expect(screen.queryByText(/old\/gl/)).toBeNull();
+    expect(screen.queryByText(/old\/gl!9/)).toBeNull();
+    expect(screen.queryByText(/old\/gl#9/)).toBeNull();
+    expect(screen.queryByText(/Unbound merge approval/i)).toBeNull();
+    expect(screen.getByRole('button', { name: /Copy commit SHA deadbeef/i })).toBeInTheDocument();
   });
 });

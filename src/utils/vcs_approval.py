@@ -145,8 +145,6 @@ def parse_mr_url(url: str) -> tuple[int | str, int] | None:
 async def resolve_live_head_sha(
     event: Any,
     target_url: str | None = None,
-    *,
-    use_pending_target: bool = True,
 ) -> tuple[str | None, str | None]:
     """Resolve live MR/PR ID and HEAD commit SHA from GitLab/GitHub at approval time.
 
@@ -158,7 +156,7 @@ async def resolve_live_head_sha(
         if not isinstance(target_url, str):
             return None, None
         candidate_url = target_url
-    elif use_pending_target:
+    else:
         pending = getattr(event, "pending_approval", None)
         pending_url = getattr(pending, "target_url", None) if pending is not None else None
         if isinstance(pending_url, str) and pending_url.strip():
