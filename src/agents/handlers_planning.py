@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import logging
 import math
+import os
 from typing import TYPE_CHECKING
 
 from ..models import ConversationTurn
@@ -17,6 +18,11 @@ if TYPE_CHECKING:
     from .tool_router import ToolContext
 
 logger = logging.getLogger("darwin.brain")
+
+# Mirrors brain.py's _THOUGHT_SIG_V2 (duplicated, not imported -- this module's
+# @ai-rules forbid importing Brain). With V2 off, non-tool_result plan turns
+# must not persist response_parts: FC-bearing parts replay as unanswered FCs.
+_THOUGHT_SIG_V2 = os.environ.get("BRAIN_THOUGHT_SIG_V2", "false").lower() in ("true", "1", "yes")
 
 _ORCHESTRATOR_ROLES = frozenset({"brain", "architect", "headhunter", "aligner"})
 
@@ -104,7 +110,7 @@ async def handle_create_plan(
         thoughts=f"Plan created: {len(steps)} steps. {reasoning}",
         taskForAgent={"steps": step_map, "source": "brain"},
         waitingFor="create_plan",
-        response_parts=response_parts,
+        response_parts=response_parts if _THOUGHT_SIG_V2 else None,
     )
     await ctx.append_and_broadcast(event_id, turn)
     logger.info(f"Brain chalked plan for {event_id}: {len(steps)} steps")

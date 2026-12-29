@@ -399,6 +399,76 @@ def _append_user_turn(converted: list, u_parts: list, has_fr: bool) -> None:
     converted.append(types.Content(role="user", parts=u_parts))
 
 
+def _close_or_pad_pending_fc(converted: list, *, before_non_fr_user: bool = False) -> None:
+    """Repair mid-history unanswered or count-mismatched model:FC turns.
+
+    Must run AFTER consecutive user(FR) merges complete so parallel FR batches
+    are never prematurely padded.
+    """
+    from google.genai import types
+
+    if before_non_fr_user and converted and converted[-1].role == "model":
+        unanswered = [
+            p.function_call.name
+            for p in converted[-1].parts or []
+            if getattr(p, "function_call", None) is not None
+        ]
+        if unanswered:
+            logger.warning(
+                "Gemini wire adapter: unanswered mid-history model functionCall(s) %s "
+                "before non-FR turn; synthesizing functionResponse completion.",
+                unanswered,
+            )
+            converted.append(
+                types.Content(
+                    role="user",
+                    parts=[
+                        types.Part.from_function_response(
+                            name=name or "tool",
+                            response={"result": "unknown -- synthetic completion"},
+                        )
+                        for name in unanswered
+                    ],
+                )
+            )
+            return
+
+    if len(converted) >= 2 and converted[-2].role == "model" and converted[-1].role == "user":
+        fc_names = [
+            p.function_call.name or "tool"
+            for p in converted[-2].parts or []
+            if getattr(p, "function_call", None) is not None
+        ]
+        if not fc_names:
+            return
+        fr_names = [
+            p.function_response.name or "tool"
+            for p in converted[-1].parts or []
+            if getattr(p, "function_response", None) is not None
+        ]
+        if len(fr_names) < len(fc_names):
+            remaining = list(fc_names)
+            for fr_name in fr_names:
+                if fr_name in remaining:
+                    remaining.remove(fr_name)
+                elif remaining:
+                    remaining.pop(0)
+            logger.warning(
+                "Gemini wire adapter: mid-history FC/FR count mismatch "
+                "(fc=%d, fr=%d); synthesizing missing functionResponse(s) for %s.",
+                len(fc_names),
+                len(fr_names),
+                remaining,
+            )
+            converted[-1].parts.extend(
+                types.Part.from_function_response(
+                    name=name,
+                    response={"result": "unknown -- synthetic completion"},
+                )
+                for name in remaining
+            )
+
+
 def _extract_call_syntax(
     text: str | None,
     tools: list[dict] | None = None,
@@ -807,8 +877,11 @@ class GeminiAdapter:
                     fr_parts = [p for p in parts if _is_function_response_part(p)]
                     non_fr_parts = [p for p in parts if not _is_function_response_part(p)]
                     _append_user_turn(converted, fr_parts, has_fr=True)
-                    _append_user_turn(converted, non_fr_parts, has_fr=False)
+                    if non_fr_parts:
+                        _close_or_pad_pending_fc(converted, before_non_fr_user=True)
+                        _append_user_turn(converted, non_fr_parts, has_fr=False)
                 elif parts:
+                    _close_or_pad_pending_fc(converted, before_non_fr_user=True)
                     converted.append(types.Content(role=role, parts=parts))
             else:
                 model_raw = list(raw_parts)
@@ -838,10 +911,13 @@ class GeminiAdapter:
                     ]
                 if not parts:
                     continue
+                _close_or_pad_pending_fc(converted, before_non_fr_user=False)
                 if converted and converted[-1].role == "model":
                     converted[-1].parts.extend(_validated_parts("model", parts))
                 else:
                     converted.append(types.Content(role="model", parts=parts))
+
+        _close_or_pad_pending_fc(converted, before_non_fr_user=False)
 
         # Protocol safety net: requests ending with a model turn are rejected by Gemini with 400.
         if converted and converted[-1].role == "model":

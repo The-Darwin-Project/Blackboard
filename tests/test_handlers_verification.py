@@ -198,3 +198,230 @@ async def test_r5_f3_unevaluated_message_rejects_close():
     allowed, reason = can_transition_to_close(ev)
     assert allowed
 
+
+# ---------------------------------------------------------------------------
+# VMER-3281 (T-2): Gate non-tool_result response_parts on _THOUGHT_SIG_V2
+# ---------------------------------------------------------------------------
+
+
+class _MemoryToolContextDriver:
+    """Layer 3 protocol driver capturing appended ConversationTurns without Redis or Brain."""
+
+    def __init__(self, event_doc=None):
+        self.appended_turns: list[ConversationTurn] = []
+        self._turn_seq = 0
+        self.bb = MagicMock()
+        self.bb.get_event = AsyncMock(return_value=event_doc)
+        self.bb.get_service = AsyncMock(return_value=None)
+        self.bb.update_event_phase = AsyncMock()
+
+        self.ctx = MagicMock()
+        self.ctx.get_blackboard.return_value = self.bb
+        self.ctx.next_turn_number = AsyncMock(side_effect=self._next_turn)
+        self.ctx.append_and_broadcast = AsyncMock(side_effect=self._append)
+        self.ctx.broadcast = AsyncMock()
+        self.ctx.emit_pulse = AsyncMock()
+        self.ctx.is_task_running.return_value = False
+        self.ctx.is_dispatch_locked.return_value = False
+        self.ctx.increment_routing_depth.return_value = 1
+        self.ctx.stamp_event = AsyncMock()
+        self.ctx.record_event = AsyncMock()
+        self.ctx.get_agent_instance.return_value = MagicMock()
+        self.ctx.get_ws_mode.return_value = "forward"
+        self.ctx.run_agent_task = AsyncMock()
+        self.ctx.deliver_to_jarvis = AsyncMock()
+
+    async def _next_turn(self, _event_id: str) -> int:
+        self._turn_seq += 1
+        return self._turn_seq
+
+    async def _append(self, _event_id: str, turn: ConversationTurn) -> None:
+        self.appended_turns.append(turn)
+
+
+async def _invoke_handler_with_v2(
+    monkeypatch: pytest.MonkeyPatch,
+    module,
+    handler_fn,
+    *,
+    event_doc,
+    event_id: str,
+    args: dict,
+    response_parts: list[dict],
+    v2: bool,
+) -> list[ConversationTurn]:
+    """Layer 2 DSL: invoke handler under explicit _THOUGHT_SIG_V2 flag state."""
+    monkeypatch.setattr(module, "_THOUGHT_SIG_V2", v2, raising=False)
+    driver = _MemoryToolContextDriver(event_doc=event_doc)
+    await handler_fn(driver.ctx, event_id, args, response_parts)
+    return driver.appended_turns
+
+
+class TestVmer3281ThoughtSigV2HandlerGating:
+    """T-2: Non-tool_result handlers must not persist response_parts when _THOUGHT_SIG_V2=False."""
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("v2", [False, True], ids=["v2-off", "v2-on"])
+    @pytest.mark.parametrize(
+        ("initial_phase", "target_phase"),
+        [("dispatch", "dispatch"), ("triage", "dispatch")],
+        ids=["confirmation", "transition"],
+    )
+    async def test_t2a_handle_set_phase_gates_response_parts_on_v2(
+        self, monkeypatch: pytest.MonkeyPatch, initial_phase: str, target_phase: str, v2: bool
+    ):
+        """Given set_phase confirmation or transition branch,
+        When handle_set_phase persists action='phase',
+        Then response_parts is None when _THOUGHT_SIG_V2=False and preserved when True."""
+        from src.agents import handlers_verification as hv
+
+        sample_rp = [
+            {"functionCall": {"name": "set_phase", "args": {"phase": target_phase}}, "thought_signature": "sig-phase"}
+        ]
+        event_doc = SimpleNamespace(
+            id="evt-t2-phase",
+            brain_phase=initial_phase,
+            event=SimpleNamespace(evidence=SimpleNamespace(brain_domain="complicated")),
+            conversation=[],
+        )
+        turns = await _invoke_handler_with_v2(
+            monkeypatch,
+            hv,
+            hv.handle_set_phase,
+            event_doc=event_doc,
+            event_id="evt-t2-phase",
+            args={"phase": target_phase, "reasoning": "proceed"},
+            response_parts=sample_rp,
+            v2=v2,
+        )
+        assert len(turns) == 1
+        assert turns[0].action == "phase"
+        assert turns[0].response_parts == (sample_rp if v2 else None)
+
+    @pytest.mark.asyncio
+    async def test_t2b_handle_set_phase_close_gate_rejection_preserves_response_parts_when_v2_off(
+        self, monkeypatch: pytest.MonkeyPatch
+    ):
+        """Given _THOUGHT_SIG_V2=False and set_phase('close') rejected by close gate,
+        When handle_set_phase emits action='tool_result',
+        Then response_parts is STILL preserved (regression guard)."""
+        from src.agents import handlers_verification as hv
+
+        sample_rp = [
+            {"functionCall": {"name": "set_phase", "args": {"phase": "close"}}, "thought_signature": "sig-close"}
+        ]
+        event_doc = SimpleNamespace(
+            id="evt-t2-close-reject",
+            brain_phase="dispatch",
+            event=SimpleNamespace(evidence=SimpleNamespace(brain_domain="complex")),
+            conversation=[],
+        )
+        turns = await _invoke_handler_with_v2(
+            monkeypatch,
+            hv,
+            hv.handle_set_phase,
+            event_doc=event_doc,
+            event_id="evt-t2-close-reject",
+            args={"phase": "close", "reasoning": "done"},
+            response_parts=sample_rp,
+            v2=False,
+        )
+        assert len(turns) == 1
+        assert turns[0].action == "tool_result"
+        assert turns[0].response_parts == sample_rp
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("v2", [False, True], ids=["v2-off", "v2-on"])
+    async def test_t2c_handle_create_plan_gates_response_parts_on_v2(
+        self, monkeypatch: pytest.MonkeyPatch, v2: bool
+    ):
+        """Given handle_create_plan with steps,
+        When _THOUGHT_SIG_V2 is False vs True,
+        Then persisted action='plan' turn drops response_parts when False and preserves when True."""
+        from src.agents import handlers_planning as hp
+
+        sample_rp = [
+            {"functionCall": {"name": "create_plan", "args": {"steps": []}}, "thought_signature": "sig-plan"}
+        ]
+        turns = await _invoke_handler_with_v2(
+            monkeypatch,
+            hp,
+            hp.handle_create_plan,
+            event_doc=None,
+            event_id="evt-t2-plan",
+            args={"steps": [{"id": "1", "agent": "developer", "summary": "check logs"}], "reasoning": "investigate"},
+            response_parts=sample_rp,
+            v2=v2,
+        )
+        assert len(turns) == 1
+        assert turns[0].action == "plan"
+        assert turns[0].response_parts == (sample_rp if v2 else None)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("v2", [False, True], ids=["v2-off", "v2-on"])
+    async def test_t2c_handle_select_agent_gates_response_parts_on_v2(
+        self, monkeypatch: pytest.MonkeyPatch, v2: bool
+    ):
+        """Given handle_select_agent routing an interactive event,
+        When _THOUGHT_SIG_V2 is False vs True,
+        Then persisted action='route' turn drops response_parts when False and preserves when True."""
+        from src.agents import handlers_dispatch as hd
+        from src.models import EventDocument, EventEvidence, EventInput, EventStatus
+
+        sample_rp = [
+            {"functionCall": {"name": "select_agent", "args": {"agent_name": "developer"}}, "thought_signature": "sig-route"}
+        ]
+        event_doc = EventDocument(
+            id="evt-t2-route",
+            source="chat",
+            status=EventStatus("active"),
+            brain_phase="dispatch",
+            service="payments",
+            event=EventInput(
+                reason="check error",
+                evidence=EventEvidence(display_text="500 error", source_type="chat", domain="complicated", severity="info"),
+                timeDate="2026-01-01T00:00:00Z",
+            ),
+            conversation=[],
+        )
+        turns = await _invoke_handler_with_v2(
+            monkeypatch,
+            hd,
+            hd.handle_select_agent,
+            event_doc=event_doc,
+            event_id="evt-t2-route",
+            args={"agent_name": "developer", "task_instruction": "inspect payments logs"},
+            response_parts=sample_rp,
+            v2=v2,
+        )
+        assert len(turns) == 1
+        assert turns[0].action == "route"
+        assert turns[0].response_parts == (sample_rp if v2 else None)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("v2", [False, True], ids=["v2-off", "v2-on"])
+    async def test_t2c_handle_respond_to_jarvis_gates_response_parts_on_v2(
+        self, monkeypatch: pytest.MonkeyPatch, v2: bool
+    ):
+        """Given handle_respond_to_jarvis with valid response >= 20 chars,
+        When _THOUGHT_SIG_V2 is False vs True,
+        Then persisted action='respond_jarvis' turn drops response_parts when False and preserves when True."""
+        from src.agents import handlers_state as hs
+
+        sample_rp = [
+            {"functionCall": {"name": "respond_to_jarvis", "args": {"response": "ok"}}, "thought_signature": "sig-jarvis"}
+        ]
+        turns = await _invoke_handler_with_v2(
+            monkeypatch,
+            hs,
+            hs.handle_respond_to_jarvis,
+            event_doc=None,
+            event_id="evt-t2-jarvis",
+            args={"response": "Acknowledged, inspecting the failing deployment rollout now."},
+            response_parts=sample_rp,
+            v2=v2,
+        )
+        assert len(turns) == 1
+        assert turns[0].action == "respond_jarvis"
+        assert turns[0].response_parts == (sample_rp if v2 else None)
+

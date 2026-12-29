@@ -192,6 +192,8 @@ spec:
               value: {{ if and (hasKey .Values.brain "httpTimeoutSec") (not (kindIs "invalid" .Values.brain.httpTimeoutSec)) (ne (toString .Values.brain.httpTimeoutSec) "") }}{{ .Values.brain.httpTimeoutSec | quote }}{{ else }}"1500"{{ end }}
             - name: LLM_STREAM_SDK_RETRY_ATTEMPTS
               value: {{ if and (hasKey .Values.brain "streamSdkRetryAttempts") (not (kindIs "invalid" .Values.brain.streamSdkRetryAttempts)) (ne (toString .Values.brain.streamSdkRetryAttempts) "") }}{{ .Values.brain.streamSdkRetryAttempts | quote }}{{ else }}"1"{{ end }}
+            - name: BRAIN_THOUGHT_SIG_V2
+              value: {{ if and (hasKey .Values.brain "thoughtSigV2") (not (kindIs "invalid" .Values.brain.thoughtSigV2)) (ne (toString .Values.brain.thoughtSigV2) "") }}{{ .Values.brain.thoughtSigV2 | quote }}{{ else }}"true"{{ end }}
             {{- end }}
             {{- if or .Values.sidecars.architect.enabled .Values.sidecars.sysadmin.enabled .Values.sidecars.developer.enabled }}
             # Agent sidecar URLs

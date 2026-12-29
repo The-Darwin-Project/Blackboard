@@ -401,6 +401,7 @@ brain:
   streamTotalTimeoutSec: "1200" # Non-retryable outer runaway streaming sanity ceiling in seconds (LLM_STREAM_TOTAL_TIMEOUT_SEC)
   httpTimeoutSec: "1500" # Underlying Gemini SDK HTTP/aiohttp & X-Server-Timeout cap in seconds; must exceed streamTotalTimeoutSec (LLM_HTTP_TIMEOUT_SEC)
   streamSdkRetryAttempts: "1" # Per-stream SDK retry attempts in [1, 10] (LLM_STREAM_SDK_RETRY_ATTEMPTS; Brain owns outer retries)
+  thoughtSigV2: "true" # Enable native FC/FR replay + thought_signature propagation (BRAIN_THOUGHT_SIG_V2; rollback: "false")
 # =============================================================================
 # GitHub App Configuration (for GitOps authentication)
 # =============================================================================
