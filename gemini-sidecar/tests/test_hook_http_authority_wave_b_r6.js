@@ -18,6 +18,7 @@ const path = require('node:path');
 // Layer 4: SUT Target Paths
 // =============================================================================
 const HOOK_DIR = path.resolve(__dirname, '..', 'hooks');
+const COMMON_PATTERNS = path.join(HOOK_DIR, 'common-patterns.sh');
 const MUTATIONS_HOOK = path.join(HOOK_DIR, 'validate-mutations.sh');
 const REVIEWER_HOOK = path.join(HOOK_DIR, 'validate-reviewer-bash.sh');
 
@@ -67,11 +68,12 @@ class HookProcessDriver {
 
   static extractMutationsRedactSnippet() {
     const src = fs.readFileSync(MUTATIONS_HOOK, 'utf8');
+    const commonSrc = fs.readFileSync(COMMON_PATTERNS, 'utf8');
     const t0Match = src.match(/^HOOK_T0=.*$/m);
     const budgetMatch = src.match(/^HOOK_BUDGET=.*$/m);
     const tmoMatch = src.match(/^tmo\(\) \{[\s\S]*?^\}/m);
-    const redactMatch = src.match(/^redact_cmd\(\) \{[\s\S]*?^\}/m);
-    assert.ok(t0Match && budgetMatch && tmoMatch && redactMatch, 'Expected redact_cmd helpers in validate-mutations.sh');
+    const redactMatch = commonSrc.match(/^redact_cmd\(\) \{[\s\S]*?^\}/m);
+    assert.ok(t0Match && budgetMatch && tmoMatch && redactMatch, 'Expected HOOK_T0/HOOK_BUDGET/tmo in validate-mutations.sh and redact_cmd in common-patterns.sh');
     return [t0Match[0], budgetMatch[0], tmoMatch[0], redactMatch[0]].join('\n');
   }
 

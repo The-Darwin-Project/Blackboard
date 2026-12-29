@@ -58,3 +58,37 @@ def strip_stabilization_wake_prefix(text: str) -> str:
     while stripped.startswith(STABILIZATION_WAKE_PREFIX):
         stripped = stripped[len(STABILIZATION_WAKE_PREFIX):].lstrip()
     return stripped
+
+
+def _turn_field(turn: object, name: str) -> object:
+    """Read a field from either a dict turn or an object turn."""
+    return turn.get(name) if isinstance(turn, dict) else getattr(turn, name, None)
+
+
+def is_turn_stabilization_wake(turn: object) -> bool:
+    """Return True if a JARVIS turn is a stabilization wake, preferring jarvis_intent over text.
+
+    Accepts both dict and object turns. When ``jarvis_intent`` is set, it is authoritative
+    (``"stabilization_clear"`` -> True, any other non-None value -> False). When
+    ``jarvis_intent`` is None (legacy turns), falls back to ``is_stabilization_wake()`` on text.
+    """
+    intent = _turn_field(turn, "jarvis_intent")
+    if intent is not None:
+        return intent == "stabilization_clear"
+    raw = str(_turn_field(turn, "thoughts") or _turn_field(turn, "result") or "")
+    return is_stabilization_wake(raw)
+
+
+def is_turn_jarvis_ack_or_wake(turn: object) -> bool:
+    """Return True if a JARVIS turn is a non-blocking acknowledgment or stabilization wake.
+
+    Accepts both dict and object turns. When ``jarvis_intent`` is set, it is authoritative:
+    ``"stabilization_clear"`` -> True; ``"concern"`` (or any other non-None value) -> False even
+    if the message text matches an ack pattern (e.g. ``"ok"`` or ``"noted"``). When
+    ``jarvis_intent`` is None (legacy turns), falls back to text-pattern matching.
+    """
+    intent = _turn_field(turn, "jarvis_intent")
+    if intent is not None:
+        return intent == "stabilization_clear"
+    raw = str(_turn_field(turn, "thoughts") or _turn_field(turn, "result") or "")
+    return is_jarvis_acknowledgment(raw) or is_stabilization_wake(raw)

@@ -134,7 +134,7 @@ async function claudeMergeGuard(payload, deps) {
   if (mergeGuard.hasConflictingEnvelopes(payload)) return 'Malformed or unrecognized tool payload (failing closed).';
   
   const rawName = (payload.toolCall?.name || payload.tool_name || payload.functionCall?.name || '');
-  const args = payload.toolCall?.args ?? payload.tool_input ?? payload.functionCall?.args ?? {};
+  const args = payload.toolCall?.args !== undefined ? payload.toolCall.args : (payload.tool_input !== undefined ? payload.tool_input : (payload.functionCall?.args !== undefined ? payload.functionCall.args : {}));
   const rawCmd = payload.toolCall?.args?.CommandLine ?? payload.toolCall?.args?.command ?? (payload.tool_input && payload.tool_input.command) ?? payload.functionCall?.args?.command ?? '';
 
   let hasNul = false;

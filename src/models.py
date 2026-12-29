@@ -417,6 +417,10 @@ class ConversationTurn(BaseModel):
     response_parts: Optional[list[dict]] = Field(None, description="Raw model response parts for multi-turn replay (thought_signature, functionCall)")
     batch_size: Optional[int] = Field(None, description="Number of parallel FCs in this batch (set on first turn only)")
     batch_index: Optional[int] = Field(None, description="Position in parallel batch (1-based, set on continuation turns)")
+    jarvis_intent: Optional[Literal["stabilization_clear", "concern"]] = Field(
+        None,
+        description="Structured JARVIS message intent set exclusively by LiveAPIAdapter._tool_send_event_message",
+    )
 
 
 _PHASE_ALIASES: dict[str, str] = {

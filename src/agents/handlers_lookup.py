@@ -496,7 +496,7 @@ async def handle_google_web_search(
         await ctx.append_and_broadcast(event_id, turn)
         return True
 
-    model = os.getenv("GOOGLE_SEARCH_GROUNDING_MODEL", "gemini-4-hydrogen")
+    model = os.getenv("GOOGLE_SEARCH_GROUNDING_MODEL", "gemini-helium")
     project = os.getenv("GCP_PROJECT", "")
     location = os.getenv("GCP_LOCATION", "global")
 
@@ -510,9 +510,9 @@ async def handle_google_web_search(
             "temperature": 0.1,
             "max_output_tokens": 2048,
         }
-        if "gemini-4" in (model or "").lower():
+        from .llm import PRIORITY_NORMAL, derive_llm_priority, uses_gemini4_wire_protocol
+        if uses_gemini4_wire_protocol(model):
             config_kwargs["thinking_config"] = types.ThinkingConfig(thinking_level="LOW")
-        from .llm import PRIORITY_NORMAL, derive_llm_priority
         from .llm.raw_genai_meter import acquire_raw_genai, finalize_raw_genai, rollback_raw_genai
         priority = PRIORITY_NORMAL
         team_id: str | None = None

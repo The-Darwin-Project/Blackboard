@@ -44,7 +44,7 @@ import re
 import sys
 from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
-from typing import Literal, Optional, Protocol
+from typing import Any, Literal, Optional, Protocol
 
 from ...utils.prompt_sanitize import CONTROL_TOKEN_NAMES, strip_control_tokens
 
@@ -124,6 +124,12 @@ PROVIDER_VERTEX_CLAUDE: str = "vertex_claude"
 PROVIDER_ENMAAS: str = "enmaas"
 
 DEFAULT_SIDECAR_CLI: str = "claude"
+
+
+def uses_gemini4_wire_protocol(model_name: str | None) -> bool:
+    """Return True for Gemini 4 wire-protocol models (gemini-4* and gemini-helium*)."""
+    m = (model_name or "").strip().lower()
+    return "gemini-4" in m or "gemini-helium" in m
 
 
 def get_default_role_cli_map() -> dict[str, str]:
@@ -478,6 +484,8 @@ class LLMPort(Protocol):
         ttfb_timeout_s: float | None = None,
         *,
         cache_control: Literal["default", "off"] = "default",
+        response_mime_type: Optional[str] = None,
+        response_schema: Any = None,
     ) -> LLMResponse: ...
 
     def generate_stream(

@@ -11,7 +11,7 @@ global:
 # =============================================================================
 image:
   repository: ghcr.io/the-darwin-project/blackboard
-  tag: "f6cf68a" # Updated by CI to commit SHA
+  tag: "1fa2f69" # Updated by CI to commit SHA
   pullPolicy: IfNotPresent
 replicaCount: 1
 terminationGracePeriodSeconds: 75
@@ -167,7 +167,7 @@ sidecars:
   # Shared image for all sidecars
   image:
     repository: ghcr.io/the-darwin-project/gemini-sidecar
-    tag: "c1c0207" # Reverted: 0c17603 sidecars crashing
+    tag: "50a9eff" # Reverted: 0c17603 sidecars crashing
   resources:
     requests:
       memory: 256Mi
@@ -215,7 +215,7 @@ gcp:
       thinkingLevel: "low"
       maxOutputTokens: "10000"
     timekeeper:
-      model: "gemini-4-hydrogen" # Instruction refinement (lightweight, fast)
+      model: "gemini-helium" # Instruction refinement (lightweight, fast; requires global/us location; rollback: gemini-4-hydrogen)
       temperature: "0.3"
       thinkingLevel: "low"
       maxOutputTokens: "2048"
@@ -225,7 +225,7 @@ gcp:
       thinkingLevel: "medium"
       maxOutputTokens: "16000"
     jenkinsObserver:
-      model: "gemini-4-hydrogen" # CI gating triage (lightweight, fast)
+      model: "gemini-helium" # CI gating triage (lightweight, fast; requires global/us location; rollback: gemini-4-hydrogen)
       temperature: "0.3"
       thinkingLevel: "low"
       maxOutputTokens: "6144" # Raised from 4096 for Phase 1 narrative analysis (summary/probable_cause/signals/suggested_next_step) alongside per-job triage.
@@ -402,9 +402,7 @@ brain:
   streamTotalTimeoutSec: "1200" # Non-retryable outer runaway streaming sanity ceiling in seconds (LLM_STREAM_TOTAL_TIMEOUT_SEC)
   httpTimeoutSec: "1500" # Underlying Gemini SDK HTTP/aiohttp & X-Server-Timeout cap in seconds; must exceed streamTotalTimeoutSec (LLM_HTTP_TIMEOUT_SEC)
   streamSdkRetryAttempts: "1" # Per-stream SDK retry attempts in [1, 10] (LLM_STREAM_SDK_RETRY_ATTEMPTS; Brain owns outer retries)
-  resumeOnRestart: true # Resume eligible active events across Brain restarts instead of stale-closing (BRAIN_RESUME_ON_RESTART; code default "false"). Note: shutdown hardening (signal hook, intake latch, bounded stop, result preservation) is always active and not gated by this flag.
-  maxRestartResumes: "2" # Max total restart resumes per event lifetime before stale-closing (BRAIN_MAX_RESTART_RESUMES, clamped [1, 10]; 0, non-positive, or invalid values fall back to default 2 -- use resumeOnRestart: false to disable)
-  resumeMaxAgeSec: "3600" # Max age in seconds since last non-resume activity to resume on restart (BRAIN_RESUME_MAX_AGE_SEC, clamped [60, 86400]; 0, non-positive, or invalid values fall back to default 3600 -- use resumeOnRestart: false to disable)
+  thoughtSigV2: "true" # Enable native FC/FR replay + thought_signature propagation (BRAIN_THOUGHT_SIG_V2; rollback: "false")
 # =============================================================================
 # GitHub App Configuration (for GitOps authentication)
 # =============================================================================
@@ -744,7 +742,7 @@ jenkinsObserver:
     retriggerCooldownSeconds: "21600" # 6h — one retrigger per job per cooldown window
   skillsCatalog:
     url: ""
-    skills: "" # Comma-separated skill slugs for observer gemini-4-hydrogen triage. Production values in GitOps overlay.
+    skills: "" # Comma-separated skill slugs for observer gemini-helium triage. Production values in GitOps overlay.
   releaseAi:
     url: ""
     email: "" # Forwarded-Email header value for Release AI RCA queries (RELEASE_AI_EMAIL)
@@ -761,7 +759,7 @@ idleTimeout:
 # Google Search Grounding (function call — isolated generateContent with grounding)
 # =============================================================================
 googleSearch:
-  model: "gemini-4-hydrogen" # Model for isolated grounded search calls
+  model: "gemini-helium" # Model for isolated grounded search calls (requires global/us location; rollback: gemini-4-hydrogen)
 # =============================================================================
 # RAG Engine (Vertex AI RAG grounding — JARVIS MemoryCorpus only in this restore)
 # =============================================================================

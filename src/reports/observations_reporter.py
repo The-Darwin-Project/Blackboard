@@ -64,7 +64,8 @@ async def _analyze_series(client, model: str, series: dict) -> str:
         f"{_SERIES_PROMPT}"
     )
     config: dict = {"max_output_tokens": 2048, "temperature": 0.2}
-    if "gemini-4" in (model or "").lower():
+    from ..agents.llm import uses_gemini4_wire_protocol
+    if uses_gemini4_wire_protocol(model):
         config["thinking_config"] = {"thinking_level": "LOW"}
     from ..agents.llm.raw_genai_meter import acquire_raw_genai, finalize_raw_genai, rollback_raw_genai
     res_state = await acquire_raw_genai(prompt)
@@ -97,7 +98,8 @@ async def _summarize(client, model: str, analyses: list[str], context: str) -> s
         prompt += f"User context: {context}\n\n"
     prompt += _SUMMARY_PROMPT
     config: dict = {"max_output_tokens": 4096, "temperature": 0.2}
-    if "gemini-4" in (model or "").lower():
+    from ..agents.llm import uses_gemini4_wire_protocol
+    if uses_gemini4_wire_protocol(model):
         config["thinking_config"] = {"thinking_level": "LOW"}
     from ..agents.llm.raw_genai_meter import acquire_raw_genai, finalize_raw_genai, rollback_raw_genai
     res_state = await acquire_raw_genai(prompt)

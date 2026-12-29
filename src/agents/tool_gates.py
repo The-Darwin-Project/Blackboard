@@ -44,7 +44,7 @@ from typing import TYPE_CHECKING, Any, Callable, Literal, Sequence
 if TYPE_CHECKING:
     from ..models import EventDocument
 
-from src.utils.jarvis_ack import is_jarvis_acknowledgment, is_stabilization_wake
+from src.utils.jarvis_ack import is_turn_jarvis_ack_or_wake
 from src.utils.turn_decay import (  # noqa: F401 (re-exported)
     DECAY_MIN_CHARS,
     DEFAULT_TURN_DECAY_DISTANCE,
@@ -260,8 +260,7 @@ def _pred_jarvis_response(ctx: GateContext) -> bool:
     else:
         for t in reversed(ctx.conversation):
             if t.actor == "jarvis" and t.action in ("message", "insight"):
-                raw = str(getattr(t, "thoughts", None) or getattr(t, "result", None) or "")
-                if is_jarvis_acknowledgment(raw) or is_stabilization_wake(raw):
+                if is_turn_jarvis_ack_or_wake(t):
                     break
                 has_unanswered = True
                 break
@@ -330,12 +329,8 @@ def has_unevaluated_close_blocker(conversation: list) -> bool:
                 if thoughts_str.startswith("PHASE: CLOSE"):
                     break
         
-        if actor == "jarvis" and action == "message":
-            thoughts = t.get("thoughts") if isinstance(t, dict) else getattr(t, "thoughts", None)
-            result = t.get("result") if isinstance(t, dict) else getattr(t, "result", None)
-            raw = str(thoughts or result or "")
-            if is_jarvis_acknowledgment(raw) or is_stabilization_wake(raw):
-                continue
+        if actor == "jarvis" and action == "message" and is_turn_jarvis_ack_or_wake(t):
+            continue
 
         if actor == "jarvis" and action == "message" and (not status_val or status_val in ("sent", "delivered")):
             return True
@@ -456,13 +451,23 @@ def _pred_obs_plateau(ctx: GateContext) -> bool:
         action = t.get("action") if isinstance(t, dict) else getattr(t, "action", None)
         waiting = t.get("waitingFor") if isinstance(t, dict) else getattr(t, "waitingFor", None)
         if action == "tool_result" and waiting == "record_observation":
-            thoughts = t.get("thoughts") if isinstance(t, dict) else getattr(t, "thoughts", None)
-            if not thoughts:
-                break
-            m = _OBS_PLATEAU_RE.search(thoughts)
-            if not m:
-                break
-            key = (m.group(1), m.group(2))
+            tfa = t.get("taskForAgent") if isinstance(t, dict) else getattr(t, "taskForAgent", None)
+            if (
+                isinstance(tfa, dict)
+                and "obs_name" in tfa
+                and "obs_value" in tfa
+                and tfa["obs_name"] is not None
+                and tfa["obs_value"] is not None
+            ):
+                key = (str(tfa["obs_name"]), str(tfa["obs_value"]))
+            else:
+                thoughts = t.get("thoughts") if isinstance(t, dict) else getattr(t, "thoughts", None)
+                if not thoughts:
+                    break
+                m = _OBS_PLATEAU_RE.search(thoughts)
+                if not m:
+                    break
+                key = (m.group(1), m.group(2))
             if last_key is None:
                 last_key = key
             if key != last_key:

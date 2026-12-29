@@ -292,6 +292,18 @@ function registerMCPsAndHooks(settings, cli) {
         command: nodeCmd, args: ['/app/journal-mcp.js'],
         env: { SIDECAR_PORT: port },
     };
+    const vcsEnv = {
+        GITLAB_HOST: process.env.GITLAB_HOST || '',
+        GITLAB_TOKEN_PATH: process.env.GITLAB_TOKEN_PATH || '',
+        GH_TOKEN_MAP_PATH: process.env.GH_TOKEN_MAP_PATH || '',
+    };
+    if (process.env.GITLAB_INSECURE_TLS !== undefined) vcsEnv.GITLAB_INSECURE_TLS = process.env.GITLAB_INSECURE_TLS;
+    if (process.env.GITLAB_CA_CERT_PATH !== undefined) vcsEnv.GITLAB_CA_CERT_PATH = process.env.GITLAB_CA_CERT_PATH;
+    if (process.env.GITLAB_SSL_VERIFY !== undefined) vcsEnv.GITLAB_SSL_VERIFY = process.env.GITLAB_SSL_VERIFY;
+    const vcsConfig = {
+        command: nodeCmd, args: [path.join(__dirname, 'vcs-mcp.js')],
+        env: vcsEnv,
+    };
 
     const playwrightCmd = resolveCommand('playwright-mcp');
     const playwrightConfig = {
@@ -303,15 +315,17 @@ function registerMCPsAndHooks(settings, cli) {
         writeAgyMcpServer('TeamChat', teamChatConfig);
         writeAgyMcpServer('DarwinBlackboard', blackboardConfig);
         writeAgyMcpServer('DarwinJournal', journalConfig);
+        writeAgyMcpServer('DarwinVCS', vcsConfig);
         writeAgyMcpServer('Playwright', playwrightConfig);
         writeAgyHooks();
-        console.log(`MCPs (TeamChat + Blackboard + Journal) + hooks registered for agy (role=${role}, peer=${peerPort || 'none'})`);
+        console.log(`MCPs (TeamChat + Blackboard + Journal + VCS) + hooks registered for agy (role=${role}, peer=${peerPort || 'none'})`);
         return;
     }
 
     writeClaudeMcpServer('TeamChat', teamChatConfig);
     writeClaudeMcpServer('DarwinBlackboard', blackboardConfig);
     writeClaudeMcpServer('DarwinJournal', journalConfig);
+    writeClaudeMcpServer('DarwinVCS', vcsConfig);
     writeClaudeMcpServer('Playwright', playwrightConfig);
 
     settings.hooks = settings.hooks || {};
@@ -320,7 +334,7 @@ function registerMCPsAndHooks(settings, cli) {
     settings.hooks.PreToolUse = [{ matcher: '', hooks: [{ type: 'http', url: `${hookUrl}/hooks/pre-tool-use`, timeout: 10 }] }];
     settings.hooks.Stop = [{ hooks: [{ type: 'http', url: `${hookUrl}/hooks/stop`, timeout: 5 }] }];
     settings.hooks.SessionStart = [{ matcher: '', hooks: [{ type: 'http', url: `${hookUrl}/hooks/session-start`, timeout: 10 }] }];
-    console.log(`MCPs (TeamChat + Blackboard + Journal) + hooks registered for ${cli} (role=${role}, peer=${peerPort || 'none'})`);
+    console.log(`MCPs (TeamChat + Blackboard + Journal + VCS) + hooks registered for ${cli} (role=${role}, peer=${peerPort || 'none'})`);
 }
 
 /**

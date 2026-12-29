@@ -67,6 +67,8 @@ from typing import TYPE_CHECKING, Any
 
 from ..iam.authz_tenancy import infer_tenant_stamp, is_private_casual_general
 from ..iam.runtime import is_tenancy_enforced
+from ..utils.pii_redaction import redact_pii
+from ..utils.prompt_sanitize import _CALL_TAG_RE
 
 if TYPE_CHECKING:
     from ..models import EventDocument
@@ -78,6 +80,111 @@ FEEDBACK_COLLECTION = "darwin_feedback"
 LESSONS_COLLECTION = "darwin_lessons"
 KNOWLEDGE_COLLECTION = "darwin_knowledge"
 VALID_SCOPES = {"convention", "ownership", "historical", "relationship"}
+
+def _defang_call_tags(value: Any) -> Any:
+    """Recursively redact PII/secrets and defang synthetic [!call: tags in parsed JSON leaves."""
+    if isinstance(value, str):
+        return _CALL_TAG_RE.sub("[call:", redact_pii(value))
+    if isinstance(value, list):
+        return [_defang_call_tags(item) for item in value]
+    if isinstance(value, dict):
+        return {k: _defang_call_tags(v) for k, v in value.items()}
+    return value
+
+
+_ARCHIVE_FALLBACK_SCHEMA: dict[str, Any] = {
+    "type": "OBJECT",
+    "properties": {
+        "symptom": {"type": "STRING"},
+        "root_cause": {"type": "STRING"},
+        "fix_action": {"type": "STRING"},
+        "pattern_keywords": {"type": "ARRAY", "items": {"type": "STRING"}},
+        "instance_keywords": {"type": "ARRAY", "items": {"type": "STRING"}},
+        "service": {"type": "STRING"},
+        "turns": {"type": "INTEGER"},
+        "duration_seconds": {"type": "INTEGER"},
+        "operational_timings": {
+            "type": "ARRAY",
+            "items": {
+                "type": "OBJECT",
+                "properties": {
+                    "source": {"type": "STRING"},
+                    "process": {"type": "STRING"},
+                    "duration_seconds": {"type": "INTEGER"},
+                },
+            },
+        },
+        "defer_patterns": {
+            "type": "ARRAY",
+            "items": {
+                "type": "OBJECT",
+                "properties": {
+                    "reason": {"type": "STRING"},
+                    "duration_seconds": {"type": "INTEGER"},
+                },
+            },
+        },
+        "agent_execution_times": {
+            "type": "ARRAY",
+            "items": {
+                "type": "OBJECT",
+                "properties": {
+                    "agent": {"type": "STRING"},
+                    "duration_seconds": {"type": "INTEGER"},
+                },
+            },
+        },
+        "procedures": {"type": "STRING"},
+        "outcome": {
+            "type": "STRING",
+            "enum": ["resolved", "escalated", "user_closed", "force_closed", "stale"],
+        },
+        "domain": {
+            "type": "STRING",
+            "enum": ["clear", "complicated", "complex", "chaotic", "casual"],
+        },
+        "reference_facts": {
+            "type": "ARRAY",
+            "items": {
+                "type": "OBJECT",
+                "properties": {
+                    "topic": {"type": "STRING"},
+                    "scope": {"type": "STRING", "enum": sorted(VALID_SCOPES)},
+                    "fact": {"type": "STRING"},
+                    "service": {"type": "STRING"},
+                },
+                "required": ["topic", "scope", "fact"],
+            },
+        },
+        "corrected_by_field_notes": {"type": "BOOLEAN"},
+    },
+    "required": [
+        "symptom", "root_cause", "fix_action", "pattern_keywords",
+        "service", "turns", "duration_seconds", "procedures",
+        "outcome", "domain", "reference_facts",
+    ],
+}
+
+_DIGEST_FIELD_NOTES_SCHEMA: dict[str, Any] = {
+    "type": "OBJECT",
+    "properties": {
+        "facts": {
+            "type": "ARRAY",
+            "items": {
+                "type": "OBJECT",
+                "properties": {
+                    "topic": {"type": "STRING"},
+                    "fact": {"type": "STRING"},
+                    "scope": {"type": "STRING", "enum": sorted(VALID_SCOPES)},
+                    "service": {"type": "STRING"},
+                    "event_id": {"type": "STRING"},
+                },
+                "required": ["topic", "fact", "scope"],
+            },
+        },
+    },
+    "required": ["facts"],
+}
 EMBEDDING_MODEL = os.getenv("EMBEDDING_MODEL", "gemini-embedding-2")
 EMBEDDING_DIMS = int(os.getenv("EMBEDDING_DIMS", "768"))
 ARCHIVIST_MODEL = os.getenv("LLM_MODEL_ARCHIVIST", "gemini-4-argon")
@@ -498,6 +605,7 @@ class Archivist:
                 except json.JSONDecodeError:
                     logger.warning(f"Archive summary parse failed for {event.id}, using fallback")
                     summary = {"symptom": event.event.reason, "root_cause": "unknown", "fix_action": "unknown"}
+            summary = _defang_call_tags(summary)
 
             summary.setdefault("service", event.service)
             summary.setdefault("turns", len(event.conversation))
@@ -572,13 +680,13 @@ class Archivist:
             max_output_tokens=int(os.getenv("LLM_MAX_TOKENS_ARCHIVIST", "32000")),
             thinking_level=os.getenv("LLM_THINKING_ARCHIVIST", "high"),
             cache_control="off",
+            response_mime_type="application/json",
+            response_schema=_ARCHIVE_FALLBACK_SCHEMA,
         )
         from .llm import PROVIDER_VERTEX_GEMINI, record_token_usage
         record_token_usage("archivist", response.usage, event.id, provider=PROVIDER_VERTEX_GEMINI, team_id=getattr(event, "team_id", None))
 
         summary_text = (response.text or "").strip()
-        if summary_text.startswith("```"):
-            summary_text = summary_text.split("\n", 1)[1].rsplit("```", 1)[0].strip()
 
         try:
             summary = json.loads(summary_text)
@@ -597,6 +705,7 @@ class Archivist:
                 "procedures": "unknown",
                 "outcome": "unknown",
             }
+        summary = _defang_call_tags(summary)
 
         summary.setdefault("service", event.service)
         summary.setdefault("turns", len(event.conversation))
@@ -1928,19 +2037,19 @@ class Archivist:
             max_output_tokens=_ARCHIVIST_DIGEST_MAX_TOKENS,
             thinking_level=os.getenv("LLM_THINKING_ARCHIVIST_DIGEST") or "low",
             cache_control="off",
+            response_mime_type="application/json",
+            response_schema=_DIGEST_FIELD_NOTES_SCHEMA,
         )
         if response.usage:
             from .llm import PROVIDER_VERTEX_GEMINI, record_token_usage
             record_token_usage("archivist", response.usage, provider=PROVIDER_VERTEX_GEMINI)
 
         raw = (response.text or "").strip()
-        if raw.startswith("```"):
-            raw = raw.split("\n", 1)[1].rsplit("```", 1)[0].strip()
 
         try:
             if not raw:
                 raise ValueError("Empty response from Archivist digest LLM")
-            result = json.loads(raw)
+            result = _defang_call_tags(json.loads(raw))
         except (json.JSONDecodeError, ValueError):
             logger.warning("Field notes digest returned invalid JSON")
             return {"notes": len(notes), "attempted": 0, "stored": 0, "skipped": 0, "failed": 1}

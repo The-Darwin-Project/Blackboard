@@ -5,32 +5,28 @@
 # 2. [Pattern]: TimeKeeper lifecycle — start()/stop() own an asyncio.Task running _poll_loop().
 # 3. [Pattern]: _trigger_architect returns outcome string ("created", "suppressed_active",
 #    "suppressed_cooldown", "suppressed_escalation") for drain disposition.
-# 4. [Constraint]: AIR GAP: No kubernetes or git imports allowed. LLM access via .llm adapter only.
-# 5. [Constraint]: All generate() calls MUST set max_output_tokens explicitly.
-# 6. [Pattern]: pending_count is an in-memory property updated at drain cycle start/end.
-# 7. [Gotcha]: Post-restart gap: _initial_sync(suppress_callbacks=True) won't re-populate
+# 4. [Constraint]: AIR GAP: No kubernetes, git, or LLM imports allowed. Strictly deterministic.
+# 5. [Pattern]: pending_count is an in-memory property updated at drain cycle start/end.
+# 6. [Gotcha]: Post-restart gap: _initial_sync(suppress_callbacks=True) won't re-populate
 #    pending for already-unhealthy apps. Same as prior edge-triggered behavior.
-# 8. [Pattern]: Flood consolidation — when >ALIGNER_FLOOD_THRESHOLD signals from the same
+# 7. [Pattern]: Flood consolidation — when >ALIGNER_FLOOD_THRESHOLD signals from the same
 #    ArgoCD app arrive in one drain, create ONE consolidated "sync flood" event instead of N.
-# 9. [Pattern]: WIP back-pressure — _get_wip_headroom() queries active+deferred count before
+# 8. [Pattern]: WIP back-pressure — _get_wip_headroom() queries active+deferred count before
 #    creating events. Excess signals are restaged (not lost). Prevents unbounded input buffer.
 """
 Agent 1: The Aligner (The Listener)
 
 Role: Truth Maintenance & Deterministic Health/Sync Escalation
-Nature: Hybrid Daemon (Python + Gemini LLM via google-genai for filter configuration only)
+Nature: Pure Python Daemon (deterministic, zero LLM)
 
 The Aligner reacts to ArgoCDObserver health/sync state transitions and creates
-events for the Brain -- deterministically, not via LLM judgment. It can still be
-configured via natural language (e.g., "Ignore errors for 1h") for noise filtering.
+events for the Brain -- deterministically, with zero LLM calls.
 
 CLOSED-LOOP: The Aligner detects state transitions and creates events for the
 Brain to process, completing the observation -> triage loop.
 
-AIR GAP: This module may import google-genai (for configure_filter) but NOT kubernetes or git.
+AIR GAP: This module must NOT import kubernetes, git, or LLM adapters.
 """
-# NOTE: Aligner uses GeminiAdapter via .llm subpackage (model from LLM_MODEL_ALIGNER),
-# used exclusively by configure_filter(). Independent of Brain's Pro model.
 from __future__ import annotations
 
 import asyncio
@@ -55,57 +51,19 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
-class FilterRule:
-    """A filter rule for noise reduction."""
-    
-    def __init__(
-        self,
-        name: str,
-        ignore_errors: bool = False,
-        ignore_metrics: bool = False,
-        until: Optional[float] = None,
-        service: Optional[str] = None,
-    ):
-        self.name = name
-        self.ignore_errors = ignore_errors
-        self.ignore_metrics = ignore_metrics
-        self.until = until  # Unix timestamp when rule expires
-        self.service = service  # Optional: apply only to this service
-    
-    def is_active(self) -> bool:
-        """Check if rule is still active."""
-        if self.until is None:
-            return True
-        return time.time() < self.until
-    
-    def applies_to(self, service: str) -> bool:
-        """Check if rule applies to a service."""
-        if self.service is None:
-            return True
-        return self.service == service
-
-
 class Aligner:
     """
     The Aligner agent - reacts to ArgoCD health/sync transitions and maintains truth.
     
     Responsibilities:
-    - Apply filter rules for noise reduction
-    - Deterministic escalation on ArgoCD health/sync state transitions (no LLM)
+    - Deterministic escalation on ArgoCD health/sync state transitions (zero LLM)
     - Detect state transitions and create events for Brain (closed-loop)
     - Provide check_state() for Brain inline verification
-    - Configurable via natural language (Gemini Flash via LLM adapter, filter config only)
     """
     
     def __init__(self, blackboard: "BlackboardState", brain: Any = None):
         self.blackboard = blackboard
         self.brain = brain
-        self.filter_rules: list[FilterRule] = []
-        self._adapter = None
-        
-        # LLM config -- Aligner uses Gemini (model from LLM_MODEL_ALIGNER) for configure_filter() only
-        self._llm_enabled = bool(os.getenv("GCP_PROJECT"))
-        self.temperature = float(os.getenv("LLM_TEMPERATURE_ALIGNER", "0.3"))
         
         # Event creation cooldown -- prevents rapid event churn after close/resolve cycles
         self._last_event_creation: dict[str, float] = {}  # service -> last event creation timestamp
@@ -119,24 +77,6 @@ class Aligner:
         self._wip_counter: Callable[..., Awaitable[int]] | None = None
         self._flood_threshold = int(os.getenv("ALIGNER_FLOOD_THRESHOLD", "3"))
         self._pending_count: int = 0
-    
-    async def _get_adapter(self):
-        """Lazy-load LLM adapter (always Gemini for Aligner, model from LLM_MODEL_ALIGNER)."""
-        if self._adapter is None and self._llm_enabled:
-            try:
-                from .llm import create_adapter
-                
-                project = os.getenv("GCP_PROJECT")
-                location = os.getenv("GCP_LOCATION", "us-central1")
-                model_name = os.getenv("LLM_MODEL_ALIGNER", "gemini-4-argon")
-                
-                self._adapter = create_adapter("gemini", project, location, model_name)
-                logger.info(f"Aligner LLM adapter initialized: gemini/{model_name}")
-            except Exception as e:
-                logger.warning(f"LLM adapter not available for Aligner: {e}")
-                self._adapter = None
-        
-        return self._adapter
 
     # =========================================================================
     # Poll Loop Lifecycle (TimeKeeper pattern)
@@ -404,145 +344,6 @@ class Aligner:
             argocd_app=app,
         )
 
-    async def configure_filter(self, instruction: str) -> Optional[FilterRule]:
-        """
-        Configure a filter rule from natural language instruction.
-        
-        Examples:
-        - "Ignore errors for 1 hour"
-        - "Ignore metrics from inventory-api for 30 minutes"
-        - "Stop filtering errors"
-        
-        Uses Gemini Flash (via LLM adapter) to parse the instruction into a FilterRule.
-        """
-        adapter = await self._get_adapter()
-        
-        if adapter is None:
-            # Fallback: simple parsing without AI
-            return self._parse_simple_filter(instruction)
-        
-        try:
-            prompt = f"""
-            Parse this filter instruction into JSON:
-            "{instruction}"
-            
-            Return ONLY valid JSON with these fields:
-            - name: string (description of the rule)
-            - ignore_errors: boolean (true if ignoring error rate)
-            - ignore_metrics: boolean (true if ignoring all metrics)
-            - duration_minutes: integer (how long the rule should last, 0 for permanent)
-            - service: string or null (specific service to apply to, or null for all)
-            
-            Example response:
-            {{"name": "Ignore errors for maintenance", "ignore_errors": true, "ignore_metrics": false, "duration_minutes": 60, "service": null}}
-            """
-            
-            response = await adapter.generate(
-                system_prompt="",
-                contents=prompt,
-                temperature=self.temperature,
-                max_output_tokens=int(os.getenv("LLM_MAX_TOKENS_ALIGNER", "10000")),
-                thinking_level=os.getenv("LLM_THINKING_ALIGNER") or "low",
-                cache_control="off",
-            )
-            from .llm import PROVIDER_VERTEX_GEMINI, record_token_usage
-            record_token_usage("aligner", response.usage, provider=PROVIDER_VERTEX_GEMINI)
-            
-            import json
-            raw = (response.text or "").strip()
-            if not raw:
-                logger.warning("Aligner LLM returned empty response for filter config")
-                return self._parse_simple_filter(instruction)
-            if raw.startswith("```"):
-                raw = raw.split("\n", 1)[1].rsplit("```", 1)[0].strip() if "\n" in raw else raw.strip("`").strip()
-            try:
-                data = json.loads(raw)
-            except json.JSONDecodeError as e:
-                logger.warning(f"Aligner LLM returned invalid JSON for filter config ({e}), falling back to simple parser")
-                return self._parse_simple_filter(instruction)
-            
-            until = None
-            if data.get("duration_minutes", 0) > 0:
-                until = time.time() + (data["duration_minutes"] * 60)
-            
-            rule = FilterRule(
-                name=data.get("name", instruction),
-                ignore_errors=data.get("ignore_errors", False),
-                ignore_metrics=data.get("ignore_metrics", False),
-                until=until,
-                service=data.get("service"),
-            )
-            
-            self.filter_rules.append(rule)
-            logger.info(f"Filter rule added: {rule.name}")
-            
-            return rule
-        
-        except Exception as e:
-            logger.error(f"Failed to parse filter instruction: {e}")
-            return None
-    
-    def _parse_simple_filter(self, instruction: str) -> Optional[FilterRule]:
-        """Simple fallback parsing without AI."""
-        instruction_lower = instruction.lower()
-        
-        # Parse duration
-        duration_minutes = 60  # Default 1 hour
-        if "30 min" in instruction_lower:
-            duration_minutes = 30
-        elif "1 hour" in instruction_lower or "1h" in instruction_lower:
-            duration_minutes = 60
-        elif "2 hour" in instruction_lower or "2h" in instruction_lower:
-            duration_minutes = 120
-        
-        # Parse what to ignore
-        ignore_errors = "error" in instruction_lower
-        ignore_metrics = "metric" in instruction_lower
-        
-        if not ignore_errors and not ignore_metrics:
-            return None
-        
-        until = time.time() + (duration_minutes * 60)
-        
-        rule = FilterRule(
-            name=instruction,
-            ignore_errors=ignore_errors,
-            ignore_metrics=ignore_metrics,
-            until=until,
-        )
-        
-        self.filter_rules.append(rule)
-        logger.info(f"Filter rule added (simple parse): {rule.name}")
-        
-        return rule
-    
-    def clear_expired_rules(self) -> int:
-        """Remove expired filter rules. Returns count of removed rules."""
-        original_count = len(self.filter_rules)
-        self.filter_rules = [r for r in self.filter_rules if r.is_active()]
-        removed = original_count - len(self.filter_rules)
-        
-        if removed > 0:
-            logger.info(f"Cleared {removed} expired filter rules")
-        
-        return removed
-    
-    def should_filter(self, service: str, is_error: bool = False) -> bool:
-        """Check if data should be filtered based on active rules."""
-        self.clear_expired_rules()
-        
-        for rule in self.filter_rules:
-            if not rule.applies_to(service):
-                continue
-            
-            if is_error and rule.ignore_errors:
-                return True
-            
-            if rule.ignore_metrics:
-                return True
-        
-        return False
-    
     async def handle_recovery(self, target: str, message: str, scope: str) -> None:
         """Handle a recovery signal from the observer.
 
@@ -852,18 +653,3 @@ class Aligner:
                 await self.blackboard.clear_escalation_flag(safe_service, scope="kargo")
             except Exception as ce:
                 logger.warning(f"Failed to clear escalation flag on Kargo recovery for {safe_service}: {ce}")
-
-    def get_active_rules(self) -> list[dict]:
-        """Get list of active filter rules."""
-        self.clear_expired_rules()
-        
-        return [
-            {
-                "name": rule.name,
-                "ignore_errors": rule.ignore_errors,
-                "ignore_metrics": rule.ignore_metrics,
-                "service": rule.service,
-                "expires_in_seconds": (rule.until - time.time()) if rule.until else None,
-            }
-            for rule in self.filter_rules
-        ]

@@ -34,7 +34,7 @@ import os
 import re
 from typing import TYPE_CHECKING
 
-from src.utils.jarvis_ack import is_jarvis_acknowledgment
+from src.utils.jarvis_ack import is_turn_jarvis_ack_or_wake
 from src.utils.pii_redaction import redact_secrets_only
 from src.utils.prompt_sanitize import (
     PROMPT_NAME_MAX_LEN,
@@ -482,6 +482,30 @@ def _compress_single_msg_parts(
     return None, 0
 
 
+def _synthetic_fr_closure_msg(model_parts: list[dict]) -> dict | None:
+    """Build a synthetic user functionResponse closure if ``model_parts`` carries FCs."""
+    fc_parts = [
+        fc for p in model_parts
+        if (fc := p.get("functionCall") or p.get("function_call"))
+    ]
+    if not fc_parts:
+        return None
+    return {
+        "role": "user",
+        "parts": [
+            {
+                "functionResponse": {
+                    "name": (
+                        fc.get("name") if isinstance(fc, dict) else getattr(fc, "name", None)
+                    ) or "tool",
+                    "response": {"result": "unknown -- synthetic completion"},
+                }
+            }
+            for fc in fc_parts
+        ],
+    }
+
+
 def compress_contents(
     contents: list[dict],
     max_tokens: int | None = None,
@@ -645,6 +669,7 @@ def compress_contents(
         notice_pos = max(0, min(adjusted_notice_pos, len(context_msg["parts"])))
 
         cleaned_kept: list[dict] = []
+        dropped_empty_after_last = False
         for km in kept:
             kparts = km.get("parts", [])
             if any(_is_skill_overlay_part(p) for p in kparts):
@@ -653,9 +678,44 @@ def compress_contents(
                     copied = dict(km)
                     copied["parts"] = filtered
                     cleaned_kept.append(copied)
+                    dropped_empty_after_last = False
+                else:
+                    dropped_empty_after_last = True
             else:
                 cleaned_kept.append(km)
-        kept = cleaned_kept
+                dropped_empty_after_last = False
+
+        # Dropping overlay-only user messages can expose consecutive model turns or
+        # leave a trailing model(FC) open before trailing_prompt_msg. Preserve strict
+        # alternation and FC/FR parity without mutating caller dicts in-place.
+        normalized_kept: list[dict] = []
+        for km in cleaned_kept:
+            if (
+                normalized_kept
+                and normalized_kept[-1].get("role") == "model"
+                and km.get("role") == "model"
+            ):
+                prev_parts = normalized_kept[-1].get("parts", [])
+                closure = _synthetic_fr_closure_msg(prev_parts)
+                if closure is not None:
+                    normalized_kept.append(closure)
+                    normalized_kept.append(km)
+                else:
+                    merged_prev = dict(normalized_kept[-1])
+                    merged_prev["parts"] = list(prev_parts) + list(km.get("parts", []))
+                    normalized_kept[-1] = merged_prev
+            else:
+                normalized_kept.append(km)
+
+        if (
+            dropped_empty_after_last
+            and normalized_kept
+            and normalized_kept[-1].get("role") == "model"
+        ):
+            closure = _synthetic_fr_closure_msg(normalized_kept[-1].get("parts", []))
+            if closure is not None:
+                normalized_kept.append(closure)
+        kept = normalized_kept
 
     total_pruned = prior_pruned + newly_pruned
     if total_pruned:
@@ -840,7 +900,7 @@ def turn_to_parts(
     elif turn.actor == "jarvis" and turn.action == "message":
         raw = turn.thoughts or turn.result or ""
         raw = strip_xml_fences(raw)
-        if is_jarvis_acknowledgment(raw):
+        if is_turn_jarvis_ack_or_wake(turn):
             text = f"[AGENT jarvis]: {raw}" if raw else "[AGENT jarvis]"
         elif "?" in raw or any(
             raw.lower().lstrip().startswith(prefix)

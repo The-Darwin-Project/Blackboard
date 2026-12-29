@@ -1,6 +1,6 @@
 # BlackBoard/src/agents/entity_extractor.py
 # @ai-rules:
-# 1. [Constraint]: Uses gemini-4-hydrogen with responseSchema (not prompt-based JSON).
+# 1. [Constraint]: Uses gemini-helium with responseSchema (not prompt-based JSON).
 # 2. [Pattern]: Fail-open. Returns empty KnowledgeGraphEntities on any error.
 # 3. [Constraint]: Entity types limited to Service, Event, Fix (narrow scope for Phase 1).
 # 4. [Gotcha]: Must handle events with no clear service (source=chat/slack) gracefully.
@@ -10,7 +10,7 @@
 Entity extraction for the Knowledge Graph.
 
 Extracts Service, Event, and Fix entities from archived event summaries
-using gemini-4-hydrogen with native structured output (responseSchema).
+using gemini-helium with native structured output (responseSchema).
 """
 from __future__ import annotations
 
@@ -40,7 +40,7 @@ def _canonicalize_fix_id(raw_id: str, eid: str) -> str:
 
 logger = logging.getLogger(__name__)
 
-KG_EXTRACTOR_MODEL = os.getenv("LLM_MODEL_KG_EXTRACTOR", "gemini-4-hydrogen")
+KG_EXTRACTOR_MODEL = os.getenv("LLM_MODEL_KG_EXTRACTOR", "gemini-helium")
 KG_EXTRACTOR_TIMEOUT = float(os.getenv("KG_EXTRACTOR_TIMEOUT", "30"))
 
 
@@ -148,7 +148,7 @@ async def extract_entities(
     service: str | None = None,
     event_id: str | None = None,
 ) -> KnowledgeGraphEntities:
-    """Extract entities from an event summary using gemini-4-hydrogen.
+    """Extract entities from an event summary using gemini-helium.
 
     `event_id` is the caller's authoritative event id (falls back to
     `event_summary['event_id']` when omitted). It is used both in the prompt
@@ -182,7 +182,8 @@ async def extract_entities(
             "response_mime_type": "application/json",
             "response_schema": _RESPONSE_SCHEMA,
         }
-        if "gemini-4" in (KG_EXTRACTOR_MODEL or "").lower():
+        from .llm import uses_gemini4_wire_protocol
+        if uses_gemini4_wire_protocol(KG_EXTRACTOR_MODEL):
             config_kwargs["thinking_config"] = types.ThinkingConfig(thinking_level="LOW")
 
         from .llm.raw_genai_meter import acquire_raw_genai, finalize_raw_genai, rollback_raw_genai
