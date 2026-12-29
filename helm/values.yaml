@@ -11,7 +11,7 @@ global:
 # =============================================================================
 image:
   repository: ghcr.io/the-darwin-project/blackboard
-  tag: "bf86608" # Updated by CI to commit SHA
+  tag: "205f72a" # Updated by CI to commit SHA
   pullPolicy: IfNotPresent
 replicaCount: 1
 terminationGracePeriodSeconds: 75
