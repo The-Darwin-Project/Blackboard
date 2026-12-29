@@ -271,7 +271,7 @@ async def handle_select_agent(
         thoughts=f"Routing to {agent_name}: {task}",
         selectedAgents=[agent_name],
         taskForAgent={"agent": agent_name, "instruction": task, "mode": mode, "effort": effort, "work_style": work_style},
-        response_parts=response_parts,
+        response_parts=response_parts if _THOUGHT_SIG_V2 else None,
     )
     await ctx.append_and_broadcast(event_id, turn)
     await ctx.emit_pulse(event_id, [(f"agent:{agent_name}", "agent")])

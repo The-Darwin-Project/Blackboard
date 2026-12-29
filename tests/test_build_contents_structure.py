@@ -2787,7 +2787,11 @@ class TestGeminiWireProtocolShaping:
         assert [c.role for c in merged] == ["model", "user"]
         assert [p.function_response.name for p in merged[1].parts] == ["tool_a", "tool_b"]
 
-        bridged = adapter._convert_structured(base + [{"role": "user", "parts": [{"text": "next"}]}])
+        bridge_base = [
+            {"role": "model", "parts": [_fc("tool_a")]},
+            {"role": "user", "parts": [first]},
+        ]
+        bridged = adapter._convert_structured(bridge_base + [{"role": "user", "parts": [{"text": "next"}]}])
         assert [c.role for c in bridged] == ["model", "user", "model", "user"]
         assert [p.function_response.name for p in bridged[1].parts] == ["tool_a"]
         assert bridged[2].parts[0].text == "Acknowledged."
@@ -4178,3 +4182,664 @@ class TestBrainContentsHygiene:
         import src.agents.brain as brain_mod
 
         assert not hasattr(brain_mod, "_CONTENT_BUDGET")
+
+
+# ---------------------------------------------------------------------------
+# VMER-3281 (T-1, T-3..T-8): V2-off FC/FR + <skill_overlay> + Helm wiring
+# ---------------------------------------------------------------------------
+
+def _vmer3281_skill_loader():
+    from pathlib import Path
+    from src.agents.brain_skill_loader import BrainSkillLoader
+
+    skills_dir = Path(__file__).resolve().parent.parent / "src" / "agents" / "brain_skills"
+    return BrainSkillLoader(str(skills_dir), include_generated_map=True)
+
+
+def _vmer3281_make_brain_with_skills():
+    brain = _make_brain_mock()
+    brain._skill_loader = _vmer3281_skill_loader()
+    return brain
+
+
+def _vmer3281_build_evt_4fb03ee3_shape() -> EventDocument:
+    """Layer 2 DSL: synthesize evt-4fb03ee3-shape multi-phase event with taskForAgent and FCs."""
+    turns: list[ConversationTurn] = [
+        _make_turn(turn=1, actor="user", action="message", thoughts="Pipeline stalled on payments"),
+        ConversationTurn(
+            turn=2,
+            actor="brain",
+            action="triage",
+            thoughts="Cynefin: COMPLICATED. Investigating pipeline stall.",
+            taskForAgent={"domain": "complicated"},
+            response_parts=[
+                {
+                    "functionCall": {"name": "classify_event", "args": {"domain": "complicated"}},
+                    "thought_signature": "c2lnX3RyaWFnZQ==",
+                }
+            ],
+        ),
+        ConversationTurn(
+            turn=3,
+            actor="brain",
+            action="tool_result",
+            waitingFor="classify_event",
+            evidence="Domain set: COMPLICATED. Classification registered.",
+            taskForAgent={"domain": "complicated"},
+            response_parts=[
+                {
+                    "functionCall": {"name": "classify_event", "args": {"domain": "complicated"}},
+                    "thought_signature": "c2lnX3RyaWFnZQ==",
+                }
+            ],
+        ),
+    ]
+    # Earlier heavy turns to trigger compress_contents pruning while keeping recent phase turns.
+    next_t = 4
+    for i in range(5):
+        turns.append(
+            _make_turn(
+                turn=next_t,
+                actor="brain",
+                action="response",
+                thoughts=f"Historical check {i}: " + ("H" * 10_000),
+            )
+        )
+        next_t += 1
+        turns.append(
+            _make_turn(
+                turn=next_t,
+                actor="user",
+                action="message",
+                thoughts=f"Historical ack {i}: " + ("U" * 10_000),
+            )
+        )
+        next_t += 1
+
+    turns.extend([
+        ConversationTurn(
+            turn=next_t,
+            actor="brain",
+            action="phase",
+            waitingFor="set_phase",
+            thoughts="Phase: DISPATCH. Moving to dispatch.",
+            taskForAgent={"phase": "dispatch"},
+            response_parts=[
+                {
+                    "functionCall": {"name": "set_phase", "args": {"phase": "dispatch"}},
+                    "thought_signature": "c2lnX2Rpc3BhdGNo",
+                }
+            ],
+        ),
+        ConversationTurn(
+            turn=next_t + 1,
+            actor="brain",
+            action="route",
+            waitingFor="select_agent",
+            thoughts="Routing to developer: inspect pipeline logs",
+            selectedAgents=["developer"],
+            taskForAgent={"agent": "developer", "instruction": "inspect pipeline logs"},
+            response_parts=[
+                {
+                    "functionCall": {
+                        "name": "select_agent",
+                        "args": {"agent_name": "developer", "task_instruction": "inspect pipeline logs"},
+                    },
+                    "thought_signature": "c2lnX3JvdXRl",
+                }
+            ],
+        ),
+        _make_turn(
+            turn=next_t + 2,
+            actor="developer",
+            action="execute",
+            result="PipelineRun stalled due to OOM in build step.",
+        ),
+        ConversationTurn(
+            turn=next_t + 3,
+            actor="brain",
+            action="phase",
+            waitingFor="set_phase",
+            thoughts="Phase: VERIFY. Confirming cluster state.",
+            taskForAgent={"phase": "verify"},
+            response_parts=[
+                {
+                    "functionCall": {"name": "set_phase", "args": {"phase": "verify"}},
+                    "thought_signature": "c2lnX3ZlcmlmeQ==",
+                }
+            ],
+        ),
+        ConversationTurn(
+            turn=next_t + 4,
+            actor="brain",
+            action="phase",
+            waitingFor="set_phase",
+            thoughts="Phase: ESCALATE. Escalating to service owner.",
+            taskForAgent={"phase": "escalate"},
+            response_parts=[
+                {
+                    "functionCall": {"name": "set_phase", "args": {"phase": "escalate"}},
+                    "thought_signature": "c2lnX2VzY2FsYXRl",
+                }
+            ],
+        ),
+        _make_turn(
+            turn=next_t + 5,
+            actor="user",
+            action="message",
+            thoughts="Any update on the escalation?",
+        ),
+    ])
+
+    ev = EventEvidence(
+        display_text="Pipeline stalled",
+        source_type="chat",
+        domain="complicated",
+        brain_domain="complicated",
+        severity="warning",
+    )
+    return EventDocument(
+        id="evt-4fb03ee3-replay",
+        source="chat",
+        status=EventStatus("active"),
+        brain_phase="escalate",
+        service="payments",
+        event=EventInput(
+            reason="Pipeline stalled",
+            evidence=ev,
+            timeDate="2026-01-01T00:00:00Z",
+        ),
+        conversation=turns,
+    )
+
+
+def _vmer3281_assert_contents_and_wire_fc_fr_parity(contents: list[dict], wire: list) -> None:
+    """Assert zero adjacent model turns and 1:1 FC/FR parity in both structured and wire shapes."""
+    for i in range(len(contents) - 1):
+        assert not (
+            contents[i].get("role") == "model" and contents[i + 1].get("role") == "model"
+        ), f"Adjacent model turns in contents at indices {i} and {i + 1}"
+
+    for i, msg in enumerate(contents):
+        if msg.get("role") == "model":
+            fc_count = sum(1 for p in msg.get("parts", []) if "functionCall" in p or "function_call" in p)
+            if fc_count > 0:
+                assert i + 1 < len(contents), f"Unclosed model FC at contents[{i}]"
+                nxt = contents[i + 1]
+                assert nxt.get("role") == "user", (
+                    f"model FC at contents[{i}] must be followed by user, got {nxt.get('role')!r}"
+                )
+                fr_count = sum(1 for p in nxt.get("parts", []) if "functionResponse" in p or "function_response" in p)
+                assert fr_count == fc_count, (
+                    f"contents[{i}] FC count ({fc_count}) != contents[{i + 1}] FR count ({fr_count})"
+                )
+
+    for i in range(len(wire) - 1):
+        assert wire[i].role != wire[i + 1].role, (
+            f"Adjacent wire role {wire[i].role!r} at indices {i} and {i + 1}"
+        )
+
+    for i, msg in enumerate(wire):
+        if msg.role == "model":
+            fc_parts = [p for p in (msg.parts or []) if getattr(p, "function_call", None) is not None]
+            if fc_parts:
+                assert i + 1 < len(wire), f"Unclosed model function_call at wire[{i}]"
+                nxt = wire[i + 1]
+                assert nxt.role == "user", (
+                    f"wire[{i}] model FC must be followed by user, got {nxt.role!r}"
+                )
+                fr_parts = [p for p in (nxt.parts or []) if getattr(p, "function_response", None) is not None]
+                assert len(fr_parts) == len(fc_parts), (
+                    f"wire[{i}] function_call count ({len(fc_parts)}) != wire[{i + 1}] function_response count ({len(fr_parts)})"
+                )
+
+
+def _vmer3281_render_helm_brain_env(*extra_args: str) -> dict[str, str]:
+    """Layer 3 driver: invoke `helm template darwin-blackboard helm/ -s templates/deployment.yaml`."""
+    import subprocess
+    from pathlib import Path
+    import yaml
+
+    repo_root = Path(__file__).resolve().parent.parent
+    cmd = ["helm", "template", "darwin-blackboard", "helm/", "-s", "templates/deployment.yaml", *extra_args]
+    proc = subprocess.run(cmd, cwd=str(repo_root), capture_output=True, text=True, timeout=30)
+    assert proc.returncode == 0, f"helm template failed: {proc.stderr}"
+    docs = list(yaml.safe_load_all(proc.stdout))
+    deployment_doc = next(
+        (
+            d for d in docs
+            if d and d.get("kind") == "Deployment" and d.get("metadata", {}).get("name") == "darwin-blackboard-brain"
+        ),
+        None,
+    )
+    assert deployment_doc is not None, "Deployment 'darwin-blackboard-brain' not found in helm template output"
+    containers = deployment_doc.get("spec", {}).get("template", {}).get("spec", {}).get("containers", [])
+    brain_container = next((c for c in containers if c.get("name") == "brain"), None)
+    assert brain_container is not None, "Container 'brain' not found in Deployment 'darwin-blackboard-brain'"
+    return {item["name"]: str(item.get("value", "")) for item in brain_container.get("env", []) if "name" in item}
+
+
+class TestVmer3281FcFrSkillOverlayAndHelm:
+    """VMER-3281 executable specifications (T-1, T-3..T-8)."""
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("v2", [False, True], ids=["v2-off", "v2-on"])
+    async def test_t1_evt_4fb03ee3_multi_phase_replay_and_prune_preserves_fc_fr_parity(self, v2: bool):
+        """T-1: Given an evt-4fb03ee3-shape multi-phase event (dispatch, verify, escalate) with
+        taskForAgent metadata, stored functionCall response_parts, and real BrainSkillLoader,
+        When Brain._build_contents() builds and prunes contents across a user follow-up turn
+        and converts via GeminiAdapter._convert_structured() under V2=False and V2=True,
+        Then zero adjacent model turns occur and every model FC turn is matched 1:1 with user FR."""
+        event = _vmer3281_build_evt_4fb03ee3_shape()
+        brain = _vmer3281_make_brain_with_skills()
+        cache: dict = {}
+
+        with patch("src.agents.brain._THOUGHT_SIG_V2", v2), \
+             patch("src.agents.context_parts._CONTENT_BUDGET", 22_000), \
+             patch("src.agents.context_parts._TAIL_BUDGET", 10_000):
+            contents = await Brain._build_contents(brain, event, context_cache=cache)
+
+        assert cache.get("_newly_pruned", 0) > 0, "Precondition: pruning must exercise compress_contents"
+        wire = _gemini_adapter()._convert_structured(contents)
+        _vmer3281_assert_contents_and_wire_fc_fr_parity(contents, wire)
+
+    @pytest.mark.asyncio
+    async def test_t3_v2_off_set_phase_closes_fc_before_skill_overlay_using_current_turn(self):
+        """T-3: Given a set_phase turn carrying functionCall + taskForAgent={'phase': 'dispatch'}
+        under _THOUGHT_SIG_V2=False with real BrainSkillLoader preceded by an earlier turn,
+        When _build_contents() replays the turns,
+        Then set_phase's functionCall is closed with synthetic user:functionResponse BEFORE
+        <skill_overlay> is appended, using the current set_phase turn (not stale _last_emitted_idx)."""
+        conversation = [
+            _make_turn(turn=1, actor="user", action="message", thoughts="Investigate pod crash"),
+            _make_turn(
+                turn=2,
+                actor="brain",
+                action="triage",
+                waitingFor="classify_event",
+                thoughts="PRIOR_TURN_STALE_THOUGHTS",
+                evidence="PRIOR_TURN_STALE_EVIDENCE",
+            ),
+            ConversationTurn(
+                turn=3,
+                actor="brain",
+                action="phase",
+                waitingFor="set_phase",
+                thoughts="Phase: DISPATCH. Current dispatch phase reasoning.",
+                taskForAgent={"phase": "dispatch"},
+                response_parts=[
+                    {
+                        "functionCall": {"name": "set_phase", "args": {"phase": "dispatch"}},
+                        "thought_signature": "c2lnX3NldF9waGFzZQ==",
+                    }
+                ],
+            ),
+        ]
+        event = _make_event(brain_phase="dispatch", conversation=conversation)
+        brain = _vmer3281_make_brain_with_skills()
+
+        with patch("src.agents.brain._THOUGHT_SIG_V2", False):
+            contents = await Brain._build_contents(brain, event)
+
+        fc_idx = next(
+            (
+                i for i, m in enumerate(contents)
+                if m.get("role") == "model"
+                and any(
+                    p.get("functionCall", {}).get("name") == "set_phase"
+                    for p in m.get("parts", [])
+                )
+            ),
+            None,
+        )
+        assert fc_idx is not None, "Expected model:functionCall(set_phase) in contents"
+        assert fc_idx + 1 < len(contents), "Expected user turn immediately after model:FC(set_phase)"
+        next_msg = contents[fc_idx + 1]
+        assert next_msg.get("role") == "user"
+
+        parts = next_msg.get("parts", [])
+        fr_pos = next((pi for pi, p in enumerate(parts) if "functionResponse" in p), None)
+        assert fr_pos is not None, (
+            "Synthetic user:functionResponse must close set_phase FC before <skill_overlay>"
+        )
+        fr_obj = parts[fr_pos]["functionResponse"]
+        assert fr_obj["name"] == "set_phase"
+        fr_result = fr_obj["response"]["result"]
+        assert "Current dispatch phase reasoning" in fr_result
+        assert "PRIOR_TURN_STALE_THOUGHTS" not in fr_result
+        assert "PRIOR_TURN_STALE_EVIDENCE" not in fr_result
+
+        overlay_pos = next(
+            (
+                pi for pi, p in enumerate(parts)
+                if "<skill_overlay>" in str(p.get("text", ""))
+            ),
+            None,
+        )
+        assert overlay_pos is not None, "Expected <skill_overlay> for newly entered dispatch phase"
+        assert fr_pos < overlay_pos, "functionResponse must appear BEFORE <skill_overlay>"
+
+    @pytest.mark.asyncio
+    async def test_t4_v2_on_classify_event_triage_and_nudge_pair_without_safety_net(self, caplog):
+        """T-4: Given _THOUGHT_SIG_V2=True and a classify_event triage turn followed by its
+        tool_result nudge turn,
+        When _build_contents() replays both turns,
+        Then triage's functionCall pairs directly with nudge's functionResponse with zero safety-net warnings."""
+        import logging
+
+        fc_parts = [
+            {
+                "functionCall": {"name": "classify_event", "args": {"domain": "complicated"}},
+                "thought_signature": "c2lnX2NsYXNzaWZ5",
+            }
+        ]
+        conversation = [
+            _make_turn(turn=1, actor="user", action="message", thoughts="Pod crashlooping"),
+            ConversationTurn(
+                turn=2,
+                actor="brain",
+                action="triage",
+                thoughts="Cynefin: COMPLICATED. Checking crashloop.",
+                taskForAgent={"domain": "complicated"},
+                response_parts=fc_parts,
+            ),
+            ConversationTurn(
+                turn=3,
+                actor="brain",
+                action="tool_result",
+                waitingFor="classify_event",
+                evidence="Domain set: COMPLICATED. Classification registered. Proceed.",
+                taskForAgent={"domain": "complicated"},
+                response_parts=fc_parts,
+            ),
+        ]
+        event = _make_event(brain_phase="triage", conversation=conversation)
+        brain = _vmer3281_make_brain_with_skills()
+
+        with caplog.at_level(logging.WARNING, logger="darwin.brain"), \
+             patch("src.agents.brain._THOUGHT_SIG_V2", True):
+            contents = await Brain._build_contents(brain, event)
+
+        fc_msgs = [
+            (i, m) for i, m in enumerate(contents)
+            if m.get("role") == "model" and any("functionCall" in p for p in m.get("parts", []))
+        ]
+        assert len(fc_msgs) == 1, f"Expected single model:FC for triage/nudge pair, got {len(fc_msgs)}"
+        fc_idx = fc_msgs[0][0]
+        assert fc_idx + 1 < len(contents)
+        fr_msg = contents[fc_idx + 1]
+        assert fr_msg["role"] == "user"
+        fr_parts = [p for p in fr_msg.get("parts", []) if "functionResponse" in p]
+        assert len(fr_parts) == 1
+        assert fr_parts[0]["functionResponse"]["name"] == "classify_event"
+        assert "Domain set: COMPLICATED" in fr_parts[0]["functionResponse"]["response"]["result"]
+        assert not any("safety net" in r.getMessage().lower() for r in caplog.records), (
+            f"Unexpected safety-net warning: {[r.getMessage() for r in caplog.records]}"
+        )
+
+    @pytest.mark.parametrize("case", ["fc-overlay-fc", "text-overlay-text", "overlay-at-kept-end"])
+    def test_t5_compress_contents_overlay_strip_preserves_alternation_and_idempotence(self, case: str):
+        """T-5: Given pruned conversation containing [model_A, user(<skill_overlay>), model_B, ...],
+        When compress_contents() strips <skill_overlay> during pruning (newly_pruned > 0),
+        Then zero consecutive model turns remain, model_A(FC) is closed cleanly before model_B(FC),
+        and calling compress_contents() a second time is idempotent."""
+        from src.agents.context_parts import compress_contents
+
+        contents: list[dict] = [{"role": "user", "parts": [{"text": "EVENT HEADER"}]}]
+        for i in range(6):
+            contents.append({"role": "model", "parts": [{"text": f"Old model {i} " + ("M" * 6000)}]})
+            contents.append({"role": "user", "parts": [{"text": f"Old user {i} " + ("U" * 6000)}]})
+
+        if case == "fc-overlay-fc":
+            contents.extend([
+                {
+                    "role": "model",
+                    "parts": [{"functionCall": {"name": "set_phase", "args": {"phase": "dispatch"}}}],
+                },
+                {
+                    "role": "user",
+                    "parts": [{"text": "<skill_overlay>\ndispatch skills\n</skill_overlay>"}],
+                },
+                {
+                    "role": "model",
+                    "parts": [{"functionCall": {"name": "select_agent", "args": {"agent_name": "developer"}}}],
+                },
+                {
+                    "role": "user",
+                    "parts": [{"functionResponse": {"name": "select_agent", "response": {"result": "routed"}}}],
+                },
+            ])
+        elif case == "overlay-at-kept-end":
+            contents.extend([
+                {
+                    "role": "model",
+                    "parts": [{"functionCall": {"name": "set_phase", "args": {"phase": "dispatch"}}}],
+                },
+                {
+                    "role": "user",
+                    "parts": [{"text": "<skill_overlay>\ndispatch skills\n</skill_overlay>"}],
+                },
+                {
+                    "role": "user",
+                    "parts": [{"text": "<event_state>\nphase=dispatch\n</event_state>"}],
+                },
+            ])
+        else:
+            contents.extend([
+                {"role": "model", "parts": [{"text": "First model thought"}]},
+                {"role": "user", "parts": [{"text": "<skill_overlay>\ndispatch skills\n</skill_overlay>"}]},
+                {"role": "model", "parts": [{"text": "Second model thought"}]},
+                {"role": "user", "parts": [{"text": "<event_state>\nphase=dispatch\n</event_state>"}]},
+            ])
+
+        active_overlay = "<skill_overlay>\nactive phase skills\n</skill_overlay>"
+        out1, pruned1 = compress_contents(
+            contents, max_tokens=5000, tail_budget=3000, active_overlay=active_overlay
+        )
+        assert pruned1 > 0, "Precondition: pruning must run"
+
+        for i in range(len(out1) - 1):
+            assert not (
+                out1[i]["role"] == "model" and out1[i + 1]["role"] == "model"
+            ), f"Adjacent model turns left after overlay stripping at {i} and {i + 1}"
+
+        if case == "fc-overlay-fc":
+            model_a_idx = next(
+                i for i, m in enumerate(out1)
+                if m["role"] == "model"
+                and any(p.get("functionCall", {}).get("name") == "set_phase" for p in m.get("parts", []))
+            )
+            assert model_a_idx + 1 < len(out1)
+            assert out1[model_a_idx + 1]["role"] == "user"
+            assert any(
+                p.get("functionResponse", {}).get("name") == "set_phase"
+                for p in out1[model_a_idx + 1].get("parts", [])
+            ), "model_A(FC) must be closed with user:functionResponse before model_B(FC)"
+
+            total_fc = sum(sum(1 for p in m.get("parts", []) if "functionCall" in p) for m in out1)
+            total_fr = sum(sum(1 for p in m.get("parts", []) if "functionResponse" in p) for m in out1)
+            assert total_fc == total_fr == 2
+        elif case == "overlay-at-kept-end":
+            model_a_idx = next(
+                i for i, m in enumerate(out1)
+                if m["role"] == "model"
+                and any(p.get("functionCall", {}).get("name") == "set_phase" for p in m.get("parts", []))
+            )
+            assert model_a_idx + 1 < len(out1)
+            closure_turn = out1[model_a_idx + 1]
+            assert closure_turn["role"] == "user"
+            assert any(
+                p.get("functionResponse", {}).get("name") == "set_phase"
+                for p in closure_turn.get("parts", [])
+            ), "model_A(FC) must be closed with user:functionResponse"
+            
+            assert model_a_idx + 2 < len(out1)
+            event_state_turn = out1[model_a_idx + 2]
+            assert event_state_turn["role"] == "user"
+            assert any(
+                "<event_state>" in p.get("text", "")
+                for p in event_state_turn.get("parts", [])
+            ), "synthetic closure must come before the trailing <event_state> user turn"
+
+            total_fc = sum(sum(1 for p in m.get("parts", []) if "functionCall" in p) for m in out1)
+            total_fr = sum(sum(1 for p in m.get("parts", []) if "functionResponse" in p) for m in out1)
+            assert total_fc == total_fr == 1
+        else:
+            joined = _all_text(out1)
+            assert "First model thought" in joined
+            assert "Second model thought" in joined
+
+        out2, pruned2 = compress_contents(
+            out1, max_tokens=5000, tail_budget=3000, active_overlay=active_overlay
+        )
+        assert pruned2 == 0
+        assert out2 == out1
+
+    @pytest.mark.parametrize(
+        "malformed_contents",
+        [
+            pytest.param(
+                [
+                    {"role": "user", "parts": [{"text": "hi"}]},
+                    {"role": "model", "parts": [_fc("t1")]},
+                    {"role": "user", "parts": [{"text": "next"}]},
+                ],
+                id="mid-fc-followed-by-user-text",
+            ),
+            pytest.param(
+                [
+                    {"role": "user", "parts": [{"text": "hi"}]},
+                    {"role": "model", "parts": [_fc("t1"), _fc("t2")]},
+                    {"role": "user", "parts": [_fr_camel("t1", result="ok")]},
+                    {"role": "user", "parts": [{"text": "next"}]},
+                ],
+                id="partial-fr-followed-by-user-text",
+            ),
+            pytest.param(
+                [
+                    {"role": "user", "parts": [{"text": "hi"}]},
+                    {"role": "model", "parts": [_fc("t1"), _fc("t2")]},
+                    {"role": "user", "parts": [_fr_camel("t1", result="ok")]},
+                    {"role": "model", "parts": [{"text": "follow up"}]},
+                    {"role": "user", "parts": [{"text": "end"}]},
+                ],
+                id="partial-fr-followed-by-model",
+            ),
+            pytest.param(
+                [
+                    {"role": "user", "parts": [{"text": "hi"}]},
+                    {"role": "model", "parts": [_fc("t1")]},
+                    {"role": "model", "parts": [_fc("t2")]},
+                    {"role": "user", "parts": [_fr_camel("t2", result="ok")]},
+                ],
+                id="consecutive-model-fcs",
+            ),
+            pytest.param(
+                [
+                    {"role": "user", "parts": [{"text": "hi"}]},
+                    {"role": "model", "parts": [_fc("t1"), _fc("t2")]},
+                    {"role": "user", "parts": [_fr_camel("wrong_tool", result="ok")]},
+                    {"role": "user", "parts": [{"text": "next"}]},
+                ],
+                id="mismatched-fr-name",
+            ),
+        ],
+    )
+    def test_t6_gemini_convert_structured_repairs_mid_history_fc_fr_mismatch(
+        self, malformed_contents: list[dict], caplog
+    ):
+        """T-6: Given malformed mid-history FC/FR shapes,
+        When GeminiAdapter._convert_structured() converts them,
+        Then every model turn with function_call parts is immediately followed by a user turn
+        with equal-count function_response parts (synthetic 'unknown -- synthetic completion')
+        and a WARNING log is emitted."""
+        import logging
+
+        with caplog.at_level(logging.WARNING, logger="src.agents.llm.gemini_client"):
+            wire = _gemini_adapter()._convert_structured(malformed_contents)
+
+        assert any(r.levelno == logging.WARNING for r in caplog.records), (
+            "Expected WARNING log on mid-history FC/FR repair"
+        )
+        for i in range(len(wire) - 1):
+            assert wire[i].role != wire[i + 1].role, f"Adjacent {wire[i].role!r} at wire[{i}..{i + 1}]"
+
+        synthetic_results: list[str] = []
+        for i, msg in enumerate(wire):
+            if msg.role == "model":
+                fcs = [p for p in (msg.parts or []) if getattr(p, "function_call", None) is not None]
+                if fcs:
+                    assert i + 1 < len(wire)
+                    nxt = wire[i + 1]
+                    assert nxt.role == "user"
+                    frs = [p for p in (nxt.parts or []) if getattr(p, "function_response", None) is not None]
+                    assert len(frs) == len(fcs), (
+                        f"wire[{i}] FC count ({len(fcs)}) != wire[{i + 1}] FR count ({len(frs)})"
+                    )
+                    for fr in frs:
+                        res = (fr.function_response.response or {}).get("result")
+                        if res == "unknown -- synthetic completion":
+                            synthetic_results.append(res)
+        assert synthetic_results, "Expected at least one synthetic FR ('unknown -- synthetic completion')"
+
+    def test_t7_gemini_convert_structured_preserves_valid_wire_shapes_without_warnings(self, caplog):
+        """T-7: Given valid parallel FC/FR merges, standalone user(FR), and valid multi-turn V2=True
+        histories,
+        When GeminiAdapter._convert_structured() converts them,
+        Then zero synthetic FRs are injected, zero WARNING logs are emitted, and wire output is unchanged."""
+        import logging
+
+        parallel_contents = [
+            {"role": "model", "parts": [_fc("tool_a"), _fc("tool_b")]},
+            {"role": "user", "parts": [_fr_camel("tool_a", result="a")]},
+            {"role": "user", "parts": [_fr_camel("tool_b", result="b")]},
+        ]
+        standalone_fr_contents = [
+            {"role": "user", "parts": [{"text": "hello"}]},
+            {"role": "user", "parts": [_fr_snake("t9", result="r9")]},
+        ]
+        multi_turn_v2_contents = [
+            {"role": "user", "parts": [{"text": "start"}]},
+            {"role": "model", "parts": [_fc("classify_event", domain="clear")]},
+            {"role": "user", "parts": [_fr_camel("classify_event", result="Domain: CLEAR")]},
+            {"role": "model", "parts": [{"text": "Classified as clear."}]},
+            {"role": "user", "parts": [{"text": "next"}]},
+        ]
+
+        adapter = _gemini_adapter()
+        with caplog.at_level(logging.WARNING, logger="src.agents.llm.gemini_client"):
+            w_parallel = adapter._convert_structured(parallel_contents)
+            w_standalone = adapter._convert_structured(standalone_fr_contents)
+            w_multi = adapter._convert_structured(multi_turn_v2_contents)
+
+        assert not [r for r in caplog.records if r.levelno >= logging.WARNING], (
+            f"Unexpected WARNINGs on valid wire shapes: {[r.getMessage() for r in caplog.records]}"
+        )
+        assert [c.role for c in w_parallel] == ["model", "user"]
+        assert [p.function_response.name for p in w_parallel[1].parts] == ["tool_a", "tool_b"]
+
+        assert [c.role for c in w_standalone] == ["user", "model", "user"]
+        assert w_standalone[1].parts[0].text == "Acknowledged."
+        assert w_standalone[2].parts[0].function_response.name == "t9"
+
+        assert [c.role for c in w_multi] == ["user", "model", "user", "model", "user"]
+        for wire in (w_parallel, w_standalone, w_multi):
+            for msg in wire:
+                for p in msg.parts or []:
+                    fr = getattr(p, "function_response", None)
+                    if fr is not None:
+                        assert (fr.response or {}).get("result") != "unknown -- synthetic completion"
+
+    def test_t8_helm_renders_brain_thought_sig_v2_default_true_and_rollback_false(self):
+        """T-8: Given the Blackboard Helm chart,
+        When rendered with default values and with --set-string brain.thoughtSigV2=false,
+        Then darwin-blackboard-brain renders BRAIN_THOUGHT_SIG_V2='true' by default and 'false' on rollback."""
+        default_env = _vmer3281_render_helm_brain_env()
+        assert default_env.get("BRAIN_THOUGHT_SIG_V2") == "true", (
+            f"Expected default BRAIN_THOUGHT_SIG_V2='true', got {default_env.get('BRAIN_THOUGHT_SIG_V2')!r}"
+        )
+
+        rollback_env = _vmer3281_render_helm_brain_env("--set-string", "brain.thoughtSigV2=false")
+        assert rollback_env.get("BRAIN_THOUGHT_SIG_V2") == "false", (
+            f"Expected rollback BRAIN_THOUGHT_SIG_V2='false', got {rollback_env.get('BRAIN_THOUGHT_SIG_V2')!r}"
+        )

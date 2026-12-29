@@ -5698,6 +5698,11 @@ class Brain:
                         loader, [(turn, single_fc_part)], seen_domains, seen_phases, anchored_paths,
                     )
                     if single_overlay is not None:
+                        if contents and contents[-1]["role"] == "model":
+                            close_fc_fn(
+                                contents, event, idx,
+                                context_label="Intermediate FC safety net",
+                            )
                         if contents[-1]["role"] == "user":
                             contents[-1]["parts"].append(single_overlay)
                         else:
