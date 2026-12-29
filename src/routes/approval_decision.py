@@ -7,7 +7,7 @@ from __future__ import annotations
 import logging
 from typing import TYPE_CHECKING
 from redis.exceptions import WatchError
-from ..auth import UserContext, can_approve_event, resolve_approval_identity
+from ..auth import UserContext, can_approve_event, resolve_approval_identity, warm_approval_target_binding
 from ..models import EventStatus, WRITE_IN_OPTION_ID
 from ..state.approval_ops import synthesize_default_options
 from ..utils import vcs_approval as _vcs_approval
@@ -30,6 +30,7 @@ async def execute_approval_decision(*, blackboard: "BlackboardState | EventRepos
     event = await blackboard.get_event(event_id)
     if not event: return ApprovalDecisionOutcome(kind="not_found", message=f"Event {event_id} not found")
     if auth_enabled and not user.email: return ApprovalDecisionOutcome(kind="auth_rejected", message="Authentication required")
+    if auth_enabled: await warm_approval_target_binding(event)
     if not can_approve_event(user, event, auth_enabled):
         logger.warning("Forbidden approval decision attempt on %s by %s (source=%s)", event_id, user.email or user.user_id, source)
         return ApprovalDecisionOutcome(kind="auth_rejected", message="Insufficient permissions")

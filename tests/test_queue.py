@@ -3428,7 +3428,10 @@ class TestLegacyQueueApprovalCategoryRegressions:
         """C2-1/C2-2: Legacy POST /queue/{id}/approve (pending_approval=None) on an event with stale
         approved_category='operational' stamps approved_category='git_merge' when live mr_sha is resolved
         and approved_category=None when live mr_sha is None."""
+        from src.models import EventStatus
+
         event = _make_event_document("evt-leg-app-cat")
+        event.status = EventStatus.WAITING_APPROVAL
         event.pending_approval = None
         event.approved_category = "operational"
         if live_result[1] is not None:
@@ -3452,3 +3455,118 @@ class TestLegacyQueueApprovalCategoryRegressions:
         stamp_kwargs = mock_bb.stamp_event.call_args.kwargs
         assert "approved_category" in stamp_kwargs
         assert stamp_kwargs["approved_category"] == expected_category
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("case", ["legacy_stamped_active", "resolved_turn_active"])
+    async def test_repeat_approve_on_active_already_resolved_event_rejected_with_409(self, case):
+        """Given an ACTIVE event with pending_approval=None that was already resolved
+        (either via approved_by/approved_category or a resolved request_approval turn)
+        When POST /queue/{id}/approve is called
+        Then it returns HTTP 409 with code='not_waiting' and never calls stamp_event or append_turn."""
+        from src.models import ApprovalResolution, ConversationTurn, EventStatus
+
+        event = _make_event_document(f"evt-rep-app-{case}")
+        event.status = EventStatus.ACTIVE
+        event.pending_approval = None
+        if case == "legacy_stamped_active":
+            event.approved_by = "alice@redhat.com"
+            event.approved_category = "operational"
+        else:
+            event.conversation = [
+                ConversationTurn(
+                    turn=1,
+                    actor="brain",
+                    action="request_approval",
+                    pendingApproval=False,
+                    approval_id="apv-prev",
+                    approval_resolution=ApprovalResolution(
+                        approval_id="apv-prev",
+                        outcome="option",
+                        option_id="opt_approve",
+                        option_label="Approve",
+                        effect="approve",
+                        resolved_by="alice@redhat.com",
+                        resolved_at=1700000000.0,
+                        category="operational",
+                    ),
+                )
+            ]
+
+        mock_bb = AsyncMock()
+        mock_bb.get_event = AsyncMock(return_value=event)
+        mock_bb.stamp_event = AsyncMock(return_value=True)
+        mock_bb.append_turn = AsyncMock(return_value=1)
+
+        mock_brain = MagicMock()
+        mock_brain.clear_waiting = MagicMock()
+        mock_brain.resume_if_parked = AsyncMock(return_value=True)
+        mock_brain.enqueue_for_processing = MagicMock(return_value=True)
+
+        with patch("src.routes.queue.resolve_live_head_sha", AsyncMock(return_value=(None, None))):
+            resp = await _post_with_mocked_deps(f"/queue/{event.id}/approve", mock_bb, mock_brain)
+
+        assert resp.status_code == 409
+        assert resp.json()["code"] == "not_waiting"
+        mock_bb.stamp_event.assert_not_awaited()
+        mock_bb.append_turn.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("case", ["legacy_stamped_active", "resolved_turn_active"])
+    async def test_ws_repeat_approve_on_active_already_resolved_event_rejected(self, case):
+        """Given an ACTIVE event with pending_approval=None that was already resolved
+        When DashboardWSAdapter._handle_approve runs
+        Then it sends {type:'error', kind:'not_waiting', event_id} and never calls stamp_event or append_turn."""
+        from src.adapters.dashboard_ws import DashboardWSAdapter
+        from src.models import ApprovalResolution, ConversationTurn, EventStatus
+
+        event = _make_event_document(f"evt-ws-rep-{case}")
+        event.status = EventStatus.ACTIVE
+        event.pending_approval = None
+        if case == "legacy_stamped_active":
+            event.approved_by = "alice@redhat.com"
+            event.approved_category = "operational"
+        else:
+            event.conversation = [
+                ConversationTurn(
+                    turn=1,
+                    actor="brain",
+                    action="request_approval",
+                    pendingApproval=False,
+                    approval_id="apv-prev",
+                    approval_resolution=ApprovalResolution(
+                        approval_id="apv-prev",
+                        outcome="option",
+                        option_id="opt_approve",
+                        option_label="Approve",
+                        effect="approve",
+                        resolved_by="alice@redhat.com",
+                        resolved_at=1700000000.0,
+                        category="operational",
+                    ),
+                )
+            ]
+
+        mock_bb = AsyncMock()
+        mock_bb.get_event = AsyncMock(return_value=event)
+        mock_bb.stamp_event = AsyncMock(return_value=True)
+        mock_bb.append_turn = AsyncMock(return_value=1)
+
+        mock_brain = MagicMock()
+        mock_brain.clear_waiting = MagicMock()
+        mock_brain.resume_if_parked = AsyncMock(return_value=True)
+        mock_brain.enqueue_for_processing = MagicMock(return_value=True)
+
+        adapter = DashboardWSAdapter(brain=mock_brain, blackboard=mock_bb, auth_enabled=False)
+        ws = AsyncMock()
+        user = MagicMock(email="alice@redhat.com", label="Alice", roles=[])
+
+        with patch("src.adapters.dashboard_ws.resolve_live_head_sha", AsyncMock(return_value=(None, None))):
+            await adapter._handle_approve(ws, {"event_id": event.id}, user)
+
+        ws.send_json.assert_awaited_once()
+        sent = ws.send_json.call_args.args[0]
+        assert sent["type"] == "error"
+        assert sent["kind"] == "not_waiting"
+        assert sent["event_id"] == event.id
+        mock_bb.stamp_event.assert_not_awaited()
+        mock_bb.append_turn.assert_not_awaited()

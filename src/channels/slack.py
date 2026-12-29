@@ -292,7 +292,7 @@ class SlackChannel:
         """
         from ..auth import (
             get_user_from_slack, can_approve_event, resolve_approval_identity,
-            DEX_ENABLED, TRUSTED_PROXY_ENABLED,
+            warm_approval_target_binding, DEX_ENABLED, TRUSTED_PROXY_ENABLED,
         )
         from ..slack_gate import _mask_email
 
@@ -342,7 +342,10 @@ class SlackChannel:
             user_ctx = principal
         else:
             user_ctx = get_user_from_slack(user, display_name, email_str, roles=maintainer_roles)
-            authorized = can_approve_event(user_ctx, event_doc, auth_enabled=bool(DEX_ENABLED or TRUSTED_PROXY_ENABLED))
+            _slack_auth = bool(DEX_ENABLED or TRUSTED_PROXY_ENABLED)
+            if _slack_auth:
+                await warm_approval_target_binding(event_doc)
+            authorized = can_approve_event(user_ctx, event_doc, auth_enabled=_slack_auth)
         if not authorized:
             logger.warning(f"Slack {verb} forbidden on {event_id} by {user} ({_mask_email(email_str)})")
             noun = "approve" if verb == "approve" else "reject"
@@ -487,7 +490,7 @@ class SlackChannel:
         message_ts: str | None = None,
         decision: Any = None,
     ) -> None:
-        from ..utils.vcs_approval import check_approval_sha_drift, resolve_live_head_sha
+        from ..utils.vcs_approval import check_approval_sha_drift, is_already_resolved_non_waiting, resolve_live_head_sha
 
         if decision is None:
             decision = await self._authorize_plan_decision(
@@ -507,6 +510,17 @@ class SlackChannel:
                 message_ts=message_ts,
                 decision=decision,
             )
+            return
+        if is_already_resolved_non_waiting(decision.event_doc):
+            try:
+                await client.chat_postEphemeral(
+                    channel=channel,
+                    user=user,
+                    thread_ts=thread_ts,
+                    text="This approval request has already been resolved or closed.",
+                )
+            except Exception:
+                pass
             return
         event_doc = decision.event_doc
         email_str = decision.email

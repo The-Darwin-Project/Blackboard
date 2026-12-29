@@ -1864,3 +1864,77 @@ class TestVcsTargetReviewRegressions:
         assert parse_vcs_target_url("https://[abc") is None
         assert parse_github_pr_url("https://[abc/org/repo/pull/1") is None
         assert parse_vcs_target_url("https://[::1]/org/repo/pull/1") is None
+
+    def test_m3_build_approval_binding_drops_foreign_and_canonicalizes_github_urls(self):
+        """M3: build_approval_binding drops unparsed/foreign target_url values (to None)
+        and canonicalizes valid non-canonical GitHub PR URLs."""
+        from src.models import EventDocument, EventEvidence, EventInput, PendingApproval
+        from src.utils.vcs_target import build_approval_binding
+
+        # (a) Foreign github_context.pr_url -> target_url is None
+        ev_foreign_ctx = EventDocument(
+            id="evt-m3-a",
+            source="headhunter",
+            service="org/repo",
+            event=EventInput(
+                reason="merge pr",
+                evidence=EventEvidence(
+                    display_text="gh",
+                    source_type="headhunter",
+                    github_context={
+                        "owner": "org",
+                        "repo": "repo",
+                        "pr_number": 5,
+                        "pr_url": "https://evil.example/org/repo/pull/5",
+                    },
+                ),
+            ),
+            approval_requested_sha=SHA,
+        )
+        assert build_approval_binding(ev_foreign_ctx)["vcs"]["target_url"] is None
+
+        # (b) Foreign pending_approval.target_url even with target_platform/repo/mr_id -> target_url is None
+        ev_foreign_pending = EventDocument(
+            id="evt-m3-b",
+            source="chat",
+            service="org/repo",
+            event=EventInput(
+                reason="merge pr",
+                evidence=EventEvidence(display_text="chat", source_type="chat"),
+            ),
+            approval_requested_sha=SHA,
+            pending_approval=PendingApproval(
+                approval_id="apv-m3-b",
+                summary="Merge PR #5",
+                options=[],
+                category="git_merge",
+                requested_sha=SHA,
+                target_url="https://evil.example/org/repo/pull/5",
+                target_platform="github",
+                target_repo="org/repo",
+                target_mr_id="5",
+            ),
+        )
+        assert build_approval_binding(ev_foreign_pending)["vcs"]["target_url"] is None
+
+        # (c) Non-canonical GitHub PR URL -> canonicalized cleanly
+        ev_noncanon_gh = EventDocument(
+            id="evt-m3-c",
+            source="headhunter",
+            service="org/repo",
+            event=EventInput(
+                reason="merge pr",
+                evidence=EventEvidence(
+                    display_text="gh",
+                    source_type="headhunter",
+                    github_context={
+                        "owner": "org",
+                        "repo": "repo",
+                        "pr_number": 5,
+                        "pr_url": "https://github.com/org/repo/pull/5/files",
+                    },
+                ),
+            ),
+            approval_requested_sha=SHA,
+        )
+        assert build_approval_binding(ev_noncanon_gh)["vcs"]["target_url"] == "https://github.com/org/repo/pull/5"

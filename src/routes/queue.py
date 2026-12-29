@@ -75,6 +75,7 @@ from ..auth import (
     require_authenticated_if_enabled,
     get_user_from_request,
     resolve_approval_identity,
+    warm_approval_target_binding,
 )
 from ..iam.authz_identity import has_stateless_approver, require_onboarded_mutation, resolve_principal, resolve_principal_from_user
 from ..iam.authz_onboarding import assert_onboarded, classify_onboarding, is_onboarding_enforced
@@ -102,6 +103,7 @@ from ..utils import vcs_approval as _vcs_approval
 from ..utils.vcs_approval import (
     check_approval_sha_drift,
     extract_context_head_sha,
+    is_already_resolved_non_waiting,
     resolve_live_head_sha,
 )
 _ORIG_RESOLVE_LIVE_HEAD_SHA = resolve_live_head_sha
@@ -566,6 +568,8 @@ async def approve_event(
         if is_onboarding_enforced():
             assert_onboarded(user, stateless_break_glass=has_stateless_approver(user))
 
+    if auth_enabled:
+        await warm_approval_target_binding(event)
     if not can_approve_event(user, event, auth_enabled=auth_enabled):
         if getattr(user, "iam_degraded", False) is True:
             raise HTTPException(status_code=503, detail="iam_unavailable")
@@ -602,6 +606,12 @@ async def approve_event(
             "approved_mr_id": getattr(updated, "approved_mr_id", None) if updated else None,
             "approved_mr_sha": getattr(updated, "approved_mr_sha", None) if updated else None,
         }
+
+    if is_already_resolved_non_waiting(event):
+        return JSONResponse(
+            status_code=409,
+            content={"code": "not_waiting", "detail": f"Event {event_id} is not waiting for approval"},
+        )
 
     try:
         _resolver = resolve_live_head_sha if resolve_live_head_sha is not _ORIG_RESOLVE_LIVE_HEAD_SHA else _vcs_approval.resolve_live_head_sha

@@ -424,6 +424,46 @@ def can_override_domain(
     return norm_created == norm_user
 
 
+def _interactive_git_merge_target(event: Any) -> tuple[str | None, str | None] | None:
+    """Return (resource_type, repo) for interactive git_merge approvals, or None."""
+    if getattr(event, "source", None) not in ("chat", "slack"):
+        return None
+    pending = getattr(event, "pending_approval", None)
+    if getattr(pending, "category", None) != "git_merge":
+        return None
+    plat = getattr(pending, "target_platform", None) or None
+    repo = getattr(pending, "target_repo", None) or None
+    if not (plat and repo):
+        raw_url = getattr(pending, "target_url", None)
+        if isinstance(raw_url, str) and raw_url.strip():
+            from .utils.vcs_target import parse_vcs_target_url
+            if parsed := parse_vcs_target_url(raw_url):
+                plat = plat or parsed.get("platform")
+                if not repo:
+                    repo = (
+                        f"{parsed['owner']}/{parsed['repo']}"
+                        if parsed.get("platform") == "github" and parsed.get("owner") and parsed.get("repo")
+                        else parsed.get("project_path")
+                    )
+    rtype = {"github": "github_repo", "gitlab": "gitlab_repo"}.get(str(plat).lower()) if plat else None
+    repo_clean = (str(repo).strip() or None) if repo else None
+    return (rtype, repo_clean) if (rtype and repo_clean) else (rtype, None)
+
+
+async def warm_approval_target_binding(event: Any) -> None:
+    """Warm IAM repo binding cache before pure can_approve_event evaluation."""
+    from .iam.binding_resolver import resolve_bound_team
+    from .iam.runtime import is_iam_enabled
+
+    if is_iam_enabled() and (target := _interactive_git_merge_target(event)):
+        rtype, repo = target
+        if rtype and repo:
+            try:
+                await resolve_bound_team([(rtype, repo)])
+            except Exception:
+                pass
+
+
 def can_approve_event(
     user: UserContext,
     event: Any,
@@ -458,11 +498,45 @@ def can_approve_event(
     obs_admin_groups_lower = {str(g).strip().lower() for g in (OBS_ADMIN_GROUPS or ()) if str(g).strip()}
     has_approver_role = bool(user_roles_lower & (approver_groups_lower | obs_admin_groups_lower))
 
-    from .iam.models import PrincipalContext
+    merge_target = _interactive_git_merge_target(event)
+
+    from .iam.models import ROLE_RANK, PrincipalContext
     from .iam.runtime import is_iam_enabled
 
     if is_iam_enabled() and isinstance(user, PrincipalContext):
         from .iam.authz_tenancy import can_mutate_tenant_item, infer_tenant_stamp
+
+        if merge_target is not None:
+            from .iam.binding_resolver import get_cached_bindings, normalize_resource_key
+
+            rtype, repo = merge_target
+            bound_team = (
+                get_cached_bindings().get((rtype, normalize_resource_key(rtype, repo)))
+                if (rtype and repo)
+                else None
+            )
+            if bound_team is not None:
+                if user.has_team_role(bound_team, "maintainer"):
+                    return True
+                if getattr(user, "iam_degraded", False) is True:
+                    return bool(getattr(user, "break_glass_eligible", False) is True) or has_approver_role
+                return False
+            stamp = infer_tenant_stamp(event)
+            if stamp.workspace_scope == "team":
+                return can_mutate_tenant_item(user, event, min_team_role="maintainer")
+            if stamp.workspace_scope == "private":
+                if not can_mutate_tenant_item(user, event, min_team_role="maintainer"):
+                    return bool(
+                        getattr(user, "iam_degraded", False) is True
+                        and getattr(user, "break_glass_eligible", False) is True
+                    )
+                return has_approver_role or any(
+                    ROLE_RANK.get(m.role, 0) >= ROLE_RANK["maintainer"]
+                    for m in getattr(user, "team_memberships", ())
+                )
+            if getattr(user, "iam_degraded", False) is True:
+                return bool(getattr(user, "break_glass_eligible", False) is True) or has_approver_role
+            return False
 
         if can_mutate_tenant_item(user, event, min_team_role="maintainer"):
             return True
@@ -471,6 +545,9 @@ def can_approve_event(
                 has_approver_role and infer_tenant_stamp(event).workspace_scope != "private"
             )
         return False
+
+    if merge_target is not None:
+        return has_approver_role
 
     norm_created = _normalize_email(getattr(event, "created_by_email", None))
     if norm_created is not None:

@@ -31,7 +31,7 @@ from pydantic import ValidationError
 
 from ..auth import (
     can_append_message, can_approve_event, get_user_from_websocket, prompt_display_name,
-    resolve_approval_identity,
+    resolve_approval_identity, warm_approval_target_binding,
 )
 from ..iam import binding_resolver as _binding_resolver
 from ..iam.authz_identity import has_stateless_admin, has_stateless_approver, resolve_principal_from_user
@@ -54,7 +54,7 @@ from ..utils.attachments import (
 from ..utils.attachment_limits import enforce_event_attachment_budget
 from ..utils.followup_creation import create_followup_event
 from ..utils.prompt_sanitize import fallback_title
-from ..utils.vcs_approval import check_approval_sha_drift, resolve_live_head_sha
+from ..utils.vcs_approval import check_approval_sha_drift, is_already_resolved_non_waiting, resolve_live_head_sha
 from ..utils.vcs_target import build_approval_binding
 
 if TYPE_CHECKING:
@@ -771,6 +771,8 @@ class DashboardWSAdapter:
                 })
             return
 
+        if self._auth_enabled:
+            await warm_approval_target_binding(event)
         if not can_approve_event(live_user, event, auth_enabled=self._auth_enabled):
             err_kind = "iam_unavailable" if getattr(live_user, "iam_degraded", False) is True else "auth_rejected"
             logger.warning(
@@ -782,6 +784,15 @@ class DashboardWSAdapter:
                 "kind": err_kind,
                 "event_id": event_id,
                 "message": "IAM service temporarily unavailable" if err_kind == "iam_unavailable" else "Forbidden: User not authorized to approve this event",
+            })
+            return
+
+        if is_already_resolved_non_waiting(event):
+            await ws.send_json({
+                "type": "error",
+                "kind": "not_waiting",
+                "event_id": event_id,
+                "message": f"Event {event_id} is not waiting for approval",
             })
             return
 

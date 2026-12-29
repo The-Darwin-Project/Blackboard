@@ -34,6 +34,7 @@ from typing import TYPE_CHECKING, Any, Optional
 
 import httpx
 
+from ..models import ApprovalResolution, EventStatus
 from .github_app import get_installation_manager
 from .tls import (
     _resolve_ca_bundle,
@@ -524,3 +525,25 @@ def verify_merge_guard(
         )
 
     return True, "Merge AUTHORIZED"
+
+
+def is_already_resolved_non_waiting(event: Any) -> bool:
+    """True if an event is not WAITING_APPROVAL and already holds an approval outcome/decision."""
+    status = getattr(event, "status", None)
+    status_val = getattr(status, "value", status)
+    if status_val in (EventStatus.CLOSED.value, EventStatus.RESOLVED.value):
+        return True
+    if status_val == EventStatus.WAITING_APPROVAL.value:
+        return False
+    for attr in ("approved_by", "approved_category", "approved_mr_sha"):
+        val = getattr(event, attr, None)
+        val = getattr(val, "value", val)
+        if isinstance(val, str) and bool(val.strip()):
+            return True
+    conv = getattr(event, "conversation", None)
+    if isinstance(conv, (list, tuple)):
+        return any(
+            isinstance(getattr(t, "approval_resolution", None), (ApprovalResolution, dict))
+            for t in conv
+        )
+    return False

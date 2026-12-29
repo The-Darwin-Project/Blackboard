@@ -3025,12 +3025,13 @@ class TestSlackApprovalReviewRegressions:
         """C2-1/C2-2: Legacy _complete_slack_approve stamps approved_category='git_merge' when mr_sha
         is non-empty and approved_category=None when mr_sha is None."""
         from unittest.mock import patch
+        from src.models import EventStatus
 
         dsl = _SlackApprovalBindingDSL()
         gh_ctx = {"owner": "org", "repo": "repo", "pr_number": 42} if live_result[1] else None
         event_doc = self._build_legacy_event_doc(
             event_id="evt-c2-slk",
-            status="waiting_approval",
+            status=EventStatus.WAITING_APPROVAL,
             approved_category="operational",
             github_context=gh_ctx,
         )
@@ -3056,6 +3057,73 @@ class TestSlackApprovalReviewRegressions:
         stamp_kwargs = dsl.sc._blackboard.stamp_event.call_args.kwargs
         assert "approved_category" in stamp_kwargs
         assert stamp_kwargs["approved_category"] == expected_category
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("case", ["legacy_stamped_active", "resolved_turn_active"])
+    async def test_slack_repeat_approve_on_active_already_resolved_event_rejected(self, case):
+        """Given an ACTIVE event with pending_approval=None that was already resolved
+        When Slack darwin_approve / _complete_slack_approve is invoked
+        Then it posts an ephemeral warning and never calls stamp_event, append_turn, or enqueue_for_processing."""
+        from unittest.mock import patch
+        from src.models import ApprovalResolution, ConversationTurn, EventStatus
+
+        dsl = _SlackApprovalBindingDSL()
+        if case == "legacy_stamped_active":
+            event_doc = self._build_legacy_event_doc(
+                event_id=f"evt-slk-rep-{case}",
+                status=EventStatus.ACTIVE,
+                approved_by="alice@redhat.com",
+                approved_category="operational",
+            )
+        else:
+            event_doc = self._build_legacy_event_doc(
+                event_id=f"evt-slk-rep-{case}",
+                status=EventStatus.ACTIVE,
+            )
+            event_doc.conversation = [
+                ConversationTurn(
+                    turn=1,
+                    actor="brain",
+                    action="request_approval",
+                    pendingApproval=False,
+                    approval_id="apv-prev",
+                    approval_resolution=ApprovalResolution(
+                        approval_id="apv-prev",
+                        outcome="option",
+                        option_id="opt_approve",
+                        option_label="Approve",
+                        effect="approve",
+                        resolved_by="alice@redhat.com",
+                        resolved_at=1700000000.0,
+                        category="operational",
+                    ),
+                )
+            ]
+
+        dsl.sc._blackboard.get_event = AsyncMock(return_value=event_doc)
+        dsl.sc._blackboard.stamp_event = AsyncMock(return_value=True)
+        dsl.sc._blackboard.append_turn = AsyncMock(return_value=1)
+        handle_approve = dsl.captured["action:darwin_approve"]
+
+        body = {
+            "user": {"id": "U_ALICE"},
+            "channel": {"id": "C_INFRA"},
+            "message": {"ts": "1700000001.000001"},
+            "actions": [{"value": event_doc.id}],
+        }
+
+        with (
+            patch("src.channels.slack.is_tenancy_enforced", return_value=False),
+            patch("src.auth.DEX_ENABLED", False),
+            patch("src.auth.TRUSTED_PROXY_ENABLED", False),
+            patch("src.utils.vcs_approval.resolve_live_head_sha", AsyncMock(return_value=(None, None))),
+        ):
+            await handle_approve(AsyncMock(), body, dsl.client)
+
+        dsl.client.chat_postEphemeral.assert_awaited_once()
+        dsl.sc._blackboard.stamp_event.assert_not_awaited()
+        dsl.sc._blackboard.append_turn.assert_not_awaited()
+        dsl.sc._brain.enqueue_for_processing.assert_not_called()
 
     def test_c1_6_approval_binding_blocks_unreachable_safe_url_and_frozen_fallbacks(self):
         """C1-6: Unit tests for approval_binding_blocks: target_unreachable block,

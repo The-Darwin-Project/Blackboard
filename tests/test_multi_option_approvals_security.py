@@ -10,7 +10,10 @@ from redis.exceptions import WatchError
 
 from src.adapters.dashboard_ws import DashboardWSAdapter
 from src.agents.handlers_state import handle_request_user_approval
-from src.auth import UserContext
+from src import auth
+from src.auth import UserContext, can_approve_event
+from src.iam import binding_resolver
+from src.iam.models import PrincipalContext, TeamMembershipClaim
 from src.models import (
     ApprovalOption,
     ConversationTurn,
@@ -528,3 +531,461 @@ async def test_step3_ws_approval_decision_propagates_binding_and_approved_mr(bla
     assert resumed_req_turn.approval_resolution.target_url == target_url
     assert resumed_req_turn.approval_resolution.target_repo == "org/repo"
     assert resumed_user_turn.approval_binding == ws_frame["turn"]["approval_binding"]
+
+
+# =============================================================================
+# Chat git_merge Approval RBAC (Non-IAM & IAM Mode)
+# =============================================================================
+
+
+def _make_chat_approval_event(
+    event_id: str,
+    *,
+    category: str = "git_merge",
+    target_platform: str | None = "github",
+    target_repo: str | None = "org/repo",
+    target_mr_id: str | None = "7",
+    target_url: str | None = None,
+    requested_sha: str | None = "deadbeef12345678",
+    created_by_email: str | None = "alice@redhat.com",
+    source: str = "chat",
+    workspace_scope: str | None = None,
+    team_id: str | None = None,
+    workspace_id: str | None = None,
+    approval_id: str = "apv-rbac",
+) -> EventDocument:
+    opts = [
+        ApprovalOption(id="o1", label="Approve", effect="approve"),
+        ApprovalOption(id="o2", label="Reject", effect="reject"),
+    ]
+    req_turn = ConversationTurn(
+        turn=1,
+        actor="brain",
+        action="request_approval",
+        thoughts="Proceed?",
+        pendingApproval=True,
+        approval_id=approval_id,
+        approval_options=opts,
+    )
+    return EventDocument(
+        id=event_id,
+        source=source,
+        status=EventStatus.WAITING_APPROVAL,
+        service="test-svc",
+        created_by_email=created_by_email,
+        workspace_scope=workspace_scope,
+        team_id=team_id,
+        workspace_id=workspace_id,
+        event=EventInput(
+            reason="approval rbac test",
+            evidence=EventEvidence(
+                display_text="approval rbac test",
+                source_type=source,
+                domain="complicated",
+                severity="info",
+            ),
+        ),
+        conversation=[req_turn],
+        approval_requested_sha=requested_sha,
+        pending_approval=PendingApproval(
+            approval_id=approval_id,
+            summary="Proceed?",
+            options=opts,
+            requested_sha=requested_sha,
+            category=category,
+            target_url=target_url,
+            target_platform=target_platform,
+            target_repo=target_repo,
+            target_mr_id=target_mr_id,
+        ),
+    )
+
+
+class TestChatMergeApprovalRbac:
+    """Layer 1: Non-IAM and IAM RBAC enforcement for chat git_merge vs general approvals."""
+
+    @staticmethod
+    def _configure_non_iam(monkeypatch) -> None:
+        monkeypatch.setenv("IAM_ENABLED", "false")
+        monkeypatch.setattr(auth, "DEX_ENABLED", True)
+        monkeypatch.setattr(auth, "APPROVER_GROUPS", frozenset({"maintainers"}))
+        monkeypatch.setattr(auth, "OBS_ADMIN_GROUPS", frozenset({"obs-admins"}))
+
+    @staticmethod
+    def _configure_iam(
+        monkeypatch,
+        bindings_map: dict[tuple[str, str], str],
+        *,
+        approver_groups: frozenset[str] = frozenset(),
+        obs_admin_groups: frozenset[str] = frozenset(),
+    ) -> None:
+        monkeypatch.setenv("IAM_ENABLED", "true")
+        monkeypatch.setattr(auth, "DEX_ENABLED", True)
+        monkeypatch.setattr(auth, "APPROVER_GROUPS", approver_groups)
+        monkeypatch.setattr(auth, "OBS_ADMIN_GROUPS", obs_admin_groups)
+        monkeypatch.setattr(binding_resolver, "get_cached_bindings", lambda: dict(bindings_map))
+
+        async def _fake_resolve(candidates):
+            for rtype, raw in candidates:
+                norm = binding_resolver.normalize_resource_key(rtype, raw)
+                if (rtype, norm) in bindings_map:
+                    return bindings_map[(rtype, norm)]
+            return None
+
+        monkeypatch.setattr(binding_resolver, "resolve_bound_team", _fake_resolve)
+
+    @pytest.mark.asyncio
+    async def test_non_iam_chat_creator_denied_git_merge_and_execute_rejected(
+        self, monkeypatch, blackboard, mock_brain
+    ):
+        """Given non-IAM auth, chat creator (roles=[]) is denied on git_merge in predicate and execute_approval_decision."""
+        self._configure_non_iam(monkeypatch)
+        sha = "deadbeef12345678"
+        evt = _make_chat_approval_event(
+            "evt-noniam-creator-merge",
+            category="git_merge",
+            target_platform="github",
+            target_repo="org/repo",
+            target_url="https://github.com/org/repo/pull/7",
+            requested_sha=sha,
+            created_by_email="alice@redhat.com",
+        )
+        await _seed_event(blackboard, evt)
+        alice = UserContext(user_id="u-alice", email="alice@redhat.com", display_name="Alice", roles=[])
+
+        assert can_approve_event(alice, evt, auth_enabled=True) is False
+
+        outcome = await execute_approval_decision(
+            blackboard=blackboard,
+            brain=mock_brain,
+            event_id=evt.id,
+            user=alice,
+            auth_enabled=True,
+            req=DecisionRequest(approval_id="apv-rbac", option_id="o1", expected_sha=sha),
+            head_sha_resolver=AsyncMock(return_value=("7", sha)),
+        )
+        assert outcome.kind == "auth_rejected"
+        persisted = await blackboard.get_event(evt.id)
+        assert persisted.status == EventStatus.WAITING_APPROVAL
+        mock_brain.complete_approval_resume.assert_not_awaited()
+
+    def test_non_iam_approver_and_obs_admin_allowed_assist_on_private_chat_git_merge(self, monkeypatch):
+        """Given non-IAM auth, APPROVER_GROUPS or OBS_ADMIN_GROUPS user assisting on another's private chat git_merge is allowed."""
+        self._configure_non_iam(monkeypatch)
+        evt = _make_chat_approval_event(
+            "evt-noniam-assist-merge",
+            category="git_merge",
+            target_platform="github",
+            target_repo="org/repo",
+            created_by_email="alice@redhat.com",
+        )
+        maintainer = UserContext(user_id="u-bob", email="bob@redhat.com", display_name="Bob", roles=["maintainers"])
+        obs_admin = UserContext(user_id="u-carol", email="carol@redhat.com", display_name="Carol", roles=["obs-admins"])
+
+        assert can_approve_event(maintainer, evt, auth_enabled=True) is True
+        assert can_approve_event(obs_admin, evt, auth_enabled=True) is True
+
+    def test_non_iam_chat_creator_still_allowed_general_chat_approval(self, monkeypatch):
+        """Given non-IAM auth, chat creator (roles=[]) remains allowed for category='general' chat approvals."""
+        self._configure_non_iam(monkeypatch)
+        evt = _make_chat_approval_event(
+            "evt-noniam-general",
+            category="general",
+            target_platform=None,
+            target_repo=None,
+            target_mr_id=None,
+            target_url=None,
+            requested_sha=None,
+            created_by_email="alice@redhat.com",
+        )
+        alice = UserContext(user_id="u-alice", email="alice@redhat.com", display_name="Alice", roles=[])
+        stranger = UserContext(user_id="u-stranger", email="stranger@redhat.com", display_name="Stranger", roles=[])
+
+        assert can_approve_event(alice, evt, auth_enabled=True) is True
+        assert can_approve_event(stranger, evt, auth_enabled=True) is False
+
+    @pytest.mark.parametrize("role", ["member", "viewer"])
+    def test_iam_bound_repo_denies_creator_member_and_viewer(self, monkeypatch, role):
+        """Given IAM + repo bound to team-alpha, creator with only member/viewer role is denied on git_merge."""
+        self._configure_iam(monkeypatch, {("github_repo", "org/team-repo"): "team-alpha"})
+        evt = _make_chat_approval_event(
+            f"evt-iam-bound-{role}",
+            category="git_merge",
+            target_platform="github",
+            target_repo="org/team-repo",
+            target_url="https://github.com/org/team-repo/pull/7",
+            created_by_email="alice@redhat.com",
+            workspace_scope="private",
+            workspace_id="private:alice@redhat.com",
+        )
+        alice = PrincipalContext(
+            user_id="u-alice",
+            email="alice@redhat.com",
+            display_name="Alice",
+            team_memberships=(TeamMembershipClaim("team-alpha", role),),
+        )
+        assert can_approve_event(alice, evt, auth_enabled=True) is False
+
+    @pytest.mark.parametrize("role", ["maintainer", "team_admin"])
+    def test_iam_bound_repo_allows_team_maintainer_and_admin_private_and_team_chat(self, monkeypatch, role):
+        """Given IAM + repo bound to team-alpha, team-alpha maintainer/team_admin is allowed on own private chat and team chat."""
+        self._configure_iam(monkeypatch, {("github_repo", "org/team-repo"): "team-alpha"})
+        actor = PrincipalContext(
+            user_id="u-lead",
+            email="lead@redhat.com",
+            display_name="Lead",
+            team_memberships=(TeamMembershipClaim("team-alpha", role),),
+        )
+        priv_evt = _make_chat_approval_event(
+            f"evt-iam-bound-priv-{role}",
+            category="git_merge",
+            target_platform="github",
+            target_repo="org/team-repo",
+            target_url="https://github.com/org/team-repo/pull/7",
+            created_by_email="lead@redhat.com",
+            workspace_scope="private",
+            workspace_id="private:lead@redhat.com",
+        )
+        team_evt = _make_chat_approval_event(
+            f"evt-iam-bound-team-{role}",
+            category="git_merge",
+            target_platform="github",
+            target_repo="org/team-repo",
+            target_url="https://github.com/org/team-repo/pull/7",
+            created_by_email="other@redhat.com",
+            workspace_scope="team",
+            team_id="team-alpha",
+            workspace_id="team:team-alpha",
+        )
+        assert can_approve_event(actor, priv_evt, auth_enabled=True) is True
+        assert can_approve_event(actor, team_evt, auth_enabled=True) is True
+
+    def test_iam_bound_repo_denies_unrelated_team_maintainer(self, monkeypatch):
+        """Given IAM + repo bound to team-alpha, maintainer on unrelated team-beta is denied even on own private chat."""
+        self._configure_iam(monkeypatch, {("github_repo", "org/team-repo"): "team-alpha"})
+        beta_maintainer = PrincipalContext(
+            user_id="u-beta",
+            email="beta@redhat.com",
+            display_name="Beta Maintainer",
+            team_memberships=(TeamMembershipClaim("team-beta", "maintainer"),),
+        )
+        priv_evt = _make_chat_approval_event(
+            "evt-iam-cross-team-priv",
+            category="git_merge",
+            target_platform="github",
+            target_repo="org/team-repo",
+            target_url="https://github.com/org/team-repo/pull/7",
+            created_by_email="beta@redhat.com",
+            workspace_scope="private",
+            workspace_id="private:beta@redhat.com",
+        )
+        alpha_team_evt = _make_chat_approval_event(
+            "evt-iam-cross-team-alpha",
+            category="git_merge",
+            target_platform="github",
+            target_repo="org/team-repo",
+            target_url="https://github.com/org/team-repo/pull/7",
+            created_by_email="alice@redhat.com",
+            workspace_scope="team",
+            team_id="team-alpha",
+            workspace_id="team:team-alpha",
+        )
+        assert can_approve_event(beta_maintainer, priv_evt, auth_enabled=True) is False
+        assert can_approve_event(beta_maintainer, alpha_team_evt, auth_enabled=True) is False
+
+    def test_iam_bound_repo_allows_platform_admin_on_other_private_and_global(self, monkeypatch):
+        """Given IAM + bound repo, platform_admin is allowed on another user's private chat and global git_merge events."""
+        self._configure_iam(monkeypatch, {("github_repo", "org/team-repo"): "team-alpha"})
+        platform_admin = PrincipalContext(
+            user_id="u-pa",
+            email="pa@redhat.com",
+            display_name="Platform Admin",
+            is_platform_admin=True,
+        )
+        other_priv_evt = _make_chat_approval_event(
+            "evt-iam-bound-pa-priv",
+            category="git_merge",
+            target_platform="github",
+            target_repo="org/team-repo",
+            target_url="https://github.com/org/team-repo/pull/7",
+            created_by_email="alice@redhat.com",
+            workspace_scope="private",
+            workspace_id="private:alice@redhat.com",
+        )
+        global_evt = _make_chat_approval_event(
+            "evt-iam-bound-pa-global",
+            category="git_merge",
+            target_platform="github",
+            target_repo="org/team-repo",
+            target_url="https://github.com/org/team-repo/pull/7",
+            created_by_email=None,
+            source="headhunter",
+            workspace_scope="global",
+            workspace_id="global",
+        )
+        assert can_approve_event(platform_admin, other_priv_evt, auth_enabled=True) is True
+        assert can_approve_event(platform_admin, global_evt, auth_enabled=True) is True
+
+    @pytest.mark.parametrize("role", ["member", "viewer"])
+    def test_iam_unbound_repo_denies_private_creator_member_and_viewer(self, monkeypatch, role):
+        """Given IAM + unbound repo, private chat creator with only member/viewer (no APPROVER_GROUPS) is denied."""
+        self._configure_iam(monkeypatch, {("github_repo", "org/team-repo"): "team-alpha"})
+        evt = _make_chat_approval_event(
+            f"evt-iam-unbound-{role}",
+            category="git_merge",
+            target_platform="github",
+            target_repo="org/unbound-repo",
+            target_url="https://github.com/org/unbound-repo/pull/7",
+            created_by_email="alice@redhat.com",
+            workspace_scope="private",
+            workspace_id="private:alice@redhat.com",
+        )
+        alice = PrincipalContext(
+            user_id="u-alice",
+            email="alice@redhat.com",
+            display_name="Alice",
+            team_memberships=(TeamMembershipClaim("team-alpha", role),),
+        )
+        assert can_approve_event(alice, evt, auth_enabled=True) is False
+
+    def test_iam_unbound_repo_allows_private_creator_with_maintainer_team_admin_or_approver_groups(
+        self, monkeypatch
+    ):
+        """Given IAM + unbound repo, private chat creator holding maintainer/team_admin on any team or APPROVER_GROUPS is allowed."""
+        self._configure_iam(
+            monkeypatch,
+            {("github_repo", "org/team-repo"): "team-alpha"},
+            approver_groups=frozenset({"maintainers"}),
+        )
+        evt = _make_chat_approval_event(
+            "evt-iam-unbound-allowed",
+            category="git_merge",
+            target_platform="github",
+            target_repo="org/unbound-repo",
+            target_url="https://github.com/org/unbound-repo/pull/7",
+            created_by_email="alice@redhat.com",
+            workspace_scope="private",
+            workspace_id="private:alice@redhat.com",
+        )
+        maintainer_any_team = PrincipalContext(
+            user_id="u-alice",
+            email="alice@redhat.com",
+            display_name="Alice",
+            team_memberships=(TeamMembershipClaim("team-beta", "maintainer"),),
+        )
+        admin_any_team = PrincipalContext(
+            user_id="u-alice",
+            email="alice@redhat.com",
+            display_name="Alice",
+            team_memberships=(TeamMembershipClaim("team-beta", "team_admin"),),
+        )
+        group_approver = PrincipalContext(
+            user_id="u-alice",
+            email="alice@redhat.com",
+            display_name="Alice",
+            roles=["maintainers"],
+            team_memberships=(),
+        )
+        assert can_approve_event(maintainer_any_team, evt, auth_enabled=True) is True
+        assert can_approve_event(admin_any_team, evt, auth_enabled=True) is True
+        assert can_approve_event(group_approver, evt, auth_enabled=True) is True
+
+    def test_iam_unbound_repo_allows_platform_admin_on_other_private_and_global(self, monkeypatch):
+        """Given IAM + unbound repo, platform_admin is allowed on another user's private chat and global git_merge events."""
+        self._configure_iam(monkeypatch, {})
+        platform_admin = PrincipalContext(
+            user_id="u-pa",
+            email="pa@redhat.com",
+            display_name="Platform Admin",
+            is_platform_admin=True,
+        )
+        other_priv_evt = _make_chat_approval_event(
+            "evt-iam-unbound-pa-priv",
+            category="git_merge",
+            target_platform="github",
+            target_repo="org/unbound-repo",
+            target_url="https://github.com/org/unbound-repo/pull/7",
+            created_by_email="alice@redhat.com",
+            workspace_scope="private",
+            workspace_id="private:alice@redhat.com",
+        )
+        global_evt = _make_chat_approval_event(
+            "evt-iam-unbound-pa-global",
+            category="git_merge",
+            target_platform="github",
+            target_repo="org/unbound-repo",
+            target_url="https://github.com/org/unbound-repo/pull/7",
+            created_by_email=None,
+            source="headhunter",
+            workspace_scope="global",
+            workspace_id="global",
+        )
+        assert can_approve_event(platform_admin, other_priv_evt, auth_enabled=True) is True
+        assert can_approve_event(platform_admin, global_evt, auth_enabled=True) is True
+
+    @pytest.mark.asyncio
+    async def test_execute_approval_decision_warms_target_binding_before_can_approve_event(
+        self, monkeypatch, blackboard, mock_brain
+    ):
+        """execute_approval_decision(auth_enabled=True) awaits warm_approval_target_binding (resolve_bound_team) before can_approve_event."""
+        import src.routes.approval_decision as approval_decision_mod
+
+        monkeypatch.setenv("IAM_ENABLED", "true")
+        monkeypatch.setattr(auth, "DEX_ENABLED", True)
+        monkeypatch.setattr(auth, "APPROVER_GROUPS", frozenset())
+        monkeypatch.setattr(auth, "OBS_ADMIN_GROUPS", frozenset())
+        monkeypatch.setattr(binding_resolver, "_CACHE", None)
+
+        sha = "deadbeef12345678"
+        evt = _make_chat_approval_event(
+            "evt-iam-warm-order",
+            category="git_merge",
+            target_platform="github",
+            target_repo="org/team-repo",
+            target_url="https://github.com/org/team-repo/pull/7",
+            requested_sha=sha,
+            created_by_email="alice@redhat.com",
+            workspace_scope="private",
+            workspace_id="private:alice@redhat.com",
+        )
+        await _seed_event(blackboard, evt)
+
+        call_order: list[str] = []
+        warmed_bindings: dict[tuple[str, str], str] = {}
+        monkeypatch.setattr(binding_resolver, "get_cached_bindings", lambda: dict(warmed_bindings))
+
+        async def _spy_resolve_bound_team(candidates):
+            call_order.append("resolve_bound_team")
+            warmed_bindings[("github_repo", "org/team-repo")] = "team-alpha"
+            return "team-alpha"
+
+        monkeypatch.setattr(binding_resolver, "resolve_bound_team", _spy_resolve_bound_team)
+
+        real_can_approve = approval_decision_mod.can_approve_event
+
+        def _spy_can_approve(user, event, auth_enabled=None):
+            call_order.append("can_approve_event")
+            return real_can_approve(user, event, auth_enabled)
+
+        monkeypatch.setattr(approval_decision_mod, "can_approve_event", _spy_can_approve)
+
+        alice_member = PrincipalContext(
+            user_id="u-alice",
+            email="alice@redhat.com",
+            display_name="Alice",
+            team_memberships=(TeamMembershipClaim("team-alpha", "member"),),
+        )
+
+        outcome = await execute_approval_decision(
+            blackboard=blackboard,
+            brain=mock_brain,
+            event_id=evt.id,
+            user=alice_member,
+            auth_enabled=True,
+            req=DecisionRequest(approval_id="apv-rbac", option_id="o1", expected_sha=sha),
+            head_sha_resolver=AsyncMock(return_value=("7", sha)),
+        )
+
+        assert call_order == ["resolve_bound_team", "can_approve_event"]
+        assert outcome.kind == "auth_rejected"
+        mock_brain.complete_approval_resume.assert_not_awaited()

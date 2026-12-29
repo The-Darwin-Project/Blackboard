@@ -42,7 +42,7 @@ def parse_github_pr_url(url: str) -> dict[str, str] | None:
     split = _split_https_url(url)
     if not split or split[0] != "github.com": return None
     segs = split[1].split("/")
-    if len(segs) != 5 or segs[0] != "" or segs[3] != "pull": return None
+    if not ((len(segs) == 5 or (len(segs) == 6 and segs[5] in ("files", "commits", "checks"))) and segs[0] == "" and segs[3] == "pull"): return None
     owner, repo, mr_id = segs[1], segs[2], _pos_id(segs[4])
     if not (mr_id and _valid_seg(owner) and _valid_seg(repo)): return None
     return {"platform": "github", "owner": owner, "repo": repo, "mr_id": mr_id, "target_url": f"https://github.com/{owner}/{repo}/pull/{mr_id}"}
@@ -55,7 +55,8 @@ def parse_vcs_target_url(url: str) -> dict[str, str] | None:
     gl_host = normalize_gitlab_host(os.getenv("GITLAB_HOST", "")).lower()
     if not split or not gl_host or split[0] != gl_host or split[1].count("/-/merge_requests/") != 1: return None
     left, mr_str = split[1].split("/-/merge_requests/", 1)
-    mr_id = _pos_id(mr_str)
+    mp = mr_str.split("/")
+    mr_id = _pos_id(mp[0] if len(mp) == 1 or (len(mp) == 2 and mp[1] in ("diffs", "commits", "pipelines")) else "")
     if not left.startswith("/") or not mr_id: return None
     proj_segs = left[1:].split("/")
     if len(proj_segs) < 2 or not all(_valid_seg(s) for s in proj_segs): return None
@@ -86,10 +87,11 @@ def build_approval_binding(event: Any, *, unreachable: bool = False, live_sha: s
     if cat != "git_merge" and not p_url: return {"category": cat, "vcs": None, "binding_status": "not_applicable"}
     if p_url:
         pt = parse_vcs_target_url(p_url)
-        fb = (pt["platform"], f"{pt['owner']}/{pt['repo']}" if pt["platform"] == "github" else pt["project_path"], pt["mr_id"], pt["target_url"]) if pt else (None, None, None, p_url)
+        fb = (pt["platform"], f"{pt['owner']}/{pt['repo']}" if pt["platform"] == "github" else pt["project_path"], pt["mr_id"], pt["target_url"]) if pt else (None, None, None, None)
     else:
         fb = (ev_plat, ev_repo, ev_mr, ev_url)
     platform, repo, mr_id, target_url = ((getattr(pending, k, None) if pending else None) or v for k, v in zip(("target_platform", "target_repo", "target_mr_id", "target_url"), fb))
+    target_url = pt_f["target_url"] if isinstance(target_url, str) and (pt_f := parse_vcs_target_url(target_url)) else None
     if live_mr_id and str(live_mr_id).strip(): mr_id = str(live_mr_id).strip()
     raw_sha = live_sha if (isinstance(live_sha, str) and live_sha.strip()) else ((getattr(pending, "requested_sha", None) if pending else None) or getattr(event, "approval_requested_sha", None) or getattr(event, "approved_mr_sha", None))
     sha = raw_sha.strip() if isinstance(raw_sha, str) and raw_sha.strip() else None
