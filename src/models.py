@@ -344,6 +344,7 @@ class MessageStatus(str, Enum):
 
 WRITE_IN_OPTION_ID = "__write_in__"
 ApprovalEffect = Literal["approve", "steer", "reject"]
+ApprovalCategory = Literal["git_merge", "operational", "general"]
 
 class ApprovalOption(BaseModel):
     id: str
@@ -356,6 +357,11 @@ class PendingApproval(BaseModel):
     summary: str
     options: list[ApprovalOption]
     requested_sha: Optional[str] = None
+    category: Optional[ApprovalCategory] = None
+    target_url: Optional[str] = None
+    target_platform: Optional[str] = None
+    target_repo: Optional[str] = None
+    target_mr_id: Optional[str] = None
 
 class ApprovalResolution(BaseModel):
     approval_id: Optional[str] = None
@@ -366,6 +372,11 @@ class ApprovalResolution(BaseModel):
     write_in_text: Optional[str] = None
     resolved_by: Optional[str] = None
     resolved_at: float
+    approved_mr_id: Optional[str] = None
+    approved_mr_sha: Optional[str] = None
+    target_url: Optional[str] = None
+    target_repo: Optional[str] = None
+    category: Optional[ApprovalCategory] = None
 
 class TurnAttachment(BaseModel):
     """A validated multimodal or text attachment attached to a conversation turn."""
@@ -401,6 +412,7 @@ class ConversationTurn(BaseModel):
     approval_id: Optional[str] = None
     approval_options: Optional[list[ApprovalOption]] = None
     approval_resolution: Optional[ApprovalResolution] = None
+    approval_binding: Optional[dict[str, Any]] = None
     selected_option_id: Optional[str] = None
     selected_option_label: Optional[str] = None
     image: Optional[str] = Field(None, description="Base64 data URI of an attached image")
@@ -539,6 +551,7 @@ class EventDocument(BaseModel):
     approved_mr_id: Optional[str] = Field(None, description="Approved MR IID or PR number")
     approved_mr_sha: Optional[str] = Field(None, description="Live HEAD SHA captured at approval time")
     approval_requested_sha: Optional[str] = Field(None, description="Live HEAD SHA captured when approval was requested")
+    approved_category: Optional[ApprovalCategory] = Field(None, description="Approval category recorded at resolution time")
     pending_approval: Optional[PendingApproval] = None
 
     @field_validator("created_by_email", mode="before")

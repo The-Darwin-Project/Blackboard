@@ -974,6 +974,7 @@ async def test_reject_event_enforces_same_rbac_as_approve(monkeypatch):
                 approved_mr_id=None,
                 approved_mr_sha=None,
                 approval_requested_sha=None,
+                approved_category=None,
             )
 
         app.dependency_overrides.clear()
@@ -3140,3 +3141,244 @@ class TestT6ClosedSessionMutationGuard:
         assert handled is True
         bb.update_event_sticky_notes.assert_not_awaited()
         assert appended and "closed" in (appended[-1].thoughts or "").lower()
+
+
+# =============================================================================
+# Step 3 ATDD (T-4, T-5, T-8): Queue REST approval_category, pending_approval,
+# approved_mr_* and decision approval_binding propagation.
+# =============================================================================
+
+
+class TestStep3ApprovalQueueRoutes:
+    """Layer 1-4 ATDD scenarios for Step 3 queue REST approval payloads."""
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("category", ["git_merge", "operational", None])
+    async def test_step3_get_approval_includes_approval_category(self, category):
+        """T-4/T-5/T-8: GET /queue/{event_id}/approval returns approval_category matching event.approved_category."""
+        evt = _make_event_document("evt-q-cat")
+        evt.approved_by = "maintainer@redhat.com"
+        evt.approved_mr_id = "99" if category == "git_merge" else None
+        evt.approved_mr_sha = "deadbeef12345678" if category == "git_merge" else None
+        evt.approved_category = category
+
+        mock_bb = AsyncMock()
+        mock_bb.get_event = AsyncMock(return_value=evt)
+
+        driver = HeadhunterQueueProtocolDriver(mock_bb)
+        resp = await driver.request("GET", "/queue/evt-q-cat/approval")
+        assert resp.status_code == 200
+        body = resp.json()
+        assert "approval_category" in body
+        assert body["approval_category"] == category
+
+    @pytest.mark.asyncio
+    async def test_step3_queue_active_and_waiting_approval_expose_pending_approval_and_approved_mr(self):
+        """T-4: GET /queue/active and GET /queue/waiting_approval expose pending_approval and approved_mr_*."""
+        from src.models import ApprovalOption, EventStatus, PendingApproval
+
+        target_url = "https://github.com/org/repo/pull/99"
+        sha = "deadbeef12345678"
+        opts = [ApprovalOption(id="o1", label="Merge", effect="approve")]
+
+        evt_active = _make_event_document("evt-q-act-bound")
+        evt_active.status = EventStatus.ACTIVE
+        evt_active.approved_by = "maintainer@redhat.com"
+        evt_active.approved_mr_id = "99"
+        evt_active.approved_mr_sha = sha
+        evt_active.approved_category = "git_merge"
+
+        evt_wait = _make_event_document("evt-q-wait-bound")
+        evt_wait.status = EventStatus.WAITING_APPROVAL
+        evt_wait.approval_requested_sha = sha
+        evt_wait.pending_approval = PendingApproval(
+            approval_id="apv-q-1",
+            summary="Merge PR #99",
+            options=opts,
+            requested_sha=sha,
+            category="git_merge",
+            target_url=target_url,
+            target_platform="github",
+            target_repo="org/repo",
+            target_mr_id="99",
+        )
+
+        by_id = {"evt-q-act-bound": evt_active, "evt-q-wait-bound": evt_wait}
+        mock_bb = AsyncMock()
+        mock_bb.get_active_events = AsyncMock(return_value=["evt-q-act-bound"])
+        mock_bb.get_waiting_approval_events = AsyncMock(return_value=["evt-q-wait-bound"])
+        mock_bb.get_event = AsyncMock(side_effect=lambda eid: by_id.get(eid))
+
+        driver = HeadhunterQueueProtocolDriver(mock_bb)
+
+        act_resp = await driver.request("GET", "/queue/active")
+        assert act_resp.status_code == 200
+        act_row = act_resp.json()[0]
+        assert act_row["approved_mr_id"] == "99"
+        assert act_row["approved_mr_sha"] == sha
+        assert "pending_approval" in act_row
+        assert act_row["pending_approval"] is None
+
+        wait_resp = await driver.request("GET", "/queue/waiting_approval")
+        assert wait_resp.status_code == 200
+        wait_row = wait_resp.json()[0]
+        assert wait_row["approved_mr_id"] is None
+        assert wait_row["approved_mr_sha"] is None
+        assert wait_row["pending_approval"] is not None
+        assert wait_row["pending_approval"]["category"] == "git_merge"
+        assert wait_row["pending_approval"]["target_url"] == target_url
+        assert wait_row["pending_approval"]["target_repo"] == "org/repo"
+        assert wait_row["pending_approval"]["target_mr_id"] == "99"
+        assert wait_row["pending_approval"]["requested_sha"] == sha
+
+    @pytest.mark.asyncio
+    async def test_step3_post_decision_returns_approved_mr_and_approval_binding(self):
+        """T-4: POST /queue/{event_id}/decision propagates approved_mr_id, approved_mr_sha, and approval_binding."""
+        import fakeredis.aioredis
+        from src.models import ApprovalOption, ConversationTurn, EventStatus, PendingApproval
+        from src.state.blackboard import BlackboardState
+
+        bb = BlackboardState(fakeredis.aioredis.FakeRedis(decode_responses=True))
+        target_url = "https://github.com/org/repo/pull/99"
+        sha = "deadbeef12345678"
+        opts = [ApprovalOption(id="o1", label="Merge", effect="approve")]
+
+        evt = _make_event_document("evt-q-dec-bound")
+        evt.status = EventStatus.WAITING_APPROVAL
+        evt.approval_requested_sha = sha
+        evt.pending_approval = PendingApproval(
+            approval_id="apv-q-dec",
+            summary="Merge PR #99",
+            options=opts,
+            requested_sha=sha,
+            category="git_merge",
+            target_url=target_url,
+            target_platform="github",
+            target_repo="org/repo",
+            target_mr_id="99",
+        )
+        evt.conversation = [
+            ConversationTurn(
+                turn=1,
+                actor="brain",
+                action="request_approval",
+                pendingApproval=True,
+                approval_id="apv-q-dec",
+                approval_options=opts,
+            )
+        ]
+        await bb.redis.set(f"{bb.EVENT_PREFIX}{evt.id}", evt.model_dump_json())
+        await bb.redis.sadd(bb.EVENT_ACTIVE, evt.id)
+        await bb.redis.sadd(bb.EVENT_WAITING_APPROVAL, evt.id)
+
+        mock_brain = AsyncMock()
+        mock_brain.complete_approval_resume = AsyncMock()
+
+        with patch("src.utils.vcs_approval.resolve_live_head_sha", new_callable=AsyncMock) as m_live:
+            m_live.return_value = ("99", sha)
+            resp = await _post_with_mocked_deps(
+                "/queue/evt-q-dec-bound/decision",
+                bb,
+                mock_brain,
+                json_body={"approval_id": "apv-q-dec", "option_id": "o1", "expected_sha": sha},
+            )
+
+        assert resp.status_code == 200
+        body = resp.json()
+        assert body["code"] == "ok"
+        assert body["approved_mr_id"] == "99"
+        assert body["approved_mr_sha"] == sha
+        assert body["approval_binding"] == {
+            "category": "git_merge",
+            "binding_status": "bound",
+            "vcs": {
+                "platform": "github",
+                "repo": "org/repo",
+                "mr_id": "99",
+                "target_url": target_url,
+                "sha": sha,
+            },
+        }
+
+
+class TestLegacyQueueApprovalCategoryRegressions:
+    """Red-First ATDD regressions for C7-1, C6-1, C2-1, C2-2 in legacy queue approve/reject routes."""
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("approved_by", ["alice@redhat.com", None])
+    async def test_legacy_reject_clears_approved_category_even_when_only_category_set(self, approved_by):
+        """C7-1/C6-1: Legacy POST /queue/{id}/reject (pending_approval=None) on an event with
+        approved_category='operational' (even when approved_by is already None) stamps approved_category=None."""
+        event = _make_event_document("evt-leg-rej-cat")
+        event.pending_approval = None
+        event.approved_by = approved_by
+        event.approved_mr_id = None
+        event.approved_mr_sha = None
+        event.approval_requested_sha = None
+        event.approved_category = "operational"
+
+        mock_bb = AsyncMock()
+        mock_bb.get_event = AsyncMock(return_value=event)
+        mock_bb.stamp_event = AsyncMock(return_value=True)
+        mock_bb.append_turn = AsyncMock(return_value=1)
+
+        mock_brain = MagicMock()
+        mock_brain.clear_waiting = MagicMock()
+        mock_brain.resume_if_parked = AsyncMock(return_value=True)
+        mock_brain.enqueue_for_processing = MagicMock(return_value=True)
+
+        resp = await _post_with_mocked_deps(
+            "/queue/evt-leg-rej-cat/reject",
+            mock_bb,
+            mock_brain,
+            json_body={"reason": "superseded"},
+        )
+
+        assert resp.status_code == 200
+        mock_bb.stamp_event.assert_awaited_once_with(
+            "evt-leg-rej-cat",
+            approved_by=None,
+            approved_mr_id=None,
+            approved_mr_sha=None,
+            approval_requested_sha=None,
+            approved_category=None,
+        )
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "live_result,expected_category",
+        [
+            (("42", "deadbeef12345678"), "git_merge"),
+            ((None, None), None),
+        ],
+    )
+    async def test_legacy_approve_stamps_approved_category_and_clears_stale_operational(
+        self, live_result, expected_category
+    ):
+        """C2-1/C2-2: Legacy POST /queue/{id}/approve (pending_approval=None) on an event with stale
+        approved_category='operational' stamps approved_category='git_merge' when live mr_sha is resolved
+        and approved_category=None when live mr_sha is None."""
+        event = _make_event_document("evt-leg-app-cat")
+        event.pending_approval = None
+        event.approved_category = "operational"
+        if live_result[1] is not None:
+            event.event.evidence.github_context = {"owner": "org", "repo": "repo", "pr_number": 42}
+
+        mock_bb = AsyncMock()
+        mock_bb.get_event = AsyncMock(return_value=event)
+        mock_bb.stamp_event = AsyncMock(return_value=True)
+        mock_bb.append_turn = AsyncMock(return_value=1)
+
+        mock_brain = MagicMock()
+        mock_brain.clear_waiting = MagicMock()
+        mock_brain.resume_if_parked = AsyncMock(return_value=True)
+        mock_brain.enqueue_for_processing = MagicMock(return_value=True)
+
+        with patch("src.routes.queue.resolve_live_head_sha", AsyncMock(return_value=live_result)):
+            resp = await _post_with_mocked_deps("/queue/evt-leg-app-cat/approve", mock_bb, mock_brain)
+
+        assert resp.status_code == 200
+        mock_bb.stamp_event.assert_awaited_once()
+        stamp_kwargs = mock_bb.stamp_event.call_args.kwargs
+        assert "approved_category" in stamp_kwargs
+        assert stamp_kwargs["approved_category"] == expected_category

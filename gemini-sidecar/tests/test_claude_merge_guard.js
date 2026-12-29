@@ -734,3 +734,99 @@ describe('T-08: distinct OS failure message on JS side', () => {
         assert.ok(mergeGuardExports.NATIVE_MUTATION instanceof Set);
     });
 });
+
+// =============================================================================
+// Batch 2 ATDD (Step 6 / T-8): Claude PreToolUse approval_category cross-check
+// & distinct SHA refusal diagnostics over loopback HTTP
+// =============================================================================
+describe('ATDD Step 6 (T-8): Claude PreToolUse approval_category cross-check and distinct SHA diagnostics', () => {
+  const reason = (r) => r.body?.hookSpecificOutput?.permissionDecisionReason || '';
+
+  it('Given operational mutation with sysadmin role, When approval_category is git_merge or general, Then PreToolUse denies; operational or omitted allows', async () => {
+    for (const badCat of ['git_merge', 'general']) {
+      const s = await setup({ approved: true, approved_mr_sha: featSha, approval_category: badCat }, 'sysadmin');
+      try {
+        const r = await s.post(bash('kargo promote --freight v1.0', repoFeat));
+        assert.ok(denied(r), `operational mutation must deny approval_category=${badCat}`);
+        assert.match(reason(r), /Operational mutation REFUSED/);
+        assert.match(reason(r), /category/i);
+      } finally { s.close(); }
+    }
+
+    for (const okRecord of [
+      { approved: true, approved_mr_sha: null, approval_category: 'operational' },
+      { approved: true, approved_mr_sha: null },
+      { approved: true, approved_mr_sha: null, approval_category: null },
+    ]) {
+      const s = await setup(okRecord, 'sysadmin');
+      try {
+        const r = await s.post(bash('kargo promote --freight v1.0', repoFeat));
+        assert.ok(!denied(r), `expected allow for ${JSON.stringify(okRecord)}: ${reason(r)}`);
+      } finally { s.close(); }
+    }
+  });
+
+  it('Given git_merge command with matching SHA, When approval_category is operational or general, Then PreToolUse denies; git_merge or omitted allows', async () => {
+    for (const badCat of ['operational', 'general']) {
+      const s = await setup({ approved: true, approved_mr_sha: featSha, approval_category: badCat }, 'developer');
+      try {
+        const r = await s.post(bash('git merge feat/x', repoFeat));
+        assert.ok(denied(r), `git_merge must deny approval_category=${badCat}`);
+        assert.match(reason(r), /Merge REFUSED:/);
+        assert.match(reason(r), /category/i);
+      } finally { s.close(); }
+    }
+
+    for (const okRecord of [
+      { approved: true, approved_mr_sha: featSha, approval_category: 'git_merge' },
+      { approved: true, approved_mr_sha: featSha },
+      { approved: true, approved_mr_sha: featSha, approval_category: null },
+    ]) {
+      const s = await setup(okRecord, 'developer');
+      try {
+        const r = await s.post(bash('git merge feat/x', repoFeat));
+        assert.ok(!denied(r), `expected allow for ${JSON.stringify(okRecord)}: ${reason(r)}`);
+      } finally { s.close(); }
+    }
+  });
+
+  it('Given git_merge refusals over PreToolUse for null approved_mr_sha, empty CWD HEAD, and mismatched SHA, Then diagnostics are distinct', async () => {
+    const emptyDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cg-nogit-'));
+    try {
+      const sNull = await setup({ approved: true, approved_mr_sha: null }, 'developer');
+      let rNull;
+      try { rNull = await sNull.post(bash('git merge feat/x', repoFeat)); } finally { sNull.close(); }
+
+      const sLocal = await setup({ approved: true, approved_mr_sha: featSha }, 'developer');
+      let rEmptyLocal; let rMismatch;
+      try {
+        rEmptyLocal = await sLocal.post(bash('gh pr merge 1', emptyDir));
+      } finally { sLocal.close(); }
+
+      const sMismatch = await setup({ approved: true, approved_mr_sha: 'deadbeef' }, 'developer');
+      try {
+        rMismatch = await sMismatch.post(bash('gh pr merge 1', repoFeat));
+      } finally { sMismatch.close(); }
+
+      for (const r of [rNull, rEmptyLocal, rMismatch]) {
+        assert.ok(denied(r));
+        assert.match(reason(r), /Merge REFUSED:/);
+        assert.ok(reason(r).toLowerCase().includes('differs'));
+        assert.ok(reason(r).includes('Hint:'));
+      }
+
+      const norm = (s) => s
+        .split('Hint:')[0]
+        .replaceAll(featSha, '<SHA>')
+        .replaceAll('deadbeef', '<SHA>')
+        .replace(/\((?:null|undefined|<SHA>|)\)/g, '(<VAL>)')
+        .trim();
+
+      assert.notEqual(norm(reason(rNull)), norm(reason(rEmptyLocal)));
+      assert.notEqual(norm(reason(rNull)), norm(reason(rMismatch)));
+      assert.notEqual(norm(reason(rEmptyLocal)), norm(reason(rMismatch)));
+    } finally {
+      fs.rmSync(emptyDir, { recursive: true, force: true });
+    }
+  });
+});

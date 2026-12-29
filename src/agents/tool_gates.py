@@ -194,10 +194,6 @@ def _pred_no_kargo_context(ctx: GateContext) -> bool:
     return not ctx.has_kargo_context
 
 
-def _pred_no_github_context(ctx: GateContext) -> bool:
-    return not ctx.has_github_context
-
-
 def _pred_phase_jira_fetch(ctx: GateContext) -> bool:
     return ctx.brain_phase not in ("triage", "dispatch", "verify")
 
@@ -646,10 +642,6 @@ def _tools_kargo(_ctx: GateContext) -> set[str]:
     return {"refresh_kargo_context"}
 
 
-def _tools_github(_ctx: GateContext) -> set[str]:
-    return {"refresh_github_context"}
-
-
 def _tools_jira_fetch(_ctx: GateContext) -> set[str]:
     return {"fetch_jira_issue"}
 
@@ -812,10 +804,6 @@ def _msg_phase_jira_comment(tool: str, ctx: GateContext) -> str:
 
 def _msg_no_kargo_context(tool: str, _ctx: GateContext) -> str:
     return f"[GATE] {tool} unavailable. State: event has no Kargo context. Constraint: only available for Kargo-related events."
-
-
-def _msg_no_github_context(tool: str, _ctx: GateContext) -> str:
-    return f"[GATE] {tool} unavailable. State: event has no GitHub context. Supply pr_url to hydrate context."
 
 
 def _msg_phase_jira_fetch(tool: str, ctx: GateContext) -> str:
@@ -1011,14 +999,6 @@ GATE_REGISTRY: list[GateDefinition] = [
         tools_affected=_tools_kargo,
         message=_msg_no_kargo_context,
         hint="agent-based exploration can discover Kargo stage and freight state.",
-    ),
-    GateDefinition(
-        gate_id="NO_GITHUB_CONTEXT",
-        mode="strip",
-        predicate=_pred_no_github_context,
-        tools_affected=_tools_github,
-        message=_msg_no_github_context,
-        hint="supply pr_url parameter to hydrate GitHub context on any event.",
     ),
     GateDefinition(
         gate_id="PHASE_JIRA_FETCH",

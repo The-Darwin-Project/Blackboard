@@ -226,7 +226,12 @@ def _serialize_summary_row(event: EventDocument, *, include_active_fields: bool 
     }
     if include_active_fields: row.update({"unread_notes": getattr(event, "unread_notes", 0) or 0, "subscription_active": _has_active_subscription(event.id)})
     if include_active_fields or include_token_total: row["token_total"] = event.token_usage.get("total_tokens") if event.token_usage else None
-    if include_active_fields or include_approval_sha: row["approval_requested_sha"] = getattr(event, "approval_requested_sha", None)
+    if include_active_fields or include_approval_sha:
+        pa = getattr(event, "pending_approval", None)
+        row["approval_requested_sha"] = getattr(event, "approval_requested_sha", None)
+        row["approved_mr_id"] = getattr(event, "approved_mr_id", None)
+        row["approved_mr_sha"] = getattr(event, "approved_mr_sha", None)
+        row["pending_approval"] = pa.model_dump() if isinstance(pa, PendingApproval) else (pa if isinstance(pa, dict) else None)
     return row
 
 
@@ -483,12 +488,14 @@ async def get_event_approval(
     req_sha = raw_req if isinstance(raw_req, str) and raw_req else None
     ctx_sha = extract_context_head_sha(event)
     sha_drifted = bool(req_sha and isinstance(ctx_sha, str) and ctx_sha and ctx_sha != req_sha)
+    raw_cat = getattr(event, "approved_category", None)
     return {
         "approved": is_approved,
         "approved_by": event.approved_by,
         "approved_mr_id": event.approved_mr_id,
         "approved_mr_sha": event.approved_mr_sha,
         "approval_requested_sha": req_sha,
+        "approval_category": raw_cat if isinstance(raw_cat, str) else None,
         "sha_drifted": sha_drifted,
         "event_id": event.id,
         "status": status_str,
@@ -628,6 +635,7 @@ async def approve_event(
         approved_mr_id=mr_id,
         approved_mr_sha=mr_sha,
         approval_requested_sha=None,
+        approved_category=("git_merge" if mr_sha else None),
     )
     stamped = await stamp_res if inspect.isawaitable(stamp_res) else stamp_res
     if stamped is False:
@@ -752,6 +760,7 @@ async def reject_event(
         or event.approved_mr_id
         or event.approved_mr_sha
         or getattr(event, "approval_requested_sha", None)
+        or getattr(event, "approved_category", None)
     ):
         clear_res = blackboard.stamp_event(
             event_id,
@@ -759,6 +768,7 @@ async def reject_event(
             approved_mr_id=None,
             approved_mr_sha=None,
             approval_requested_sha=None,
+            approved_category=None,
         )
         if inspect.isawaitable(clear_res):
             await clear_res
@@ -2353,4 +2363,9 @@ async def post_approval_decision(
         return JSONResponse(status_code=503, content={"code": "iam_unavailable", "detail": "IAM service temporarily unavailable"})
     if outcome.kind != "ok":
         return _map_decision_error_response(outcome)
-    return {"code": "ok"}
+    return {
+        "code": "ok",
+        "approved_mr_id": getattr(outcome.turn, "approved_mr_id", None) if outcome.turn else None,
+        "approved_mr_sha": getattr(outcome.turn, "approved_mr_sha", None) if outcome.turn else None,
+        "approval_binding": getattr(outcome.turn, "approval_binding", None) if outcome.turn else None,
+    }

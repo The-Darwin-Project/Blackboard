@@ -842,6 +842,18 @@ class TestJsPythonVerdictParity:
         None, {}, {"approved": False}, {"approved": None}, {"approved": "false"}, {"approved": "true"}, {"approved": 1},
         {"approved": True}, {"approved": True, "approved_mr_sha": None}, {"approved": True, "approved_mr_sha": ""},
         {"approved": True, "approved_mr_sha": SHA}, {"approved": True, "approved_mr_sha": OTHER_SHA}, [], "approved",
+        {"approved": True, "approved_mr_sha": SHA, "approval_category": "git_merge"},
+        {"approved": True, "approved_mr_sha": None, "approval_category": "git_merge"},
+        {"approved": True, "approved_mr_sha": SHA, "approval_category": "operational"},
+        {"approved": True, "approved_mr_sha": None, "approval_category": "operational"},
+        {"approved": True, "approved_mr_sha": SHA, "approval_category": "general"},
+        {"approved": True, "approved_mr_sha": None, "approval_category": "general"},
+        {"approved": True, "approved_mr_sha": SHA, "approval_category": None},
+        {"approved": True, "approved_mr_sha": None, "approval_category": None},
+        {"approved": True, "approved_mr_sha": SHA, "approval_category": ""},
+        {"approved": True, "approved_mr_sha": None, "approval_category": ""},
+        {"approved": True, "approved_mr_sha": SHA, "approval_category": "bogus"},
+        {"approved": True, "approved_mr_sha": None, "approval_category": "bogus"},
     ]
     LOCALS = ["", SHA, OTHER_SHA]
     CATEGORIES = ["git_merge", "operational", "OPERATIONAL", "bogus"]
@@ -1077,3 +1089,768 @@ def test_t21_stale_gitlab_context_mirror_ignored():
     
     assert extract_context_head_sha(event) is None
     assert _is_vcs_backed_event(event) is False
+
+
+# =========================================================================
+# Batch 1 ATDD (Step 2 / T-2 & T-10): VCS target URL parsing, SSRF/traversal
+# rejection, approval schema backward compat, and target_url live resolution
+# =========================================================================
+
+
+def _field(obj, key):
+    return obj[key] if isinstance(obj, dict) else getattr(obj, key)
+
+
+class TestVcsTargetUrlParserAndBinding:
+    """Layer 1-4 ATDD scenarios for T-2 & T-10 targeting src/utils/vcs_target.py."""
+
+    def test_parse_github_pr_url_valid_and_canonical(self):
+        """Given a valid GitHub PR URL (with or without trailing slash)
+        When parse_github_pr_url and parse_vcs_target_url validate it
+        Then both return platform='github', owner='org', repo='repo', mr_id='42', and canonical target_url."""
+        from src.utils.vcs_target import parse_github_pr_url, parse_vcs_target_url
+
+        for raw in (
+            "https://github.com/org/repo/pull/42",
+            "https://github.com/org/repo/pull/42/",
+        ):
+            parsed = parse_github_pr_url(raw)
+            assert parsed is not None
+            assert _field(parsed, "platform") == "github"
+            assert _field(parsed, "owner") == "org"
+            assert _field(parsed, "repo") == "repo"
+            assert str(_field(parsed, "mr_id")) == "42"
+            assert _field(parsed, "target_url") == "https://github.com/org/repo/pull/42"
+
+            unified = parse_vcs_target_url(raw)
+            assert unified is not None
+            assert _field(unified, "platform") == "github"
+            assert str(_field(unified, "mr_id")) == "42"
+            assert _field(unified, "target_url") == "https://github.com/org/repo/pull/42"
+
+    def test_parse_gitlab_mr_url_nested_subgroups_valid(self, monkeypatch):
+        """Given a valid GitLab MR URL with nested subgroups (group/sub1/sub2/repo) and matching GITLAB_HOST
+        When parse_vcs_target_url validates it
+        Then it returns platform='gitlab', project_path='group/sub1/sub2/repo', mr_id='42', and canonical target_url."""
+        from src.utils.vcs_target import parse_vcs_target_url
+
+        url = "https://gitlab.example.com/group/sub1/sub2/repo/-/merge_requests/42"
+        for host_env in ("gitlab.example.com", "https://gitlab.example.com/"):
+            monkeypatch.setenv("GITLAB_HOST", host_env)
+            parsed = parse_vcs_target_url(url)
+            assert parsed is not None
+            assert _field(parsed, "platform") == "gitlab"
+            assert _field(parsed, "project_path") == "group/sub1/sub2/repo"
+            assert str(_field(parsed, "mr_id")) == "42"
+            assert _field(parsed, "target_url") == url
+
+    def test_parse_gitlab_mr_url_rejected_when_gitlab_host_unconfigured(self, monkeypatch):
+        """Given GITLAB_HOST is empty/unset
+        When parse_vcs_target_url inspects a GitLab MR URL
+        Then it fails closed (None) while valid GitHub PR URLs still parse."""
+        from src.utils.vcs_target import parse_vcs_target_url
+
+        monkeypatch.delenv("GITLAB_HOST", raising=False)
+        assert (
+            parse_vcs_target_url("https://gitlab.example.com/group/repo/-/merge_requests/42")
+            is None
+        )
+        gh = parse_vcs_target_url("https://github.com/org/repo/pull/42")
+        assert gh is not None
+        assert _field(gh, "platform") == "github"
+
+    @pytest.mark.parametrize(
+        "untrusted_url",
+        [
+            "http://github.com/org/repo/pull/42",
+            "http://gitlab.example.com/org/repo/-/merge_requests/42",
+            "https://evil.com/org/repo/pull/42",
+            "https://github.com.evil.com/org/repo/pull/42",
+            "https://evil.com/org/repo/-/merge_requests/42",
+            "https://127.0.0.1/org/repo/pull/42",
+            "https://[::1]/org/repo/pull/42",
+            "https://169.254.169.254/org/repo/pull/42",
+            "https://user:pass@github.com/org/repo/pull/42",
+            "https://user@gitlab.example.com/org/repo/-/merge_requests/42",
+            "https://github.com/org/repo/pull/42?foo=bar",
+            "https://github.com/org/repo/pull/42#frag",
+            "https://gitlab.example.com/org/repo/-/merge_requests/42?diff=1",
+            "https://gitlab.example.com/org/repo/-/merge_requests/42#note_1",
+            "https://github.com/../etc/pull/42",
+            "https://github.com/org/./pull/42",
+            "https://github.com/org/repo$bad/pull/42",
+            "https://gitlab.example.com/org/../repo/-/merge_requests/42",
+            "https://gitlab.example.com/org/./repo/-/merge_requests/42",
+            "https://gitlab.example.com/org/repo%20bad/-/merge_requests/42",
+            "https://github.com/org/repo/pull/0",
+            "https://github.com/org/repo/pull/-1",
+            "https://github.com/org/repo/pull/abc",
+            "https://gitlab.example.com/org/repo/-/merge_requests/0",
+            "https://gitlab.example.com/org/repo/-/merge_requests/-5",
+            "https://gitlab.example.com/org/repo/-/merge_requests/abc",
+            "",
+        ],
+    )
+    def test_t10_ssrf_and_traversal_urls_rejected_without_network(self, monkeypatch, untrusted_url):
+        """T-10: Given an untrusted, non-HTTPS, non-allowlisted, raw-IP, userinfo, query/fragment,
+        path-traversal, or non-positive PR/MR ID URL
+        When parse_vcs_target_url validates it
+        Then it returns None immediately with zero outbound HTTP calls."""
+        from src.utils.vcs_target import parse_github_pr_url, parse_vcs_target_url
+
+        monkeypatch.setenv("GITLAB_HOST", "gitlab.example.com")
+        async_client_mock = MagicMock()
+        sync_client_mock = MagicMock()
+        with (
+            patch("httpx.AsyncClient", async_client_mock),
+            patch("httpx.Client", sync_client_mock),
+        ):
+            assert parse_github_pr_url(untrusted_url) is None
+            assert parse_vcs_target_url(untrusted_url) is None
+
+        async_client_mock.assert_not_called()
+        sync_client_mock.assert_not_called()
+
+    def test_build_approval_binding_all_statuses(self):
+        """Given events in bound, unbound_merge_risk, target_unreachable, and not_applicable states
+        When build_approval_binding builds canonical approval_binding metadata
+        Then it emits {category, vcs, binding_status} for each state."""
+        from src.models import EventDocument, EventEvidence, EventInput, PendingApproval
+        from src.utils.vcs_target import build_approval_binding
+
+        def _evt(pending):
+            return EventDocument(
+                id="evt-bind-01",
+                source="chat",
+                service="chat",
+                event=EventInput(
+                    reason="merge request",
+                    evidence=EventEvidence(display_text="chat", source_type="chat"),
+                ),
+                approval_requested_sha=pending.requested_sha if pending else None,
+                pending_approval=pending,
+            )
+
+        bound_ev = _evt(
+            PendingApproval(
+                approval_id="apv-1",
+                summary="Merge PR #42",
+                options=[],
+                requested_sha="deadbeef12345678",
+                category="git_merge",
+                target_url="https://github.com/org/repo/pull/42",
+                target_platform="github",
+                target_repo="org/repo",
+                target_mr_id="42",
+            )
+        )
+        bound = build_approval_binding(bound_ev)
+        assert bound["category"] == "git_merge"
+        assert bound["binding_status"] == "bound"
+        assert bound["vcs"]["platform"] == "github"
+        assert bound["vcs"]["repo"] == "org/repo"
+        assert bound["vcs"]["mr_id"] == "42"
+        assert bound["vcs"]["target_url"] == "https://github.com/org/repo/pull/42"
+        assert bound["vcs"]["sha"] == "deadbeef12345678"
+
+        unbound_ev = _evt(
+            PendingApproval(
+                approval_id="apv-2",
+                summary="Merge without SHA",
+                options=[],
+                requested_sha=None,
+                category="git_merge",
+            )
+        )
+        unbound = build_approval_binding(unbound_ev)
+        assert unbound["category"] == "git_merge"
+        assert unbound["binding_status"] == "unbound_merge_risk"
+
+        unreachable = build_approval_binding(unbound_ev, unreachable=True)
+        assert unreachable["category"] == "git_merge"
+        assert unreachable["binding_status"] == "target_unreachable"
+
+        ops_ev = _evt(
+            PendingApproval(
+                approval_id="apv-3",
+                summary="Restart pod",
+                options=[],
+                requested_sha=None,
+                category="operational",
+            )
+        )
+        not_app = build_approval_binding(ops_ev)
+        assert not_app["category"] == "operational"
+        assert not_app["binding_status"] == "not_applicable"
+        assert not_app["vcs"] is None
+
+
+class TestApprovalSchemaBackwardCompat:
+    """Layer 1-4 ATDD scenarios for Step 2 Pydantic model extensions & Redis backward compat."""
+
+    def test_legacy_redis_json_deserializes_with_none_defaults(self):
+        """Given legacy Redis JSON omitting all new approval-binding fields
+        When PendingApproval, ApprovalResolution, ConversationTurn, and EventDocument validate it
+        Then all new optional fields default to None without validation errors."""
+        from src.models import (
+            ApprovalCategory,
+            ApprovalResolution,
+            ConversationTurn,
+            EventDocument,
+            PendingApproval,
+        )
+
+        assert ApprovalCategory is not None
+
+        legacy_pending = PendingApproval.model_validate(
+            {
+                "approval_id": "apv-legacy",
+                "summary": "Approve deploy",
+                "options": [{"id": "yes", "label": "Approve", "effect": "approve"}],
+                "requested_sha": "abc1234",
+            }
+        )
+        assert legacy_pending.category is None
+        assert legacy_pending.target_url is None
+        assert legacy_pending.target_platform is None
+        assert legacy_pending.target_repo is None
+        assert legacy_pending.target_mr_id is None
+
+        legacy_res = ApprovalResolution.model_validate(
+            {
+                "approval_id": "apv-legacy",
+                "outcome": "option",
+                "option_id": "yes",
+                "effect": "approve",
+                "resolved_at": 1700000000.0,
+            }
+        )
+        assert legacy_res.approved_mr_id is None
+        assert legacy_res.approved_mr_sha is None
+        assert legacy_res.target_url is None
+        assert legacy_res.target_repo is None
+        assert legacy_res.category is None
+
+        legacy_turn = ConversationTurn.model_validate(
+            {"turn": 1, "actor": "brain", "action": "request_approval"}
+        )
+        assert legacy_turn.approval_binding is None
+
+        legacy_doc = EventDocument.model_validate(
+            {
+                "id": "evt-legacy-1",
+                "source": "chat",
+                "service": "chat",
+                "event": {
+                    "reason": "old event",
+                    "evidence": {"display_text": "hello", "source_type": "chat"},
+                },
+            }
+        )
+        assert legacy_doc.approved_category is None
+
+    def test_populated_new_fields_round_trip_serialization(self):
+        """Given PendingApproval, ApprovalResolution, ConversationTurn, and EventDocument with all new fields populated
+        When dumped to JSON and reloaded
+        Then every approval-binding field is preserved accurately."""
+        from src.models import (
+            ApprovalResolution,
+            ConversationTurn,
+            EventDocument,
+            EventEvidence,
+            EventInput,
+            PendingApproval,
+        )
+
+        binding = {
+            "category": "git_merge",
+            "binding_status": "bound",
+            "vcs": {
+                "platform": "github",
+                "repo": "org/repo",
+                "mr_id": "42",
+                "target_url": "https://github.com/org/repo/pull/42",
+                "sha": "abc1234567890",
+            },
+        }
+        pending = PendingApproval(
+            approval_id="apv-new",
+            summary="Merge PR #42",
+            options=[],
+            requested_sha="abc1234567890",
+            category="git_merge",
+            target_url="https://github.com/org/repo/pull/42",
+            target_platform="github",
+            target_repo="org/repo",
+            target_mr_id="42",
+        )
+        res = ApprovalResolution(
+            approval_id="apv-new",
+            outcome="option",
+            option_id="merge",
+            option_label="Merge",
+            effect="approve",
+            resolved_by="lead@redhat.com",
+            resolved_at=1700000000.0,
+            approved_mr_id="42",
+            approved_mr_sha="abc1234567890",
+            target_url="https://github.com/org/repo/pull/42",
+            target_repo="org/repo",
+            category="git_merge",
+        )
+        turn = ConversationTurn(
+            turn=1,
+            actor="brain",
+            action="request_approval",
+            approval_binding=binding,
+            approval_resolution=res,
+        )
+        doc = EventDocument(
+            id="evt-new-1",
+            source="chat",
+            service="chat",
+            event=EventInput(
+                reason="Merge PR #42",
+                evidence=EventEvidence(display_text="chat", source_type="chat"),
+            ),
+            pending_approval=pending,
+            approved_category="git_merge",
+            conversation=[turn],
+        )
+
+        reloaded = EventDocument.model_validate_json(doc.model_dump_json())
+        assert reloaded.approved_category == "git_merge"
+        assert reloaded.pending_approval is not None
+        assert reloaded.pending_approval.category == "git_merge"
+        assert reloaded.pending_approval.target_url == "https://github.com/org/repo/pull/42"
+        assert reloaded.pending_approval.target_platform == "github"
+        assert reloaded.pending_approval.target_repo == "org/repo"
+        assert reloaded.pending_approval.target_mr_id == "42"
+        assert reloaded.conversation[0].approval_binding == binding
+        assert reloaded.conversation[0].approval_resolution is not None
+        assert reloaded.conversation[0].approval_resolution.approved_mr_id == "42"
+        assert reloaded.conversation[0].approval_resolution.approved_mr_sha == "abc1234567890"
+        assert reloaded.conversation[0].approval_resolution.target_url == "https://github.com/org/repo/pull/42"
+        assert reloaded.conversation[0].approval_resolution.target_repo == "org/repo"
+        assert reloaded.conversation[0].approval_resolution.category == "git_merge"
+
+
+class TestResolveLiveHeadShaTargetUrlAndVcsBacked:
+    """Layer 1-4 ATDD scenarios for target_url live resolution & _is_vcs_backed_event."""
+
+    @pytest.mark.asyncio
+    async def test_chat_event_explicit_github_target_url_resolves_live_sha(self):
+        """T-2: Given a chat event (no EventEvidence VCS context) and explicit GitHub PR target_url
+        When resolve_live_head_sha(event, target_url=...) runs
+        Then it queries api.github.com and returns ('42', live_sha)."""
+        from src.models import EventDocument, EventEvidence, EventInput
+
+        event = EventDocument(
+            id="evt-chat-gh",
+            source="chat",
+            service="chat",
+            event=EventInput(
+                reason="Merge PR #42",
+                evidence=EventEvidence(display_text="chat", source_type="chat"),
+            ),
+        )
+        mock_http_cls = _mock_client(get_return=_resp(200, {"head": {"sha": "live-gh-chat-sha"}}))
+        with patch("src.utils.vcs_approval.httpx.AsyncClient", mock_http_cls):
+            mr_id, sha = await resolve_live_head_sha(
+                event,
+                target_url="https://github.com/org/repo/pull/42",
+            )
+
+        assert (mr_id, sha) == ("42", "live-gh-chat-sha")
+        requested_url = mock_http_cls.return_value.__aenter__.return_value.get.call_args[0][0]
+        assert requested_url == "https://api.github.com/repos/org/repo/pulls/42"
+
+    @pytest.mark.asyncio
+    async def test_github_issue_context_with_pending_target_url_resolves_without_mutating_evidence(self):
+        """T-2: Given a github_issue_context event with PendingApproval.target_url pointing to a PR
+        When resolve_live_head_sha(event) runs
+        Then it resolves the PR HEAD SHA from PendingApproval.target_url without mutating EventEvidence."""
+        from src.models import EventDocument, EventEvidence, EventInput, PendingApproval
+
+        event = EventDocument(
+            id="evt-gh-issue",
+            source="headhunter",
+            service="org/repo",
+            subject_type="github_issue",
+            event=EventInput(
+                reason="Fix issue #9",
+                evidence=EventEvidence(
+                    display_text="issue",
+                    source_type="headhunter",
+                    github_issue_context={"owner": "org", "repo": "repo", "issue_number": 9},
+                ),
+            ),
+            pending_approval=PendingApproval(
+                approval_id="apv-issue",
+                summary="Merge fix PR #77",
+                options=[],
+                category="git_merge",
+                target_url="https://github.com/org/repo/pull/77",
+                target_platform="github",
+                target_repo="org/repo",
+                target_mr_id="77",
+            ),
+        )
+        mock_http_cls = _mock_client(get_return=_resp(200, {"head": {"sha": "issue-pr-live-sha"}}))
+        with patch("src.utils.vcs_approval.httpx.AsyncClient", mock_http_cls):
+            mr_id, sha = await resolve_live_head_sha(event)
+
+        assert (mr_id, sha) == ("77", "issue-pr-live-sha")
+        assert event.event.evidence.github_context is None
+        assert event.event.evidence.gitlab_context is None
+        assert event.event.evidence.github_issue_context is not None
+
+    @pytest.mark.asyncio
+    async def test_explicit_target_url_precedes_pending_and_evidence(self, monkeypatch):
+        """Given explicit target_url, PendingApproval.target_url, and EventEvidence all present
+        When resolve_live_head_sha(event, target_url=...) runs
+        Then explicit target_url takes precedence over PendingApproval.target_url and EventEvidence."""
+        from src.models import EventDocument, EventEvidence, EventInput, PendingApproval
+
+        monkeypatch.setenv("GITLAB_HOST", "gitlab.example.com")
+        monkeypatch.setenv("GITLAB_TOKEN", "tok")
+        event = EventDocument(
+            id="evt-prec",
+            source="headhunter",
+            service="svc",
+            event=EventInput(
+                reason="precedence",
+                evidence=EventEvidence(
+                    display_text="gl",
+                    source_type="headhunter",
+                    gitlab_context={"project_id": "old/repo", "mr_iid": "1"},
+                ),
+            ),
+            pending_approval=PendingApproval(
+                approval_id="apv-p",
+                summary="Merge",
+                options=[],
+                target_url="https://github.com/pending/repo/pull/55",
+            ),
+        )
+        mock_http_cls = _mock_client(get_return=_resp(200, {"head": {"sha": "explicit-gh-sha"}}))
+        with patch("src.utils.vcs_approval.httpx.AsyncClient", mock_http_cls):
+            mr_id, sha = await resolve_live_head_sha(
+                event,
+                target_url="https://github.com/explicit/repo/pull/88",
+            )
+
+        assert (mr_id, sha) == ("88", "explicit-gh-sha")
+        requested_url = mock_http_cls.return_value.__aenter__.return_value.get.call_args[0][0]
+        assert requested_url == "https://api.github.com/repos/explicit/repo/pulls/88"
+
+    @pytest.mark.asyncio
+    async def test_pending_gitlab_target_url_resolves_nested_subgroup_mr(self, monkeypatch):
+        """T-2: Given a chat event with PendingApproval.target_url for a nested GitLab subgroup MR
+        When resolve_live_head_sha(event) runs
+        Then it queries configured GITLAB_HOST and returns ('12', live_sha)."""
+        from src.models import EventDocument, EventEvidence, EventInput, PendingApproval
+
+        monkeypatch.setenv("GITLAB_HOST", "gitlab.example.com")
+        monkeypatch.setenv("GITLAB_TOKEN", "tok")
+        event = EventDocument(
+            id="evt-chat-gl",
+            source="chat",
+            service="chat",
+            event=EventInput(
+                reason="Merge MR !12",
+                evidence=EventEvidence(display_text="chat", source_type="chat"),
+            ),
+            pending_approval=PendingApproval(
+                approval_id="apv-gl",
+                summary="Merge MR !12",
+                options=[],
+                category="git_merge",
+                target_url="https://gitlab.example.com/group/sub1/sub2/repo/-/merge_requests/12",
+            ),
+        )
+        mock_http_cls = _mock_client(get_return=_resp(200, {"sha": "live-gl-sub-sha"}))
+        with (
+            patch("src.utils.vcs_approval.httpx.AsyncClient", mock_http_cls),
+            patch("src.utils.gitlab_token.get_gitlab_auth", return_value=None),
+        ):
+            mr_id, sha = await resolve_live_head_sha(event)
+
+        assert (mr_id, sha) == ("12", "live-gl-sub-sha")
+        requested_url = mock_http_cls.return_value.__aenter__.return_value.get.call_args[0][0]
+        assert "gitlab.example.com/api/v4/projects/group%2Fsub1%2Fsub2%2Frepo/merge_requests/12" in requested_url
+
+    @pytest.mark.asyncio
+    async def test_invalid_target_url_fails_closed_without_network_call(self):
+        """T-10: Given an untrusted target_url passed to resolve_live_head_sha
+        When resolve_live_head_sha validates it
+        Then it returns (None, None) with zero outbound HTTP calls."""
+        from src.models import EventDocument, EventEvidence, EventInput
+
+        event = EventDocument(
+            id="evt-ssrf",
+            source="chat",
+            service="chat",
+            event=EventInput(
+                reason="bad url",
+                evidence=EventEvidence(display_text="chat", source_type="chat"),
+            ),
+        )
+        mock_http_cls = _mock_client(get_return=_resp(200, {"head": {"sha": "must-not-use"}}))
+        with patch("src.utils.vcs_approval.httpx.AsyncClient", mock_http_cls):
+            mr_id, sha = await resolve_live_head_sha(
+                event,
+                target_url="https://evil.com/org/repo/pull/42",
+            )
+
+        assert (mr_id, sha) == (None, None)
+        mock_http_cls.assert_not_called()
+
+    def test_is_vcs_backed_event_respects_pending_approval_target_url_and_category(self):
+        """Given chat events without VCS EventEvidence
+        When pending_approval.target_url is set or pending_approval.category == 'git_merge'
+        Then _is_vcs_backed_event returns True; operational without target_url returns False."""
+        from src.models import EventDocument, EventEvidence, EventInput, PendingApproval
+        from src.utils.vcs_approval import _is_vcs_backed_event
+
+        def _chat_event(pending):
+            return EventDocument(
+                id="evt-vcs-check",
+                source="chat",
+                service="chat",
+                event=EventInput(
+                    reason="check",
+                    evidence=EventEvidence(display_text="chat", source_type="chat"),
+                ),
+                pending_approval=pending,
+            )
+
+        assert (
+            _is_vcs_backed_event(
+                _chat_event(
+                    PendingApproval(
+                        approval_id="a1",
+                        summary="Merge",
+                        options=[],
+                        target_url="https://github.com/org/repo/pull/42",
+                    )
+                )
+            )
+            is True
+        )
+        assert (
+            _is_vcs_backed_event(
+                _chat_event(
+                    PendingApproval(
+                        approval_id="a2",
+                        summary="Merge",
+                        options=[],
+                        category="git_merge",
+                    )
+                )
+            )
+            is True
+        )
+        assert (
+            _is_vcs_backed_event(
+                _chat_event(
+                    PendingApproval(
+                        approval_id="a3",
+                        summary="Restart pod",
+                        options=[],
+                        category="operational",
+                    )
+                )
+            )
+            is False
+        )
+
+
+# =========================================================================
+# Batch 2 ATDD (Step 6 / T-8): approval_category cross-check & distinct
+# git_merge SHA refusal diagnostics in verify_merge_guard()
+# =========================================================================
+
+
+class TestVerifyMergeGuardStep6CategoryAndDiagnostics:
+    """Layer 1-4 ATDD scenarios for T-8 targeting src/utils/vcs_approval.py:verify_merge_guard."""
+
+    @pytest.mark.parametrize("bad_category", ["git_merge", "general"])
+    def test_operational_command_refuses_incompatible_approval_category(self, bad_category):
+        """Given operational command and present incompatible approval_category ('git_merge' or 'general')
+        When verify_merge_guard runs
+        Then it refuses execution with Operational mutation REFUSED and category diagnostic."""
+        allowed, reason = verify_merge_guard(
+            {"approved": True, "approved_mr_sha": SHA, "approval_category": bad_category},
+            SHA,
+            category="operational",
+        )
+        assert allowed is False
+        assert reason.startswith("Operational mutation REFUSED")
+        assert "category" in reason.lower()
+
+    def test_operational_command_allows_matching_or_absent_approval_category(self):
+        """Given operational command with approval_category='operational' or absent/None
+        When verify_merge_guard runs
+        Then execution is allowed (preserving legacy compatibility)."""
+        for record in (
+            {"approved": True, "approved_mr_sha": None, "approval_category": "operational"},
+            {"approved": True, "approved_mr_sha": None, "approval_category": None},
+            {"approved": True, "approved_mr_sha": None},
+        ):
+            allowed, _ = verify_merge_guard(record, None, category="operational")
+            assert allowed is True, f"record={record!r}"
+
+    @pytest.mark.parametrize("bad_category", ["operational", "general"])
+    def test_git_merge_command_refuses_incompatible_approval_category(self, bad_category):
+        """Given git_merge command and present incompatible approval_category ('operational' or 'general')
+        When verify_merge_guard runs even with matching SHA
+        Then it refuses merge with Merge REFUSED and category diagnostic."""
+        allowed, reason = verify_merge_guard(
+            {"approved": True, "approved_mr_sha": SHA, "approval_category": bad_category},
+            SHA,
+            category="git_merge",
+        )
+        assert allowed is False
+        assert reason.startswith("Merge REFUSED:")
+        assert "category" in reason.lower()
+
+    def test_git_merge_command_allows_matching_or_absent_approval_category(self):
+        """Given git_merge command with matching SHA and approval_category='git_merge' or absent/None
+        When verify_merge_guard runs
+        Then merge is authorized."""
+        for record in (
+            {"approved": True, "approved_mr_sha": SHA, "approval_category": "git_merge"},
+            {"approved": True, "approved_mr_sha": SHA, "approval_category": None},
+            {"approved": True, "approved_mr_sha": SHA},
+        ):
+            allowed, _ = verify_merge_guard(record, SHA, category="git_merge")
+            assert allowed is True, f"record={record!r}"
+
+    def test_distinct_git_merge_sha_refusal_diagnostics(self):
+        """Given null/empty approved_mr_sha, empty local_head_sha, and mismatched SHAs
+        When verify_merge_guard runs for git_merge
+        Then each produces a distinct diagnostic preserving 'Merge REFUSED:' and 'differs'."""
+        ok_null, r_null = verify_merge_guard({"approved": True, "approved_mr_sha": None}, SHA)
+        ok_empty_apv, r_empty_apv = verify_merge_guard({"approved": True, "approved_mr_sha": ""}, SHA)
+        ok_empty_local, r_empty_local = verify_merge_guard({"approved": True, "approved_mr_sha": SHA}, "")
+        ok_none_local, r_none_local = verify_merge_guard({"approved": True, "approved_mr_sha": SHA}, None)
+        ok_mismatch, r_mismatch = verify_merge_guard({"approved": True, "approved_mr_sha": SHA}, OTHER_SHA)
+
+        for ok, reason in (
+            (ok_null, r_null),
+            (ok_empty_apv, r_empty_apv),
+            (ok_empty_local, r_empty_local),
+            (ok_none_local, r_none_local),
+            (ok_mismatch, r_mismatch),
+        ):
+            assert ok is False
+            assert reason.startswith("Merge REFUSED:")
+            assert "differs" in reason.lower()
+
+        assert any(tok in r_null.lower() for tok in ("missing", "no ", "null", "unbound", "empty", "absent"))
+        assert any(tok in r_empty_local.lower() for tok in ("empty", "missing", "no ", "unavailable", "unresolvable", "not in"))
+        assert SHA in r_mismatch and OTHER_SHA in r_mismatch
+        assert "differs from authenticated approval sha" in r_mismatch.lower()
+
+        def _norm(s: str) -> str:
+            out = s.replace(SHA, "<SHA>").replace(OTHER_SHA, "<SHA>")
+            for pat in ("(None)", "(null)", "(<SHA>)", "()"):
+                out = out.replace(pat, "(<VAL>)")
+            return out.strip()
+
+        t_null = _norm(r_null)
+        t_empty_local = _norm(r_empty_local)
+        t_mismatch = _norm(r_mismatch)
+        assert t_null != t_empty_local, "null approved_mr_sha and empty local HEAD diagnostics must be distinct"
+        assert t_null != t_mismatch, "null approved_mr_sha and SHA mismatch diagnostics must be distinct"
+        assert t_empty_local != t_mismatch, "empty local HEAD and SHA mismatch diagnostics must be distinct"
+
+
+class TestVcsTargetReviewRegressions:
+    """Red-First ATDD regressions for R6-1, R1-2, and R3-2 in src/utils/vcs_target.py."""
+
+    def test_r6_1_overlong_pr_id_returns_none_without_value_error(self):
+        """R6-1: Given a GitHub PR URL with a >4300-digit PR ID
+        When parse_vcs_target_url validates it
+        Then it returns None cleanly without raising ValueError."""
+        from src.utils.vcs_target import parse_vcs_target_url
+
+        assert parse_vcs_target_url("https://github.com/org/repo/pull/" + "9" * 5000) is None
+
+    def test_r1_2_partial_pending_target_url_does_not_mix_evidence_vcs(self):
+        """R1-2: Given GitLab EventEvidence (project_id='old/gl', mr_iid=9) and partial
+        PendingApproval(target_url='https://github.com/org/repo/pull/42', target_platform=None,
+        target_repo=None, target_mr_id=None)
+        When build_approval_binding builds vcs metadata
+        Then vcs resolves from target_url (github, org/repo, 42) and never mixes old/gl."""
+        from src.models import EventDocument, EventEvidence, EventInput, PendingApproval
+        from src.utils.vcs_target import build_approval_binding
+
+        event = EventDocument(
+            id="evt-r1-2",
+            source="headhunter",
+            service="old/gl",
+            event=EventInput(
+                reason="cross-repo merge",
+                evidence=EventEvidence(
+                    display_text="gl",
+                    source_type="headhunter",
+                    gitlab_context={"project_id": "old/gl", "mr_iid": 9},
+                ),
+            ),
+            approval_requested_sha=SHA,
+            pending_approval=PendingApproval(
+                approval_id="apv-r1-2",
+                summary="Merge GitHub PR #42",
+                options=[],
+                category="git_merge",
+                requested_sha=SHA,
+                target_url="https://github.com/org/repo/pull/42",
+                target_platform=None,
+                target_repo=None,
+                target_mr_id=None,
+            ),
+        )
+        binding = build_approval_binding(event)
+        assert binding["category"] == "git_merge"
+        assert binding["binding_status"] == "bound"
+        assert binding["vcs"] is not None
+        assert binding["vcs"]["platform"] == "github"
+        assert binding["vcs"]["repo"] == "org/repo"
+        assert binding["vcs"]["mr_id"] == "42"
+        assert binding["vcs"]["target_url"] == "https://github.com/org/repo/pull/42"
+        assert binding["vcs"]["sha"] == SHA
+
+    def test_r3_2_build_approval_binding_live_overrides_set_bound_status(self):
+        """R3-2: Given an event whose requested_sha is None/stale
+        When build_approval_binding(event, live_sha=OTHER_SHA, live_mr_id='99') is called
+        Then vcs['sha'] == OTHER_SHA, vcs['mr_id'] == '99', and binding_status == 'bound'."""
+        from src.models import EventDocument, EventEvidence, EventInput, PendingApproval
+        from src.utils.vcs_target import build_approval_binding
+
+        event = EventDocument(
+            id="evt-r3-2",
+            source="chat",
+            service="chat",
+            event=EventInput(
+                reason="merge pr",
+                evidence=EventEvidence(display_text="chat", source_type="chat"),
+            ),
+            pending_approval=PendingApproval(
+                approval_id="apv-r3-2",
+                summary="Merge PR",
+                options=[],
+                category="git_merge",
+                requested_sha=None,
+                target_url="https://github.com/org/repo/pull/42",
+                target_platform="github",
+                target_repo="org/repo",
+                target_mr_id="42",
+            ),
+        )
+        binding = build_approval_binding(event, live_sha=OTHER_SHA, live_mr_id="99")
+        assert binding["binding_status"] == "bound"
+        assert binding["vcs"] is not None
+        assert binding["vcs"]["sha"] == OTHER_SHA
+        assert binding["vcs"]["mr_id"] == "99"

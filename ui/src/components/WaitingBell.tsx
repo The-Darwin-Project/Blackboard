@@ -178,6 +178,7 @@ export default function WaitingBell({ onEventClick }: { onEventClick: (eventId: 
               left: 0,
               marginBottom: 4,
               width: 340,
+              maxWidth: 'calc(100vw - 24px)',
               background: '#1e293b',
               border: '1px solid #334155',
               borderRadius: 8,
@@ -245,7 +246,7 @@ export default function WaitingBell({ onEventClick }: { onEventClick: (eventId: 
                         <span style={{ fontSize: 12, fontWeight: 600, color: '#e2e8f0' }}>
                           {evt.service}
                         </span>
-                        <span style={{ fontSize: 10, color: '#64748b' }}>
+                        <span style={{ fontSize: 10, color: '#94a3b8' }}>
                           {formatAgo(evt.waitingSince)}
                         </span>
                       </div>
@@ -262,7 +263,7 @@ export default function WaitingBell({ onEventClick }: { onEventClick: (eventId: 
                       }}>
                         {evt.lastThoughts}
                       </div>
-                      <div style={{ fontSize: 10, color: '#475569', fontFamily: 'monospace', marginTop: 2 }}>
+                      <div style={{ fontSize: 10, color: '#94a3b8', fontFamily: 'monospace', marginTop: 2 }}>
                         {evt.id}
                       </div>
                     </div>

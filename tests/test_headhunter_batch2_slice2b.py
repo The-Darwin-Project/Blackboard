@@ -970,9 +970,10 @@ class TestT10ThreeChannelApprovalHardeningAndActiveDrift:
     async def test_handle_request_user_approval_resolves_live_sha_before_parking(self):
         """Given handle_request_user_approval on a VCS event
         When invoked
-        Then it resolves live SHA via resolve_live_head_sha (falling back to VCS context head_sha)
-        BEFORE calling bb.park_for_approval(event_id, approval_requested_sha=...)."""
+        Then it resolves live SHA via resolve_live_head_sha BEFORE calling bb.park_for_approval
+        and fails closed (pre-park tool_result error, no cached head_sha fallback) when live SHA is None."""
         from src.agents.handlers_state import handle_request_user_approval
+        from src.models import ConversationTurn
 
         ev = _make_event_doc(
             event_id="evt-req-appr",
@@ -997,12 +998,19 @@ class TestT10ThreeChannelApprovalHardeningAndActiveDrift:
         from unittest.mock import ANY
         bb.park_for_approval.assert_awaited_once_with(ev.id, approval_requested_sha=SHA_2, pending_approval=ANY)
 
-        # Fallback to VCS context head_sha when live resolution returns None
+        # D-2: Fail-closed pre-park with zero cached head_sha fallback when live resolution returns None
         bb.park_for_approval.reset_mock()
+        ctx.append_and_broadcast.reset_mock()
         with patch("src.utils.vcs_approval.resolve_live_head_sha", AsyncMock(return_value=("7", None))):
-            await handle_request_user_approval(ctx, ev.id, {"plan_summary": "Merge plan"}, None)
+            res = await handle_request_user_approval(ctx, ev.id, {"plan_summary": "Merge plan"}, None)
 
-        bb.park_for_approval.assert_awaited_once_with(ev.id, approval_requested_sha=SHA_1, pending_approval=ANY)
+        assert res is True
+        bb.park_for_approval.assert_not_awaited()
+        ctx.append_and_broadcast.assert_awaited_once()
+        err_ev_id, err_turn = ctx.append_and_broadcast.await_args.args
+        assert err_ev_id == ev.id
+        assert isinstance(err_turn, ConversationTurn)
+        assert err_turn.action == "tool_result"
 
     def test_check_approval_sha_drift_contract_matrix(self):
         """Given check_approval_sha_drift(event, live_sha, expected_sha=None) in src/utils/vcs_approval.py
@@ -1164,6 +1172,7 @@ class TestT10ThreeChannelApprovalHardeningAndActiveDrift:
                     approved_mr_id=None,
                     approved_mr_sha=None,
                     approval_requested_sha=None,
+                    approved_category=None,
                 )
         finally:
             app.dependency_overrides.clear()
@@ -1222,6 +1231,11 @@ class TestT10ThreeChannelApprovalHardeningAndActiveDrift:
         bb.stamp_event.assert_awaited_once()
         assert bb.stamp_event.call_args.kwargs["approved_mr_sha"] == SHA_3
         assert bb.stamp_event.call_args.kwargs["approval_requested_sha"] is None
+        bb.append_turn.assert_awaited_once()
+        appended_turn = bb.append_turn.call_args.args[1]
+        assert appended_turn.approval_binding is not None
+        assert appended_turn.approval_binding["binding_status"] == "bound"
+        assert appended_turn.approval_binding["vcs"]["sha"] == SHA_3
 
     @pytest.mark.asyncio
     async def test_slack_approve_drift_button_and_darwin_approve_sha_rbac_toctou_and_reject_clear(self):
@@ -1310,6 +1324,7 @@ class TestT10ThreeChannelApprovalHardeningAndActiveDrift:
             approved_mr_id=None,
             approved_mr_sha=None,
             approval_requested_sha=None,
+            approved_category=None,
         )
 
     @pytest.mark.asyncio
@@ -2468,7 +2483,7 @@ class TestSlice2BCodeReviewRemediations:
     @pytest.mark.asyncio
     async def test_h4_park_for_approval_awaited_strictly_before_append_and_broadcast_with_kargo_fallback(self):
         """H4: handle_request_user_approval awaits park_for_approval BEFORE append_and_broadcast,
-        and falls back to kargo_context HEAD SHA when resolve_live_head_sha returns None."""
+        and per D-2 removes cached kargo_context HEAD SHA fallback when no live MR SHA resolves."""
         from src.agents.handlers_state import handle_request_user_approval
         from src.models import EventDocument, EventEvidence, EventInput, EventStatus
 
@@ -2519,7 +2534,7 @@ class TestSlice2BCodeReviewRemediations:
 
         assert call_order == ["park_for_approval", "append_and_broadcast", "broadcast"]
         stored = await bb.get_event(ev.id)
-        assert stored.approval_requested_sha == SHA_1
+        assert stored.approval_requested_sha is None
 
     @pytest.mark.asyncio
     async def test_h5_drift_fail_closed_cas_rejection_get_approval_and_slack_closed_guard(self):

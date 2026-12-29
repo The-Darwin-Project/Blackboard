@@ -41,6 +41,7 @@ from .tls import (
     normalize_gitlab_host,
     resolve_ca_bundle,
 )
+from .vcs_target import parse_vcs_target_url
 
 if TYPE_CHECKING:
     from ..models import EventDocument
@@ -141,12 +142,44 @@ def parse_mr_url(url: str) -> tuple[int | str, int] | None:
     return None
 
 
-async def resolve_live_head_sha(event: Any) -> tuple[str | None, str | None]:
+async def resolve_live_head_sha(
+    event: Any,
+    target_url: str | None = None,
+    *,
+    use_pending_target: bool = True,
+) -> tuple[str | None, str | None]:
     """Resolve live MR/PR ID and HEAD commit SHA from GitLab/GitHub at approval time.
 
-    Returns:
-        (approved_mr_id, approved_mr_sha) or (None, None) if not a VCS-linked event.
+    Precedence: explicit target_url > event.pending_approval.target_url > EventEvidence.
+    Returns (approved_mr_id, approved_mr_sha) or (None, None) if unlinked or untrusted.
     """
+    candidate_url: str | None = None
+    if target_url is not None:
+        if not isinstance(target_url, str):
+            return None, None
+        candidate_url = target_url
+    elif use_pending_target:
+        pending = getattr(event, "pending_approval", None)
+        pending_url = getattr(pending, "target_url", None) if pending is not None else None
+        if isinstance(pending_url, str) and pending_url.strip():
+            candidate_url = pending_url
+
+    if candidate_url is not None:
+        parsed_target = parse_vcs_target_url(candidate_url)
+        if not parsed_target:
+            logger.warning("Rejected invalid or non-allowlisted VCS target_url")
+            return None, None
+        if parsed_target["platform"] == "github":
+            return await _resolve_github_head({
+                "owner": parsed_target["owner"],
+                "repo": parsed_target["repo"],
+                "pr_number": parsed_target["mr_id"],
+            })
+        return await _resolve_gitlab_head({
+            "project_id": parsed_target["project_path"],
+            "mr_iid": int(parsed_target["mr_id"]),
+        })
+
     evidence = getattr(getattr(event, "event", None), "evidence", None)
     if not evidence:
         return None, None
@@ -328,6 +361,13 @@ def _is_vcs_backed_event(event: Any) -> bool:
     Verification-only Kargo failures without an explicit fix MR/PR (neither GitHub PR nor
     non-mirror GitLab MR) are operational rather than VCS-merge-backed, so they return False.
     """
+    pending = getattr(event, "pending_approval", None)
+    if pending is not None:
+        pending_url = getattr(pending, "target_url", None)
+        if isinstance(pending_url, str) and pending_url.strip():
+            return True
+        if getattr(pending, "category", None) == "git_merge":
+            return True
     ev_obj = getattr(getattr(event, "event", None), "evidence", None)
     if ev_obj is None:
         return False
@@ -452,11 +492,34 @@ def verify_merge_guard(
             return False, "Operational mutation REFUSED: event not approved by authorized maintainer"
         return False, "Merge REFUSED: event not approved by authorized maintainer"
 
+    apv_cat = approval_record.get("approval_category")
+    if apv_cat is not None and apv_cat != "":
+        if category == "operational" and apv_cat != "operational":
+            return (
+                False,
+                f"Operational mutation REFUSED: approval category ({apv_cat}) does not authorize operational mutations.",
+            )
+        if category != "operational" and apv_cat != "git_merge":
+            return (
+                False,
+                f"Merge REFUSED: approval category ({apv_cat}) does not authorize git merge.",
+            )
+
     if category == "operational":
         return True, "Operational execution approved by maintainer."
 
     approved_sha = approval_record.get("approved_mr_sha")
-    if not approved_sha or not local_head_sha or approved_sha != local_head_sha:
+    if not approved_sha:
+        return (
+            False,
+            f"Merge REFUSED: authenticated approval has no bound commit SHA ({approved_sha}), which differs from live HEAD ({local_head_sha}).",
+        )
+    if not local_head_sha:
+        return (
+            False,
+            f"Merge REFUSED: live workspace HEAD is empty or unavailable ({local_head_sha}), so it differs from authenticated approval SHA ({approved_sha}).",
+        )
+    if approved_sha != local_head_sha:
         return (
             False,
             f"Merge REFUSED: live HEAD ({local_head_sha}) differs from authenticated approval SHA ({approved_sha})",

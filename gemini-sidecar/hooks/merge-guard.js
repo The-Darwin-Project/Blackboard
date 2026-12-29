@@ -2097,11 +2097,26 @@ function approvalVerdict(approval, localSha, category = 'git_merge') {
     }
     return { allow: false, reason: 'Merge REFUSED: event not approved by authorized maintainer (bb_get_approval/proxy/approval reports approved=false or was unreachable).' + MERGE_HINT };
   }
+  const apvCat = approval.approval_category;
+  if (apvCat !== undefined && apvCat !== null && apvCat !== '') {
+    if (category === 'operational' && apvCat !== 'operational') {
+      return { allow: false, reason: `Operational mutation REFUSED: approval category (${String(apvCat)}) does not authorize operational mutations.` };
+    }
+    if (category !== 'operational' && apvCat !== 'git_merge') {
+      return { allow: false, reason: `Merge REFUSED: approval category (${String(apvCat)}) does not authorize git merge.` + MERGE_HINT };
+    }
+  }
   if (category === 'operational') {
     return { allow: true, reason: '' };
   }
-  if (!approval.approved_mr_sha || !localSha || approval.approved_mr_sha !== localSha) {
-    return { allow: false, reason: `Merge REFUSED: live HEAD (${localSha || ''}) differs from authenticated approval SHA (${approval.approved_mr_sha}).` + MERGE_HINT };
+  if (!approval.approved_mr_sha) {
+    return { allow: false, reason: `Merge REFUSED: authenticated approval has no bound commit SHA (${approval.approved_mr_sha}), which differs from live HEAD (${localSha || ''}).` + MERGE_HINT };
+  }
+  if (!localSha) {
+    return { allow: false, reason: `Merge REFUSED: live workspace HEAD is empty or unavailable (${localSha || ''}), so it differs from authenticated approval SHA (${approval.approved_mr_sha}).` + MERGE_HINT };
+  }
+  if (approval.approved_mr_sha !== localSha) {
+    return { allow: false, reason: `Merge REFUSED: live HEAD (${localSha}) differs from authenticated approval SHA (${approval.approved_mr_sha}).` + MERGE_HINT };
   }
   return { allow: true, reason: '' };
 }

@@ -335,3 +335,196 @@ async def test_ws_legacy_approve_and_decision_with_pending_approval(blackboard, 
     assert approved.status == EventStatus.ACTIVE
     assert approved.approved_by == "owner@redhat.com"
     assert approved.conversation[0].approval_resolution.option_id == "o1"
+
+
+# =============================================================================
+# Step 3 Security ATDD (T-3, T-4, T-8): Fail-closed pre-park & WS binding propagation
+# =============================================================================
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "case_id,category,target_url,github_ctx,gitlab_ctx,live_result",
+    [
+        (
+            "unreachable-target-with-stale-gh-sha",
+            "git_merge",
+            "https://github.com/org/repo/pull/99",
+            {"owner": "org", "repo": "repo", "pr_number": 99, "head_sha": "stale111111111111"},
+            None,
+            ("99", None),
+        ),
+        (
+            "unreachable-evidence-with-stale-gl-sha",
+            "git_merge",
+            None,
+            None,
+            {"project_id": 5, "mr_iid": 12, "head_sha": "stale222222222222"},
+            ("12", None),
+        ),
+        (
+            "invalid-ssrf-target-url",
+            "git_merge",
+            "http://169.254.169.254/org/repo/pull/1",
+            None,
+            None,
+            (None, None),
+        ),
+        (
+            "git-merge-without-target-or-evidence",
+            "git_merge",
+            None,
+            None,
+            None,
+            (None, None),
+        ),
+        (
+            "operational-with-unreachable-target-url",
+            "operational",
+            "https://github.com/org/repo/pull/99",
+            None,
+            None,
+            ("99", None),
+        ),
+    ],
+)
+async def test_step3_t3_fail_closed_pre_park_refuses_unreachable_or_stale_cached_sha(
+    blackboard, case_id, category, target_url, github_ctx, gitlab_ctx, live_result
+):
+    """T-3/D-2: When category=='git_merge' or target_url is supplied and live HEAD SHA is None,
+    handle_request_user_approval fails closed pre-park (returns True with tool_result error,
+    never falls back to cached head_sha, never calls park_for_approval)."""
+    evt = EventDocument(
+        id=f"evt-t3-{case_id}",
+        source="chat",
+        status=EventStatus.ACTIVE,
+        service="test-svc",
+        event=EventInput(
+            reason="merge check",
+            evidence=EventEvidence(
+                display_text="merge check",
+                source_type="chat",
+                domain="complicated",
+                severity="info",
+                github_context=github_ctx,
+                gitlab_context=gitlab_ctx,
+            ),
+        ),
+    )
+    await _seed_event(blackboard, evt)
+    blackboard.park_for_approval = AsyncMock(wraps=blackboard.park_for_approval)
+
+    ctx = MagicMock()
+    ctx.get_blackboard = MagicMock(return_value=blackboard)
+    ctx.append_and_broadcast = AsyncMock()
+    ctx.broadcast = AsyncMock()
+
+    args = {"plan_summary": "Merge PR", "category": category}
+    if target_url is not None:
+        args["target_url"] = target_url
+
+    with patch("src.utils.vcs_approval.resolve_live_head_sha", new_callable=AsyncMock) as m_live:
+        m_live.return_value = live_result
+        res = await handle_request_user_approval(ctx, evt.id, args, None)
+
+    assert res is True
+    blackboard.park_for_approval.assert_not_awaited()
+    persisted = await blackboard.get_event(evt.id)
+    assert persisted.status == EventStatus.ACTIVE
+    assert persisted.pending_approval is None
+    assert persisted.approval_requested_sha is None
+    ctx.append_and_broadcast.assert_awaited_once()
+    err_turn = ctx.append_and_broadcast.call_args.args[1]
+    assert err_turn.action == "tool_result"
+    if case_id == "invalid-ssrf-target-url":
+        m_live.assert_not_called()
+        assert "Invalid" in (err_turn.thoughts or "")
+
+
+@pytest.mark.asyncio
+async def test_step3_ws_approval_decision_propagates_binding_and_approved_mr(blackboard, mock_brain):
+    """T-4: DashboardWSAdapter._handle_approval_decision propagates approval_binding and
+    approved_mr_id/approved_mr_sha on WS turn frame and Brain resume turns."""
+    sha = "deadbeef12345678"
+    target_url = "https://github.com/org/repo/pull/99"
+    opts = [
+        ApprovalOption(id="o1", label="Merge PR", effect="approve"),
+        ApprovalOption(id="o2", label="Reject", effect="reject"),
+    ]
+    req_turn = ConversationTurn(
+        turn=1,
+        actor="brain",
+        action="request_approval",
+        thoughts="Merge PR #99?",
+        pendingApproval=True,
+        approval_id="apv-ws-bound",
+        approval_options=opts,
+    )
+    evt = EventDocument(
+        id="evt-sec-ws-bound",
+        source="chat",
+        status=EventStatus.WAITING_APPROVAL,
+        service="test-svc",
+        created_by_email="owner@redhat.com",
+        event=EventInput(
+            reason="merge chat",
+            evidence=EventEvidence(display_text="merge chat", source_type="chat", domain="complicated", severity="info"),
+        ),
+        conversation=[req_turn],
+        approval_requested_sha=sha,
+        pending_approval=PendingApproval(
+            approval_id="apv-ws-bound",
+            summary="Merge PR #99?",
+            options=opts,
+            requested_sha=sha,
+            category="git_merge",
+            target_url=target_url,
+            target_platform="github",
+            target_repo="org/repo",
+            target_mr_id="99",
+        ),
+    )
+    await _seed_event(blackboard, evt)
+
+    adapter = DashboardWSAdapter(brain=mock_brain, blackboard=blackboard, auth_enabled=False)
+    ws = AsyncMock()
+    user = UserContext(user_id="u1", email="owner@redhat.com", display_name="Owner")
+
+    with patch("src.utils.vcs_approval.resolve_live_head_sha", new_callable=AsyncMock) as m_live:
+        m_live.return_value = ("99", sha)
+        await adapter._handle_approval_decision(
+            ws,
+            {
+                "event_id": "evt-sec-ws-bound",
+                "approval_id": "apv-ws-bound",
+                "option_id": "o1",
+                "expected_sha": sha,
+            },
+            user,
+        )
+
+    ws.send_json.assert_awaited_once()
+    ws_frame = ws.send_json.await_args.args[0]
+    assert ws_frame["type"] == "turn"
+    assert ws_frame["turn"]["approved_mr_id"] == "99"
+    assert ws_frame["turn"]["approved_mr_sha"] == sha
+    assert ws_frame["turn"]["approval_binding"] == {
+        "category": "git_merge",
+        "binding_status": "bound",
+        "vcs": {
+            "platform": "github",
+            "repo": "org/repo",
+            "mr_id": "99",
+            "target_url": target_url,
+            "sha": sha,
+        },
+    }
+
+    mock_brain.complete_approval_resume.assert_awaited_once()
+    _, resumed_req_turn, resumed_user_turn = mock_brain.complete_approval_resume.await_args.args
+    assert resumed_req_turn.approval_resolution.category == "git_merge"
+    assert resumed_req_turn.approval_resolution.approved_mr_id == "99"
+    assert resumed_req_turn.approval_resolution.approved_mr_sha == sha
+    assert resumed_req_turn.approval_resolution.target_url == target_url
+    assert resumed_req_turn.approval_resolution.target_repo == "org/repo"
+    assert resumed_user_turn.approval_binding == ws_frame["turn"]["approval_binding"]

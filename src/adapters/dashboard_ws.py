@@ -55,6 +55,7 @@ from ..utils.attachment_limits import enforce_event_attachment_budget
 from ..utils.followup_creation import create_followup_event
 from ..utils.prompt_sanitize import fallback_title
 from ..utils.vcs_approval import check_approval_sha_drift, resolve_live_head_sha
+from ..utils.vcs_target import build_approval_binding
 
 if TYPE_CHECKING:
     from ..agents.brain import Brain
@@ -812,6 +813,7 @@ class DashboardWSAdapter:
         raw_fresh_req = getattr(fresh_event, "approval_requested_sha", None)
         fresh_req_sha = raw_fresh_req if isinstance(raw_fresh_req, str) else None
 
+        apv_cat = "git_merge" if mr_sha else None
         stamp_res = self._blackboard.stamp_event(
             event_id,
             _expected_requested_sha=fresh_req_sha,
@@ -819,6 +821,7 @@ class DashboardWSAdapter:
             approved_mr_id=mr_id,
             approved_mr_sha=mr_sha,
             approval_requested_sha=None,
+            approved_category=apv_cat,
         )
         stamped = await stamp_res if inspect.isawaitable(stamp_res) else stamp_res
         if stamped is False:
@@ -836,6 +839,8 @@ class DashboardWSAdapter:
         if mr_id and mr_sha:
             thought_msg = f"User approved plan for MR/PR !{mr_id} at HEAD {mr_sha[:8]}."
 
+        fresh_event.approved_category = apv_cat
+        binding = build_approval_binding(fresh_event, live_sha=mr_sha, live_mr_id=mr_id)
         turn = ConversationTurn(
             turn=len(fresh_event.conversation) + 1,
             actor="user",
@@ -845,6 +850,7 @@ class DashboardWSAdapter:
             approved_by=clean_by,
             approved_mr_id=mr_id,
             approved_mr_sha=mr_sha,
+            approval_binding=binding,
         )
         try:
             await self._blackboard.append_turn(event_id, turn)

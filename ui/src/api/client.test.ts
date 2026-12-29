@@ -4,6 +4,7 @@ import {
   ApiError,
   approveEvent,
   createChatEvent,
+  dispatchOpsError,
   getReports,
   getCognitiveTopology,
   headhunterItemAction,
@@ -463,5 +464,63 @@ describe('api/client getCognitiveTopology (T-15a)', () => {
     }
     expect(caught).toBeInstanceOf(ApiError);
     expect((caught as ApiError).status).toBe(404);
+  });
+});
+
+describe('api/client dispatchOpsError 409 code & metadata preservation (Step 5, T-6)', () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  const captureOpsError = (err: unknown, eventId: string) => {
+    let captured: Record<string, unknown> | undefined;
+    const handler = (e: Event) => {
+      captured = (e as CustomEvent<Record<string, unknown>>).detail;
+    };
+    window.addEventListener('darwin:opsError', handler);
+    try {
+      dispatchOpsError(err, eventId);
+    } finally {
+      window.removeEventListener('darwin:opsError', handler);
+    }
+    return captured;
+  };
+
+  it('Given HTTP 409 sha_drift with live_sha and approval_requested_sha, When dispatchOpsError runs, Then preserves sha_drift kind and SHA metadata instead of collapsing to closed', () => {
+    const err = new ApiError(409, 'Conflict', '/queue/evt-drift/decision', 'HEAD SHA changed', {
+      code: 'sha_drift',
+      detail: 'HEAD SHA changed',
+      live_sha: '2222222222222222',
+      approval_requested_sha: '1111111111111111',
+    });
+
+    const detail = captureOpsError(err, 'evt-drift');
+    expect(detail).toBeDefined();
+    expect(detail?.eventId).toBe('evt-drift');
+    expect(detail?.kind).toBe('sha_drift');
+    expect(detail?.message).toBe('HEAD SHA changed');
+    expect(detail?.liveSha ?? detail?.live_sha).toBe('2222222222222222');
+    expect(detail?.approvalRequestedSha ?? detail?.approval_requested_sha).toBe('1111111111111111');
+  });
+
+  it('Given HTTP 409 sha_unresolvable, When dispatchOpsError runs, Then preserves sha_unresolvable kind and requested SHA metadata', () => {
+    const err = new ApiError(409, 'Conflict', '/queue/evt-unres/decision', 'Live HEAD unresolvable', {
+      code: 'sha_unresolvable',
+      detail: 'Live HEAD unresolvable',
+      approval_requested_sha: '1111111111111111',
+    });
+
+    const detail = captureOpsError(err, 'evt-unres');
+    expect(detail).toBeDefined();
+    expect(detail?.kind).toBe('sha_unresolvable');
+    expect(detail?.approvalRequestedSha ?? detail?.approval_requested_sha).toBe('1111111111111111');
+  });
+
+  it('Given HTTP 409 closed or codeless 409, When dispatchOpsError runs, Then emits closed kind', () => {
+    const closedErr = new ApiError(409, 'Conflict', '/queue/evt-c/decision', 'Event closed', { code: 'closed' });
+    const plainErr = new ApiError(409, 'Conflict', '/queue/evt-p/decision', 'Conflict');
+
+    expect(captureOpsError(closedErr, 'evt-c')?.kind).toBe('closed');
+    expect(captureOpsError(plainErr, 'evt-p')?.kind).toBe('closed');
   });
 });
