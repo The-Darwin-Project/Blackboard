@@ -771,11 +771,10 @@ spec:
                   key: api-token
             {{- end }}
             {{- end }}
-            {{- if .Values.jenkinsObserver.skillsCatalog }}
-            - name: SKILLS_CATALOG_URL
-              value: "{{ .Values.jenkinsObserver.skillsCatalog.url }}"
+            {{- if and .Values.jenkinsObserver .Values.jenkinsObserver.skillsCatalog }}
+            {{- with (include "darwin.skillsCatalogEnv" .) }}{{ . | nindent 12 }}{{- end }}
             - name: SKILLS_CATALOG_SKILLS
-              value: "{{ .Values.jenkinsObserver.skillsCatalog.skills }}"
+              value: {{ .Values.jenkinsObserver.skillsCatalog.skills | quote }}
             {{- end }}
             {{- if .Values.jenkinsObserver.releaseAi }}
             - name: RELEASE_AI_URL

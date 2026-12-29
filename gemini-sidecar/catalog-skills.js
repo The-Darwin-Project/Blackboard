@@ -67,10 +67,18 @@ async function runWithConcurrency(tasks, cap) {
   return results;
 }
 
-async function syncCatalogSkills(catalogUrl) {
-  if (!catalogUrl) return 0;
+const normalizeCatalogUrl = (u) => {
+  if (typeof u !== 'string') return '';
+  let s = u.trim();
+  while (s.endsWith('/')) s = s.slice(0, -1);
+  return /^[a-z][a-z0-9+.-]*:$/i.test(s) ? '' : s;
+};
 
-  const indexBuf = await httpGet(`${catalogUrl}/api/v1/skills/index.json`, DOWNLOAD_TIMEOUT_MS);
+async function syncCatalogSkills(catalogUrl) {
+  const baseUrl = normalizeCatalogUrl(catalogUrl);
+  if (!baseUrl) return 0;
+
+  const indexBuf = await httpGet(`${baseUrl}/api/v1/skills/index.json`, DOWNLOAD_TIMEOUT_MS);
   const index = JSON.parse(indexBuf.toString('utf-8'));
   const skills = (index.skills || []).filter((s) => s.lifecycle === 'active');
   if (!skills.length) return 0;
@@ -78,7 +86,7 @@ async function syncCatalogSkills(catalogUrl) {
   fs.mkdirSync(AGY_SKILLS_DIR, { recursive: true });
   fs.mkdirSync(CLAUDE_SKILLS_DIR, { recursive: true });
 
-  const downloadTasks = skills.map((skill) => () => downloadAndExtract(catalogUrl, skill.name));
+  const downloadTasks = skills.map((skill) => () => downloadAndExtract(baseUrl, skill.name));
   const results = await runWithConcurrency(downloadTasks, CONCURRENCY_CAP);
 
   let extracted = 0;
@@ -94,12 +102,12 @@ async function syncCatalogSkills(catalogUrl) {
   return extracted;
 }
 
-async function downloadAndExtract(catalogUrl, slug) {
+async function downloadAndExtract(baseUrl, slug) {
   if (!SAFE_SLUG_RE.test(slug)) {
     console.warn(`[catalog-skills] Rejected unsafe slug: ${JSON.stringify(slug).slice(0, 80)}`);
     return;
   }
-  const url = `${catalogUrl}/api/v1/skills/${encodeURIComponent(slug)}/download`;
+  const url = `${baseUrl}/api/v1/skills/${encodeURIComponent(slug)}/download`;
   const buf = await httpGet(url, DOWNLOAD_TIMEOUT_MS);
 
   const zip = new AdmZip(buf);
@@ -136,7 +144,8 @@ async function downloadAndExtract(catalogUrl, slug) {
 }
 
 function startCatalogSync(catalogUrl, ephemeral) {
-  if (!catalogUrl) return;
+  const baseUrl = normalizeCatalogUrl(catalogUrl);
+  if (!baseUrl) return;
 
   const ts = () => new Date().toISOString();
 
@@ -147,14 +156,14 @@ function startCatalogSync(catalogUrl, ephemeral) {
   const armRefreshTimer = () => {
     if (ephemeral || _refreshTimer) return;
     _refreshTimer = setInterval(() => {
-      syncCatalogSkills(catalogUrl)
+      syncCatalogSkills(baseUrl)
         .then((c) => console.log(`[${ts()}] Catalog skills refreshed: ${c} skills`))
         .catch((e) => console.warn(`[${ts()}] Catalog skills refresh failed: ${e.message}`));
     }, REFRESH_INTERVAL_MS);
     if (_refreshTimer.unref) _refreshTimer.unref();
   };
 
-  syncCatalogSkills(catalogUrl)
+  syncCatalogSkills(baseUrl)
     .then((count) => {
       console.log(`[${ts()}] Catalog skills synced: ${count} skills extracted`);
     })
