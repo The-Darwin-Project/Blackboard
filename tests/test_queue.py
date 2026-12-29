@@ -979,6 +979,118 @@ async def test_reject_event_enforces_same_rbac_as_approve(monkeypatch):
 
         app.dependency_overrides.clear()
 
+
+@pytest.mark.asyncio
+async def test_reject_event_warms_approval_target_binding_before_can_approve_event(monkeypatch):
+    """POST /queue/{id}/reject with auth_enabled=True awaits warm_approval_target_binding(event) before calling can_approve_event."""
+    from src.iam import binding_resolver
+    from src.iam.models import PrincipalContext, TeamMembershipClaim
+    from src.models import ApprovalOption, ConversationTurn, EventStatus, PendingApproval
+    import src.routes.queue as queue_mod
+
+    monkeypatch.setenv("IAM_ENABLED", "true")
+    monkeypatch.setattr("src.auth.DEX_ENABLED", True)
+    monkeypatch.setattr("src.auth.APPROVER_GROUPS", frozenset())
+    monkeypatch.setattr("src.auth.OBS_ADMIN_GROUPS", frozenset())
+    monkeypatch.setattr(
+        "src.auth._validate_jwt",
+        lambda _token: {"sub": "u-alice", "email": "alice@redhat.com", "name": "Alice", "groups": []},
+    )
+    monkeypatch.setattr(binding_resolver, "_CACHE", None)
+    monkeypatch.setattr("src.routes.queue.is_onboarding_enforced", lambda: False)
+
+    alice_beta_maintainer = PrincipalContext(
+        user_id="u-alice",
+        email="alice@redhat.com",
+        display_name="Alice",
+        team_memberships=(TeamMembershipClaim("team-beta", "maintainer"),),
+    )
+    monkeypatch.setattr("src.routes.queue.resolve_principal_from_user", AsyncMock(return_value=alice_beta_maintainer))
+
+    warmed_bindings: dict[tuple[str, str], str] = {}
+    monkeypatch.setattr(binding_resolver, "get_cached_bindings", lambda: dict(warmed_bindings))
+
+    async def _fake_resolve_bound_team(candidates):
+        warmed_bindings[("github_repo", "org/team-repo")] = "team-alpha"
+        return "team-alpha"
+
+    monkeypatch.setattr(binding_resolver, "resolve_bound_team", _fake_resolve_bound_team)
+
+    call_order: list[str] = []
+    real_warm = queue_mod.warm_approval_target_binding
+    real_can_approve = queue_mod.can_approve_event
+
+    async def _spy_warm(ev):
+        call_order.append("warm_approval_target_binding")
+        return await real_warm(ev)
+
+    def _spy_can_approve(u, ev, auth_enabled=None):
+        call_order.append("can_approve_event")
+        return real_can_approve(u, ev, auth_enabled=auth_enabled)
+
+    monkeypatch.setattr(queue_mod, "warm_approval_target_binding", _spy_warm)
+    monkeypatch.setattr(queue_mod, "can_approve_event", _spy_can_approve)
+
+    opts = [
+        ApprovalOption(id="o1", label="Merge", effect="approve"),
+        ApprovalOption(id="o2", label="Reject", effect="reject"),
+    ]
+    event = _make_event_document("evt-rej-warm-order", created_by_email="alice@redhat.com")
+    event.status = EventStatus.WAITING_APPROVAL
+    event.workspace_scope = "private"
+    event.workspace_id = "private:alice@redhat.com"
+    event.pending_approval = PendingApproval(
+        approval_id="apv-rej-warm",
+        summary="Merge PR #7?",
+        options=opts,
+        requested_sha="deadbeef12345678",
+        category="git_merge",
+        target_platform="github",
+        target_repo="org/team-repo",
+        target_mr_id="7",
+        target_url="https://github.com/org/team-repo/pull/7",
+    )
+    event.conversation = [
+        ConversationTurn(
+            turn=1,
+            actor="brain",
+            action="request_approval",
+            pendingApproval=True,
+            approval_id="apv-rej-warm",
+            approval_options=opts,
+        )
+    ]
+
+    mock_bb = AsyncMock()
+    mock_bb.get_event = AsyncMock(return_value=event)
+    mock_bb.append_turn = AsyncMock()
+    mock_bb.stamp_event = AsyncMock()
+
+    mock_brain = MagicMock()
+    mock_brain.resume_if_parked = AsyncMock(return_value=True)
+    mock_brain.enqueue_for_processing = MagicMock(return_value=True)
+
+    with patch("src.main.lifespan") as mock_lifespan:
+        mock_lifespan.return_value.__aenter__ = AsyncMock()
+        mock_lifespan.return_value.__aexit__ = AsyncMock()
+        from src import dependencies
+        from src.main import app
+
+        app.dependency_overrides[dependencies.get_blackboard] = lambda: mock_bb
+        app.dependency_overrides[dependencies.get_brain] = lambda: mock_brain
+        try:
+            async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+                resp = await client.post(
+                    "/queue/evt-rej-warm-order/reject",
+                    json={"reason": "no"},
+                    headers={"Authorization": "Bearer valid-jwt"},
+                )
+        finally:
+            app.dependency_overrides.clear()
+
+    assert call_order == ["warm_approval_target_binding", "can_approve_event"]
+    assert resp.status_code == 403
+
 @pytest.mark.asyncio
 async def test_close_event_by_user_enforces_ownership_and_admin(monkeypatch):
     """close_event_by_user enforces ownership/admin: non-owner gets 403; owner or OBS_ADMIN_GROUPS gets 200."""

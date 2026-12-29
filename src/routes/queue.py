@@ -724,6 +724,8 @@ async def reject_event(
         if is_onboarding_enforced():
             assert_onboarded(user, stateless_break_glass=has_stateless_approver(user))
 
+    if auth_enabled:
+        await warm_approval_target_binding(event)
     if not can_approve_event(user, event, auth_enabled=auth_enabled):
         if getattr(user, "iam_degraded", False) is True:
             raise HTTPException(status_code=503, detail="iam_unavailable")

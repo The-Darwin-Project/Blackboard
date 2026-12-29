@@ -989,3 +989,175 @@ class TestChatMergeApprovalRbac:
         assert call_order == ["resolve_bound_team", "can_approve_event"]
         assert outcome.kind == "auth_rejected"
         mock_brain.complete_approval_resume.assert_not_awaited()
+
+    def test_non_iam_unparked_vcs_chat_creator_denied_and_approvers_allowed(self, monkeypatch):
+        """Given non-IAM auth and an unparked ACTIVE VCS-backed chat event, creator (roles=[]) is denied while APPROVER_GROUPS/OBS_ADMIN_GROUPS are allowed; non-VCS chat remains unaffected."""
+        self._configure_non_iam(monkeypatch)
+        vcs_evt = EventDocument(
+            id="evt-noniam-unparked-vcs",
+            source="chat",
+            status=EventStatus.ACTIVE,
+            service="test-svc",
+            created_by_email="alice@redhat.com",
+            event=EventInput(
+                reason="unparked vcs chat",
+                evidence=EventEvidence(
+                    display_text="unparked vcs chat",
+                    source_type="chat",
+                    domain="complicated",
+                    severity="info",
+                    github_context={"owner": "org", "repo": "repo", "pr_number": 5},
+                ),
+            ),
+            pending_approval=None,
+        )
+        non_vcs_evt = EventDocument(
+            id="evt-noniam-unparked-nonvcs",
+            source="chat",
+            status=EventStatus.ACTIVE,
+            service="test-svc",
+            created_by_email="alice@redhat.com",
+            event=EventInput(
+                reason="unparked non-vcs chat",
+                evidence=EventEvidence(
+                    display_text="unparked non-vcs chat",
+                    source_type="chat",
+                    domain="complicated",
+                    severity="info",
+                ),
+            ),
+            pending_approval=None,
+        )
+        alice = UserContext(user_id="u-alice", email="alice@redhat.com", display_name="Alice", roles=[])
+        maintainer = UserContext(user_id="u-bob", email="bob@redhat.com", display_name="Bob", roles=["maintainers"])
+        obs_admin = UserContext(user_id="u-carol", email="carol@redhat.com", display_name="Carol", roles=["obs-admins"])
+
+        assert can_approve_event(alice, non_vcs_evt, auth_enabled=True) is True
+        assert can_approve_event(alice, vcs_evt, auth_enabled=True) is False
+        assert can_approve_event(maintainer, vcs_evt, auth_enabled=True) is True
+        assert can_approve_event(obs_admin, vcs_evt, auth_enabled=True) is True
+
+    @pytest.mark.parametrize("role", ["viewer", "member"])
+    def test_iam_unparked_vcs_chat_denies_bound_team_viewer_and_member(self, monkeypatch, role):
+        """Given IAM + bound repo and an unparked ACTIVE VCS-backed chat event, creator with viewer/member (is_platform_admin=False) is denied."""
+        self._configure_iam(monkeypatch, {("github_repo", "org/repo"): "team-alpha"})
+        evt = EventDocument(
+            id=f"evt-iam-unparked-vcs-{role}",
+            source="chat",
+            status=EventStatus.ACTIVE,
+            service="test-svc",
+            created_by_email="alice@redhat.com",
+            workspace_scope="private",
+            workspace_id="private:alice@redhat.com",
+            event=EventInput(
+                reason="unparked vcs chat",
+                evidence=EventEvidence(
+                    display_text="unparked vcs chat",
+                    source_type="chat",
+                    domain="complicated",
+                    severity="info",
+                    github_context={"owner": "org", "repo": "repo", "pr_number": 5},
+                ),
+            ),
+            pending_approval=None,
+        )
+        alice = PrincipalContext(
+            user_id="u-alice",
+            email="alice@redhat.com",
+            display_name="Alice",
+            team_memberships=(TeamMembershipClaim("team-alpha", role),),
+            is_platform_admin=False,
+        )
+        assert can_approve_event(alice, evt, auth_enabled=True) is False
+
+    @pytest.mark.parametrize("role", ["maintainer", "team_admin"])
+    def test_iam_unparked_vcs_chat_allows_bound_team_maintainer_admin_and_platform_admin(
+        self, monkeypatch, role
+    ):
+        """Given IAM + bound repo and an unparked ACTIVE VCS-backed chat event, bound team maintainer/team_admin and global platform_admin are allowed."""
+        self._configure_iam(monkeypatch, {("github_repo", "org/repo"): "team-alpha"})
+        evt = EventDocument(
+            id=f"evt-iam-unparked-vcs-allow-{role}",
+            source="chat",
+            status=EventStatus.ACTIVE,
+            service="test-svc",
+            created_by_email="alice@redhat.com",
+            workspace_scope="private",
+            workspace_id="private:alice@redhat.com",
+            event=EventInput(
+                reason="unparked vcs chat",
+                evidence=EventEvidence(
+                    display_text="unparked vcs chat",
+                    source_type="chat",
+                    domain="complicated",
+                    severity="info",
+                    github_context={"owner": "org", "repo": "repo", "pr_number": 5},
+                ),
+            ),
+            pending_approval=None,
+        )
+        lead = PrincipalContext(
+            user_id="u-lead",
+            email="lead@redhat.com",
+            display_name="Lead",
+            team_memberships=(TeamMembershipClaim("team-alpha", role),),
+        )
+        platform_admin = PrincipalContext(
+            user_id="u-pa",
+            email="pa@redhat.com",
+            display_name="Platform Admin",
+            is_platform_admin=True,
+        )
+        assert can_approve_event(lead, evt, auth_enabled=True) is True
+        assert can_approve_event(platform_admin, evt, auth_enabled=True) is True
+
+    def test_iam_unbound_team_scoped_git_merge_preserves_degraded_break_glass_and_approver_fallback(
+        self, monkeypatch
+    ):
+        """Given IAM + unbound team-scoped git_merge chat event, iam_degraded=True preserves break_glass_eligible and APPROVER_GROUPS fallback."""
+        self._configure_iam(
+            monkeypatch,
+            {("github_repo", "org/other-repo"): "team-other"},
+            approver_groups=frozenset({"maintainers"}),
+        )
+        evt = _make_chat_approval_event(
+            "evt-iam-unbound-team-degraded",
+            category="git_merge",
+            target_platform="github",
+            target_repo="org/unbound-repo",
+            target_url="https://github.com/org/unbound-repo/pull/7",
+            created_by_email="alice@redhat.com",
+            workspace_scope="team",
+            team_id="team-alpha",
+            workspace_id="team:team-alpha",
+        )
+        degraded_break_glass = PrincipalContext(
+            user_id="u-bg",
+            email="bg@redhat.com",
+            display_name="Break Glass",
+            iam_degraded=True,
+            break_glass_eligible=True,
+            team_memberships=(),
+            roles=[],
+        )
+        degraded_approver = PrincipalContext(
+            user_id="u-app",
+            email="app@redhat.com",
+            display_name="Approver",
+            iam_degraded=True,
+            break_glass_eligible=False,
+            team_memberships=(),
+            roles=["maintainers"],
+        )
+        non_degraded_stranger = PrincipalContext(
+            user_id="u-stranger",
+            email="stranger@redhat.com",
+            display_name="Stranger",
+            iam_degraded=False,
+            break_glass_eligible=False,
+            team_memberships=(),
+            roles=[],
+        )
+        assert can_approve_event(degraded_break_glass, evt, auth_enabled=True) is True
+        assert can_approve_event(degraded_approver, evt, auth_enabled=True) is True
+        assert can_approve_event(non_degraded_stranger, evt, auth_enabled=True) is False
