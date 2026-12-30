@@ -526,3 +526,22 @@ class TestRedactAdditionalSecretFormats:
         assert redact_secrets_only("secretKeyRef: app-auth") == "secretKeyRef: app-auth"
         assert redact_secrets_only("token=[redacted-github-token]") == "token=[redacted-github-token]"
         assert redact_secrets_only("token=[redacted-email]") == "token=[redacted-email]"
+
+    @pytest.mark.parametrize(
+        "payload",
+        [
+            "secret={password=myrealsecret123}",
+            "secret=(password=myrealsecret123)",
+            "secret=[password=myrealsecret123]",
+            'secret={"password":"myrealsecret123"}',
+            "secret: [token:myrealsecret123]",
+            "authorization=outer(token=myrealsecret123)",
+        ],
+    )
+    def test_f2_nested_key_value_secrets_redacted(self, payload):
+        assert "myrealsecret123" not in redact_secrets_only(payload)
+        assert "myrealsecret123" not in redact_pii(payload)
+
+    def test_f2_password_with_inner_parens_still_redacted(self):
+        assert redact_secrets_only("password: abc(def)123") == "password:[redacted-secret]"
+        assert redact_pii("password: abc(def)123") == "password:[redacted-secret]"

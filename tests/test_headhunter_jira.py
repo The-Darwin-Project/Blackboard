@@ -1506,8 +1506,8 @@ class TestAttachJiraFileAndSecurity:
         uploaded = raw_bytes.decode("utf-8")
         assert "<tag>" in uploaded
         assert "a < 1 and b > 0:" in uploaded
-        assert "<!-- architect -->" in uploaded
-        assert "<!-- sysadmin -->" in uploaded
+        assert "<!-- architect (turn 4) -->" in uploaded
+        assert "<!-- sysadmin (turn 5) -->" in uploaded
         assert "Stage healthy <v4.18>." in uploaded
         assert "[redacted-gitlab-token]" in uploaded
         assert gl_tok not in uploaded
@@ -2200,7 +2200,7 @@ class TestRound2JiraRegressionChecks:
 
     @pytest.mark.asyncio
     async def test_r2_latest_agent_report_per_actor_and_overflow_fallback(self, monkeypatch):
-        """R2-HIGH-9/R3-R2-6: Keeps latest turn per specialist actor; falls back to final turn if joined >512KB."""
+        """F1/F16: Preserves all deliverable specialist turns chronologically; trims oldest with notice if >512KiB."""
         from src.agents.handlers_integration import _MAX_ATTACHMENT_BYTES, handle_attach_jira_file
         from src.models import ConversationTurn
 
@@ -2208,7 +2208,7 @@ class TestRound2JiraRegressionChecks:
         evt = _make_jira_event(
             "PROJ-3256",
             conversation=[
-                ConversationTurn(turn=1, actor="architect", action="execute", plan="STALE ARCH"),
+                ConversationTurn(turn=1, actor="architect", action="execute", plan="FIRST ARCH"),
                 ConversationTurn(turn=2, actor="sysadmin", action="execute", result="SYS LIVE"),
                 ConversationTurn(turn=3, actor="architect", action="execute", plan="FINAL ARCH"),
             ],
@@ -2222,12 +2222,17 @@ class TestRound2JiraRegressionChecks:
                 ctx, "evt-r2-per-actor", {"issue_key": "PROJ-3256", "filename": "r.md"}, None,
             ) is True
         uploaded = mock_client.post.call_args.kwargs["files"]["file"][1].decode("utf-8")
-        assert "STALE ARCH" not in uploaded
-        assert "FINAL ARCH" in uploaded
-        assert "SYS LIVE" in uploaded
-        assert uploaded.index("SYS LIVE") < uploaded.index("FINAL ARCH")
+        assert uploaded == (
+            "<!-- architect (turn 1) -->\nFIRST ARCH"
+            "\n\n---\n\n"
+            "<!-- sysadmin (turn 2) -->\nSYS LIVE"
+            "\n\n---\n\n"
+            "<!-- architect (turn 3) -->\nFINAL ARCH"
+        )
+        thoughts_ok = ctx.append_and_broadcast.call_args[0][1].thoughts
+        assert "omitted" not in thoughts_ok
 
-        # Overflow fallback (>512KB joined -> uses final synthesis turn alone)
+        # Overflow fallback (>512KiB joined -> retains newest section(s) that fit and notes omission)
         half_plus = (_MAX_ATTACHMENT_BYTES // 2) + 10_000
         evt_big = _make_jira_event(
             "PROJ-3256",
@@ -2246,7 +2251,10 @@ class TestRound2JiraRegressionChecks:
             ) is True
         uploaded_big = mock_client.post.call_args.kwargs["files"]["file"][1].decode("utf-8")
         assert "S" not in uploaded_big
-        assert uploaded_big == "A" * half_plus
+        assert uploaded_big == f"<!-- architect (turn 2) -->\n{'A' * half_plus}"
+        thoughts_big = ctx_big.append_and_broadcast.call_args[0][1].thoughts
+        assert "omitted 1 earlier deliverable turn(s)" in thoughts_big
+        assert "sysadmin" in thoughts_big
 
     @pytest.mark.asyncio
     async def test_r2_latest_agent_report_excludes_user_brain_cortex_and_non_report_sources(self):
@@ -2321,7 +2329,7 @@ class TestRound2JiraRegressionChecks:
 
     @pytest.mark.asyncio
     async def test_bot_fix_substantial_report_retains_followup_and_overflow_uses_most_recent(self, monkeypatch):
-        """Finding #5: >=1000-char report retains newer <200-char follow-up; overflow uses last_body."""
+        """F1/F16: Chronological retention across turns; overflow keeps newest fitting sections with omission notice."""
         from src.agents.handlers_integration import _MAX_ATTACHMENT_BYTES, handle_attach_jira_file
         from src.models import ConversationTurn
 
@@ -2347,9 +2355,11 @@ class TestRound2JiraRegressionChecks:
                 ctx_ack, "evt-botfix-ack", {"issue_key": "PROJ-3256", "filename": "r.md"}, None,
             ) is True
         uploaded_ack = mock_client.post.call_args.kwargs["files"]["file"][1].decode("utf-8")
-        assert big_report in uploaded_ack
-        assert follow_up in uploaded_ack
-        assert uploaded_ack == f"{big_report}\n\n### Follow-up\n\n{follow_up}"
+        assert uploaded_ack == (
+            f"<!-- architect (turn 1) -->\n{big_report}"
+            "\n\n---\n\n"
+            f"<!-- architect (turn 2) -->\n{follow_up}"
+        )
 
         # Overflow: architect ran first, sysadmin second, architect posted updated >=1000-char report third
         half_plus = (_MAX_ATTACHMENT_BYTES // 2) + 10_000
@@ -2371,10 +2381,13 @@ class TestRound2JiraRegressionChecks:
                 ctx_ov, "evt-botfix-ov", {"issue_key": "PROJ-3256", "filename": "r.md"}, None,
             ) is True
         uploaded_ov = mock_client.post.call_args.kwargs["files"]["file"][1].decode("utf-8")
-        assert uploaded_ov == final_arch
+        assert uploaded_ov == f"<!-- architect (turn 3) -->\n{final_arch}"
         assert "S" not in uploaded_ov
+        thoughts_ov = ctx_ov.append_and_broadcast.call_args[0][1].thoughts
+        assert "omitted 2 earlier deliverable turn(s)" in thoughts_ov
+        assert "architect, sysadmin" in thoughts_ov
 
-        # Overflow where most recent update is a <200-char follow-up on architect's earlier report
+        # Overflow where newest turn fits alone after an oversized middle turn
         evt_ov_fu = _make_jira_event(
             "PROJ-3256",
             conversation=[
@@ -2392,8 +2405,113 @@ class TestRound2JiraRegressionChecks:
                 ctx_ov_fu, "evt-botfix-ov-fu", {"issue_key": "PROJ-3256", "filename": "r.md"}, None,
             ) is True
         uploaded_ov_fu = mock_client.post.call_args.kwargs["files"]["file"][1].decode("utf-8")
-        assert uploaded_ov_fu == f"{big_report}\n\n### Follow-up\n\n{follow_up}"
+        assert uploaded_ov_fu == f"<!-- architect (turn 3) -->\n{follow_up}"
         assert "S" not in uploaded_ov_fu
+        thoughts_ov_fu = ctx_ov_fu.append_and_broadcast.call_args[0][1].thoughts
+        assert "omitted 2 earlier deliverable turn(s)" in thoughts_ov_fu
+        assert "architect, sysadmin" in thoughts_ov_fu
+
+    @pytest.mark.asyncio
+    async def test_f10_excludes_non_deliverable_specialist_actions(self):
+        """F10: Non-execute/plan specialist actions are excluded from latest_agent_report."""
+        from src.agents.handlers_integration import _extract_raw_attachment_markdown
+        from src.models import ConversationTurn
+
+        evt = _make_jira_event(
+            "PROJ-3256",
+            conversation=[
+                ConversationTurn(turn=1, actor="architect", action="tool_result", result="TOOL NOISE"),
+                ConversationTurn(turn=2, actor="architect", action="steering", thoughts="STEERING NOISE"),
+                ConversationTurn(turn=3, actor="architect", action="thought", thoughts="THOUGHT NOISE"),
+                ConversationTurn(turn=4, actor="architect", action="message", thoughts="MESSAGE NOISE"),
+                ConversationTurn(turn=5, actor="architect", action="execute", result="DELIVERABLE"),
+            ],
+        )
+        out = _extract_raw_attachment_markdown(evt, "latest_agent_report")
+        assert out == "DELIVERABLE"
+        for noise in ("TOOL NOISE", "STEERING NOISE", "THOUGHT NOISE", "MESSAGE NOISE"):
+            assert noise not in out
+
+    @pytest.mark.asyncio
+    async def test_f1_preserves_medium_and_large_reports_with_followups_and_dedupes_consecutive(self):
+        """F1: 500+300 and >=1000+>=200 turns both retain earlier & later turns; exact consecutive dupes skipped."""
+        from src.agents.handlers_integration import _extract_raw_attachment_markdown
+        from src.models import ConversationTurn
+
+        report_500 = "R" * 500
+        followup_300 = "F" * 300
+        evt_mid = _make_jira_event(
+            "PROJ-3256",
+            conversation=[
+                ConversationTurn(turn=1, actor="architect", action="execute", plan=report_500),
+                ConversationTurn(turn=2, actor="architect", action="execute", plan=report_500),
+                ConversationTurn(turn=3, actor="architect", action="execute", result=followup_300),
+            ],
+        )
+        out_mid = _extract_raw_attachment_markdown(evt_mid, "latest_agent_report")
+        assert out_mid == (
+            f"<!-- architect (turn 1) -->\n{report_500}"
+            "\n\n---\n\n"
+            f"<!-- architect (turn 3) -->\n{followup_300}"
+        )
+
+        report_1200 = "L" * 1200
+        followup_250 = "N" * 250
+        evt_big = _make_jira_event(
+            "PROJ-3256",
+            conversation=[
+                ConversationTurn(turn=1, actor="architect", action="plan", plan=report_1200),
+                ConversationTurn(turn=2, actor="architect", action="execute", result=followup_250),
+            ],
+        )
+        out_big = _extract_raw_attachment_markdown(evt_big, "latest_agent_report")
+        assert out_big == (
+            f"<!-- architect (turn 1) -->\n{report_1200}"
+            "\n\n---\n\n"
+            f"<!-- architect (turn 2) -->\n{followup_250}"
+        )
+
+    @pytest.mark.asyncio
+    async def test_f16_trimming_notice_and_post_redaction_oversize_hint(self, monkeypatch):
+        """F16: Trimming emits omitted count/actors; post-redaction oversize includes closing-comment hint."""
+        from src.agents.handlers_integration import _MAX_ATTACHMENT_BYTES, handle_attach_jira_file
+        from src.models import ConversationTurn
+
+        _set_jira_env(monkeypatch)
+        # Multi-turn where newest single section fits after trimming two earlier actors
+        evt_trim = _make_jira_event(
+            "PROJ-3256",
+            conversation=[
+                ConversationTurn(turn=1, actor="sysadmin", action="execute", result="X" * 200_000),
+                ConversationTurn(turn=2, actor="qe", action="execute", result="Y" * 200_000),
+                ConversationTurn(turn=3, actor="architect", action="execute", plan="Z" * 200_000),
+            ],
+        )
+        ctx_trim = _make_jira_ctx(event=evt_trim)
+        with patch("src.agents.handlers_integration.httpx.AsyncClient") as mock_client_cls:
+            mock_client = AsyncMock()
+            mock_client.post = AsyncMock(return_value=_attachment_ok_resp("2006", "r.md"))
+            mock_client_cls.return_value.__aenter__.return_value = mock_client
+            assert await handle_attach_jira_file(
+                ctx_trim, "evt-f16-trim", {"issue_key": "PROJ-3256", "filename": "r.md"}, None,
+            ) is True
+        thoughts_trim = ctx_trim.append_and_broadcast.call_args[0][1].thoughts
+        assert "omitted 1 earlier deliverable turn(s) (sysadmin)" in thoughts_trim
+
+        # Post-redaction oversize (single raw content > 512 KiB and <= 1 MiB)
+        evt_ov = _make_jira_event("PROJ-3256", conversation=[])
+        ctx_ov = _make_jira_ctx(event=evt_ov)
+        with patch("src.agents.handlers_integration.httpx.AsyncClient") as mock_client_cls:
+            assert await handle_attach_jira_file(
+                ctx_ov,
+                "evt-f16-post-ov",
+                {"issue_key": "PROJ-3256", "filename": "r.md", "content": "B" * (_MAX_ATTACHMENT_BYTES + 100)},
+                None,
+            ) is True
+            mock_client_cls.assert_not_called()
+        thoughts_ov = ctx_ov.append_and_broadcast.call_args[0][1].thoughts
+        assert "exceeds maximum" in thoughts_ov
+        assert "Proceed with closing comment and note the missing attachment." in thoughts_ov
 
 
 

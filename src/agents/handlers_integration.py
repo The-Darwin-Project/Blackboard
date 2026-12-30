@@ -444,14 +444,13 @@ def _sanitize_attachment_filename(filename: object) -> tuple[str, str]:
     return name, mime_type
 
 
-def _extract_raw_attachment_markdown(event: object, source: str) -> str:
-    """Extract raw unescaped, untruncated markdown from event ConversationTurn objects."""
+def _extract_raw_attachment_markdown_with_meta(event: object, source: str) -> tuple[str, str]:
+    """Extract raw unescaped, untruncated markdown from deliverable ConversationTurn objects."""
     if event is None or source != "latest_agent_report":
-        return ""
+        return "", ""
     conversation = getattr(event, "conversation", None) or []
-    by_actor: dict[str, str] = {}
-    last_body = ""
-    for turn in conversation:
+    deliverables: list[tuple[int, str, str]] = []
+    for idx, turn in enumerate(conversation, start=1):
         actor = getattr(turn, "actor", None)
         action = getattr(turn, "action", None)
         if not actor or actor in NON_AGENT_ACTORS or actor == "cortex" or action not in ("execute", "plan"):
@@ -459,26 +458,52 @@ def _extract_raw_attachment_markdown(event: object, source: str) -> str:
         for field_name in ("plan", "result", "evidence", "thoughts"):
             val = getattr(turn, field_name, None)
             if isinstance(val, str) and val.strip():
-                existing = by_actor.get(actor)
-                if existing is not None and len(existing) >= 1000 and len(val) < 200:
-                    combined = f"{existing}\n\n### Follow-up\n\n{val}"
-                    by_actor.pop(actor, None)
-                    by_actor[actor] = combined
-                    last_body = combined
-                else:
-                    by_actor.pop(actor, None)
-                    by_actor[actor] = val
-                    last_body = val
+                if deliverables and deliverables[-1][1] == actor and deliverables[-1][2] == val:
+                    break
+                turn_num = getattr(turn, "turn", 0) or idx
+                deliverables.append((turn_num, actor, val))
                 break
-    if not by_actor:
-        return ""
-    deliverables = list(by_actor.items())
+    if not deliverables:
+        return "", ""
     if len(deliverables) == 1:
-        return deliverables[0][1]
-    joined = "\n\n---\n\n".join(f"<!-- {actor} -->\n{body}" for actor, body in deliverables)
-    if len(joined.encode("utf-8")) > _MAX_ATTACHMENT_BYTES:
-        return last_body
-    return joined
+        return deliverables[0][2], ""
+    sep = "\n\n---\n\n"
+    sep_bytes = len(sep.encode("utf-8"))
+    sections = [f"<!-- {actor} (turn {turn_num}) -->\n{body}" for turn_num, actor, body in deliverables]
+    joined = sep.join(sections)
+    if len(joined.encode("utf-8")) <= _MAX_ATTACHMENT_BYTES:
+        return joined, ""
+    kept_sections: list[str] = []
+    total_bytes = 0
+    cut_idx = len(sections)
+    for idx in range(len(sections) - 1, -1, -1):
+        sec = sections[idx]
+        sec_bytes = len(sec.encode("utf-8"))
+        added = sec_bytes if not kept_sections else sep_bytes + sec_bytes
+        if total_bytes + added <= _MAX_ATTACHMENT_BYTES:
+            kept_sections.append(sec)
+            total_bytes += added
+            cut_idx = idx
+        else:
+            break
+    if not kept_sections:
+        omitted = deliverables[:-1]
+        result_text = deliverables[-1][2]
+    else:
+        kept_sections.reverse()
+        omitted = deliverables[:cut_idx]
+        result_text = sep.join(kept_sections)
+    omitted_actors = list(dict.fromkeys(a for _, a, _ in omitted))
+    trimming_notice = (
+        f"Note: omitted {len(omitted)} earlier deliverable turn(s) "
+        f"({', '.join(omitted_actors)}) to stay within the 512 KiB attachment limit."
+    )
+    return result_text, trimming_notice
+
+
+def _extract_raw_attachment_markdown(event: object, source: str) -> str:
+    """Extract raw unescaped, untruncated markdown from event ConversationTurn objects."""
+    return _extract_raw_attachment_markdown_with_meta(event, source)[0]
 
 
 # ---------------------------------------------------------------------------
@@ -680,7 +705,7 @@ async def _prepare_jira_attachment(
     ctx: ToolContext,
     event_id: str,
     args: dict,
-) -> tuple[str, str, str, str, bytes, str] | str:
+) -> tuple[str, str, str, str, bytes, str, str] | str:
     """Validate, bind, extract, and redact a Jira attachment. Returns tuple or diagnostic string."""
     issue_key = args.get("issue_key", "")
     filename = args.get("filename", "")
@@ -703,8 +728,9 @@ async def _prepare_jira_attachment(
             if not isinstance(content, str) or not content.strip():
                 raise ValueError("Attachment content is empty for source='content'.")
             raw_text = content
+            trimming_notice = ""
         else:
-            raw_text = _extract_raw_attachment_markdown(event, resolved_source)
+            raw_text, trimming_notice = _extract_raw_attachment_markdown_with_meta(event, resolved_source)
             if not raw_text.strip():
                 raise ValueError(
                     f"No content found for source='{resolved_source}'. "
@@ -721,9 +747,10 @@ async def _prepare_jira_attachment(
         raw_bytes = redacted_text.encode("utf-8")
         if len(raw_bytes) > _MAX_ATTACHMENT_BYTES:
             raise ValueError(
-                f"Attachment size ({len(raw_bytes)} bytes) exceeds maximum ({_MAX_ATTACHMENT_BYTES} bytes)."
+                f"Attachment size ({len(raw_bytes)} bytes) exceeds maximum ({_MAX_ATTACHMENT_BYTES} bytes). "
+                "Proceed with closing comment and note the missing attachment."
             )
-        return safe_jira_url, safe_key, auth_header, safe_name, raw_bytes, mime_type
+        return safe_jira_url, safe_key, auth_header, safe_name, raw_bytes, mime_type, trimming_notice
     except ValueError as exc:
         return f"Invalid Jira attachment request: {exc}. No outbound call made."
     except Exception as exc:
@@ -740,6 +767,7 @@ async def _post_jira_attachment(
     safe_name: str,
     raw_bytes: bytes,
     mime_type: str,
+    trimming_notice: str = "",
 ) -> str:
     """Execute multipart attachment POST and validate Jira response body."""
     try:
@@ -758,7 +786,10 @@ async def _post_jira_attachment(
             except Exception:
                 data = None
             if isinstance(data, list) and data and isinstance(data[0], dict) and data[0].get("id"):
-                return f"Attached '{safe_name}' ({len(raw_bytes)} bytes) to {safe_key}."
+                msg = f"Attached '{safe_name}' ({len(raw_bytes)} bytes) to {safe_key}."
+                if trimming_notice:
+                    msg = f"{msg} {trimming_notice}"
+                return msg
             return (
                 f"Jira attachment upload returned unexpected body for '{safe_name}' on {safe_key}. "
                 "Proceed with closing comment and note the missing attachment."

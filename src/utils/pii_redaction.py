@@ -70,12 +70,18 @@ _BASIC_PROSE_RE = re.compile(r"[A-Za-z][a-z]{7,}")
 # like "MYPASSWORD" (still requires a non-alnum/underscore boundary immediately before).
 # Value charset widened (space excluded -- unbounded on the right with no terminator --
 # but common password punctuation included) per codereview finding on charset coverage.
+_KEYED_SECRET_MAIN_RE = re.compile(
+    r"(?<![A-Za-z0-9])(api[_-]?key|access[_-]?key|secret[_-]?key|private[_-]?key|secret|password|passwd|token|authorization)"
+    r"([\"']?)([ \t]*+[:=][ \t]*+)"
+    r"(?:\"([A-Za-z0-9\-._~+/!@#$%^&*=]{8,}+)\"|'([A-Za-z0-9\-._~+/!@#$%^&*=]{8,}+)'|(?!\[redacted-|\[REDACTED)([A-Za-z0-9\-._~+/!@#$%^&*]{8,}+=*+))",
+    re.IGNORECASE,
+)
 _KEYED_SECRET_RE = re.compile(
     r"(?<![A-Za-z0-9])(api[ _-]?key|access[_-]?key|secret[_-]?key|private[_-]?key|client[_-]key[_-]data"
     r"|(?:client|access|auth|refresh|session|db|api)(?:Secret|Token|Password|Key)"
     r"|secret|password|passwd|token|authorization)"
     r"([\"'`]?)([ \t]*+(?:\*{1,2})?[:=](?:\*{1,2})?[ \t]*+)"
-    r"(?:\"([^\s\"'`]{8,}+)\"|'([^\s\"'`]{8,}+)'|`([^\s\"'`]{8,}+)`|(?!\[redacted-|\[REDACTED)([A-Za-z0-9\-._~+/!@#$%^&*?()[\]{}]{8,}+=*+))",
+    r"(?:\"([^\s\"'`]{8,}+)\"|'([^\s\"'`]{8,}+)'|`([^\s\"'`]{8,}+)`|(?!\[redacted-|\[REDACTED)([A-Za-z0-9\-._~+/!@#$%^&*?)][A-Za-z0-9\-._~+/!@#$%^&*?()]{7,}+=*+))",
     re.IGNORECASE,
 )
 # URL basic-auth credentials (scheme://user:password@host). The whole userinfo is dropped
@@ -143,6 +149,7 @@ def _redact_token_secrets(text: str) -> str:
             return f"{key}{sep}[redacted-secret]"
         return f"{key}{sep.strip()}[redacted-secret]"
 
+    text = _KEYED_SECRET_MAIN_RE.sub(keyed_repl, text)
     text = _KEYED_SECRET_RE.sub(keyed_repl, text)
 
     text = _GITLAB_TOKEN_RE.sub("[redacted-gitlab-token]", text)
