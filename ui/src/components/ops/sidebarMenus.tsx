@@ -19,23 +19,12 @@ import {
   Square, ExternalLink, PlusCircle, FileText, RefreshCw, XCircle, CheckCircle2, RotateCcw, ArrowUpCircle,
 } from 'lucide-react';
 import { ACTOR_COLORS } from '../../constants/colors';
-import { safeOpen } from '../../utils/safeOpen';
+import { parseHttpUrl, safeOpen } from '../../utils/safeOpen';
 import { closeEvent, dispatchOpsError, type HeadhunterTodo } from '../../api/client';
-import type { AgentRegistryEntry, KargoStageStatus, JiraMission, JenkinsPendingItem } from '../../api/types';
+import type { AgentRegistryEntry, KargoStageStatus, JiraMission, JenkinsPendingItem, PendingApproval } from '../../api/types';
 import type { ContextMenuItem } from './ContextMenu';
 
 const GITHUB_HOSTS = new Set(['github.com', 'www.github.com']);
-
-/** Parse an absolute http(s) URL; null for relative, malformed or non-http(s) input. */
-function parseHttpUrl(url: string | null | undefined): URL | null {
-  if (!url) return null;
-  try {
-    const parsed = new URL(url);
-    return parsed.protocol === 'https:' || parsed.protocol === 'http:' ? parsed : null;
-  } catch {
-    return null;
-  }
-}
 
 /** For github.com URLs returns the third path segment kind ('issues' | 'pull' | ...); null otherwise. */
 function githubPathKind(url: string | null | undefined): string | null {
@@ -81,7 +70,7 @@ export function agentMenuItems(
 }
 
 export function eventMenuItems(
-  evt: { id: string; status: string; source: string; evidence?: unknown; approval_requested_sha?: string | null },
+  evt: { id: string; status: string; source: string; evidence?: unknown; approval_requested_sha?: string | null; pending_approval?: PendingApproval | null },
   selectEvent: (id: string) => void,
   onClosed?: () => void,
   onError?: (err: unknown) => void,
@@ -108,6 +97,16 @@ export function eventMenuItems(
       mrUrl = hit[0];
       const pathKind = githubPathKind(mrUrl);
       mrKind = hit[1] ?? (pathKind === null ? 'gitlab' : pathKind === 'issues' ? 'issue' : 'pr');
+    }
+  }
+  const pendingUrl = nonEmpty(evt.pending_approval?.target_url);
+  if (!mrUrl && parseHttpUrl(pendingUrl)) {
+    mrUrl = pendingUrl;
+    const pathKind = githubPathKind(mrUrl);
+    if (evt.pending_approval?.target_platform === 'github' || pathKind !== null) {
+      mrKind = pathKind === 'issues' ? 'issue' : 'pr';
+    } else {
+      mrKind = 'gitlab';
     }
   }
   const mrLabel = mrKind === 'issue' ? 'Open Issue in GitHub' : mrKind === 'pr' ? 'Open PR in GitHub' : 'Open MR in GitLab';

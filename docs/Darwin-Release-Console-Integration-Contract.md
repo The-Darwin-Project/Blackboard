@@ -109,8 +109,8 @@ Darwin broadcasts to ALL connected WebSocket clients. The BFF must filter by `ev
 | `event_created` | `event_id, service, reason` | Sent only to the creating socket (response to `chat`) |
 | `brain_thinking` | `event_id, accumulated, is_thought` | Live streaming. `is_thought=true` = internal reasoning |
 | `brain_thinking_done` | `event_id` | Finalize streaming block |
-| `turn` | `event_id, turn: ConversationTurn` | Persisted conversation turn (any actor) |
-| `event_status_changed` | `event_id, status` | Status transition (e.g., `active` -> `waiting_approval`) |
+| `turn` | `event_id, turn: ConversationTurn` | Persisted conversation turn (any actor; includes `approval_binding`, `approved_mr_id`, `approved_mr_sha`, `approval_resolution` when applicable) |
+| `event_status_changed` | `event_id, status, approval_binding?` | Status transition (e.g., `active` -> `waiting_approval` with canonical `approval_binding`) |
 | `event_closed` | `event_id, ...` | Terminal state reached |
 | `progress` | `agent_id, event_id, message` | Live agent CLI output lines |
 | `message_status` | `event_id, turn, status` | Delivery receipt (`sent` -> `delivered` -> `evaluated`) |
@@ -163,11 +163,15 @@ Notes:
 
 ### `GET /queue/{event_id}` -- Full event document
 
-**Response:** Full `EventDocument` (Pydantic model, includes `conversation` array and all metadata including `created_by_email`)
+**Response:** Full `EventDocument` (Pydantic model, includes `conversation` array, `created_by_email`, `approved_category`, `approval_requested_sha`, `approved_mr_id`, `approved_mr_sha`, and `pending_approval`).
+
+### `GET /queue/{event_id}/approval` -- Sidecar approval verification
+
+**Response:** `{ "approved", "approved_by", "approved_mr_id", "approved_mr_sha", "approval_requested_sha", "approval_category", "sha_drifted", "event_id", "status" }`.
 
 ### `POST /queue/{event_id}/approve` -- Approve plan
 
-**Response:** `{ "status": "approved", "event_id": "..." }`
+**Response:** `{ "status": "approved", "event_id": "...", "approved_by": "...", "approved_mr_id": "...", "approved_mr_sha": "..." }`
 
 Transitions event from `waiting_approval` to `active`. Clears Brain wait state.
 
@@ -249,9 +253,15 @@ Key `action` values: `triage`, `investigate`, `plan`, `execute`, `approve`, `rej
 3. The Darwin Dashboard (ops UI) is unaffected. It shows all events from all sources and does not use `created_by_email` filtering.
 
 ## Multi-Option Approvals (VMER-2501)
-- `POST /queue/{event_id}/decision`: Submit a decision (`DecisionRequest`: `approval_id`, `option_id`, `message`, `write_in_text`, `image`, `reject_reason`, `expected_sha`).
+- `POST /queue/{event_id}/decision`: Submit a decision (`DecisionRequest`: `approval_id`, `option_id`, `message`, `write_in_text`, `image`, `reject_reason`, `expected_sha`). Returns `{"code": "ok", "approved_mr_id", "approved_mr_sha", "approval_binding"}` on success.
 - WebSocket `approval_decision` accepts the same `DecisionRequest` fields (`event_id`, `approval_id`, `option_id`, `message`, `write_in_text`, `image`, `reject_reason`, `expected_sha`) and broadcasts `turn_updated` for swept `pendingApproval` turns.
 - Legacy `/approve` and `/reject` shims (HTTP and WebSocket) route through `execute_approval_decision` when `pending_approval` is present.
+- **Target & SHA Binding Schemas:**
+  - `PendingApproval` (on `EventDocument` and `/queue/{active,waiting_approval}` summary rows alongside `approval_requested_sha`, `approved_mr_id`, `approved_mr_sha`): `approval_id`, `summary`, `options`, `requested_sha`, `category` (`"git_merge" | "operational" | "general"`), `target_url`, `target_platform`, `target_repo`, `target_mr_id`.
+  - `ApprovalResolution` (on resolved request `ConversationTurn.approval_resolution`): `approval_id`, `outcome`, `option_id`, `option_label`, `effect`, `write_in_text`, `resolved_by`, `resolved_at`, `approved_mr_id`, `approved_mr_sha`, `target_url`, `target_repo`, `category`.
+  - `EventDocument.approved_category`: `"git_merge" | "operational" | "general"` (surfaced as `approval_category` on `GET /queue/{event_id}/approval`). Approvals are strictly single-category scoped (`git_merge` vs `operational`): a `git_merge` approval does not authorize `operational` mutations (and vice versa), so workflows that merge and then perform cluster/promotion mutations must request a separate `category="operational"` approval after the merge (`approval_category=null` remains valid only for legacy pre-deploy records).
+  - `approval_binding` (`{category, vcs: {platform, repo, mr_id, target_url, sha} | null, binding_status: "bound" | "unbound_merge_risk" | "target_unreachable" | "not_applicable"}`) on `ConversationTurn`s, `POST /queue/{event_id}/decision` responses, and WS `event_status_changed`.
+- **409 Drift & Staleness Responses:** `POST /queue/{event_id}/decision` and `POST /queue/{event_id}/approve` return HTTP `409` with `{"code": "sha_drift" | "sha_unresolvable" | "stale_approval" | "closed" | "not_waiting" | "ambiguous_options", "detail": ...}`; `sha_drift` and `sha_unresolvable` include `"approval_requested_sha"` and `"live_sha"` (re-submitting with `"expected_sha": "<live_sha>"` confirms drift). WebSocket `approval_decision` returns `{"type": "error", "kind": "sha_drift" | "sha_unresolvable" | "stale_approval" | ..., "event_id", "message", "approval_requested_sha"?, "live_sha"?, "option_id"?, "approval_id"?}`.
 - Event status transitions and approvals are atomic via Redis WATCH/MULTI/EXEC.
 
 ## IAM & P0 Control-Plane Gates (VMER-2506 PR 1)

@@ -481,6 +481,11 @@ class TestParkAndResumeBroadcasts:
             "type": "event_status_changed",
             "event_id": event.id,
             "status": "waiting_approval",
+            "approval_binding": {
+                "category": "general",
+                "vcs": None,
+                "binding_status": "not_applicable",
+            },
         })
 
     @pytest.mark.asyncio

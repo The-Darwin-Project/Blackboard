@@ -43,6 +43,7 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import json
 import logging
 import os
 import re
@@ -291,7 +292,7 @@ class SlackChannel:
         """
         from ..auth import (
             get_user_from_slack, can_approve_event, resolve_approval_identity,
-            DEX_ENABLED, TRUSTED_PROXY_ENABLED,
+            warm_approval_target_binding, DEX_ENABLED, TRUSTED_PROXY_ENABLED,
         )
         from ..slack_gate import _mask_email
 
@@ -341,7 +342,10 @@ class SlackChannel:
             user_ctx = principal
         else:
             user_ctx = get_user_from_slack(user, display_name, email_str, roles=maintainer_roles)
-            authorized = can_approve_event(user_ctx, event_doc, auth_enabled=bool(DEX_ENABLED or TRUSTED_PROXY_ENABLED))
+            _slack_auth = bool(DEX_ENABLED or TRUSTED_PROXY_ENABLED)
+            if _slack_auth:
+                await warm_approval_target_binding(event_doc)
+            authorized = can_approve_event(user_ctx, event_doc, auth_enabled=_slack_auth)
         if not authorized:
             logger.warning(f"Slack {verb} forbidden on {event_id} by {user} ({_mask_email(email_str)})")
             noun = "approve" if verb == "approve" else "reject"
@@ -486,7 +490,7 @@ class SlackChannel:
         message_ts: str | None = None,
         decision: Any = None,
     ) -> None:
-        from ..utils.vcs_approval import check_approval_sha_drift, resolve_live_head_sha
+        from ..utils.vcs_approval import check_approval_sha_drift, is_already_resolved_non_waiting, resolve_live_head_sha
 
         if decision is None:
             decision = await self._authorize_plan_decision(
@@ -506,6 +510,17 @@ class SlackChannel:
                 message_ts=message_ts,
                 decision=decision,
             )
+            return
+        if is_already_resolved_non_waiting(decision.event_doc):
+            try:
+                await client.chat_postEphemeral(
+                    channel=channel,
+                    user=user,
+                    thread_ts=thread_ts,
+                    text="This approval request has already been resolved or closed.",
+                )
+            except Exception:
+                pass
             return
         event_doc = decision.event_doc
         email_str = decision.email
@@ -575,10 +590,12 @@ class SlackChannel:
         stamp_res = self._blackboard.stamp_event(
             event_id,
             _expected_requested_sha=fresh_req_sha,
+            _require_no_pending=True,
             approved_by=clean_ident_str,
             approved_mr_id=mr_id,
             approved_mr_sha=mr_sha,
             approval_requested_sha=None,
+            approved_category=("git_merge" if mr_sha else None),
         )
         stamped = await stamp_res if inspect.isawaitable(stamp_res) else stamp_res
         if stamped is False:
@@ -1157,17 +1174,23 @@ class SlackChannel:
         @self._app.action("darwin_approve_sha")
         async def handle_approve_sha(ack: Any, body: dict, client: Any) -> None:
             from ..utils.vcs_approval import HEX_SHA_RE
-            import json
 
             await ack()
             raw_val, user, channel, thread_ts, msg_ts = self._extract_action_context(body)
+            container = body.get("container") if isinstance(body, dict) else None
+            if not thread_ts and isinstance(container, dict) and isinstance(container.get("thread_ts"), str):
+                thread_ts = container["thread_ts"]
+            orig_msg_ts = ""
             if raw_val.startswith("{"):
                 try:
                     payload = json.loads(raw_val)
-                    event_id = payload.get("e", "")
-                    expected_sha = payload.get("s", "")
-                    approval_id = payload.get("a", "")
-                    option_id = payload.get("o", "")
+                    if not isinstance(payload, dict):
+                        raise ValueError("Payload must be a JSON object")
+                    event_id = payload.get("e") if isinstance(payload.get("e"), str) else ""
+                    expected_sha = payload.get("s") if isinstance(payload.get("s"), str) else ""
+                    approval_id = payload.get("a") if isinstance(payload.get("a"), str) else ""
+                    option_id = payload.get("o") if isinstance(payload.get("o"), str) else ""
+                    orig_msg_ts = payload.get("m") if isinstance(payload.get("m"), str) else ""
                 except Exception:
                     logger.warning("Slack darwin_approve_sha rejected invalid JSON payload from user=%s", user)
                     return
@@ -1178,29 +1201,34 @@ class SlackChannel:
                 if sep != ":":
                     logger.warning("Slack darwin_approve_sha rejected malformed payload from user=%s", user)
                     return
-                    
+
             if not self._EVENT_ID_RE.match(event_id) or not HEX_SHA_RE.match(expected_sha):
                 logger.warning(
                     "Slack darwin_approve_sha rejected malformed payload from user=%s", user,
                 )
                 return
-                
+
+            is_ephemeral = isinstance(container, dict) and bool(container.get("is_ephemeral"))
+            target_msg_ts = orig_msg_ts or ("" if is_ephemeral else msg_ts)
+            if not thread_ts:
+                thread_ts = target_msg_ts
+
             decision = await self._authorize_plan_decision(
                 client, event_id=event_id, user=user, channel=channel,
                 thread_ts=thread_ts, verb="approve",
             )
             if decision is None:
                 return
-                
+
             from ..models import PendingApproval
-            if option_id or isinstance(getattr(decision.event_doc, "pending_approval", None), PendingApproval):
+            if option_id or approval_id or orig_msg_ts or isinstance(getattr(decision.event_doc, "pending_approval", None), PendingApproval):
                 from .slack_approvals import _process_decision
                 from ..routes.approval_decision_helpers import DecisionRequest
                 req = DecisionRequest(approval_id=approval_id or None, option_id=option_id, expected_sha=expected_sha)
                 await _process_decision(
                     client, self, event_id, user, channel, thread_ts, option_id,
                     msg=None, legacy_mode=None if option_id else "approve",
-                    req=req, message_ts=msg_ts, approval_id=approval_id or None, decision=decision,
+                    req=req, message_ts=target_msg_ts, approval_id=approval_id or None, decision=decision,
                 )
                 return
 
@@ -1211,7 +1239,7 @@ class SlackChannel:
                 channel=channel,
                 thread_ts=thread_ts,
                 expected_sha=expected_sha,
-                message_ts=msg_ts,
+                message_ts=target_msg_ts,
                 decision=decision,
             )
 
@@ -1247,6 +1275,7 @@ class SlackChannel:
                 or event_doc.approved_mr_id
                 or event_doc.approved_mr_sha
                 or getattr(event_doc, "approval_requested_sha", None)
+                or getattr(event_doc, "approved_category", None)
             ):
                 clear_res = self._blackboard.stamp_event(
                     event_id,
@@ -1254,6 +1283,7 @@ class SlackChannel:
                     approved_mr_id=None,
                     approved_mr_sha=None,
                     approval_requested_sha=None,
+                    approved_category=None,
                 )
                 if inspect.isawaitable(clear_res):
                     await clear_res

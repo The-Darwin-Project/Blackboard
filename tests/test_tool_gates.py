@@ -80,8 +80,9 @@ def _ctx(**overrides) -> GateContext:
 # ---------------------------------------------------------------------------
 
 class TestRegistryStructure:
-    def test_registry_has_31_gates(self):
-        assert len(GATE_REGISTRY) == 31
+    def test_registry_has_30_gates(self):
+        assert len(GATE_REGISTRY) == 30
+        assert "NO_GITHUB_CONTEXT" not in {g.gate_id for g in GATE_REGISTRY}
 
     def test_all_gate_ids_unique(self):
         ids = [g.gate_id for g in GATE_REGISTRY]
@@ -92,9 +93,9 @@ class TestRegistryStructure:
         assert len(allow_gates) == 4
         assert {g.gate_id for g in allow_gates} == {"INTERMEDIATE", "PRE_CLASSIFICATION", "DOMAIN_CHAOTIC", "DOMAIN_CASUAL"}
 
-    def test_twentyseven_strip_mode_gates(self):
+    def test_twentysix_strip_mode_gates(self):
         strip_gates = [g for g in GATE_REGISTRY if g.mode == "strip"]
-        assert len(strip_gates) == 27
+        assert len(strip_gates) == 26
 
 
 # ---------------------------------------------------------------------------
@@ -2696,6 +2697,51 @@ class TestStructuredTurnMetadata:
             taskForAgent={"phase": "close"},
         )
         assert _extract_accepted_phase(rejected, None) is None
+
+
+# ---------------------------------------------------------------------------
+# VMER-3282 (Step 1 / T-1): NO_GITHUB_CONTEXT removal for chat/slack hydration
+# ---------------------------------------------------------------------------
+
+class TestATDDT1GithubHydrationWithoutPriorContext:
+    """Layer 1-4 ATDD specification for T-1: refresh_github_context on chat/slack."""
+
+    @pytest.mark.parametrize("source", ["chat", "slack"])
+    def test_t1_chat_or_slack_without_github_context_keeps_refresh_github_context(self, source: str):
+        """Given a user-driven chat or slack conversation with no prior repository context
+        When FRIDAY inspects available tools after classification
+        Then refresh_github_context is permitted and NO_GITHUB_CONTEXT is absent from GATE_REGISTRY."""
+        from src.models import EventDocument, EventEvidence, EventInput
+
+        event = EventDocument(
+            id=f"evt-t1-{source}",
+            source=source,
+            service="BlackBoard",
+            brain_phase="dispatch",
+            event=EventInput(
+                reason="Please review and merge https://github.com/org/repo/pull/42",
+                evidence=EventEvidence(
+                    display_text="Please review and merge https://github.com/org/repo/pull/42",
+                    source_type=source,
+                    severity="info",
+                ),
+            ),
+        )
+        assert event.event.evidence.github_context is None
+        assert event.event.evidence.github_issue_context is None
+
+        ctx = build_gate_context(
+            event=event,
+            brain_phase="dispatch",
+            context_flags={"brain_has_classified": True, "event_domain": "complicated"},
+        )
+        assert ctx.has_github_context is False
+
+        available = _names(evaluate_gates(ALL_SCHEMAS, ctx))
+        assert "refresh_github_context" in available
+        assert "refresh_gitlab_context" in available
+        assert "NO_GITHUB_CONTEXT" not in {g.gate_id for g in GATE_REGISTRY}
+
 
 
 

@@ -805,3 +805,274 @@ class TestT5ClosedFollowupWs:
         bb.append_turn.assert_not_awaited()
         frames = [c.args[0] for c in ws.send_json.await_args_list if c.args]
         assert frames and frames[-1].get("kind") == "auth_rejected"
+
+
+# =============================================================================
+# S3 & Testing-lens (c): WS _handle_approve cold IAM 503/iam_unavailable & CAS flag
+# =============================================================================
+
+
+class TestWsApproveHardeningS3AndCas:
+    """Red-First ATDD specs for S3 (WS iam_unavailable on cold IAM cache) and (c) (_require_no_pending=True)."""
+
+    @pytest.mark.asyncio
+    async def test_s3_ws_legacy_approve_returns_iam_unavailable_when_warm_returns_false(self, monkeypatch):
+        """S3: WS _handle_approve legacy path (pending_approval=None) sends {type:'error', kind:'iam_unavailable'}
+        and does NOT call stamp_event when warm_approval_target_binding returns False for an APPROVER_GROUPS
+        non-admin/non-break-glass caller."""
+        from src.iam.models import PrincipalContext
+        from src.models import EventStatus
+
+        monkeypatch.setenv("IAM_ENABLED", "true")
+        monkeypatch.setattr(auth, "DEX_ENABLED", True)
+        monkeypatch.setattr(auth, "APPROVER_GROUPS", frozenset({"maintainers"}))
+        monkeypatch.setattr(auth, "OBS_ADMIN_GROUPS", frozenset())
+        monkeypatch.setattr("src.adapters.dashboard_ws.is_onboarding_enforced", lambda: False)
+        monkeypatch.setattr("src.adapters.dashboard_ws.warm_approval_target_binding", AsyncMock(return_value=False))
+
+        evt = EventDocument(
+            id="evt-ws-s3-leg",
+            source="chat",
+            service="test",
+            status=EventStatus.WAITING_APPROVAL,
+            created_by_email="alice@redhat.com",
+            workspace_scope="private",
+            workspace_id="private:alice@redhat.com",
+            pending_approval=None,
+            event=EventInput(
+                reason="merge",
+                evidence=EventEvidence(
+                    display_text="merge",
+                    source_type="chat",
+                    domain="complicated",
+                    severity="info",
+                    github_context={"owner": "org", "repo": "repo", "pr_number": 7},
+                ),
+            ),
+        )
+
+        mock_bb = MagicMock()
+        mock_bb.get_event = AsyncMock(return_value=evt)
+        mock_bb.stamp_event = AsyncMock(return_value=True)
+        mock_bb.append_turn = AsyncMock(return_value=1)
+        mock_brain = MagicMock(
+            clear_waiting=MagicMock(),
+            resume_if_parked=AsyncMock(return_value=True),
+            enqueue_for_processing=MagicMock(),
+        )
+        alice_approver = PrincipalContext(
+            user_id="u-alice",
+            email="alice@redhat.com",
+            display_name="Alice",
+            roles=["maintainers"],
+            team_memberships=(),
+            is_platform_admin=False,
+            iam_degraded=False,
+            break_glass_eligible=False,
+        )
+        adapter = DashboardWSAdapter(brain=mock_brain, blackboard=mock_bb, auth_enabled=True)
+        adapter.set_iam_resolver(AsyncMock(return_value=alice_approver))
+        ws = AsyncMock()
+
+        with patch("src.adapters.dashboard_ws.resolve_live_head_sha", AsyncMock(return_value=("7", "deadbeef12345678"))):
+            await adapter._handle_approve(ws, {"event_id": evt.id}, alice_approver)
+
+        mock_bb.stamp_event.assert_not_awaited()
+        frames = _WsAttachmentDriver.sent_frames(ws)
+        assert len(frames) == 1
+        assert frames[0]["type"] == "error"
+        assert frames[0]["kind"] == "iam_unavailable"
+        assert frames[0]["event_id"] == evt.id
+
+    @pytest.mark.asyncio
+    async def test_s3_ws_decision_approve_forwards_iam_unavailable_on_cold_iam_outage(self, monkeypatch):
+        """S3 (decision path): WS _handle_approve with pending_approval forwards
+        execute_approval_decision outcome.kind == 'iam_unavailable' as WS kind: 'iam_unavailable'."""
+        from src.iam import binding_resolver
+        from src.iam.models import PrincipalContext
+        from src.models import ApprovalOption, ConversationTurn, EventStatus, PendingApproval
+
+        monkeypatch.setenv("IAM_ENABLED", "true")
+        monkeypatch.setattr(auth, "DEX_ENABLED", True)
+        monkeypatch.setattr(auth, "APPROVER_GROUPS", frozenset({"maintainers"}))
+        monkeypatch.setattr(auth, "OBS_ADMIN_GROUPS", frozenset())
+        monkeypatch.setattr("src.adapters.dashboard_ws.is_onboarding_enforced", lambda: False)
+        monkeypatch.setattr(binding_resolver, "_CACHE", None)
+        monkeypatch.setattr(binding_resolver, "_FAIL_UNTIL", 0.0)
+        monkeypatch.setattr(binding_resolver, "_FAIL_REPO_ID", 0)
+        failing_repo = MagicMock()
+        failing_repo.list_bindings = AsyncMock(side_effect=RuntimeError("pg down"))
+        failing_repo.list_teams = AsyncMock(side_effect=RuntimeError("pg down"))
+        monkeypatch.setattr(binding_resolver, "get_iam_repo", lambda: failing_repo)
+        monkeypatch.setattr("src.iam.runtime.get_iam_repo", lambda: failing_repo)
+
+        sha = "deadbeef12345678"
+        opts = [ApprovalOption(id="o1", label="Merge", effect="approve")]
+        evt = EventDocument(
+            id="evt-ws-s3-dec",
+            source="chat",
+            service="test",
+            status=EventStatus.WAITING_APPROVAL,
+            created_by_email="alice@redhat.com",
+            workspace_scope="private",
+            workspace_id="private:alice@redhat.com",
+            approval_requested_sha=sha,
+            pending_approval=PendingApproval(
+                approval_id="apv-ws-s3",
+                summary="Merge PR #7",
+                options=opts,
+                requested_sha=sha,
+                category="git_merge",
+                target_platform="github",
+                target_repo="org/repo",
+                target_mr_id="7",
+                target_url="https://github.com/org/repo/pull/7",
+            ),
+            conversation=[
+                ConversationTurn(
+                    turn=1,
+                    actor="brain",
+                    action="request_approval",
+                    pendingApproval=True,
+                    approval_id="apv-ws-s3",
+                    approval_options=opts,
+                )
+            ],
+            event=EventInput(
+                reason="merge",
+                evidence=EventEvidence(display_text="merge", source_type="chat", domain="complicated", severity="info"),
+            ),
+        )
+
+        mock_bb = MagicMock()
+        mock_bb.get_event = AsyncMock(return_value=evt)
+        mock_bb.resolve_approval_decision = AsyncMock()
+        mock_brain = MagicMock(complete_approval_resume=AsyncMock())
+        alice_approver = PrincipalContext(
+            user_id="u-alice",
+            email="alice@redhat.com",
+            display_name="Alice",
+            roles=["maintainers"],
+            team_memberships=(),
+            is_platform_admin=False,
+            iam_degraded=False,
+            break_glass_eligible=False,
+        )
+        adapter = DashboardWSAdapter(brain=mock_brain, blackboard=mock_bb, auth_enabled=True)
+        adapter.set_iam_resolver(AsyncMock(return_value=alice_approver))
+        ws = AsyncMock()
+
+        with patch("src.adapters.dashboard_ws.resolve_live_head_sha", AsyncMock(return_value=("7", sha))):
+            await adapter._handle_approve(ws, {"event_id": evt.id, "expected_sha": sha}, alice_approver)
+
+        mock_bb.resolve_approval_decision.assert_not_awaited()
+        frames = _WsAttachmentDriver.sent_frames(ws)
+        assert len(frames) == 1
+        assert frames[0]["type"] == "error"
+        assert frames[0]["kind"] == "iam_unavailable"
+        assert frames[0]["event_id"] == evt.id
+
+    @pytest.mark.asyncio
+    async def test_c_ws_legacy_approve_passes_require_no_pending_to_stamp_event(self):
+        """Testing-lens (c): WS legacy _handle_approve (pending_approval=None) passes
+        _require_no_pending=True to blackboard.stamp_event."""
+        from src.models import EventStatus
+
+        evt = EventDocument(
+            id="evt-ws-c-cas",
+            source="chat",
+            service="test",
+            status=EventStatus.WAITING_APPROVAL,
+            pending_approval=None,
+            event=EventInput(
+                reason="approve",
+                evidence=EventEvidence(display_text="approve", source_type="chat", domain="complicated", severity="info"),
+            ),
+        )
+        mock_bb = MagicMock()
+        mock_bb.get_event = AsyncMock(return_value=evt)
+        mock_bb.stamp_event = AsyncMock(return_value=True)
+        mock_bb.append_turn = AsyncMock(return_value=1)
+        mock_brain = MagicMock(
+            clear_waiting=MagicMock(),
+            resume_if_parked=AsyncMock(return_value=True),
+            enqueue_for_processing=MagicMock(),
+        )
+        adapter = DashboardWSAdapter(brain=mock_brain, blackboard=mock_bb, auth_enabled=False)
+        ws = AsyncMock()
+        user = auth.UserContext(user_id="u1", display_name="alice@redhat.com", email="alice@redhat.com")
+
+        with patch("src.adapters.dashboard_ws.resolve_live_head_sha", AsyncMock(return_value=(None, None))):
+            await adapter._handle_approve(ws, {"event_id": evt.id}, user)
+
+        mock_bb.stamp_event.assert_awaited_once()
+        assert mock_bb.stamp_event.call_args.kwargs.get("_require_no_pending") is True
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("flag_name", ["is_platform_admin", "break_glass_eligible"])
+    async def test_f6_ws_legacy_approve_allows_admin_and_break_glass_when_warm_returns_false(
+        self, monkeypatch, flag_name
+    ):
+        """F6: WS legacy _handle_approve (pending_approval=None) does NOT emit iam_unavailable and
+        awaits stamp_event for is_platform_admin=True and break_glass_eligible=True when warm returns False."""
+        from src.iam.models import PrincipalContext
+        from src.models import EventStatus
+
+        monkeypatch.setenv("IAM_ENABLED", "true")
+        monkeypatch.setattr(auth, "DEX_ENABLED", True)
+        monkeypatch.setattr(auth, "APPROVER_GROUPS", frozenset({"maintainers"}))
+        monkeypatch.setattr(auth, "OBS_ADMIN_GROUPS", frozenset())
+        monkeypatch.setattr("src.adapters.dashboard_ws.is_onboarding_enforced", lambda: False)
+        monkeypatch.setattr("src.adapters.dashboard_ws.warm_approval_target_binding", AsyncMock(return_value=False))
+
+        evt = EventDocument(
+            id=f"evt-ws-f6-{flag_name}",
+            source="chat",
+            service="test",
+            status=EventStatus.WAITING_APPROVAL,
+            created_by_email="alice@redhat.com",
+            workspace_scope="private",
+            workspace_id="private:alice@redhat.com",
+            pending_approval=None,
+            event=EventInput(
+                reason="merge",
+                evidence=EventEvidence(
+                    display_text="merge",
+                    source_type="chat",
+                    domain="complicated",
+                    severity="info",
+                    github_context={"owner": "org", "repo": "repo", "pr_number": 7},
+                ),
+            ),
+        )
+
+        mock_bb = MagicMock()
+        mock_bb.get_event = AsyncMock(return_value=evt)
+        mock_bb.stamp_event = AsyncMock(return_value=True)
+        mock_bb.append_turn = AsyncMock(return_value=1)
+        mock_brain = MagicMock(
+            clear_waiting=MagicMock(),
+            resume_if_parked=AsyncMock(return_value=True),
+            enqueue_for_processing=MagicMock(),
+        )
+        caller = PrincipalContext(
+            user_id="u-alice",
+            email="alice@redhat.com",
+            display_name="Alice",
+            roles=["maintainers"],
+            team_memberships=(),
+            is_platform_admin=(flag_name == "is_platform_admin"),
+            iam_degraded=False,
+            break_glass_eligible=(flag_name == "break_glass_eligible"),
+        )
+        adapter = DashboardWSAdapter(brain=mock_brain, blackboard=mock_bb, auth_enabled=True)
+        adapter.set_iam_resolver(AsyncMock(return_value=caller))
+        ws = AsyncMock()
+
+        with patch("src.adapters.dashboard_ws.resolve_live_head_sha", AsyncMock(return_value=("7", "deadbeef12345678"))):
+            await adapter._handle_approve(ws, {"event_id": evt.id}, caller)
+
+        mock_bb.stamp_event.assert_awaited_once()
+        frames = _WsAttachmentDriver.sent_frames(ws)
+        assert not any(f.get("type") == "error" and f.get("kind") == "iam_unavailable" for f in frames)
+        assert any(f.get("type") == "turn" for f in frames)

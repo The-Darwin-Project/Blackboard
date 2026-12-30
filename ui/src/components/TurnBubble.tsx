@@ -9,7 +9,7 @@
 // 7. [Gotcha]: Missing/unknown status falls back to 'Sent' (prototype-safe Object.hasOwn lookup in STATUS_CHECKS). Do not add per-status branches outside that table.
 import { useState } from 'react';
 import { submitFeedback } from '../api/client';
-import type { ConversationTurn, MessageStatus } from '../api/types';
+import type { ApprovalBinding, ConversationTurn, MessageStatus } from '../api/types';
 import { ACTOR_COLORS, ACTOR_LABELS, STATUS_COLORS, PHASE_COLORS } from '../constants/colors';
 import { RefreshCw } from 'lucide-react';
 import MarkdownPreview from '@uiw/react-markdown-preview';
@@ -137,10 +137,11 @@ function FeedbackButtons({ eventId, turnNumber }: { eventId: string; turnNumber:
   );
 }
 
-export default function TurnBubble({ turn, eventId, attachment, recallApplied, onStatusChange, onViewReport }: {
+export default function TurnBubble({ turn, eventId, attachment, recallApplied, approvalBinding, onStatusChange, onViewReport }: {
   turn: ConversationTurn; eventId?: string;
   attachment?: { filename: string; content: string } | null;
   recallApplied?: boolean;
+  approvalBinding?: ApprovalBinding | null;
   onStatusChange?: () => void;
   onViewReport?: (content: string, filename: string) => void;
 }) {
@@ -351,7 +352,7 @@ export default function TurnBubble({ turn, eventId, attachment, recallApplied, o
         {turn.evidence && <MarkdownPreview source={turn.evidence} style={{ margin: '4px 0', fontSize: 13, background: 'transparent', color: '#94a3b8' }} wrapperElement={{ 'data-color-mode': 'dark' }} />}
       </div>
       {turn.pendingApproval && Boolean(eventId) && (
-        <ApprovalDecisionCard eventId={eventId!} turn={turn} onStatusChange={onStatusChange} />
+        <ApprovalDecisionCard eventId={eventId!} turn={turn} approvalBinding={approvalBinding} onStatusChange={onStatusChange} />
       )}
       {turn.approval_resolution && <ApprovalResolvedSummary resolution={turn.approval_resolution} />}
       {!isHuman && eventId && <FeedbackButtons eventId={eventId} turnNumber={turn.turn} />}

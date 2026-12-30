@@ -58,6 +58,7 @@ export function ApprovalWriteInBox({ text, setText, image, setImage, disabled }:
           <img src={image} alt="Pasted attachment" style={{ maxHeight: 150, borderRadius: 4, border: '1px solid #475569' }} />
           <button
             type="button"
+            aria-label="Remove attachment image"
             onClick={() => setImage(null)}
             style={{ position: 'absolute', top: 4, right: 4, background: '#ef4444', color: 'white', border: 'none', borderRadius: '50%', width: 20, height: 20, cursor: 'pointer', display: 'flex', alignItems: 'center', justifyContent: 'center' }}
           >

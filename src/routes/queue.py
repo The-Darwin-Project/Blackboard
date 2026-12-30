@@ -68,6 +68,7 @@ from ..utils.attachment_limits import enforce_event_attachment_budget, Attachmen
 from ..dependencies import get_archivist, get_blackboard, get_brain
 from ..auth import (
     UserContext,
+    approval_denial_detail,
     can_approve_event,
     can_override_domain,
     can_rename_event,
@@ -75,6 +76,7 @@ from ..auth import (
     require_authenticated_if_enabled,
     get_user_from_request,
     resolve_approval_identity,
+    warm_approval_target_binding,
 )
 from ..iam.authz_identity import has_stateless_approver, require_onboarded_mutation, resolve_principal, resolve_principal_from_user
 from ..iam.authz_onboarding import assert_onboarded, classify_onboarding, is_onboarding_enforced
@@ -102,6 +104,7 @@ from ..utils import vcs_approval as _vcs_approval
 from ..utils.vcs_approval import (
     check_approval_sha_drift,
     extract_context_head_sha,
+    is_already_resolved_non_waiting,
     resolve_live_head_sha,
 )
 _ORIG_RESOLVE_LIVE_HEAD_SHA = resolve_live_head_sha
@@ -216,7 +219,7 @@ async def _fetch_live_active_events(blackboard: BlackboardState) -> list[EventDo
     return live_events
 
 
-def _serialize_summary_row(event: EventDocument, *, include_active_fields: bool = False, include_approval_sha: bool = False, include_token_total: bool = False) -> dict:
+def _serialize_summary_row(event: EventDocument, *, include_active_fields: bool = False, include_approval_sha: bool = False, include_token_total: bool = False, include_approval_details: bool = True) -> dict:
     row: dict[str, Any] = {
         "id": event.id, "title": getattr(event, "title", None), "title_source": getattr(event, "title_source", None),
         "source": event.source, "service": event.service, "subject_type": getattr(event, "subject_type", "service"),
@@ -226,12 +229,18 @@ def _serialize_summary_row(event: EventDocument, *, include_active_fields: bool 
     }
     if include_active_fields: row.update({"unread_notes": getattr(event, "unread_notes", 0) or 0, "subscription_active": _has_active_subscription(event.id)})
     if include_active_fields or include_token_total: row["token_total"] = event.token_usage.get("total_tokens") if event.token_usage else None
-    if include_active_fields or include_approval_sha: row["approval_requested_sha"] = getattr(event, "approval_requested_sha", None)
+    if include_active_fields or include_approval_sha:
+        row["approval_requested_sha"] = getattr(event, "approval_requested_sha", None)
+        if include_approval_details:
+            pa = getattr(event, "pending_approval", None)
+            row["approved_mr_id"] = getattr(event, "approved_mr_id", None)
+            row["approved_mr_sha"] = getattr(event, "approved_mr_sha", None)
+            row["pending_approval"] = pa.model_dump() if isinstance(pa, PendingApproval) else (pa if isinstance(pa, dict) else None)
     return row
 
 
-async def _build_active_row(blackboard: BlackboardState, event: EventDocument) -> dict:
-    row = _serialize_summary_row(event, include_active_fields=True)
+async def _build_active_row(blackboard: BlackboardState, event: EventDocument, *, include_approval_details: bool = True) -> dict:
+    row = _serialize_summary_row(event, include_active_fields=True, include_approval_details=include_approval_details)
     if event.status == EventStatus.DEFERRED: row.update(await _defer_timeline_fields(blackboard, event.id, event))
     return row
 
@@ -251,7 +260,7 @@ async def list_active_events_sidecar(request: Request, blackboard: BlackboardSta
     claims = getattr(getattr(request, "state", None), "task_token_claims", None)
     if caller is not None and (claims is not None or getattr(caller, "resolution", None) == "task_token"):
         visible = [e for e in visible if infer_tenant_stamp(e).workspace_scope != "private" or task_token_allows_private_event(claims, caller, getattr(e, "id", None))]
-    return [await _build_active_row(blackboard, ev) for ev in visible]
+    return [await _build_active_row(blackboard, ev, include_approval_details=(caller is not None)) for ev in visible]
 
 
 @router.get("/waiting_approval")
@@ -483,12 +492,14 @@ async def get_event_approval(
     req_sha = raw_req if isinstance(raw_req, str) and raw_req else None
     ctx_sha = extract_context_head_sha(event)
     sha_drifted = bool(req_sha and isinstance(ctx_sha, str) and ctx_sha and ctx_sha != req_sha)
+    raw_cat = getattr(event, "approved_category", None)
     return {
         "approved": is_approved,
         "approved_by": event.approved_by,
         "approved_mr_id": event.approved_mr_id,
         "approved_mr_sha": event.approved_mr_sha,
         "approval_requested_sha": req_sha,
+        "approval_category": raw_cat if isinstance(raw_cat, str) else None,
         "sha_drifted": sha_drifted,
         "event_id": event.id,
         "status": status_str,
@@ -519,6 +530,8 @@ def _map_decision_error_response(outcome: ApprovalDecisionOutcome):
                 "live_sha": outcome.actual_sha,
             },
         )
+    if outcome.kind == "iam_unavailable":
+        return JSONResponse(status_code=503, content={"code": "iam_unavailable", "detail": outcome.message})
     if outcome.kind == "auth_rejected":
         return JSONResponse(status_code=403, content={"code": outcome.kind, "detail": outcome.message})
     return JSONResponse(status_code=400, content={"code": outcome.kind, "detail": outcome.message})
@@ -558,6 +571,13 @@ async def approve_event(
         if is_onboarding_enforced():
             assert_onboarded(user, stateless_break_glass=has_stateless_approver(user))
 
+    if auth_enabled:
+        warm_ok = await warm_approval_target_binding(event)
+        if not warm_ok and not (
+            getattr(user, "is_platform_admin", False)
+            or getattr(user, "break_glass_eligible", False)
+        ):
+            raise HTTPException(status_code=503, detail="iam_unavailable")
     if not can_approve_event(user, event, auth_enabled=auth_enabled):
         if getattr(user, "iam_degraded", False) is True:
             raise HTTPException(status_code=503, detail="iam_unavailable")
@@ -565,7 +585,7 @@ async def approve_event(
             "Forbidden approval attempt on event %s by user %s (roles=%s)",
             event_id, user.email, user.roles,
         )
-        raise HTTPException(status_code=403, detail="Forbidden: User not authorized to approve this event")
+        raise HTTPException(status_code=403, detail=approval_denial_detail(event, action="approve"))
 
     expected_sha = body.expected_sha if isinstance(body, ApproveRequest) else None
     if isinstance(getattr(event, "pending_approval", None), PendingApproval):
@@ -594,6 +614,12 @@ async def approve_event(
             "approved_mr_id": getattr(updated, "approved_mr_id", None) if updated else None,
             "approved_mr_sha": getattr(updated, "approved_mr_sha", None) if updated else None,
         }
+
+    if is_already_resolved_non_waiting(event):
+        return JSONResponse(
+            status_code=409,
+            content={"code": "not_waiting", "detail": f"Event {event_id} is not waiting for approval"},
+        )
 
     try:
         _resolver = resolve_live_head_sha if resolve_live_head_sha is not _ORIG_RESOLVE_LIVE_HEAD_SHA else _vcs_approval.resolve_live_head_sha
@@ -624,10 +650,12 @@ async def approve_event(
     stamp_res = blackboard.stamp_event(
         event_id,
         _expected_requested_sha=fresh_req_sha,
+        _require_no_pending=True,
         approved_by=clean_by,
         approved_mr_id=mr_id,
         approved_mr_sha=mr_sha,
         approval_requested_sha=None,
+        approved_category=("git_merge" if mr_sha else None),
     )
     stamped = await stamp_res if inspect.isawaitable(stamp_res) else stamp_res
     if stamped is False:
@@ -705,6 +733,13 @@ async def reject_event(
         if is_onboarding_enforced():
             assert_onboarded(user, stateless_break_glass=has_stateless_approver(user))
 
+    if auth_enabled:
+        warm_ok = await warm_approval_target_binding(event)
+        if not warm_ok and not (
+            getattr(user, "is_platform_admin", False)
+            or getattr(user, "break_glass_eligible", False)
+        ):
+            raise HTTPException(status_code=503, detail="iam_unavailable")
     if not can_approve_event(user, event, auth_enabled=auth_enabled):
         if getattr(user, "iam_degraded", False) is True:
             raise HTTPException(status_code=503, detail="iam_unavailable")
@@ -712,7 +747,7 @@ async def reject_event(
             "Forbidden rejection attempt on event %s by user %s (roles=%s)",
             event_id, user.email, user.roles,
         )
-        raise HTTPException(status_code=403, detail="Forbidden: User not authorized to reject this event")
+        raise HTTPException(status_code=403, detail=approval_denial_detail(event, action="reject"))
 
     if body.image:
         img_err = validate_image_attachment(body.image)
@@ -752,6 +787,7 @@ async def reject_event(
         or event.approved_mr_id
         or event.approved_mr_sha
         or getattr(event, "approval_requested_sha", None)
+        or getattr(event, "approved_category", None)
     ):
         clear_res = blackboard.stamp_event(
             event_id,
@@ -759,6 +795,7 @@ async def reject_event(
             approved_mr_id=None,
             approved_mr_sha=None,
             approval_requested_sha=None,
+            approved_category=None,
         )
         if inspect.isawaitable(clear_res):
             await clear_res
@@ -2353,4 +2390,9 @@ async def post_approval_decision(
         return JSONResponse(status_code=503, content={"code": "iam_unavailable", "detail": "IAM service temporarily unavailable"})
     if outcome.kind != "ok":
         return _map_decision_error_response(outcome)
-    return {"code": "ok"}
+    return {
+        "code": "ok",
+        "approved_mr_id": getattr(outcome.turn, "approved_mr_id", None) if outcome.turn else None,
+        "approved_mr_sha": getattr(outcome.turn, "approved_mr_sha", None) if outcome.turn else None,
+        "approval_binding": getattr(outcome.turn, "approval_binding", None) if outcome.turn else None,
+    }

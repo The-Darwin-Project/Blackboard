@@ -1086,6 +1086,9 @@ export async function deleteNote(noteId: string): Promise<void> {
   });
 }
 
+import { nonEmptyStr } from '../utils/eventFormat';
+export { nonEmptyStr };
+
 export function dispatchOpsError(err: unknown, eventId?: string): void {
   if (typeof window === 'undefined') return;
   if (err instanceof ApiError && err.status === 403 && err.detail === 'onboarding_required') {
@@ -1093,12 +1096,34 @@ export function dispatchOpsError(err: unknown, eventId?: string): void {
     return;
   }
   const status = err instanceof ApiError ? err.status : undefined;
-  const kind: import('./types').ApprovalErrorKind =
-    status === 503 ? 'iam_unavailable' : (status === 409 ? 'closed' : 'auth_rejected');
+  const body = err instanceof ApiError ? err.body : undefined;
+  const code = nonEmptyStr(body?.code);
+  let kind: import('./types').ApprovalErrorKind;
+  if (status === 503) {
+    kind = 'iam_unavailable';
+  } else if (status === 409) {
+    kind = code === 'sha_drift' || code === 'sha_unresolvable' ? code : 'closed';
+  } else {
+    kind = 'auth_rejected';
+  }
+  const liveSha = nonEmptyStr(body?.live_sha);
+  const approvalRequestedSha = nonEmptyStr(body?.approval_requested_sha);
+  const optionId = nonEmptyStr(body?.option_id);
+  const approvalId = nonEmptyStr(body?.approval_id);
   const message = err instanceof ApiError
-    ? (err.detail || err.message)
+    ? (err.detail || nonEmptyStr(body?.detail) || err.message)
     : (err instanceof Error ? err.message : 'Operation failed');
-  window.dispatchEvent(new CustomEvent('darwin:opsError', { detail: { eventId, kind, message } }));
+  window.dispatchEvent(new CustomEvent('darwin:opsError', {
+    detail: {
+      eventId,
+      kind,
+      message,
+      ...(liveSha ? { liveSha } : {}),
+      ...(approvalRequestedSha ? { approvalRequestedSha } : {}),
+      ...(optionId ? { optionId } : {}),
+      ...(approvalId ? { approvalId } : {}),
+    },
+  }));
 }
 
 export async function submitApprovalDecision(eventId: string, payload: DecisionPayload): Promise<unknown> {

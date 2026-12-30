@@ -2346,3 +2346,885 @@ class TestThinkingIndicatorLifecycle:
 
         assert "_last_tool_phrase" not in sc._dm_context[eid]
         sc._app.client.assistant_threads_setStatus.assert_awaited_once()
+
+
+# ---------------------------------------------------------------------------
+# Test: 4-Layer ATDD — Approval Binding Slack Blocks & Ephemeral Drift Freeze (T-5, T-6)
+# ---------------------------------------------------------------------------
+
+
+_SHA_1 = "a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2"
+_SHA_2 = "f0e1d2c3b4a5f0e1d2c3b4a5f0e1d2c3b4a5f0e1"
+
+
+class _SlackApprovalBindingDSL:
+    """Layer 2/3 DSL + protocol driver for Slack approval binding and drift freeze."""
+
+    def __init__(self) -> None:
+        self.sc, self.captured = _make_channel()
+        self.sc._brain.complete_approval_resume = AsyncMock()
+        self.sc._brain.enqueue_for_processing = MagicMock()
+        self.client = AsyncMock()
+        self.client.users_info.return_value = _fake_user_info("Alice", "alice@redhat.com")
+
+    @staticmethod
+    def build_bound_turn(
+        *,
+        platform: str = "github",
+        repo: str = "org/repo",
+        mr_id: str = "42",
+        target_url: str = "https://github.com/org/repo/pull/42",
+        sha: str = _SHA_1,
+        approval_id: str = "apv-1",
+        resolution: Any = None,
+    ):
+        from src.models import ApprovalOption, ConversationTurn
+
+        return ConversationTurn(
+            turn=1,
+            actor="brain",
+            action="request_approval",
+            plan="Merge release PR after green CI.",
+            pendingApproval=resolution is None,
+            approval_id=approval_id,
+            approval_options=[
+                ApprovalOption(id="opt_approve", label="Approve Merge", effect="approve"),
+                ApprovalOption(id="opt_reject", label="Reject", effect="reject"),
+            ],
+            approval_binding={
+                "category": "git_merge",
+                "binding_status": "bound",
+                "vcs": {
+                    "platform": platform,
+                    "repo": repo,
+                    "mr_id": mr_id,
+                    "target_url": target_url,
+                    "sha": sha,
+                },
+            },
+            approval_resolution=resolution,
+        )
+
+    @staticmethod
+    def build_parked_merge_event(
+        *,
+        event_id: str = "evt-drift-1",
+        approval_id: str = "apv-1",
+        requested_sha: str = _SHA_1,
+        target_url: str = "https://github.com/org/repo/pull/42",
+        target_repo: str = "org/repo",
+        target_mr_id: str = "42",
+    ):
+        from src.models import (
+            ApprovalOption,
+            ConversationTurn,
+            EventDocument,
+            EventEvidence,
+            EventInput,
+            EventStatus,
+            PendingApproval,
+        )
+
+        opts = [
+            ApprovalOption(id="opt_approve", label="Approve Merge", effect="approve"),
+            ApprovalOption(id="opt_reject", label="Reject", effect="reject"),
+        ]
+        req_turn = ConversationTurn(
+            turn=1,
+            actor="brain",
+            action="request_approval",
+            plan="Merge PR #42 after green CI.",
+            pendingApproval=True,
+            approval_id=approval_id,
+            approval_options=opts,
+            approval_binding={
+                "category": "git_merge",
+                "binding_status": "bound",
+                "vcs": {
+                    "platform": "github",
+                    "repo": target_repo,
+                    "mr_id": target_mr_id,
+                    "target_url": target_url,
+                    "sha": requested_sha,
+                },
+            },
+        )
+        return EventDocument(
+            id=event_id,
+            source="slack",
+            status=EventStatus.WAITING_APPROVAL,
+            service="general",
+            created_by_email="alice@redhat.com",
+            event=EventInput(
+                reason="Merge PR #42",
+                evidence=EventEvidence(display_text="Chat merge request", source_type="slack"),
+            ),
+            conversation=[req_turn],
+            approval_requested_sha=requested_sha,
+            pending_approval=PendingApproval(
+                approval_id=approval_id,
+                summary="Merge PR #42",
+                options=opts,
+                requested_sha=requested_sha,
+                category="git_merge",
+                target_url=target_url,
+                target_platform="github",
+                target_repo=target_repo,
+                target_mr_id=target_mr_id,
+            ),
+        )
+
+    def wire_stateful_blackboard(self, event_doc: Any) -> AsyncMock:
+        from src.models import ApprovalCommitResult, EventStatus
+
+        async def _get_event(eid: str):
+            return event_doc if eid == event_doc.id else None
+
+        async def _resolve(
+            *,
+            event_id: str,
+            approval_id: str = "",
+            effect: str = "approve",
+            expected_sha: str | None = None,
+            user_turn: Any = None,
+            resolution: Any = None,
+            approved_by: str | None = None,
+            approved_mr_id: str | None = None,
+            approved_mr_sha: str | None = None,
+        ):
+            if event_doc.status != EventStatus.WAITING_APPROVAL:
+                return ApprovalCommitResult(code="not_waiting", event_doc=event_doc)
+            req_turn = next(
+                (t for t in reversed(event_doc.conversation) if getattr(t, "pendingApproval", False)),
+                None,
+            )
+            req_apv = getattr(req_turn, "approval_id", None) if req_turn else None
+            if approval_id and req_apv and approval_id != req_apv:
+                return ApprovalCommitResult(code="stale_approval", event_doc=event_doc)
+            if req_turn is not None:
+                req_turn.pendingApproval = False
+                req_turn.approval_resolution = resolution
+            event_doc.status = EventStatus.ACTIVE
+            event_doc.pending_approval = None
+            event_doc.approval_requested_sha = None
+            event_doc.approved_by = approved_by
+            event_doc.approved_mr_id = approved_mr_id
+            event_doc.approved_mr_sha = approved_mr_sha
+            if user_turn is not None:
+                event_doc.conversation.append(user_turn)
+            return ApprovalCommitResult(
+                code="ok", request_turn=req_turn, user_turn=user_turn, event_doc=event_doc,
+            )
+
+        self.sc._blackboard.get_event = AsyncMock(side_effect=_get_event)
+        resolve_mock = AsyncMock(side_effect=_resolve)
+        self.sc._blackboard.resolve_approval_decision = resolve_mock
+        return resolve_mock
+
+    @staticmethod
+    def context_texts(blocks: list[dict[str, Any]]) -> list[str]:
+        texts: list[str] = []
+        for blk in blocks:
+            if blk.get("type") == "context":
+                for el in blk.get("elements", []):
+                    if isinstance(el, dict) and isinstance(el.get("text"), str):
+                        texts.append(el["text"])
+        return texts
+
+
+class TestApprovalBindingSlackBlocks:
+    """T-5/T-6 Slack Block Kit binding context for active and frozen approval cards."""
+
+    @pytest.mark.parametrize(
+        "platform,repo,mr_id,url,expected_label",
+        [
+            ("github", "org/repo", "42", "https://github.com/org/repo/pull/42", "org/repo #42"),
+            (
+                "gitlab",
+                "group/repo",
+                "17",
+                "https://gitlab.example.com/group/repo/-/merge_requests/17",
+                "group/repo !17",
+            ),
+        ],
+    )
+    def test_active_card_renders_clickable_target_and_short_sha_pill_when_bound(
+        self, platform: str, repo: str, mr_id: str, url: str, expected_label: str,
+    ):
+        """Given a bound merge request/PR approval turn
+        When build_approval_blocks renders the active card
+        Then a context block displays a clickable PR/MR link and short SHA pill."""
+        from src.channels.approval_blocks import build_approval_blocks
+
+        turn = _SlackApprovalBindingDSL.build_bound_turn(
+            platform=platform, repo=repo, mr_id=mr_id, target_url=url, sha=_SHA_1,
+        )
+        blocks = build_approval_blocks(turn, "evt-bind-1")
+        ctx_texts = _SlackApprovalBindingDSL.context_texts(blocks)
+
+        assert ctx_texts, "Expected at least one Slack context block for bound approval"
+        joined = " ".join(ctx_texts)
+        assert f"<{url}|{expected_label}>" in joined
+        assert _SHA_1[:7] in joined
+        assert _SHA_1 not in joined
+
+    def test_frozen_card_renders_clickable_target_and_short_sha_pill_when_bound(self):
+        """Given a resolved merge approval with bound target and approved SHA
+        When format_frozen_approval_blocks and build_approval_blocks render the frozen card
+        Then both include a context block with clickable PR link and short SHA pill."""
+        from src.channels.approval_blocks import build_approval_blocks, format_frozen_approval_blocks
+        from src.models import ApprovalResolution
+
+        url = "https://github.com/org/repo/pull/42"
+        res = ApprovalResolution(
+            approval_id="apv-1",
+            outcome="option",
+            option_id="opt_approve",
+            option_label="Approve Merge",
+            effect="approve",
+            resolved_by="Alice",
+            resolved_at=1700000000.0,
+            approved_mr_id="42",
+            approved_mr_sha=_SHA_2,
+            target_url=url,
+            target_repo="org/repo",
+            category="git_merge",
+        )
+
+        frozen_direct = format_frozen_approval_blocks("Merge PR #42", [], res)
+        direct_ctx = " ".join(_SlackApprovalBindingDSL.context_texts(frozen_direct))
+        assert f"<{url}|org/repo #42>" in direct_ctx
+        assert _SHA_2[:7] in direct_ctx
+        assert _SHA_2 not in direct_ctx
+
+        turn = _SlackApprovalBindingDSL.build_bound_turn(
+            target_url=url, sha=_SHA_2, resolution=res,
+        )
+        frozen_via_build = build_approval_blocks(turn, "evt-bind-2")
+        build_ctx = " ".join(_SlackApprovalBindingDSL.context_texts(frozen_via_build))
+        assert f"<{url}|org/repo #42>" in build_ctx
+        assert _SHA_2[:7] in build_ctx
+
+    def test_unbound_merge_risk_renders_warning_lane_assist_context_block(self):
+        """Given a git_merge approval with binding_status == 'unbound_merge_risk'
+        When build_approval_blocks renders the card
+        Then a context block renders a :warning: unbound-merge lane-assist notice."""
+        from src.channels.approval_blocks import build_approval_blocks
+
+        turn = _SlackApprovalBindingDSL.build_bound_turn()
+        turn.approval_binding = {
+            "category": "git_merge",
+            "binding_status": "unbound_merge_risk",
+            "vcs": None,
+        }
+        blocks = build_approval_blocks(turn, "evt-unbound-1")
+        ctx_texts = _SlackApprovalBindingDSL.context_texts(blocks)
+
+        assert ctx_texts, "Expected :warning: context block for unbound_merge_risk"
+        joined = " ".join(ctx_texts).lower()
+        assert ":warning:" in joined
+        assert "unbound" in joined or "head sha" in joined or "target" in joined
+
+    def test_not_applicable_binding_stays_silent_with_binding_module(self):
+        """Given a non-merge operational approval with binding_status == 'not_applicable'
+        When approval_binding_blocks and approval_blocks render active and frozen cards
+        Then no binding or warning context block is emitted."""
+        import importlib
+        from src.channels.approval_blocks import build_approval_blocks, format_frozen_approval_blocks
+        from src.models import ApprovalResolution
+
+        mod = importlib.import_module("src.channels.approval_binding_blocks")
+        assert mod is not None
+
+        turn = _SlackApprovalBindingDSL.build_bound_turn()
+        turn.approval_binding = {
+            "category": "operational",
+            "binding_status": "not_applicable",
+            "vcs": None,
+        }
+        active_blocks = build_approval_blocks(turn, "evt-ops-1")
+        assert _SlackApprovalBindingDSL.context_texts(active_blocks) == []
+
+        res = ApprovalResolution(
+            approval_id="apv-ops",
+            outcome="option",
+            option_id="opt_approve",
+            option_label="Restart Pod",
+            effect="approve",
+            resolved_by="Alice",
+            resolved_at=1700000000.0,
+            category="operational",
+        )
+        frozen_blocks = format_frozen_approval_blocks("Restart deployment", [], res)
+        assert _SlackApprovalBindingDSL.context_texts(frozen_blocks) == []
+
+
+class TestSlackEphemeralDriftFreezeAndIdempotency:
+    """T-6 Slack ephemeral drift-retry message_ts freeze and duplicate/stale click idempotency."""
+
+    @pytest.mark.asyncio
+    async def test_ephemeral_drift_button_embeds_original_message_ts(self):
+        """Given a parked merge approval whose remote PR HEAD drifted to _SHA_2
+        When the user submits approval on the original thread card (ts=1700000001.000001)
+        Then the ephemeral darwin_approve_sha button payload embeds 'm': '1700000001.000001'."""
+        import json
+        from unittest.mock import patch
+
+        dsl = _SlackApprovalBindingDSL()
+        event_doc = dsl.build_parked_merge_event(event_id="evt-drift-1", approval_id="apv-drift-1")
+        dsl.wire_stateful_blackboard(event_doc)
+        handle_submit = dsl.captured["action:darwin_approval_submit"]
+
+        card_ts = "1700000001.000001"
+        body = {
+            "user": {"id": "U_ALICE"},
+            "channel": {"id": "C_INFRA"},
+            "message": {"ts": card_ts, "thread_ts": card_ts},
+            "actions": [{"action_id": "darwin_approval_submit", "value": "evt-drift-1|apv-drift-1"}],
+            "state": {
+                "values": {
+                    "blk": {
+                        "darwin_approval_radio": {
+                            "selected_option": {"value": "opt_approve"},
+                        }
+                    }
+                }
+            },
+        }
+
+        with (
+            patch("src.channels.slack.is_tenancy_enforced", return_value=False),
+            patch("src.auth.DEX_ENABLED", False),
+            patch("src.auth.TRUSTED_PROXY_ENABLED", False),
+            patch("src.utils.vcs_approval.resolve_live_head_sha", AsyncMock(return_value=("42", _SHA_2))),
+        ):
+            await handle_submit(AsyncMock(), body, dsl.client)
+
+        dsl.client.chat_postEphemeral.assert_awaited_once()
+        eph_blocks = dsl.client.chat_postEphemeral.call_args.kwargs["blocks"]
+        btn = next(
+            el
+            for blk in eph_blocks
+            if blk.get("type") == "actions"
+            for el in blk.get("elements", [])
+            if el.get("action_id") == "darwin_approve_sha"
+        )
+        payload = json.loads(btn["value"])
+        assert payload["e"] == "evt-drift-1"
+        assert payload["a"] == "apv-drift-1"
+        assert payload["o"] == "opt_approve"
+        assert payload["s"] == _SHA_2
+        assert payload["m"] == card_ts
+
+    @pytest.mark.asyncio
+    async def test_handle_approve_sha_from_ephemeral_freezes_original_thread_card(self):
+        """Given an ephemeral darwin_approve_sha click whose container.message_ts differs from 'm'
+        When handle_approve_sha confirms the drifted SHA
+        Then chat_update freezes the original thread card ts=='m' with bound PR/SHA context."""
+        import json
+        from unittest.mock import patch
+
+        dsl = _SlackApprovalBindingDSL()
+        event_doc = dsl.build_parked_merge_event(event_id="evt-drift-2", approval_id="apv-drift-2")
+        resolve_mock = dsl.wire_stateful_blackboard(event_doc)
+        handle_approve_sha = dsl.captured["action:darwin_approve_sha"]
+
+        orig_card_ts = "1700000001.000001"
+        eph_container_ts = "1700000099.999999"
+        body = {
+            "user": {"id": "U_ALICE"},
+            "channel": {"id": "C_INFRA"},
+            "container": {
+                "type": "message",
+                "message_ts": eph_container_ts,
+                "thread_ts": orig_card_ts,
+                "is_ephemeral": True,
+            },
+            "actions": [
+                {
+                    "action_id": "darwin_approve_sha",
+                    "value": json.dumps({
+                        "e": "evt-drift-2",
+                        "a": "apv-drift-2",
+                        "o": "opt_approve",
+                        "s": _SHA_2,
+                        "m": orig_card_ts,
+                    }),
+                }
+            ],
+        }
+
+        with (
+            patch("src.channels.slack.is_tenancy_enforced", return_value=False),
+            patch("src.auth.DEX_ENABLED", False),
+            patch("src.auth.TRUSTED_PROXY_ENABLED", False),
+            patch("src.utils.vcs_approval.resolve_live_head_sha", AsyncMock(return_value=("42", _SHA_2))),
+        ):
+            await handle_approve_sha(AsyncMock(), body, dsl.client)
+
+        resolve_mock.assert_awaited_once()
+        dsl.client.chat_update.assert_awaited_once()
+        upd_kwargs = dsl.client.chat_update.call_args.kwargs
+        assert upd_kwargs["channel"] == "C_INFRA"
+        assert upd_kwargs["ts"] == orig_card_ts
+        assert upd_kwargs["ts"] != eph_container_ts
+        ctx_joined = " ".join(_SlackApprovalBindingDSL.context_texts(upd_kwargs["blocks"]))
+        assert "<https://github.com/org/repo/pull/42|org/repo #42>" in ctx_joined
+        assert _SHA_2[:7] in ctx_joined
+
+    @pytest.mark.asyncio
+    async def test_duplicate_and_stale_approve_sha_clicks_are_idempotent(self):
+        """Given duplicate clicks on an already-resolved card or stale clicks with an old approval_id
+        When handle_approve_sha executes
+        Then only the first valid click resolves and freezes the original card; subsequent/stale clicks do not double-resolve or corrupt the frozen card."""
+        import json
+        from unittest.mock import patch
+
+        dsl = _SlackApprovalBindingDSL()
+        event_doc = dsl.build_parked_merge_event(event_id="evt-drift-3", approval_id="apv-3")
+        resolve_mock = dsl.wire_stateful_blackboard(event_doc)
+        handle_approve_sha = dsl.captured["action:darwin_approve_sha"]
+
+        orig_card_ts = "1700000001.000001"
+        body = {
+            "user": {"id": "U_ALICE"},
+            "channel": {"id": "C_INFRA"},
+            "container": {
+                "type": "message",
+                "message_ts": "1700000099.999999",
+                "thread_ts": orig_card_ts,
+                "is_ephemeral": True,
+            },
+            "actions": [
+                {
+                    "action_id": "darwin_approve_sha",
+                    "value": json.dumps({
+                        "e": "evt-drift-3",
+                        "a": "apv-3",
+                        "o": "opt_approve",
+                        "s": _SHA_2,
+                        "m": orig_card_ts,
+                    }),
+                }
+            ],
+        }
+
+        with (
+            patch("src.channels.slack.is_tenancy_enforced", return_value=False),
+            patch("src.auth.DEX_ENABLED", False),
+            patch("src.auth.TRUSTED_PROXY_ENABLED", False),
+            patch("src.utils.vcs_approval.resolve_live_head_sha", AsyncMock(return_value=("42", _SHA_2))),
+        ):
+            await handle_approve_sha(AsyncMock(), body, dsl.client)
+            await handle_approve_sha(AsyncMock(), body, dsl.client)
+
+        assert resolve_mock.await_count == 1
+        dsl.sc._brain.complete_approval_resume.assert_awaited_once()
+        dsl.client.chat_update.assert_awaited_once()
+        assert dsl.client.chat_update.call_args.kwargs["ts"] == orig_card_ts
+        dsl.client.chat_postEphemeral.assert_awaited_once()
+
+        # Stale approval_id click against a newly parked approval_id must also refuse cleanly
+        dsl2 = _SlackApprovalBindingDSL()
+        fresh_event = dsl2.build_parked_merge_event(event_id="evt-drift-4", approval_id="apv-new")
+        stale_resolve_mock = dsl2.wire_stateful_blackboard(fresh_event)
+        stale_handler = dsl2.captured["action:darwin_approve_sha"]
+        stale_body = {
+            "user": {"id": "U_ALICE"},
+            "channel": {"id": "C_INFRA"},
+            "container": {
+                "type": "message",
+                "message_ts": "1700000099.999999",
+                "thread_ts": orig_card_ts,
+                "is_ephemeral": True,
+            },
+            "actions": [
+                {
+                    "action_id": "darwin_approve_sha",
+                    "value": json.dumps({
+                        "e": "evt-drift-4",
+                        "a": "apv-old",
+                        "o": "opt_approve",
+                        "s": _SHA_2,
+                        "m": orig_card_ts,
+                    }),
+                }
+            ],
+        }
+
+        with (
+            patch("src.channels.slack.is_tenancy_enforced", return_value=False),
+            patch("src.auth.DEX_ENABLED", False),
+            patch("src.auth.TRUSTED_PROXY_ENABLED", False),
+            patch("src.utils.vcs_approval.resolve_live_head_sha", AsyncMock(return_value=("42", _SHA_2))),
+        ):
+            await stale_handler(AsyncMock(), stale_body, dsl2.client)
+
+        stale_resolve_mock.assert_not_awaited()
+        dsl2.sc._brain.complete_approval_resume.assert_not_awaited()
+        dsl2.client.chat_update.assert_not_awaited()
+        dsl2.client.chat_postEphemeral.assert_awaited_once()
+
+
+# =============================================================================
+# Review-Fix Red-First ATDD Regressions (R2-1, C7-1, C2-1, C2-2, C1-6)
+# =============================================================================
+
+
+class TestSlackApprovalReviewRegressions:
+    """Red-First ATDD regressions for R2-1, C7-1, C2-1, C2-2, and C1-6."""
+
+    @staticmethod
+    def _build_legacy_event_doc(
+        *,
+        event_id: str = "evt-slk-reg",
+        status: str = "waiting_approval",
+        approved_by: str | None = None,
+        approved_mr_id: str | None = None,
+        approved_mr_sha: str | None = None,
+        approval_requested_sha: str | None = None,
+        approved_category: str | None = None,
+        github_context: dict | None = None,
+    ):
+        from src.models import EventDocument, EventEvidence, EventInput, EventStatus
+
+        return EventDocument(
+            id=event_id,
+            source="slack",
+            status=EventStatus(status),
+            service="general",
+            created_by_email="alice@redhat.com",
+            event=EventInput(
+                reason="approval regression",
+                evidence=EventEvidence(
+                    display_text="slack",
+                    source_type="slack",
+                    github_context=github_context,
+                ),
+            ),
+            approved_by=approved_by,
+            approved_mr_id=approved_mr_id,
+            approved_mr_sha=approved_mr_sha,
+            approval_requested_sha=approval_requested_sha,
+            approved_category=approved_category,
+            pending_approval=None,
+        )
+
+    @pytest.mark.asyncio
+    async def test_r2_1_duplicate_ephemeral_approve_sha_json_with_cleared_pending_routes_to_process_decision(self):
+        """R2-1: Duplicate click on ephemeral darwin_approve_sha JSON button
+        {"e": event_id, "s": SHA_2, "a": "apv-1", "o": "", "m": "1700.0001"} when pending_approval
+        is already None routes through _process_decision (not_waiting), NOT _complete_slack_approve."""
+        import json
+        from unittest.mock import patch
+
+        dsl = _SlackApprovalBindingDSL()
+        resolved_doc = self._build_legacy_event_doc(
+            event_id="evt-r2-1",
+            status="active",
+            approved_by="alice@redhat.com",
+            approved_mr_id="42",
+            approved_mr_sha=_SHA_2,
+            approved_category="git_merge",
+        )
+        dsl.sc._blackboard.get_event = AsyncMock(return_value=resolved_doc)
+        dsl.sc._blackboard.stamp_event = AsyncMock(return_value=True)
+        dsl.sc._blackboard.append_turn = AsyncMock(return_value=1)
+        handle_approve_sha = dsl.captured["action:darwin_approve_sha"]
+
+        body = {
+            "user": {"id": "U_ALICE"},
+            "channel": {"id": "C_INFRA"},
+            "container": {
+                "type": "message",
+                "message_ts": "1700.9999",
+                "thread_ts": "1700.0001",
+                "is_ephemeral": True,
+            },
+            "actions": [
+                {
+                    "action_id": "darwin_approve_sha",
+                    "value": json.dumps({
+                        "e": "evt-r2-1",
+                        "s": _SHA_2,
+                        "a": "apv-1",
+                        "o": "",
+                        "m": "1700.0001",
+                    }),
+                }
+            ],
+        }
+
+        with (
+            patch("src.channels.slack.is_tenancy_enforced", return_value=False),
+            patch("src.auth.DEX_ENABLED", False),
+            patch("src.auth.TRUSTED_PROXY_ENABLED", False),
+            patch("src.utils.vcs_approval.resolve_live_head_sha", AsyncMock(return_value=("42", _SHA_2))),
+        ):
+            await handle_approve_sha(AsyncMock(), body, dsl.client)
+
+        dsl.sc._blackboard.stamp_event.assert_not_awaited()
+        dsl.client.chat_postMessage.assert_not_awaited()
+        dsl.client.chat_postEphemeral.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("approved_by", ["alice@redhat.com", None])
+    async def test_c7_1_legacy_darwin_reject_clears_approved_category(self, approved_by):
+        """C7-1: Legacy darwin_reject clears approved_category=None even when only approved_category is non-None."""
+        from unittest.mock import patch
+
+        dsl = _SlackApprovalBindingDSL()
+        event_doc = self._build_legacy_event_doc(
+            event_id="evt-c7-1-slk",
+            status="waiting_approval",
+            approved_by=approved_by,
+            approved_mr_id=None,
+            approved_mr_sha=None,
+            approval_requested_sha=None,
+            approved_category="operational",
+        )
+        dsl.sc._blackboard.get_event = AsyncMock(return_value=event_doc)
+        dsl.sc._blackboard.stamp_event = AsyncMock(return_value=True)
+        dsl.sc._blackboard.append_turn = AsyncMock(return_value=1)
+        handle_reject = dsl.captured["action:darwin_reject"]
+
+        body = {
+            "user": {"id": "U_ALICE"},
+            "channel": {"id": "C_INFRA"},
+            "message": {"ts": "1700000001.000001"},
+            "actions": [{"value": "evt-c7-1-slk"}],
+        }
+
+        with (
+            patch("src.channels.slack.is_tenancy_enforced", return_value=False),
+            patch("src.auth.DEX_ENABLED", False),
+            patch("src.auth.TRUSTED_PROXY_ENABLED", False),
+        ):
+            await handle_reject(AsyncMock(), body, dsl.client)
+
+        dsl.sc._blackboard.stamp_event.assert_awaited_once_with(
+            "evt-c7-1-slk",
+            approved_by=None,
+            approved_mr_id=None,
+            approved_mr_sha=None,
+            approval_requested_sha=None,
+            approved_category=None,
+        )
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "live_result,expected_category",
+        [
+            (("42", _SHA_1), "git_merge"),
+            ((None, None), None),
+        ],
+    )
+    async def test_c2_1_c2_2_legacy_complete_slack_approve_stamps_approved_category(
+        self, live_result, expected_category
+    ):
+        """C2-1/C2-2: Legacy _complete_slack_approve stamps approved_category='git_merge' when mr_sha
+        is non-empty and approved_category=None when mr_sha is None."""
+        from unittest.mock import patch
+        from src.models import EventStatus
+
+        dsl = _SlackApprovalBindingDSL()
+        gh_ctx = {"owner": "org", "repo": "repo", "pr_number": 42} if live_result[1] else None
+        event_doc = self._build_legacy_event_doc(
+            event_id="evt-c2-slk",
+            status=EventStatus.WAITING_APPROVAL,
+            approved_category="operational",
+            github_context=gh_ctx,
+        )
+        dsl.sc._blackboard.get_event = AsyncMock(return_value=event_doc)
+        dsl.sc._blackboard.stamp_event = AsyncMock(return_value=True)
+        dsl.sc._blackboard.append_turn = AsyncMock(return_value=1)
+
+        with (
+            patch("src.channels.slack.is_tenancy_enforced", return_value=False),
+            patch("src.auth.DEX_ENABLED", False),
+            patch("src.auth.TRUSTED_PROXY_ENABLED", False),
+            patch("src.utils.vcs_approval.resolve_live_head_sha", AsyncMock(return_value=live_result)),
+        ):
+            await dsl.sc._complete_slack_approve(
+                dsl.client,
+                event_id="evt-c2-slk",
+                user="U_ALICE",
+                channel="C_INFRA",
+                thread_ts="1700.0001",
+            )
+
+        dsl.sc._blackboard.stamp_event.assert_awaited_once()
+        stamp_kwargs = dsl.sc._blackboard.stamp_event.call_args.kwargs
+        assert "approved_category" in stamp_kwargs
+        assert stamp_kwargs["approved_category"] == expected_category
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("case", ["legacy_stamped_active", "resolved_turn_active"])
+    async def test_slack_repeat_approve_on_active_already_resolved_event_rejected(self, case):
+        """Given an ACTIVE event with pending_approval=None that was already resolved
+        When Slack darwin_approve / _complete_slack_approve is invoked
+        Then it posts an ephemeral warning and never calls stamp_event, append_turn, or enqueue_for_processing."""
+        from unittest.mock import patch
+        from src.models import ApprovalResolution, ConversationTurn, EventStatus
+
+        dsl = _SlackApprovalBindingDSL()
+        if case == "legacy_stamped_active":
+            event_doc = self._build_legacy_event_doc(
+                event_id=f"evt-slk-rep-{case}",
+                status=EventStatus.ACTIVE,
+                approved_by="alice@redhat.com",
+                approved_category="operational",
+            )
+        else:
+            event_doc = self._build_legacy_event_doc(
+                event_id=f"evt-slk-rep-{case}",
+                status=EventStatus.ACTIVE,
+            )
+            event_doc.conversation = [
+                ConversationTurn(
+                    turn=1,
+                    actor="brain",
+                    action="request_approval",
+                    pendingApproval=False,
+                    approval_id="apv-prev",
+                    approval_resolution=ApprovalResolution(
+                        approval_id="apv-prev",
+                        outcome="option",
+                        option_id="opt_approve",
+                        option_label="Approve",
+                        effect="approve",
+                        resolved_by="alice@redhat.com",
+                        resolved_at=1700000000.0,
+                        category="operational",
+                    ),
+                )
+            ]
+
+        dsl.sc._blackboard.get_event = AsyncMock(return_value=event_doc)
+        dsl.sc._blackboard.stamp_event = AsyncMock(return_value=True)
+        dsl.sc._blackboard.append_turn = AsyncMock(return_value=1)
+        handle_approve = dsl.captured["action:darwin_approve"]
+
+        body = {
+            "user": {"id": "U_ALICE"},
+            "channel": {"id": "C_INFRA"},
+            "message": {"ts": "1700000001.000001"},
+            "actions": [{"value": event_doc.id}],
+        }
+
+        with (
+            patch("src.channels.slack.is_tenancy_enforced", return_value=False),
+            patch("src.auth.DEX_ENABLED", False),
+            patch("src.auth.TRUSTED_PROXY_ENABLED", False),
+            patch("src.utils.vcs_approval.resolve_live_head_sha", AsyncMock(return_value=(None, None))),
+        ):
+            await handle_approve(AsyncMock(), body, dsl.client)
+
+        dsl.client.chat_postEphemeral.assert_awaited_once()
+        dsl.sc._blackboard.stamp_event.assert_not_awaited()
+        dsl.sc._blackboard.append_turn.assert_not_awaited()
+        dsl.sc._brain.enqueue_for_processing.assert_not_called()
+
+    def test_c1_6_approval_binding_blocks_unreachable_safe_url_and_frozen_fallbacks(self):
+        """C1-6: Unit tests for approval_binding_blocks: target_unreachable block,
+        _safe_url rejecting javascript:/</|, and build_frozen_binding_context_blocks fallbacks."""
+        from src.channels.approval_binding_blocks import (
+            _safe_url,
+            build_binding_context_blocks,
+            build_frozen_binding_context_blocks,
+        )
+        from src.models import ApprovalResolution
+
+        unreachable_blocks = build_binding_context_blocks({
+            "category": "git_merge",
+            "binding_status": "target_unreachable",
+            "vcs": None,
+        })
+        assert len(unreachable_blocks) == 1
+        assert "unreachable" in unreachable_blocks[0]["elements"][0]["text"].lower()
+
+        for bad_url in (
+            "javascript:alert(1)",
+            "https://github.com/org/repo/pull/1<bad",
+            "https://github.com/org/repo/pull/1|bad",
+            "https://github.com/org/repo/pull/1>bad",
+            "https://github.com/org/repo/pull/1 bad",
+            123,
+        ):
+            assert _safe_url(bad_url) is None
+        assert _safe_url("https://github.com/org/repo/pull/42") == "https://github.com/org/repo/pull/42"
+
+        unbound_res = ApprovalResolution(
+            approval_id="apv-unb",
+            outcome="option",
+            option_id="o1",
+            option_label="Approve",
+            effect="approve",
+            resolved_by="Alice",
+            resolved_at=1700000000.0,
+            category="git_merge",
+        )
+        unbound_frozen = build_frozen_binding_context_blocks(unbound_res, binding=None)
+        assert len(unbound_frozen) == 1
+        assert ":warning:" in unbound_frozen[0]["elements"][0]["text"]
+
+        fallback_binding = {
+            "category": "git_merge",
+            "binding_status": "bound",
+            "vcs": {
+                "platform": "github",
+                "repo": "org/repo",
+                "mr_id": "42",
+                "target_url": "https://github.com/org/repo/pull/42",
+                "sha": _SHA_1,
+            },
+        }
+        bound_fallback = build_frozen_binding_context_blocks(unbound_res, binding=fallback_binding)
+        assert len(bound_fallback) == 1
+        assert "<https://github.com/org/repo/pull/42|org/repo #42>" in bound_fallback[0]["elements"][0]["text"]
+        assert _SHA_1[:7] in bound_fallback[0]["elements"][0]["text"]
+
+    @pytest.mark.asyncio
+    async def test_c1_6_ephemeral_approve_sha_omitting_m_does_not_update_ephemeral_container(self):
+        """C1-6: handle_approve_sha with container={'is_ephemeral': True} omitting 'm' resolves
+        the approval without calling chat_update on the ephemeral container."""
+        import json
+        from unittest.mock import patch
+
+        dsl = _SlackApprovalBindingDSL()
+        event_doc = dsl.build_parked_merge_event(event_id="evt-c1-6-nom", approval_id="apv-nom")
+        resolve_mock = dsl.wire_stateful_blackboard(event_doc)
+        handle_approve_sha = dsl.captured["action:darwin_approve_sha"]
+
+        body = {
+            "user": {"id": "U_ALICE"},
+            "channel": {"id": "C_INFRA"},
+            "container": {
+                "type": "message",
+                "message_ts": "1700000099.999999",
+                "thread_ts": "1700000001.000001",
+                "is_ephemeral": True,
+            },
+            "actions": [
+                {
+                    "action_id": "darwin_approve_sha",
+                    "value": json.dumps({
+                        "e": "evt-c1-6-nom",
+                        "a": "apv-nom",
+                        "o": "opt_approve",
+                        "s": _SHA_2,
+                    }),
+                }
+            ],
+        }
+
+        with (
+            patch("src.channels.slack.is_tenancy_enforced", return_value=False),
+            patch("src.auth.DEX_ENABLED", False),
+            patch("src.auth.TRUSTED_PROXY_ENABLED", False),
+            patch("src.utils.vcs_approval.resolve_live_head_sha", AsyncMock(return_value=("42", _SHA_2))),
+        ):
+            await handle_approve_sha(AsyncMock(), body, dsl.client)
+
+        resolve_mock.assert_awaited_once()
+        dsl.client.chat_update.assert_not_awaited()

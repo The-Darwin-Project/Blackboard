@@ -73,7 +73,8 @@ async def _process_decision(client, channel, event_id, user_id, chan_id, thread_
         )
         if out.kind == "auth_rejected" and chan_id: await post_slack_ephemeral_error(client, chan_id, user_id, thread_ts, ":no_entry_sign: Insufficient permissions")
         elif out.kind == "sha_drift" and chan_id:
-            val = json.dumps({"e": event_id, "a": (req.approval_id if req else approval_id) or "", "o": opt_id or "", "s": out.actual_sha}) if opt_id else f"{event_id}:{out.actual_sha}"
+            payload = {"e": event_id, "a": (req.approval_id if req else approval_id) or "", "o": opt_id or "", "s": out.actual_sha, **({"m": message_ts} if message_ts else {})}
+            val = json.dumps(payload) if (opt_id or message_ts) else f"{event_id}:{out.actual_sha}"
             b = [{"type": "section", "text": {"type": "mrkdwn", "text": f":warning: HEAD SHA changed. Confirm for `{(out.actual_sha or 'unknown')[:8]}`?"}}, {"type": "actions", "elements": [{"type": "button", "text": {"type": "plain_text", "text": "Approve New SHA"}, "style": "primary", "action_id": "darwin_approve_sha", "value": val}]}]
             try: await client.chat_postEphemeral(channel=chan_id, user=user_id, thread_ts=thread_ts, text="SHA Drift", blocks=b)
             except Exception: pass
@@ -88,7 +89,7 @@ async def _process_decision(client, channel, event_id, user_id, chan_id, thread_
                 trunc_fn = getattr(channel, "_truncate", None)
                 md_fn = md_fn if callable(md_fn) and isinstance(md_fn("x"), str) else _md_to_mrkdwn
                 trunc_fn = trunc_fn if callable(trunc_fn) and isinstance(trunc_fn("x"), str) else _truncate
-                try: await client.chat_update(channel=chan_id, ts=message_ts, text="Decision recorded", blocks=format_frozen_approval_blocks(plan_text, req_t.approval_options or [], res, md_fn, trunc_fn))
+                try: await client.chat_update(channel=chan_id, ts=message_ts, text="Decision recorded", blocks=format_frozen_approval_blocks(plan_text, req_t.approval_options or [], res, md_fn, trunc_fn, binding=getattr(req_t, "approval_binding", None)))
                 except Exception as e: logger.warning(f"Failed to freeze approval message: {e}")
             try: await channel._safe_react(client, chan_id, thread_ts, "white_check_mark")
             except Exception: pass

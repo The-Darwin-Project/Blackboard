@@ -799,6 +799,15 @@ BRAIN_TOOL_SCHEMAS: list[dict] = [
                     "type": "string",
                     "description": "Summary of the plan for the user to review",
                 },
+                "category": {
+                    "type": "string",
+                    "enum": ["git_merge", "operational", "general"],
+                    "description": "Approval category: 'git_merge' for PR/MR merge approvals, 'operational' for non-merge cluster/service mutations, 'general' for other human confirmations.",
+                },
+                "target_url": {
+                    "type": "string",
+                    "description": "Optional HTTPS GitHub PR or GitLab MR URL to bind merge approval to (never pass head_sha; server resolves live HEAD SHA).",
+                },
                 "options": {
                     "type": "array",
                     "minItems": 2,
@@ -820,7 +829,7 @@ BRAIN_TOOL_SCHEMAS: list[dict] = [
                     },
                 },
             },
-            "required": ["plan_summary"],
+            "required": ["plan_summary", "category"],
         },
     },
     {

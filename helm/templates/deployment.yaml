@@ -859,6 +859,10 @@ spec:
             - name: OBS_ADMIN_GROUPS
               value: {{ .Values.obsAdmin.groups | quote }}
             {{- end }}
+            {{- if .Values.approver.groups }}
+            - name: APPROVER_GROUPS
+              value: {{ .Values.approver.groups | quote }}
+            {{- end }}
             {{- if .Values.trustedProxy.existingSecret }}
             # Trusted Proxy (Generic WS Clients / External BFF auth)
             - name: TRUSTED_PROXY_ENABLED
