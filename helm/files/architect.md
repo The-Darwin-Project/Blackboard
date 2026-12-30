@@ -109,7 +109,9 @@ The PostToolUse (Antigravity) / PreToolUse (Claude) hook automatically injects n
   **D-4 retry bound:** On size (`> 65536`), quick-action, or secret-pattern guard
   rejection, reformat once (truncate `< 64KB`, inline-backtick slash commands,
   redact/generalize example token literals -- never emit real tokens) and retry
-  `DarwinVCS` once; on transient `429`/`5xx`/timeout errors, retry at most once (no shell
+  `DarwinVCS` once; on transient `429`/`5xx`/timeout errors, check existing notes/comments first
+  (`list_mr_notes` on GitLab / `list_pr_comments` on GitHub) before retrying on
+  timeout/`5xx` so an accepted timed-out POST is never double-posted, and retry at most once (no shell
   heredoc fallback). Return the confirmed ID in `team_send_results` (GitLab `post_mr_note`
   confirms note `id`, URL optional / constructible as `${mr_url}#note_${id}`; GitHub
   `post_pr_comment` returns `id` + `html_url`). If publication still fails, return the

@@ -1402,13 +1402,14 @@ describe('Step 4 (T-11): outbound secret & active-token guards (vcs-mcp-guard.js
   });
 
   it('trims padded GITLAB_TOKEN and blocks it in outbound note payload (C6-4), sanitizes CA errors (R6-1), and validates CA edge cases (C1-8)', { skip: !opensslOk }, async () => {
-    const rawSecret = glTok('PaddedToken987654');
+    const rawSecret = 'opaquePaddedToken987654XYZ';
     const unsetTls = { GITLAB_SSL_VERIFY: undefined, GITLAB_CA_CERT_PATH: undefined, GITLAB_INSECURE_TLS: undefined, SSL_CERT_FILE: undefined, NODE_EXTRA_CA_CERTS: undefined, NODE_TLS_REJECT_UNAUTHORIZED: undefined };
     await withEnv({ ...unsetTls, GITLAB_HOST: `https://127.0.0.1:${server.port}`, GITLAB_TOKEN: `  ${rawSecret}  `, GITLAB_CA_CERT_PATH: path.join(tmpDir, 'cert.pem') }, async () => {
       const { handleToolCall } = freshRequire(VCS_MCP_PATH);
       const res = await handleToolCall('post_mr_note', { project_id: 'g/p', mr_iid: 1, body: `leak ${rawSecret}` });
       assert.equal(res.isError, true);
       assert.equal(reqCount, 0);
+      assert.match(parseToolText(res), /Blocked secret token in outbound VCS payload/);
       assert.equal(parseToolText(res).includes(rawSecret), false);
     });
 
@@ -1439,5 +1440,32 @@ describe('Step 4 (T-11): outbound secret & active-token guards (vcs-mcp-guard.js
         fs.chmodSync(noReadPem, 0o600);
       }
     }
+  });
+
+  it('catches underscore-prefixed TOKEN_glpat-, glptt-, glrtr- tokens and scans 100k BEGIN headers linearly', () => {
+    const { validateCommentBody, redactTokens } = freshRequire(VCS_GUARD_PATH);
+    const underscorePat = 'TOKEN_' + glTok('UnderscoreTok123456');
+    const triggerTok = 'glptt' + '-TriggerTok123456';
+    const runnerRegTok = 'glrtr' + '-RunnerRegTok123456';
+    for (const [label, tok] of [
+      ['TOKEN_glpat-', underscorePat],
+      ['glptt-', triggerTok],
+      ['glrtr-', runnerRegTok],
+    ]) {
+      assert.throws(
+        () => validateCommentBody(`leaked ${tok}`),
+        /secret|token|private key|blocked/i,
+        `validateCommentBody must reject ${label}`,
+      );
+      const scrubbed = redactTokens(`err=${tok}`);
+      const core = tok.replace(/^TOKEN_/, '');
+      assert.equal(scrubbed.includes(core), false, `redactTokens must scrub ${label}: ${scrubbed}`);
+    }
+    const pemFlood = '-----BEGIN '.repeat(9091);
+    assert.ok(pemFlood.length >= 100000, 'Expected PEM flood >= 100k chars');
+    const t0 = performance.now();
+    assert.equal(redactTokens(pemFlood), pemFlood);
+    const elapsedMs = performance.now() - t0;
+    assert.ok(elapsedMs < 1000, `100k BEGIN header scan took ${elapsedMs.toFixed(1)}ms (>= 1000ms)`);
   });
 });

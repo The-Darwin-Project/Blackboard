@@ -1725,13 +1725,18 @@ class TestFeedbackCommentOutcomeAndDedupT9T10T12:
         assert "RuntimeError" in caplog.text
 
     @pytest.mark.asyncio
-    async def test_standard_pr_transient_comment_failure_skips_pr_sha_update(self):
-        """C4-1: transient comment failure returns before GET /pulls and set_github_pr_sha."""
+    async def test_standard_pr_transient_comment_failure_persists_sha_and_skips_label_swap_on_retry(self):
+        """F1/C4-1: Cycle 1 transient comment failure swaps labels + fetches/stores reviewed SHA once
+        (preventing poll_work_items re-queue); Cycle 2 retry skips label swap, GET /pulls, and SHA store."""
         from src.agents.headhunter_utils import BoolOutcome
 
         ev = self._make_pr_event("evt-c4-1-sha", "review_requested")
         platform, client = _make_platform_with_client()
-        client.get = AsyncMock()
+        pr_resp = MagicMock()
+        pr_resp.json.return_value = {"head": {"sha": "reviewed_live_sha"}}
+        client.get = AsyncMock(return_value=pr_resp)
+        platform._add_labels = AsyncMock(return_value=BoolOutcome(True))
+        platform._remove_label = AsyncMock(return_value=BoolOutcome(True))
         platform.blackboard.is_feedback_note_sent = AsyncMock(return_value=False)
         platform.blackboard.mark_feedback_note_sent = AsyncMock()
         platform.blackboard.mark_feedback_sent = AsyncMock()
@@ -1740,10 +1745,98 @@ class TestFeedbackCommentOutcomeAndDedupT9T10T12:
 
         await platform.post_feedback(ev)
 
-        client.get.assert_not_awaited()
-        platform.blackboard.set_github_pr_sha.assert_not_awaited()
+        platform._add_labels.assert_awaited_once()
+        assert platform._remove_label.await_count == 3
+        client.get.assert_awaited_once_with("/repos/org/repo/pulls/42")
+        platform.blackboard.set_github_pr_sha.assert_awaited_once_with("org", "repo", 42, "reviewed_live_sha")
         platform.blackboard.mark_feedback_note_sent.assert_not_awaited()
         platform.blackboard.mark_feedback_sent.assert_not_awaited()
+        assert "evt-c4-1-sha" in platform._feedback_labels_done
+
+        # Verify poll_work_items() does not re-queue the PR with darwin-done + stored SHA
+        platform.blackboard.get_active_events = AsyncMock(return_value=[])
+        platform.blackboard.get_github_pr_sha = AsyncMock(return_value="reviewed_live_sha")
+        list_resp = MagicMock()
+        list_resp.json.return_value = [{
+            "number": 42, "title": "PR", "state": "open",
+            "user": {"login": "a"}, "html_url": "...", "created_at": "...",
+            "labels": [{"name": "darwin-done"}],
+            "head": {"sha": "reviewed_live_sha"},
+        }]
+        client.get = AsyncMock(return_value=list_resp)
+        assert await platform.poll_work_items() == []
+
+        # Cycle 2 retry: a newer commit exists and labels may have changed; retry skips labels + SHA
+        platform._add_labels.reset_mock()
+        platform._remove_label.reset_mock()
+        platform.blackboard.set_github_pr_sha.reset_mock()
+        client.get = AsyncMock(return_value=MagicMock(json=MagicMock(return_value={"head": {"sha": "newer_sha"}})))
+        platform._post_comment_outcome = AsyncMock(return_value=BoolOutcome(True))
+
+        await platform.post_feedback(ev)
+
+        platform._add_labels.assert_not_awaited()
+        platform._remove_label.assert_not_awaited()
+        client.get.assert_not_awaited()
+        platform.blackboard.set_github_pr_sha.assert_not_awaited()
+        platform._post_comment_outcome.assert_awaited_once()
+        platform.blackboard.mark_feedback_note_sent.assert_awaited_once_with("evt-c4-1-sha")
+        platform.blackboard.mark_feedback_sent.assert_awaited_once_with("evt-c4-1-sha")
+        assert "evt-c4-1-sha" not in platform._feedback_labels_done
+
+    @pytest.mark.asyncio
+    async def test_post_issue_feedback_skips_label_swap_on_retry_and_discards_on_done(self):
+        """F1: post_issue_feedback swaps labels once on transient comment failure and discards on completion."""
+        from src.agents.headhunter_utils import BoolOutcome
+
+        ev = self._make_issue_event("evt-f1-issue")
+        platform, _ = _make_platform_with_client()
+        platform._add_labels = AsyncMock(return_value=BoolOutcome(True))
+        platform._remove_label = AsyncMock(return_value=BoolOutcome(True))
+        platform.blackboard.is_feedback_note_sent = AsyncMock(return_value=False)
+        platform.blackboard.mark_feedback_note_sent = AsyncMock()
+        platform.blackboard.mark_feedback_sent = AsyncMock()
+        platform._post_comment_outcome = AsyncMock(return_value=BoolOutcome(False, permanent=False))
+
+        await platform.post_issue_feedback(ev)
+        platform._add_labels.assert_awaited_once()
+        platform._remove_label.assert_awaited_once()
+        assert "evt-f1-issue" in platform._feedback_labels_done
+
+        platform._add_labels.reset_mock()
+        platform._remove_label.reset_mock()
+        platform._post_comment_outcome = AsyncMock(return_value=BoolOutcome(True))
+        await platform.post_issue_feedback(ev)
+
+        platform._add_labels.assert_not_awaited()
+        platform._remove_label.assert_not_awaited()
+        platform.blackboard.mark_feedback_sent.assert_awaited_once_with("evt-f1-issue")
+        assert "evt-f1-issue" not in platform._feedback_labels_done
+
+    @pytest.mark.asyncio
+    async def test_post_issue_feedback_redacts_split_token_in_close_reason(self):
+        """Strip [<>@`] before _sanitize_vcs_text so split tokens cannot rejoin after redaction."""
+        split_tok = "ghp" + "<_AbCdEf1234567890"
+        joined_tok = "ghp" + "_AbCdEf1234567890"
+        ev = self._make_issue_event("evt-split-close-reason", close_reason=f"err: {split_tok}")
+        platform, client = _make_platform_with_client()
+        posted: list[str] = []
+
+        async def _post(path, json=None, **kw):
+            if path.endswith("/comments"):
+                posted.append((json or {}).get("body", ""))
+            return MagicMock(status_code=201)
+
+        client.post = AsyncMock(side_effect=_post)
+        platform.blackboard.is_feedback_note_sent = AsyncMock(return_value=False)
+        platform.blackboard.mark_feedback_note_sent = AsyncMock()
+        platform.blackboard.mark_feedback_sent = AsyncMock()
+
+        await platform.post_issue_feedback(ev)
+        assert len(posted) == 1
+        assert split_tok not in posted[0]
+        assert joined_tok not in posted[0]
+        assert "[REDACTED]" in posted[0]
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
@@ -1767,6 +1860,33 @@ class TestFeedbackCommentOutcomeAndDedupT9T10T12:
         outcome = await platform._post_comment_outcome("456", "org", "repo", 42, "body", event_id="evt-c4-2")
         assert isinstance(outcome, BoolOutcome)
         assert outcome.ok is False and outcome.permanent is False
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "body_text",
+        [
+            "You have exceeded a secondary rate limit. Please wait.",
+            "Triggered an abuse detection mechanism.",
+        ],
+    )
+    async def test_post_comment_outcome_403_body_ratelimit_is_transient_and_not_logged(self, body_text, caplog):
+        """F6: HTTP 403 without Retry-After and remaining=4999 whose body signals secondary rate limit
+        or abuse detection returns BoolOutcome(False, permanent=False) without logging body text."""
+        import logging
+        from src.agents.headhunter_utils import BoolOutcome
+
+        req = httpx.Request("POST", "https://api.github.com/repos/org/repo/issues/42/comments")
+        resp = httpx.Response(403, headers={"X-RateLimit-Remaining": "4999"}, text=body_text, request=req)
+        err = httpx.HTTPStatusError("HTTP 403", request=req, response=resp)
+
+        platform, client = _make_platform_with_client()
+        client.post = AsyncMock(side_effect=err)
+
+        with caplog.at_level(logging.WARNING):
+            outcome = await platform._post_comment_outcome("456", "org", "repo", 42, "body", event_id="evt-f6")
+        assert isinstance(outcome, BoolOutcome)
+        assert outcome.ok is False and outcome.permanent is False
+        assert body_text not in caplog.text
 
     @pytest.mark.asyncio
     async def test_post_comment_outcome_resolve_client_error_and_none_log_warning(self, caplog):

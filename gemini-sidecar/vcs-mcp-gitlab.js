@@ -35,7 +35,7 @@ function getGitlabAgent(origin) {
   const key = JSON.stringify([origin, sv, ins, explicitCa, sslCert, nodeExtra, !insecure]);
   if (_scopedAgent && _agentKey === key) return _scopedAgent;
   const ca = explicitCa ? usableCa(explicitCa, true) : (insecure ? '' : (usableCa(sslCert) || (nodeExtra ? '' : usableCa(HOST_CA))));
-  _scopedAgent = new https.Agent(insecure ? { rejectUnauthorized: false } : (ca ? { ca: [...tls.rootCertificates, ca], rejectUnauthorized: true } : { rejectUnauthorized: true }));
+  _scopedAgent = new https.Agent(insecure ? { rejectUnauthorized: false } : (ca ? { ca: explicitCa ? [ca] : [...tls.rootCertificates, ca], rejectUnauthorized: true } : { rejectUnauthorized: true }));
   _agentKey = key; return _scopedAgent;
 }
 

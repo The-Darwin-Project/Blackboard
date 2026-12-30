@@ -10,7 +10,7 @@ const { textHasUnsafeVcsCommand, canonicalizeVcsText } = require('./hooks/merge-
 const MAX_BODY = 65536, MAX_BYTES = 5 * 1024 * 1024, REQ_TIMEOUT_MS = 30000;
 const FORBIDDEN_KEYS = new Set(['__proto__', 'constructor', 'prototype', 'tostring', 'valueof', '_default']);
 const SEG_RE = /^[A-Za-z0-9_.-]+$/, SHA_RE = /^[0-9a-f]{40}$/i;
-const TOKEN_SRC = '\\b(?:gh[pousr]_[A-Za-z0-9_]+|github_pat_[A-Za-z0-9_]+|gl(?:pat|dt|rt|oas|cbt|ft|imt|soat|agent|ffct)-[A-Za-z0-9_-]+|glpat\\.[0-9A-Za-z._-]+|GR1348941[A-Za-z0-9_-]+)\\b|-----BEGIN [A-Z0-9 -]*PRIVATE KEY(?: BLOCK)?-----';
+const TOKEN_SRC = '(?<![A-Za-z0-9])(?:gh[pousr]_[A-Za-z0-9_]+|github_pat_[A-Za-z0-9_]+|gl(?:pat|dt|rt|oas|cbt|ft|imt|soat|agent|ffct|ptt|rtr)-[A-Za-z0-9_-]+|glpat\\.[0-9A-Za-z._-]+|GR1348941[A-Za-z0-9_-]+)\\b|-----BEGIN [A-Z0-9 -]{0,40}PRIVATE KEY(?: BLOCK)?-----';
 const SECRET_CHECK_RE = new RegExp(TOKEN_SRC, 'i'), REDACT_RE = new RegExp(TOKEN_SRC, 'gi');
 const BEARER_RE = /[Bb][Ee][Aa][Rr][Ee][Rr]\s+`?(?:\[REDACTED\](?=[A-Za-z0-9._~+/=-])|<(?![A-Za-z0-9_-]{1,20}>(?![A-Za-z0-9._~+/=-]))|(?![\[<]))(?:(?=[A-Za-z0-9._~+/=-]*[0-9.+/=])[A-Za-z0-9._~+/=-]{16,}|(?=[A-Za-z]*[a-z])(?=[A-Za-z]*[A-Z])[A-Za-z]{16,})/;
 const hasSecret = (s) => SECRET_CHECK_RE.test(s) || BEARER_RE.test(s), cleanSecrets = (a) => (Array.isArray(a) ? a : []).filter((s) => typeof s === 'string' && s.trim()).map((s) => s.trim());

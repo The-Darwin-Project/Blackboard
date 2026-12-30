@@ -884,3 +884,72 @@ class TestSanitizeVcsTextQuickActionNeutralizationT12:
         assert "\r" not in out
         assert "- `00:01` " in out
 
+    def test_sanitize_vcs_text_redacts_glptt_and_glrtr_tokens(self):
+        """Redact GitLab pipeline trigger (glptt-) and runner registration (glrtr-) tokens."""
+        import src.agents.headhunter_utils as hh_utils
+
+        gl_ptt = ("glptt" + "-") + "PipelineTriggerToken99"
+        gl_rtr = ("glrtr" + "-") + "RunnerAuthToken_12345"
+        for secret in (gl_ptt, gl_rtr):
+            out = hh_utils._sanitize_vcs_text(f"token={secret}", single_line=False)
+            assert secret not in out
+            assert "[REDACTED]" in out
+
+    def test_build_feedback_comment_trace_redacts_hash_split_token_and_keeps_first_line(self):
+        """Trace strips '#' before redaction and emits only the first non-empty line."""
+        import src.agents.headhunter_utils as hh_utils
+
+        split_tok = "ghp" + "#_AbCdEf1234567890"
+        joined_tok = "ghp" + "_AbCdEf1234567890"
+        ev = SimpleNamespace(
+            id="evt-trace-first-line",
+            conversation=[
+                SimpleNamespace(
+                    turn=1, actor="developer", action="execute",
+                    result=f"err {split_tok}", thoughts=None, timestamp=60,
+                ),
+                SimpleNamespace(
+                    turn=2, actor="developer", action="execute",
+                    result="first line\nsecond line details", thoughts=None, timestamp=120,
+                ),
+            ],
+        )
+        out = hh_utils.build_feedback_comment(ev)
+        assert split_tok not in out
+        assert joined_tok not in out
+        assert "- `00:01` err [REDACTED]" in out
+        assert "- `00:02` first line" in out
+        assert "second line" not in out
+
+    def test_sanitize_vcs_text_redacts_full_pem_blocks_and_is_linear(self):
+        """F5: Terminated and unterminated PEM private-key blocks redact header, body, and footer in O(N)."""
+        import time
+        import src.agents.headhunter_utils as hh_utils
+
+        hdr = "-----BEGIN RSA" + " PRIVATE KEY-----"
+        ftr = "-----END RSA" + " PRIVATE KEY-----"
+        body_1 = "MIIEowIBAAKCAQEA_FAKE_BODY_LINE_ONE"
+        body_2 = "QUFBQUFBQUFBQUFB_FAKE_BODY_LINE_TWO"
+
+        terminated = f"before\n{hdr}\n{body_1}\n{body_2}\n{ftr}\nafter"
+        out_term = hh_utils._sanitize_vcs_text(terminated, single_line=False)
+        for leak in (hdr, body_1, body_2, ftr):
+            assert leak not in out_term
+        assert out_term == "before\n[REDACTED]\nafter"
+
+        unterminated = f"before\n{hdr}\n{body_1}\n{body_2}"
+        out_unterm = hh_utils._sanitize_vcs_text(unterminated, single_line=False)
+        for leak in (hdr, body_1, body_2):
+            assert leak not in out_unterm
+        assert out_unterm == "before\n[REDACTED]"
+
+        for payload in (
+            ("-----BEGIN " * 9000),
+            (f"{hdr}\n" * 3000),
+            (f"{hdr}" + "-----END " * 10000),
+        ):
+            t0 = time.perf_counter()
+            hh_utils._sanitize_vcs_text(payload, single_line=False)
+            elapsed_ms = (time.perf_counter() - t0) * 1000
+            assert elapsed_ms < 200, f"PEM redaction too slow: {elapsed_ms:.1f}ms"
+

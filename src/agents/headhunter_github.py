@@ -266,6 +266,8 @@ class GitHubPlatform:
         self._last_open_prs: list[dict] = []
         # (owner, repo, login) -> (has_write, expiry_monotonic)
         self._perm_cache: dict[tuple[str, str, str], tuple[bool, float]] = {}
+        # Event IDs whose post_feedback/post_issue_feedback label swap (+ PR SHA persist) already ran.
+        self._feedback_labels_done: set[str] = set()
 
     def _is_tombstoned(self, repo_full: str, endpoint: str) -> bool:
         """Check if an endpoint for a repo is tombstoned (404/422 cooldown). Lazy eviction."""
@@ -1803,27 +1805,31 @@ class GitHubPlatform:
         if not owner or not repo or not number:
             return
 
-        # Label swap: ADD done BEFORE removing active (gated on add success).
-        # Permanent 403/404 proceeds to avoid a 24h retry loop; transient errors return early to retry.
-        added = await self._add_labels(installation_id, owner, repo, number, [self._done_label])
-        if not added:
-            if getattr(added, "permanent", False):
-                logger.warning(
-                    f"GitHub issue feedback label add permanently failed (403/404) for {event.id} "
-                    f"({owner}/{repo}#{number}); proceeding without retrying"
-                )
-            else:
-                logger.warning(
-                    f"GitHub issue feedback label swap aborted for {event.id} ({owner}/{repo}#{number}): "
-                    f"failed to add {self._done_label}; will retry"
-                )
-                return
-        if added:
-            await self._remove_label(installation_id, owner, repo, number, self._active_label)
+        if event.id not in self._feedback_labels_done:
+            # Label swap: ADD done BEFORE removing active (gated on add success).
+            # Permanent 403/404 proceeds to avoid a 24h retry loop; transient errors return early to retry.
+            added = await self._add_labels(installation_id, owner, repo, number, [self._done_label])
+            if not added:
+                if getattr(added, "permanent", False):
+                    logger.warning(
+                        f"GitHub issue feedback label add permanently failed (403/404) for {event.id} "
+                        f"({owner}/{repo}#{number}); proceeding without retrying"
+                    )
+                else:
+                    logger.warning(
+                        f"GitHub issue feedback label swap aborted for {event.id} ({owner}/{repo}#{number}): "
+                        f"failed to add {self._done_label}; will retry"
+                    )
+                    return
+            if added:
+                await self._remove_label(installation_id, owner, repo, number, self._active_label)
+            if len(self._feedback_labels_done) > 1000:
+                self._feedback_labels_done.clear()
+            self._feedback_labels_done.add(event.id)
 
         close_turn = event.conversation[-1] if event.conversation else None
         close_reason = (close_turn.evidence or "resolved") if close_turn else "resolved"
-        close_reason = re.sub(r'[<>@`]', '', _sanitize_vcs_text(close_reason, single_line=True).strip())[:200]
+        close_reason = _sanitize_vcs_text(re.sub(r'[<>@`]', '', str(close_reason)), single_line=True).strip()[:200]
         if close_reason in ("stale", "duplicate"):
             if not await self.blackboard.is_feedback_note_sent(event.id):
                 await self.blackboard.mark_feedback_note_sent(event.id)
@@ -1839,6 +1845,7 @@ class GitHubPlatform:
             await self.blackboard.mark_feedback_note_sent(event.id)
 
         await self.blackboard.mark_feedback_sent(event.id)
+        self._feedback_labels_done.discard(event.id)
 
     async def post_feedback(self, event: object) -> None:
         """Post resolution feedback as PR comment + label lifecycle (active→done)."""
@@ -1859,7 +1866,7 @@ class GitHubPlatform:
 
         close_turn = event.conversation[-1] if event.conversation else None
         close_reason = (close_turn.evidence or "resolved") if close_turn else "resolved"
-        close_reason = re.sub(r'[<>@`]', '', _sanitize_vcs_text(close_reason, single_line=True).strip())[:200]
+        close_reason = _sanitize_vcs_text(re.sub(r'[<>@`]', '', str(close_reason)), single_line=True).strip()[:200]
 
         action = gh_ctx.get("action", "")
         if action in _NO_LABEL_ACTIONS:
@@ -1882,43 +1889,66 @@ class GitHubPlatform:
             await self.blackboard.mark_feedback_sent(event.id)
             return
 
-        # Label swap: ADD done BEFORE removing active (prevents orphan on partial failure).
-        # Permanent 403/404 (missing issues:write scope or deleted PR) proceeds to avoid a 24h retry loop;
-        # transient failures (429/5xx/network) return early so the next cycle retries.
-        added = await self._add_labels(installation_id, owner, repo, pr_number, [self._done_label])
-        if not added:
-            if getattr(added, "permanent", False):
-                logger.warning(
-                    f"GitHub feedback label add permanently failed (403/404) for {event.id} "
-                    f"({owner}/{repo}#{pr_number}); proceeding without retrying"
-                )
-            else:
-                logger.warning(
-                    f"GitHub feedback label swap aborted for {event.id} ({owner}/{repo}#{pr_number}): "
-                    f"failed to add {self._done_label}; will retry"
-                )
-                return
-        if added:
-            removed = await self._remove_label(installation_id, owner, repo, pr_number, self._active_label)
-            if not removed:
-                if getattr(removed, "permanent", False):
+        if event.id not in self._feedback_labels_done:
+            # Label swap: ADD done BEFORE removing active (prevents orphan on partial failure).
+            # Permanent 403/404 (missing issues:write scope or deleted PR) proceeds to avoid a 24h retry loop;
+            # transient failures (429/5xx/network) return early so the next cycle retries.
+            added = await self._add_labels(installation_id, owner, repo, pr_number, [self._done_label])
+            if not added:
+                if getattr(added, "permanent", False):
                     logger.warning(
-                        f"GitHub feedback label remove permanently failed (403) for {event.id} "
+                        f"GitHub feedback label add permanently failed (403/404) for {event.id} "
                         f"({owner}/{repo}#{pr_number}); proceeding without retrying"
                     )
                 else:
                     logger.warning(
-                        f"GitHub feedback label swap incomplete for {event.id} ({owner}/{repo}#{pr_number}): "
-                        f"failed to remove {self._active_label}; will retry"
+                        f"GitHub feedback label swap aborted for {event.id} ({owner}/{repo}#{pr_number}): "
+                        f"failed to add {self._done_label}; will retry"
                     )
                     return
-            # Best-effort cleanup of stale trigger/queued labels (prevents poll re-enqueue loop
-            # if trigger DELETE failed during create_platform_event()).
-            await self._remove_label(installation_id, owner, repo, pr_number, self._trigger_label)
-            await self._remove_label(installation_id, owner, repo, pr_number, self._queued_label)
+            if added:
+                removed = await self._remove_label(installation_id, owner, repo, pr_number, self._active_label)
+                if not removed:
+                    if getattr(removed, "permanent", False):
+                        logger.warning(
+                            f"GitHub feedback label remove permanently failed (403) for {event.id} "
+                            f"({owner}/{repo}#{pr_number}); proceeding without retrying"
+                        )
+                    else:
+                        logger.warning(
+                            f"GitHub feedback label swap incomplete for {event.id} ({owner}/{repo}#{pr_number}): "
+                            f"failed to remove {self._active_label}; will retry"
+                        )
+                        return
+                # Best-effort cleanup of stale trigger/queued labels (prevents poll re-enqueue loop
+                # if trigger DELETE failed during create_platform_event()).
+                await self._remove_label(installation_id, owner, repo, pr_number, self._trigger_label)
+                await self._remove_label(installation_id, owner, repo, pr_number, self._queued_label)
 
-        # Comment Phase BEFORE live HEAD SHA fetch so transient comment failure returns early
-        # without calling GET /pulls/{pr} or overwriting pr_sha with a newer human commit.
+            # Fetch live HEAD SHA — evidence value is stale if FRIDAY pushed commits during review.
+            # Persist on Pass 1 BEFORE Comment Phase so a transient comment failure never causes
+            # poll_work_items() to re-queue a duplicate review, and retries never strip labels or
+            # overwrite pr_sha with a newer commit.
+            head_sha = ""
+            try:
+                client = await self._resolve_client(installation_id, owner, repo)
+                if client:
+                    pr_resp = await client.get(f"/repos/{owner}/{repo}/pulls/{pr_number}")
+                    head_sha = (pr_resp.json().get("head") or {}).get("sha", "")
+            except Exception as e:
+                logger.debug(f"Live SHA fetch failed for {owner}/{repo}#{pr_number}: {e}")
+            head_sha = head_sha or gh_ctx.get("head_sha", "")
+            if head_sha:
+                try:
+                    await self.blackboard.set_github_pr_sha(owner, repo, pr_number, head_sha)
+                except Exception as e:
+                    logger.warning(f"SHA store failed for {owner}/{repo}#{pr_number}: {e}")
+
+            if len(self._feedback_labels_done) > 1000:
+                self._feedback_labels_done.clear()
+            self._feedback_labels_done.add(event.id)
+
+        # Comment Phase (retries skip label swap + SHA fetch/store via _feedback_labels_done).
         if close_reason in ("stale", "duplicate"):
             if not await self.blackboard.is_feedback_note_sent(event.id):
                 await self.blackboard.mark_feedback_note_sent(event.id)
@@ -1931,24 +1961,8 @@ class GitHubPlatform:
                 return
             await self.blackboard.mark_feedback_note_sent(event.id)
 
-        # Fetch live HEAD SHA — evidence value is stale if FRIDAY pushed commits during review
-        head_sha = ""
-        try:
-            client = await self._resolve_client(installation_id, owner, repo)
-            if client:
-                pr_resp = await client.get(f"/repos/{owner}/{repo}/pulls/{pr_number}")
-                head_sha = (pr_resp.json().get("head") or {}).get("sha", "")
-        except Exception as e:
-            logger.debug(f"Live SHA fetch failed for {owner}/{repo}#{pr_number}: {e}")
-        if not head_sha:
-            head_sha = gh_ctx.get("head_sha", "")
-        if head_sha:
-            try:
-                await self.blackboard.set_github_pr_sha(owner, repo, pr_number, head_sha)
-            except Exception as e:
-                logger.warning(f"SHA store failed for {owner}/{repo}#{pr_number}: {e}")
-
         await self.blackboard.mark_feedback_sent(event.id)
+        self._feedback_labels_done.discard(event.id)
 
     # =========================================================================
     # Brain-Facing Methods (NOT part of VcsPlatformPort)
@@ -2949,6 +2963,10 @@ class GitHubPlatform:
                 if headers is not None and (
                     headers.get("retry-after") or headers.get("x-ratelimit-remaining") == "0"
                 ):
+                    return BoolOutcome(False, permanent=False)
+                raw_text = getattr(e.response, "text", "")
+                body_low = raw_text.lower() if isinstance(raw_text, str) else ""
+                if "rate limit" in body_low or "abuse detection" in body_low:
                     return BoolOutcome(False, permanent=False)
             if 400 <= status < 500 and status not in (401, 408, 429):
                 return BoolOutcome(False, permanent=True)

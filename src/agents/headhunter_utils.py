@@ -39,10 +39,10 @@ _INVISIBLE_RE = re.compile(
 _SECRET_RE = re.compile(
     r"(?:(?<![A-Za-z0-9])(?:gh[pousr]_[A-Za-z0-9_]+"
     r"|github_pat_[A-Za-z0-9_]+"
-    r"|gl(?:pat|dt|rt|oas|cbt|ft|imt|soat|agent|ffct)-[A-Za-z0-9_-]+"
+    r"|gl(?:pat|dt|rt|oas|cbt|ft|imt|soat|agent|ffct|ptt|rtr)-[A-Za-z0-9_-]+"
     r"|glpat\.[0-9A-Za-z._-]+"
     r"|GR1348941[A-Za-z0-9_-]+)"
-    r"|-----BEGIN [A-Z0-9 -]{0,40}PRIVATE KEY(?: BLOCK)?-----)"
+    r"|-----BEGIN [A-Z0-9 -]{0,40}PRIVATE KEY(?: BLOCK)?-----[\s\S]*?(?:-----END [A-Z0-9 -]{0,40}PRIVATE KEY(?: BLOCK)?-----|$))"
 )
 _BEARER_CANDIDATE_RE = re.compile(
     r"(?i)(?<![A-Za-z0-9_-])(Bearer\s+)([A-Za-z0-9._~+/=\[\]-]{16,})"
@@ -91,10 +91,10 @@ def build_feedback_comment(event, close_reason: str = "") -> str:
                 ts = f"{h:02d}:{m:02d}"
             else:
                 ts = ""
-            sanitized = _sanitize_vcs_text(t.result, single_line=True)
-            stripped = sanitized.strip()
-            first_line = stripped.splitlines()[0].replace("#", "").strip() if stripped else ""
-            actions.append(f"- `{ts}` {first_line[:150]}")
+            raw_result = _INVISIBLE_RE.sub("", _MULTI_LINE_SEP_RE.sub("\n", str(t.result)))
+            first_raw = next((ln for ln in raw_result.split("\n") if ln.strip()), "")
+            first_line = _sanitize_vcs_text(first_raw.replace("#", ""), single_line=True).strip()[:150]
+            actions.append(f"- `{ts}` {first_line}")
 
     close_turn = event.conversation[-1] if event.conversation else None
     raw_summary = "" if (not close_turn or close_turn.thoughts is None) else str(close_turn.thoughts)

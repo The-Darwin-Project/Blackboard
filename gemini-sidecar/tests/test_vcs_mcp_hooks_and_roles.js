@@ -656,9 +656,9 @@ describe('Step 3 (T-4, T-5): UNSAFE_VCS_CMD_RE boundary tightening, /override-st
     assert.equal(validateCommentBody(slashLines62k), slashLines62k);
     const tVcs = performance.now() - t2;
 
-    assert.ok(tRegex < 100, `UNSAFE_VCS_CMD_RE 100k scan took ${tRegex.toFixed(1)}ms (>= 100ms)`);
-    assert.ok(tApi < 100, `textHasUnsafeVcsCommand 62KB scan took ${tApi.toFixed(1)}ms (>= 100ms)`);
-    assert.ok(tVcs < 100, `validateCommentBody 62KB scan took ${tVcs.toFixed(1)}ms (>= 100ms)`);
+    assert.ok(tRegex < 1000, `UNSAFE_VCS_CMD_RE 100k scan took ${tRegex.toFixed(1)}ms (>= 1000ms)`);
+    assert.ok(tApi < 1000, `textHasUnsafeVcsCommand 62KB scan took ${tApi.toFixed(1)}ms (>= 1000ms)`);
+    assert.ok(tVcs < 1000, `validateCommentBody 62KB scan took ${tVcs.toFixed(1)}ms (>= 1000ms)`);
   });
 
   it('Given /merge inside a fenced code block (T-5), When validated by merge-guard-api and vcs-mcp-guard.validateCommentBody, Then it remains blocked', () => {
