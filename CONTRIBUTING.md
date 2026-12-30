@@ -39,7 +39,7 @@ pip install -r requirements-dev.txt
 ```bash
 export REDIS_HOST=localhost
 export GCP_PROJECT=your-project-id
-export GCP_LOCATION=us-central1
+export GCP_LOCATION=global
 
 uvicorn src.main:app --host 0.0.0.0 --port 8000 --reload
 ```

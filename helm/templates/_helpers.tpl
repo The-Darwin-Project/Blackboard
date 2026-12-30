@@ -260,13 +260,18 @@ app.kubernetes.io/instance: {{ .Release.Name }}
 {{- end }}
 
 {{/*
-Skills Catalog URL env block — included in sidecar containers and Tekton TriggerTemplate.
-Gated on .Values.jenkinsObserver.skillsCatalog.url being truthy (independent of .Values.jenkinsObserver.enabled).
+Skills Catalog URL env block — reused across the Brain container (deployment.yaml)
+and both Tekton TriggerTemplates (tekton-eventlistener.yaml: single-agent and squad).
+Strips surrounding whitespace and trailing slash(es) and omits the env var when the
+normalized URL is empty or scheme-only (independent of .Values.jenkinsObserver.enabled).
 */}}
 {{- define "darwin.skillsCatalogEnv" -}}
-{{- if and .Values.jenkinsObserver .Values.jenkinsObserver.skillsCatalog .Values.jenkinsObserver.skillsCatalog.url }}
+{{- if and .Values.jenkinsObserver .Values.jenkinsObserver.skillsCatalog -}}
+{{- $url := regexReplaceAll "/+$" (.Values.jenkinsObserver.skillsCatalog.url | default "" | toString | trim) "" -}}
+{{- if and $url (not (regexMatch "^[a-zA-Z][a-zA-Z0-9+.-]*:$" $url)) -}}
 - name: SKILLS_CATALOG_URL
-  value: "{{ .Values.jenkinsObserver.skillsCatalog.url }}"
+  value: {{ $url | quote }}
+{{- end }}
 {{- end }}
 {{- end }}
 

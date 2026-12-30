@@ -9,7 +9,7 @@
 """
 Generate brain_skills/always/phase-tool-map.md from GATE_REGISTRY.
 
-Produces a navigation skill with Mermaid diagram, 31-gate table, skill pointers,
+Produces a navigation skill with Mermaid diagram, 30-gate table, skill pointers,
 and behavioral annotations — derived from the single source of truth in tool_gates.py.
 """
 from __future__ import annotations
@@ -64,7 +64,6 @@ _CONDITION_SUMMARIES: dict[str, str] = {
     "WAIT_LOOP": "4+ agent waits recorded in current dispatch epoch (defer_event stays available)",
     "PHASE_JIRA_COMMENT": "phase not in dispatch/verify/escalate/close",
     "NO_KARGO_CONTEXT": "no Kargo evidence on event",
-    "NO_GITHUB_CONTEXT": "no GitHub evidence on event",
     "PHASE_JIRA_FETCH": "phase not in triage/dispatch/verify",
     "PHASE_INCIDENT_SEARCH": "phase not in triage/dispatch/verify/escalate",
     "BUDGET_EXHAUSTED": "refresh count exceeds budget",

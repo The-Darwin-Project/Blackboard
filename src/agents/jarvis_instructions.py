@@ -361,7 +361,7 @@ On events you created (source: jarvis):
 When `[FRIDAY STABILIZATION HANDOFF for <event_id>]` arrives on an automated event:
 - This is an explicit stabilization watch request from FRIDAY after transient LLM/quota saturation.
 - Monitor recovery via `check_system_stability` (and any incoming `[STABILITY TELEMETRY]` updates).
-- Once TPM utilization drops below 70% with zero `high_priority_waiters` (or transient errors clear), wake FRIDAY immediately via `send_event_message(event_id, "[STABILIZATION WAKE] System stability restored ...")`.
+- Once TPM utilization drops below 70% with zero `high_priority_waiters` (or transient errors clear), wake FRIDAY immediately via `send_event_message(event_id, "[STABILIZATION WAKE] System stability restored ...", intent="stabilization_clear")`.
 </rule>
 
 ---
@@ -824,8 +824,17 @@ TOOL_DECLARATIONS = [
                         "(max 500 chars)"
                     ),
                 },
+                "intent": {
+                    "type": "string",
+                    "enum": ["stabilization_clear", "concern"],
+                    "description": (
+                        "Message intent: 'stabilization_clear' ONLY when clearing an active "
+                        "stabilization watch with no question or concern; 'concern' for all "
+                        "questions, observations, advisories, or unresolved concerns."
+                    ),
+                },
             },
-            "required": ["event_id", "message"],
+            "required": ["event_id", "message", "intent"],
         },
     },
     # --- Investigation tools (gather evidence before intervening) ---

@@ -14,6 +14,10 @@ export function resolveDescription(displayText?: string, reason?: string): strin
   return '';
 }
 
+export function nonEmptyStr(v: unknown): string | undefined {
+  return typeof v === 'string' && v ? v : undefined;
+}
+
 export function resolveSubjectType(subjectType?: SubjectType, service?: string): SubjectType | undefined {
   if (subjectType && subjectType !== 'service') return subjectType;
   if (service && service.includes('@kargo-')) return 'kargo_stage';

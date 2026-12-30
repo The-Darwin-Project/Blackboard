@@ -17,15 +17,32 @@
  * Layer 4: System Under Test (TurnBubble component)
  */
 import type { ComponentProps } from 'react';
-import { render, screen, fireEvent, waitFor } from '@testing-library/react';
+import { render, screen, fireEvent, waitFor, act } from '@testing-library/react';
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import TurnBubble from './TurnBubble';
-import type { ConversationTurn, MessageStatus } from '../api/types';
+import ConversationFeed from './ConversationFeed';
+import WaitingBell from './WaitingBell';
+import { ApprovalBindingBanner } from './approval/ApprovalBindingBanner';
+import { ApprovalResolvedSummary } from './approval/ApprovalResolvedSummary';
+import { eventMenuItems } from './ops/sidebarMenus';
+import type { ConversationTurn, EventDocument, EventEvidence, MessageStatus } from '../api/types';
 
 // =============================================================================
 // Layer 3: Protocol Driver & Helpers
 // =============================================================================
-const { approveEvent, rejectEvent, submitFeedback, submitApprovalDecision, MockApiError } = vi.hoisted(() => {
+const {
+  approveEvent,
+  rejectEvent,
+  submitFeedback,
+  submitApprovalDecision,
+  getEventDocument,
+  closeEvent,
+  dispatchOpsError,
+  useActiveEvents,
+  useWaitingApprovalEvents,
+  MockApiError,
+} = vi.hoisted(() => {
   class MockApiError extends Error {
     readonly status: number;
     readonly statusText: string;
@@ -53,12 +70,33 @@ const { approveEvent, rejectEvent, submitFeedback, submitApprovalDecision, MockA
     rejectEvent: vi.fn(),
     submitFeedback: vi.fn(),
     submitApprovalDecision: vi.fn(),
+    getEventDocument: vi.fn(),
+    closeEvent: vi.fn(),
+    dispatchOpsError: vi.fn(),
+    useActiveEvents: vi.fn(() => ({ data: [] })),
+    useWaitingApprovalEvents: vi.fn(() => ({ data: [] })),
     MockApiError,
   };
 });
 
 vi.mock('../utils/imageResize', () => ({ resizeImage: vi.fn().mockResolvedValue('data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=') }));
-vi.mock('../api/client', () => ({ approveEvent, rejectEvent, submitFeedback, submitApprovalDecision, ApiError: MockApiError }));
+vi.mock('../api/client', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../api/client')>();
+  return {
+    ...actual,
+    approveEvent,
+    rejectEvent,
+    submitFeedback,
+    submitApprovalDecision,
+    getEventDocument,
+    closeEvent,
+    dispatchOpsError,
+    enforceCasualDomain: vi.fn(),
+    getEventReport: vi.fn(),
+    ApiError: MockApiError,
+  };
+});
+vi.mock('../hooks', () => ({ useActiveEvents, useWaitingApprovalEvents }));
 
 vi.mock('./MermaidBlock', () => ({
   default: ({ code }: { code: string }) => <div data-testid="mermaid-block">{code}</div>,
@@ -79,6 +117,11 @@ beforeEach(() => {
   rejectEvent.mockReset().mockResolvedValue({});
   submitFeedback.mockReset().mockResolvedValue({});
   submitApprovalDecision.mockReset().mockResolvedValue({});
+  getEventDocument.mockReset().mockResolvedValue(null);
+  closeEvent.mockReset().mockResolvedValue({});
+  dispatchOpsError.mockReset();
+  useActiveEvents.mockReset().mockReturnValue({ data: [] });
+  useWaitingApprovalEvents.mockReset().mockReturnValue({ data: [] });
 });
 
 function hexToRgb(hex: string): string {
@@ -1190,5 +1233,776 @@ describe('TurnBubble & TurnAttachments safe viewer (T-6)', () => {
       img.src.startsWith('data:text/html')
     );
     expect(maliciousImages).toHaveLength(0);
+  });
+});
+
+// =============================================================================
+// T-10: system.restart_resume compact RESUMED pill
+// =============================================================================
+describe('TurnBubble: system.restart_resume compact pill (T-10)', () => {
+  it('T-10a: Given a system.restart_resume turn with thoughts, When rendered, Then it displays a compact RESUMED pill instead of the generic actor card', () => {
+    const resumeMsg =
+      'Brain restarted while this event was active (resume 1/2). Inspect current event history first.';
+    renderTurnBubble({
+      actor: 'system',
+      action: 'restart_resume',
+      thoughts: resumeMsg,
+      status: 'processed',
+    });
+
+    expect(screen.queryByTestId('turn-bubble-card')).toBeNull();
+    expect(screen.getByText('RESUMED')).toBeInTheDocument();
+    expect(screen.getByText(resumeMsg)).toBeInTheDocument();
+    for (const title of ['Sent', 'Delivered', 'Evaluated', 'Executed']) {
+      expect(screen.queryByTitle(title)).toBeNull();
+    }
+  });
+
+  it('T-10b: Given a system.restart_resume turn with empty or undefined thoughts, When rendered, Then it still renders the compact RESUMED pill cleanly', () => {
+    const { unmount } = renderTurnBubble({
+      actor: 'system',
+      action: 'restart_resume',
+      thoughts: '',
+    });
+    expect(screen.queryByTestId('turn-bubble-card')).toBeNull();
+    expect(screen.getByText('RESUMED')).toBeInTheDocument();
+    unmount();
+
+    renderTurnBubble({
+      actor: 'system',
+      action: 'restart_resume',
+      thoughts: undefined,
+    });
+    expect(screen.queryByTestId('turn-bubble-card')).toBeNull();
+    expect(screen.getByText('RESUMED')).toBeInTheDocument();
+  });
+});
+
+// =============================================================================
+// Step 5 ATDD (T-5, T-6, T-7): Approval Binding, AA Contrast, WaitingBell & Sidebar VCS Links
+// =============================================================================
+function parseCssRgb(raw: string): [number, number, number] {
+  const val = raw.trim().toLowerCase();
+  if (val === 'white') return [255, 255, 255];
+  if (val.startsWith('#')) {
+    const hex = val.slice(1);
+    const full = hex.length === 3 ? hex.split('').map(c => c + c).join('') : hex.slice(0, 6);
+    const num = parseInt(full, 16);
+    return [(num >> 16) & 255, (num >> 8) & 255, num & 255];
+  }
+  const match = val.match(/rgba?\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)/);
+  if (!match) throw new Error(`Unsupported color format for contrast check: ${raw}`);
+  return [Number(match[1]), Number(match[2]), Number(match[3])];
+}
+
+function relativeLuminance([r, g, b]: [number, number, number]): number {
+  const linear = [r, g, b].map(c => {
+    const s = c / 255;
+    return s <= 0.03928 ? s / 12.92 : ((s + 0.055) / 1.055) ** 2.4;
+  });
+  return 0.2126 * linear[0] + 0.7152 * linear[1] + 0.0722 * linear[2];
+}
+
+function wcagContrastRatio(fg: string, bg: string): number {
+  const l1 = relativeLuminance(parseCssRgb(fg));
+  const l2 = relativeLuminance(parseCssRgb(bg));
+  const bright = Math.max(l1, l2);
+  const dark = Math.min(l1, l2);
+  return (bright + 0.05) / (dark + 0.05);
+}
+
+describe('Approval Binding, Accessibility, WaitingBell & Sidebar VCS Links (ATDD Step 5: T-5, T-6, T-7)', () => {
+  it('T-7a: bound git_merge approval renders clickable PR/MR target link and short SHA badge', () => {
+    renderTurnBubble(
+      {
+        actor: 'brain',
+        action: 'request_approval',
+        pendingApproval: true,
+        approval_id: 'apv-bound-1',
+        approval_options: [
+          { id: 'opt1', label: 'Approve merge', effect: 'approve' },
+          { id: 'opt2', label: 'Reject merge', effect: 'reject' },
+        ],
+        approval_binding: {
+          category: 'git_merge',
+          binding_status: 'bound',
+          vcs: {
+            platform: 'github',
+            repo: 'org/repo',
+            mr_id: '42',
+            target_url: 'https://github.com/org/repo/pull/42',
+            sha: 'abc1234567890def',
+          },
+        },
+      } as Partial<ConversationTurn>,
+      { eventId: 'evt-bound' },
+    );
+
+    const link = screen.getByRole('link', { name: /org\/repo#42|PR #42|github\.com\/org\/repo\/pull\/42/i }) as HTMLAnchorElement;
+    expect(link).toBeInTheDocument();
+    expect(link.href).toBe('https://github.com/org/repo/pull/42');
+    expect(screen.getByText(/abc1234/)).toBeInTheDocument();
+    expect(screen.getByLabelText('Approve merge')).not.toBeDisabled();
+  });
+
+  it('T-7b (D-4): unbound_merge_risk renders WCAG AA amber lane-assist warning AND disables approve-effect options while keeping Write-in and Reject active', () => {
+    renderTurnBubble(
+      {
+        actor: 'brain',
+        action: 'request_approval',
+        pendingApproval: true,
+        approval_id: 'apv-unbound-1',
+        approval_options: [
+          { id: 'opt-app', label: 'Approve merge', effect: 'approve' },
+          { id: 'opt-rej', label: 'Reject merge', effect: 'reject' },
+        ],
+        approval_binding: {
+          category: 'git_merge',
+          binding_status: 'unbound_merge_risk',
+          vcs: null,
+        },
+      } as Partial<ConversationTurn>,
+      { eventId: 'evt-unbound' },
+    );
+
+    const warning = screen.getByText(/unbound|no .*target|commit sha/i);
+    expect(warning).toBeInTheDocument();
+    expect(screen.getByLabelText('Approve merge')).toBeDisabled();
+    expect(screen.getByLabelText('Reject merge')).not.toBeDisabled();
+    expect(screen.getByLabelText('Write-in custom instruction')).not.toBeDisabled();
+  });
+
+  it.each(['operational', 'general'] as const)(
+    'T-5: %s not_applicable approval renders NO unbound-merge or unreachable warning banner and keeps Approve enabled',
+    (category) => {
+      renderTurnBubble(
+        {
+          actor: 'brain',
+          action: 'request_approval',
+          pendingApproval: true,
+          approval_id: `apv-${category}`,
+          approval_options: [
+            { id: 'opt-app', label: 'Approve action', effect: 'approve' },
+            { id: 'opt-rej', label: 'Reject action', effect: 'reject' },
+          ],
+          approval_binding: {
+            category,
+            binding_status: 'not_applicable',
+            vcs: null,
+          },
+        } as Partial<ConversationTurn>,
+        { eventId: `evt-${category}` },
+      );
+
+      expect(screen.queryByText(/unbound|target.*unreachable|no .*commit sha/i)).toBeNull();
+      expect(screen.getByLabelText('Approve action')).not.toBeDisabled();
+    },
+  );
+
+  it('T-7c: two ApprovalDecisionCards on screen use unique radio group names so selecting one does not clear the other', () => {
+    const { container } = render(
+      <>
+        <TurnBubble
+          eventId="evt-1"
+          turn={createMockTurn({
+            turn: 1,
+            actor: 'brain',
+            action: 'request_approval',
+            pendingApproval: true,
+            approval_id: 'apv-card-1',
+            approval_options: [
+              { id: 'a1', label: 'Approve Card 1', effect: 'approve' },
+              { id: 'r1', label: 'Reject Card 1', effect: 'reject' },
+            ],
+          })}
+        />
+        <TurnBubble
+          eventId="evt-2"
+          turn={createMockTurn({
+            turn: 2,
+            actor: 'brain',
+            action: 'request_approval',
+            pendingApproval: true,
+            approval_id: 'apv-card-2',
+            approval_options: [
+              { id: 'a2', label: 'Approve Card 2', effect: 'approve' },
+              { id: 'r2', label: 'Reject Card 2', effect: 'reject' },
+            ],
+          })}
+        />
+      </>,
+    );
+
+    const card1Approve = screen.getByLabelText('Approve Card 1') as HTMLInputElement;
+    const card2Approve = screen.getByLabelText('Approve Card 2') as HTMLInputElement;
+    expect(card1Approve.name).not.toBe(card2Approve.name);
+
+    fireEvent.click(card1Approve);
+    fireEvent.click(card2Approve);
+    expect(card1Approve.checked).toBe(true);
+    expect(card2Approve.checked).toBe(true);
+    expect(container.querySelectorAll('input[type="radio"]:checked')).toHaveLength(2);
+  });
+
+  it('T-7d: ApprovalResolvedSummary preserves target/SHA audit chip, effect badge, and formatted timestamp', () => {
+    renderTurnBubble(
+      {
+        actor: 'brain',
+        action: 'request_approval',
+        pendingApproval: false,
+        approval_id: 'apv-resolved-1',
+        approval_resolution: {
+          outcome: 'option',
+          option_id: 'opt1',
+          option_label: 'Approve merge',
+          effect: 'approve',
+          resolved_at: 1700000000,
+          resolved_by: 'alice@example.com',
+          approved_mr_id: '42',
+          approved_mr_sha: 'abc12345deadbeef',
+          target_url: 'https://github.com/org/repo/pull/42',
+          target_repo: 'org/repo',
+          category: 'git_merge',
+        } as ConversationTurn['approval_resolution'],
+      },
+      { eventId: 'evt-resolved' },
+    );
+
+    const link = screen.getByRole('link', { name: /org\/repo|42|github\.com/i }) as HTMLAnchorElement;
+    expect(link.href).toBe('https://github.com/org/repo/pull/42');
+    expect(screen.getByText(/abc1234/)).toBeInTheDocument();
+    expect(screen.getByText(/\bapprove\b/i)).toBeInTheDocument();
+    expect(screen.getByText(new Date(1700000000 * 1000).toLocaleTimeString())).toBeInTheDocument();
+  });
+
+  it('T-7e: ApprovalWriteInBox remove image button has explicit aria-label, and ApprovalDecisionCard Submit + blocked error meet WCAG AA contrast', async () => {
+    submitApprovalDecision.mockRejectedValueOnce(
+      new MockApiError(409, 'Conflict', '/queue/evt-aa/decision', 'Event is closed', { code: 'closed' }),
+    );
+
+    renderTurnBubble(
+      {
+        actor: 'brain',
+        action: 'request_approval',
+        pendingApproval: true,
+        approval_id: 'apv-aa',
+        approval_options: [{ id: 'opt1', label: 'Approve plan', effect: 'approve' }],
+      },
+      { eventId: 'evt-aa' },
+    );
+
+    fireEvent.click(screen.getByLabelText('Write-in custom instruction'));
+    const textBox = screen.getByPlaceholderText(/Provide instructions/i);
+    const file = new File(['img'], 'shot.png', { type: 'image/png' });
+    fireEvent.paste(textBox, {
+      clipboardData: {
+        items: [{ kind: 'file', type: 'image/png', getAsFile: () => file }],
+        files: [file],
+      },
+    });
+
+    const removeBtn = await waitFor(() =>
+      screen.getByRole('button', { name: /remove.*image|remove attachment/i }),
+    );
+    expect(removeBtn).toBeInTheDocument();
+
+    fireEvent.click(screen.getByLabelText('Approve plan'));
+    const submitBtn = screen.getByRole('button', { name: 'Submit' });
+    expect(wcagContrastRatio(submitBtn.style.color, submitBtn.style.backgroundColor || submitBtn.style.background)).toBeGreaterThanOrEqual(4.5);
+
+    fireEvent.click(submitBtn);
+    const alert = await waitFor(() => screen.getByRole('alert'));
+    const alertBg = alert.style.backgroundColor || alert.style.background || '#0f172a';
+    const textSpan = alert.querySelector('span') ?? alert;
+    expect(wcagContrastRatio(textSpan.style.color || alert.style.color, alertBg)).toBeGreaterThanOrEqual(4.5);
+  });
+
+  it('T-7f: WaitingBell dropdown clamps width for 320px viewports and uses WCAG AA text contrast on #1e293b', async () => {
+    useActiveEvents.mockReturnValue({
+      data: [{ id: 'evt-wait-1', service: 'checkout', status: 'waiting_approval' }],
+    });
+    getEventDocument.mockResolvedValue({
+      id: 'evt-wait-1',
+      service: 'checkout',
+      conversation: [
+        {
+          turn: 1,
+          actor: 'brain',
+          action: 'request_approval',
+          waitingFor: 'user',
+          pendingApproval: true,
+          thoughts: 'Ready to deploy',
+          timestamp: Math.floor(Date.now() / 1000) - 120,
+        },
+      ],
+    });
+
+    render(<WaitingBell onEventClick={vi.fn()} />);
+
+    const bellBtn = await waitFor(() =>
+      screen.getByRole('button', { name: /1 event waiting for approval/i }),
+    );
+    fireEvent.click(bellBtn);
+
+    const menu = screen.getByRole('menu');
+    expect(menu.style.width).toBe('340px');
+    expect(menu.style.maxWidth).toBe('calc(100vw - 24px)');
+
+    const eventIdEl = screen.getByText('evt-wait-1');
+    const agoEl = screen.getByText(/2m ago/);
+    expect(wcagContrastRatio(eventIdEl.style.color, '#1e293b')).toBeGreaterThanOrEqual(4.5);
+    expect(wcagContrastRatio(agoEl.style.color, '#1e293b')).toBeGreaterThanOrEqual(4.5);
+  });
+
+  it('T-7g (D-4): sidebarMenus eventMenuItems resolves VCS link for chat and slack events carrying pending_approval.target_url', () => {
+    const openSpy = vi.spyOn(window, 'open').mockImplementation(() => null);
+    try {
+      const chatItems = eventMenuItems(
+        {
+          id: 'evt-chat-pr',
+          status: 'waiting_approval',
+          source: 'chat',
+          pending_approval: {
+            approval_id: 'apv-chat',
+            options: [],
+            category: 'git_merge',
+            target_url: 'https://github.com/org/app/pull/77',
+          },
+        } as Parameters<typeof eventMenuItems>[0],
+        vi.fn(),
+      );
+
+      const openPr = chatItems.find(item => item.id === 'open-mr');
+      expect(openPr).toBeDefined();
+      expect(openPr?.label).toBe('Open PR in GitHub');
+      expect(chatItems.find(item => item.id === 'copy-mr')).toBeDefined();
+      openPr?.onClick();
+      expect(openSpy).toHaveBeenCalledWith('https://github.com/org/app/pull/77', '_blank', 'noopener,noreferrer');
+
+      const slackItems = eventMenuItems(
+        {
+          id: 'evt-slack-mr',
+          status: 'waiting_approval',
+          source: 'slack',
+          pending_approval: {
+            approval_id: 'apv-slack',
+            options: [],
+            category: 'git_merge',
+            target_url: 'https://gitlab.example.com/team/svc/-/merge_requests/19',
+          },
+        } as Parameters<typeof eventMenuItems>[0],
+        vi.fn(),
+      );
+
+      const openMr = slackItems.find(item => item.id === 'open-mr');
+      expect(openMr).toBeDefined();
+      expect(openMr?.label).toBe('Open MR in GitLab');
+    } finally {
+      openSpy.mockRestore();
+    }
+  });
+});
+
+// =============================================================================
+// Hardening ATDD (C9-2, C9-3/C6-4, C9-4, R1-5/R4-1, C1-5, R1-4a)
+// =============================================================================
+describe('Approval Hardening & Fallback Binding (C9-2, C9-3, C6-4, C9-4, R1-5, C1-5, R1-4a)', () => {
+  it('C9-2: unmounting ApprovalDecisionCard while submitApprovalDecision is pending does not invoke onStatusChange on resolve', async () => {
+    let resolveSubmit!: (value: unknown) => void;
+    submitApprovalDecision.mockReturnValueOnce(new Promise((resolve) => {
+      resolveSubmit = resolve;
+    }));
+    const onStatusChange = vi.fn();
+
+    const { unmount } = renderTurnBubble(
+      {
+        actor: 'brain',
+        action: 'request_approval',
+        pendingApproval: true,
+        approval_id: 'apv-c9-2',
+        approval_options: [
+          { id: 'approve', label: 'Approve plan', effect: 'approve' },
+          { id: 'reject', label: 'Reject plan', effect: 'reject' },
+        ],
+      },
+      { eventId: 'evt-c9-2', onStatusChange },
+    );
+
+    fireEvent.click(screen.getByLabelText('Approve plan'));
+    fireEvent.click(screen.getByRole('button', { name: 'Submit' }));
+    expect(submitApprovalDecision).toHaveBeenCalledTimes(1);
+
+    unmount();
+
+    await act(async () => {
+      resolveSubmit({});
+      await Promise.resolve();
+    });
+
+    expect(onStatusChange).not.toHaveBeenCalled();
+  });
+
+  it('C9-3: switching radio selection after 409 sha_drift clears the drift alert and hides Confirm New SHA', async () => {
+    submitApprovalDecision.mockRejectedValueOnce(
+      new MockApiError(409, 'Conflict', '/queue/evt-c9-3/decision', 'HEAD SHA drifted', {
+        code: 'sha_drift',
+        live_sha: 'newsha1234',
+        approval_requested_sha: 'oldsha5678',
+      }),
+    );
+
+    renderTurnBubble(
+      {
+        actor: 'brain',
+        action: 'request_approval',
+        pendingApproval: true,
+        approval_id: 'apv-c9-3',
+        approval_options: [
+          { id: 'approve', label: 'Approve merge', effect: 'approve' },
+          { id: 'reject', label: 'Reject merge', effect: 'reject' },
+        ],
+      },
+      { eventId: 'evt-c9-3' },
+    );
+
+    fireEvent.click(screen.getByLabelText('Approve merge'));
+    fireEvent.click(screen.getByRole('button', { name: 'Submit' }));
+
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: 'Confirm New SHA' })).toBeInTheDocument();
+    });
+
+    fireEvent.click(screen.getByLabelText('Reject merge'));
+
+    expect(screen.queryByRole('button', { name: 'Confirm New SHA' })).toBeNull();
+    expect(screen.queryByText(/HEAD SHA drifted/i)).toBeNull();
+  });
+
+  it('C6-4: 409 sha_drift response omitting live_sha does not render Confirm New SHA and renders dismiss button', async () => {
+    submitApprovalDecision.mockRejectedValueOnce(
+      new MockApiError(409, 'Conflict', '/queue/evt-c6-4/decision', 'SHA drift without live sha', {
+        code: 'sha_drift',
+      }),
+    );
+
+    renderTurnBubble(
+      {
+        actor: 'brain',
+        action: 'request_approval',
+        pendingApproval: true,
+        approval_id: 'apv-c6-4',
+        approval_options: [
+          { id: 'approve', label: 'Approve merge', effect: 'approve' },
+          { id: 'reject', label: 'Reject merge', effect: 'reject' },
+        ],
+      },
+      { eventId: 'evt-c6-4' },
+    );
+
+    fireEvent.click(screen.getByLabelText('Approve merge'));
+    fireEvent.click(screen.getByRole('button', { name: 'Submit' }));
+
+    await waitFor(() => {
+      expect(screen.getByText(/SHA drift without live sha/i)).toBeInTheDocument();
+    });
+
+    expect(screen.queryByRole('button', { name: 'Confirm New SHA' })).toBeNull();
+    expect(screen.getByRole('button', { name: /dismiss/i })).toBeInTheDocument();
+  });
+
+  it('C9-4: clicking SHA badge copies via navigator.clipboard.writeText, shows Copied, and cleans timers across double-click and unmount', async () => {
+    vi.useFakeTimers();
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    vi.stubGlobal('navigator', { ...navigator, clipboard: { writeText } });
+    try {
+      const { unmount } = render(
+        <ApprovalBindingBanner
+          binding={{
+            category: 'git_merge',
+            binding_status: 'bound',
+            vcs: {
+              platform: 'github',
+              repo: 'org/repo',
+              mr_id: '12',
+              target_url: 'https://github.com/org/repo/pull/12',
+              sha: 'deadbeef12345678',
+            },
+          }}
+        />,
+      );
+
+      const copyBtn = screen.getByRole('button', { name: /Copy commit SHA deadbeef/i });
+      fireEvent.click(copyBtn);
+      await act(async () => {
+        await Promise.resolve();
+      });
+
+      expect(writeText).toHaveBeenCalledTimes(1);
+      expect(writeText).toHaveBeenCalledWith('deadbeef12345678');
+      expect(copyBtn.textContent).toBe('Copied');
+
+      // Rapid double-click 1000ms later: old 1500ms timer must be cleared so Copied stays visible at +600ms
+      act(() => {
+        vi.advanceTimersByTime(1000);
+      });
+      fireEvent.click(copyBtn);
+      await act(async () => {
+        await Promise.resolve();
+      });
+      expect(writeText).toHaveBeenCalledTimes(2);
+
+      act(() => {
+        vi.advanceTimersByTime(600);
+      });
+      expect(copyBtn.textContent).toBe('Copied');
+
+      unmount();
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.unstubAllGlobals();
+      vi.useRealTimers();
+    }
+  });
+
+  it('R1-5 / R4-1: ApprovalResolvedSummary renders GitLab ! sigil (group/sub/proj!77, not #) when target_url contains /-/merge_requests/', () => {
+    render(
+      <ApprovalResolvedSummary
+        resolution={{
+          outcome: 'option',
+          option_id: 'opt1',
+          option_label: 'Approve merge',
+          effect: 'approve',
+          target_repo: 'group/sub/proj',
+          approved_mr_id: '77',
+          target_url: 'https://gitlab.example.com/group/sub/proj/-/merge_requests/77',
+          approved_mr_sha: 'deadbeef1234',
+          resolved_at: 1700000000,
+        }}
+      />,
+    );
+
+    const link = screen.getByRole('link', { name: 'group/sub/proj!77' }) as HTMLAnchorElement;
+    expect(link).toBeInTheDocument();
+    expect(link.href).toBe('https://gitlab.example.com/group/sub/proj/-/merge_requests/77');
+    expect(screen.queryByText(/group\/sub\/proj#77/)).toBeNull();
+  });
+
+  it('C1-5: ApprovalBindingBanner renders target_unreachable alert and both banner & summary reject javascript:/data: target_url', () => {
+    const { unmount: unmountUnreachable } = render(
+      <ApprovalBindingBanner
+        binding={{
+          category: 'git_merge',
+          binding_status: 'target_unreachable',
+          vcs: null,
+        }}
+      />,
+    );
+    expect(screen.getByText('Target unreachable: could not verify live PR/MR commit SHA.')).toBeInTheDocument();
+    unmountUnreachable();
+
+    for (const unsafeUrl of ['javascript:alert(1)', 'data:text/html,hi']) {
+      const bannerRender = render(
+        <ApprovalBindingBanner
+          binding={{
+            category: 'git_merge',
+            binding_status: 'bound',
+            vcs: {
+              platform: 'github',
+              repo: 'org/repo',
+              mr_id: '5',
+              target_url: unsafeUrl,
+              sha: 'abc12345',
+            },
+          }}
+        />,
+      );
+      expect(bannerRender.container.querySelectorAll('a[href]')).toHaveLength(0);
+      expect(screen.queryByRole('link')).toBeNull();
+      bannerRender.unmount();
+
+      const summaryRender = render(
+        <ApprovalResolvedSummary
+          resolution={{
+            outcome: 'option',
+            option_id: 'opt1',
+            option_label: 'Approve merge',
+            effect: 'approve',
+            target_repo: 'org/repo',
+            approved_mr_id: '5',
+            target_url: unsafeUrl,
+          }}
+        />,
+      );
+      expect(summaryRender.container.querySelectorAll('a[href]')).toHaveLength(0);
+      expect(screen.queryByRole('link')).toBeNull();
+      summaryRender.unmount();
+    }
+  });
+
+  it('R1-4a: ConversationFeed renders ApprovalBindingBanner and disables approve options on unbound_merge_risk pre-deploy parked turn lacking turn.approval_binding', async () => {
+    const mockEventDoc: EventDocument = {
+      id: 'evt-predeploy-unbound',
+      source: 'chat',
+      status: 'waiting_approval',
+      service: 'checkout-service',
+      event: {
+        reason: 'Pre-deploy merge approval',
+        timeDate: '2026-12-29T16:00:00Z',
+        evidence: {
+          display_text: 'PR pending merge',
+          source_type: 'chat',
+          domain: 'complicated',
+          severity: 'warning',
+          github_context: { repo: 'org/checkout' },
+        },
+      },
+      pending_approval: {
+        approval_id: 'apv-predeploy-1',
+        category: 'git_merge',
+        options: [
+          { id: 'opt-app', label: 'Approve merge', effect: 'approve' },
+          { id: 'opt-rej', label: 'Reject merge', effect: 'reject' },
+        ],
+        target_repo: 'org/checkout',
+        target_platform: 'github',
+        target_mr_id: '88',
+        target_url: 'https://github.com/org/checkout/pull/88',
+        requested_sha: null,
+      },
+      conversation: [
+        {
+          turn: 1,
+          actor: 'brain',
+          action: 'request_approval',
+          timestamp: 1700000000,
+          pendingApproval: true,
+          approval_id: 'apv-predeploy-1',
+          approval_options: [
+            { id: 'opt-app', label: 'Approve merge', effect: 'approve' },
+            { id: 'opt-rej', label: 'Reject merge', effect: 'reject' },
+          ],
+        },
+      ],
+    };
+    getEventDocument.mockResolvedValue(mockEventDoc);
+
+    const qc = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+
+    render(
+      <QueryClientProvider client={qc}>
+        <ConversationFeed eventId="evt-predeploy-unbound" onInvalidateActive={vi.fn()} />
+      </QueryClientProvider>,
+    );
+
+    const approveRadio = await waitFor(() => screen.getByLabelText('Approve merge'));
+    expect(screen.getByText(/Unbound merge approval: no verified target PR\/MR commit SHA/i)).toBeInTheDocument();
+    expect(approveRadio).toBeDisabled();
+    expect(screen.getByLabelText('Reject merge')).not.toBeDisabled();
+  });
+
+  async function renderConversationFeedForEvent(mockEventDoc: EventDocument) {
+    getEventDocument.mockResolvedValue(mockEventDoc);
+    const qc = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    return render(
+      <QueryClientProvider client={qc}>
+        <ConversationFeed eventId={mockEventDoc.id} onInvalidateActive={vi.fn()} />
+      </QueryClientProvider>,
+    );
+  }
+
+  it('HIGH-5a: Given a pre-deploy parked turn lacking turn.approval_binding with ownerless github_context and approval_requested_sha, When ConversationFeed renders, Then it shows Unbound merge approval and disables Approve plan without rendering only-repo#5', async () => {
+    await renderConversationFeedForEvent({
+      id: 'evt-high5-ownerless-gh',
+      source: 'chat',
+      status: 'waiting_approval',
+      service: 'checkout-service',
+      approval_requested_sha: 'deadbeef12345678',
+      event: {
+        reason: 'Pre-deploy merge approval',
+        timeDate: '2026-12-29T16:30:00Z',
+        evidence: {
+          display_text: 'PR pending merge',
+          source_type: 'chat',
+          domain: 'complicated',
+          severity: 'warning',
+          github_context: { repo: 'only-repo', pr_number: 5 } as EventEvidence['github_context'],
+        },
+      },
+      conversation: [
+        {
+          turn: 1,
+          actor: 'brain',
+          action: 'request_approval',
+          timestamp: 1700000000,
+          pendingApproval: true,
+          approval_id: 'apv-high5-ownerless',
+        },
+      ],
+    });
+
+    const approveRadio = await waitFor(() => screen.getByLabelText('Approve plan'));
+    expect(screen.getByText(/Unbound merge approval: no verified target PR\/MR commit SHA/i)).toBeInTheDocument();
+    expect(approveRadio).toBeDisabled();
+    expect(screen.getByLabelText('Reject plan')).not.toBeDisabled();
+    expect(screen.queryByText(/only-repo#5/)).toBeNull();
+  });
+
+  it('HIGH-5b: Given a pre-deploy parked turn lacking turn.approval_binding with pending_approval.target_url and stale gitlab_context evidence, When ConversationFeed renders, Then it links github.com/org/repo/pull/42 and does not mix old/gl into the banner', async () => {
+    await renderConversationFeedForEvent({
+      id: 'evt-high5-stale-gl',
+      source: 'chat',
+      status: 'waiting_approval',
+      service: 'checkout-service',
+      event: {
+        reason: 'Pre-deploy merge approval',
+        timeDate: '2026-12-29T16:35:00Z',
+        evidence: {
+          display_text: 'PR pending merge',
+          source_type: 'chat',
+          domain: 'complicated',
+          severity: 'warning',
+          gitlab_context: { project_path: 'old/gl', mr_iid: 9 } as EventEvidence['gitlab_context'],
+        },
+      },
+      pending_approval: {
+        approval_id: 'apv-high5-stale-gl',
+        summary: 'Merge PR #42',
+        category: 'git_merge',
+        target_url: 'https://github.com/org/repo/pull/42',
+        requested_sha: 'deadbeef12345678',
+        options: [
+          { id: 'opt-app', label: 'Approve merge', effect: 'approve' },
+          { id: 'opt-rej', label: 'Reject merge', effect: 'reject' },
+        ],
+      },
+      conversation: [
+        {
+          turn: 1,
+          actor: 'brain',
+          action: 'request_approval',
+          timestamp: 1700000000,
+          pendingApproval: true,
+          approval_id: 'apv-high5-stale-gl',
+          approval_options: [
+            { id: 'opt-app', label: 'Approve merge', effect: 'approve' },
+            { id: 'opt-rej', label: 'Reject merge', effect: 'reject' },
+          ],
+        },
+      ],
+    });
+
+    await waitFor(() => expect(screen.getByLabelText('Approve merge')).toBeInTheDocument());
+    const targetLink = screen.getByRole('link') as HTMLAnchorElement;
+    expect(targetLink).toBeInTheDocument();
+    expect(targetLink.href).toBe('https://github.com/org/repo/pull/42');
+    expect(screen.queryByText(/old\/gl/)).toBeNull();
+    expect(screen.queryByText(/old\/gl!9/)).toBeNull();
+    expect(screen.queryByText(/old\/gl#9/)).toBeNull();
+    expect(screen.queryByText(/Unbound merge approval/i)).toBeNull();
+    expect(screen.getByRole('button', { name: /Copy commit SHA deadbeef/i })).toBeInTheDocument();
   });
 });

@@ -22,6 +22,7 @@ from .types import (
     FunctionCall, LLMChunk, LLMPort, LLMResponse, TokenUsage,
     LLMStreamInterChunkTimeoutError, LLMStreamTimeoutError, LLMStreamTotalTimeoutError,
     LLMStreamTTFBTimeoutError, derive_llm_priority, get_default_role_cli_map, resolve_stream_timeouts, sanitize_call_syntax,
+    uses_gemini4_wire_protocol,
 )
 
 __all__ = [
@@ -29,7 +30,7 @@ __all__ = [
     "PROVIDER_VERTEX_GEMINI", "PROVIDER_VERTEX_CLAUDE", "PROVIDER_ENMAAS",
     "QuotaPoolRegistry", "get_quota_registry", "is_enmaas_enabled", "reset_quota_registry",
     "create_adapter", "get_cache_control_controller", "get_quota_tracker", "get_token_meter", "record_token_usage",
-    "resolve_stream_timeouts", "derive_llm_priority", "get_default_role_cli_map", "sanitize_call_syntax", "FunctionCall", "LLMResponse",
+    "resolve_stream_timeouts", "derive_llm_priority", "get_default_role_cli_map", "sanitize_call_syntax", "uses_gemini4_wire_protocol", "FunctionCall", "LLMResponse",
     "LLMChunk", "LLMPort", "TokenUsage", "LLMStreamTimeoutError", "LLMStreamTTFBTimeoutError",
     "LLMStreamInterChunkTimeoutError", "LLMStreamTotalTimeoutError", "BRAIN_TOOL_SCHEMAS",
     "NIGHTWATCHER_TOOL_SCHEMAS", "QuotaTracker", "QuotaExhaustedError", "RequestExceedsBurstError",

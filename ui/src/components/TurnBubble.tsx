@@ -4,12 +4,12 @@
 // 2. [Pattern]: AI-generated badge shown for all non-user turns (transparency compliance).
 // 3. [Pattern]: StatusBadge is exported for use in ConversationFeed event header.
 // 4. [Gotcha]: Transient errors (429, 503) rendered as "Brain retrying..." with spinner, not full bubble.
-// 5. [Contract]: VMER-2340 delivery receipt -- <StatusCheck status={turn.status} /> renders on every standard actor card (human and agent), never on early-return rows (thoughts/phase/dispatcher/reflex/tool_result/triage/wait/transient error).
+// 5. [Contract]: VMER-2340 delivery receipt -- <StatusCheck status={turn.status} /> renders on every standard actor card (human and agent), never on early-return rows (thoughts/phase/dispatcher/reflex/restart_resume/tool_result/triage/wait/transient error).
 // 6. [Contract]: Receipt sits in the right header cluster (marginLeft:auto, flexShrink:0) AFTER the timestamp and BEFORE the "View" button. Titles: Sent/Delivered/Evaluated/Executed (backend 'processed' = 'Executed').
 // 7. [Gotcha]: Missing/unknown status falls back to 'Sent' (prototype-safe Object.hasOwn lookup in STATUS_CHECKS). Do not add per-status branches outside that table.
 import { useState } from 'react';
 import { submitFeedback } from '../api/client';
-import type { ConversationTurn, MessageStatus } from '../api/types';
+import type { ApprovalBinding, ConversationTurn, MessageStatus } from '../api/types';
 import { ACTOR_COLORS, ACTOR_LABELS, STATUS_COLORS, PHASE_COLORS } from '../constants/colors';
 import { RefreshCw } from 'lucide-react';
 import MarkdownPreview from '@uiw/react-markdown-preview';
@@ -137,10 +137,11 @@ function FeedbackButtons({ eventId, turnNumber }: { eventId: string; turnNumber:
   );
 }
 
-export default function TurnBubble({ turn, eventId, attachment, recallApplied, onStatusChange, onViewReport }: {
+export default function TurnBubble({ turn, eventId, attachment, recallApplied, approvalBinding, onStatusChange, onViewReport }: {
   turn: ConversationTurn; eventId?: string;
   attachment?: { filename: string; content: string } | null;
   recallApplied?: boolean;
+  approvalBinding?: ApprovalBinding | null;
   onStatusChange?: () => void;
   onViewReport?: (content: string, filename: string) => void;
 }) {
@@ -217,6 +218,22 @@ export default function TurnBubble({ turn, eventId, attachment, recallApplied, o
         <span style={{ fontSize: 13 }}>🧠</span>
         <span style={{ fontSize: 11, fontWeight: 600, color: '#a78bfa' }}>RECALL</span>
         <span style={{ fontSize: 11, color: '#9ca3af' }}>{lessonCount} lesson(s) applied</span>
+      </div>
+    );
+  }
+
+  if (turn.action === 'restart_resume' && turn.actor === 'system') {
+    const summary = turn.thoughts?.trim();
+    return (
+      <div style={{
+        display: 'flex', alignItems: 'center', gap: 8, padding: '4px 16px',
+        margin: '4px 0', borderRadius: 6,
+        background: 'rgba(59, 130, 246, 0.06)', borderLeft: '3px solid rgba(59, 130, 246, 0.4)',
+      }}>
+        <span style={{ fontSize: 10, color: '#666' }}>{new Date(turn.timestamp * 1000).toLocaleTimeString()}</span>
+        <RefreshCw size={12} color="#60a5fa" style={{ flexShrink: 0 }} aria-hidden="true" />
+        <span style={{ fontSize: 11, fontWeight: 600, color: '#60a5fa', whiteSpace: 'nowrap' }}>RESUMED</span>
+        {summary && <span style={{ fontSize: 11, color: '#9ca3af' }}>{summary}</span>}
       </div>
     );
   }
@@ -335,7 +352,7 @@ export default function TurnBubble({ turn, eventId, attachment, recallApplied, o
         {turn.evidence && <MarkdownPreview source={turn.evidence} style={{ margin: '4px 0', fontSize: 13, background: 'transparent', color: '#94a3b8' }} wrapperElement={{ 'data-color-mode': 'dark' }} />}
       </div>
       {turn.pendingApproval && Boolean(eventId) && (
-        <ApprovalDecisionCard eventId={eventId!} turn={turn} onStatusChange={onStatusChange} />
+        <ApprovalDecisionCard eventId={eventId!} turn={turn} approvalBinding={approvalBinding} onStatusChange={onStatusChange} />
       )}
       {turn.approval_resolution && <ApprovalResolvedSummary resolution={turn.approval_resolution} />}
       {!isHuman && eventId && <FeedbackButtons eventId={eventId} turnNumber={turn.turn} />}

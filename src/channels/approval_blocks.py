@@ -7,6 +7,7 @@ import time
 from typing import Any
 from ..models import ConversationTurn, WRITE_IN_OPTION_ID
 
+from .approval_binding_blocks import build_binding_context_blocks, build_frozen_binding_context_blocks
 from .slack_signing import _sign_token, _verify_token, derive_slack_hmac_key
 
 _WRITEIN_ENVS = ("DARWIN_WRITEIN_HMAC_SECRET", "DARWIN_ONBOARDING_HMAC_SECRET", "SLACK_SIGNING_SECRET", "SLACK_BOT_TOKEN", "SLACK_APP_TOKEN")
@@ -29,7 +30,7 @@ def sign_writein_metadata(payload: dict[str, Any], ttl_sec: int = 900) -> str:
 def verify_writein_metadata(token: str) -> dict[str, Any]:
     return _verify_token(token, key=_derive_writein_hmac_key(), required_keys=frozenset(), max_ttl=86400)
 
-def format_frozen_approval_blocks(plan_text: str, options: list, resolution: Any, md_to_mrkdwn=None, truncate=None) -> list[dict[str, Any]]:
+def format_frozen_approval_blocks(plan_text: str, options: list, resolution: Any, md_to_mrkdwn=None, truncate=None, binding: dict[str, Any] | None = None) -> list[dict[str, Any]]:
     md_to_mrkdwn = md_to_mrkdwn or (lambda x: x)
     truncate = truncate or (lambda x: x)
     icon = ":white_check_mark:" if resolution.effect == "approve" else (":x:" if resolution.effect == "reject" else ":compass:")
@@ -43,21 +44,24 @@ def format_frozen_approval_blocks(plan_text: str, options: list, resolution: Any
     res_text = f"{icon} *{label}* (by {actor})"
     return [
         {"type": "section", "text": {"type": "mrkdwn", "text": f"*:clipboard: Plan ready:*\n{rendered_plan}"}},
-        {"type": "section", "text": {"type": "mrkdwn", "text": res_text}}
+        *build_frozen_binding_context_blocks(resolution, binding),
+        {"type": "section", "text": {"type": "mrkdwn", "text": res_text}},
     ]
 
 def build_approval_blocks(turn: ConversationTurn, event_id: str, md_to_mrkdwn=None, truncate=None) -> list[dict[str, Any]]:
     md_to_mrkdwn = md_to_mrkdwn or (lambda x: x)
     truncate = truncate or (lambda x: x)
     plan_text = turn.plan or turn.thoughts or 'Plan ready for review.'
+    binding = getattr(turn, "approval_binding", None)
     res = getattr(turn, "approval_resolution", None)
     if res is not None or getattr(turn, "pendingApproval", None) is False:
         if res is None:
             from ..models import ApprovalResolution
             res = ApprovalResolution(outcome="closed", effect="reject", resolved_by="system", option_id="auto_closed", option_label="Auto closed", resolved_at=time.time())
-        return format_frozen_approval_blocks(plan_text, turn.approval_options or [], res, md_to_mrkdwn, truncate)
+        return format_frozen_approval_blocks(plan_text, turn.approval_options or [], res, md_to_mrkdwn, truncate, binding=binding)
     
     blocks: list[dict[str, Any]] = [{"type": "section", "text": {"type": "mrkdwn", "text": f"*:clipboard: Plan ready:*\n{truncate(md_to_mrkdwn(plan_text))}"}}]
+    blocks.extend(build_binding_context_blocks(binding))
     options = turn.approval_options
     if not options:
         blocks.append({"type": "actions", "elements": [{"type": "button", "text": {"type": "plain_text", "text": "Approve"}, "style": "primary", "action_id": "darwin_approve", "value": event_id}, {"type": "button", "text": {"type": "plain_text", "text": "Reject"}, "style": "danger", "action_id": "darwin_reject", "value": event_id}]})

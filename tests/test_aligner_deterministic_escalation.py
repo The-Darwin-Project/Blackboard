@@ -285,3 +285,96 @@ async def test_check_state_returns_health_sync_fields():
         "replicas_desired": 2,
         "version": "1.0.0",
     }
+
+
+# =========================================================================
+# Zero-LLM / dead filter subsystem removal (Plan Step 1: T-1, T-2)
+# =========================================================================
+
+_DEAD_ALIGNER_SYMBOLS = (
+    "filter_rules",
+    "_adapter",
+    "_llm_enabled",
+    "temperature",
+    "_get_adapter",
+    "configure_filter",
+    "_parse_simple_filter",
+    "clear_expired_rules",
+    "should_filter",
+    "get_active_rules",
+)
+
+
+def _assert_no_dead_aligner_symbols(aligner) -> None:
+    present = [name for name in _DEAD_ALIGNER_SYMBOLS if hasattr(aligner, name)]
+    assert present == [], f"Dead Aligner filter/LLM attributes or methods still present: {present}"
+
+
+def test_t1_aligner_module_does_not_define_filter_rule():
+    """Given src.agents.aligner is imported, Then dead FilterRule class is absent."""
+    import src.agents.aligner as aligner_mod
+
+    assert not hasattr(aligner_mod, "FilterRule"), (
+        "Dead FilterRule class still defined in src.agents.aligner"
+    )
+
+
+@pytest.mark.asyncio
+async def test_t1_aligner_evaluates_metric_drift_deterministically_without_llm(monkeypatch):
+    """Given GCP_PROJECT is set, When Aligner initializes and evaluates drift,
+    Then it escalates deterministically with zero LLM adapter instantiation
+    and exposes none of the dead filter/LLM symbols."""
+    from src.agents.aligner import Aligner
+
+    monkeypatch.setenv("GCP_PROJECT", "test-gcp-project")
+    bb = _mock_blackboard()
+    meta = _health_meta(service="svc-drift", severity="critical")
+    bb.drain_aligner_pending.return_value = ["svc-drift|health"]
+    bb.redis.hget.return_value = json.dumps(meta)
+    bb.get_service.return_value = Service(name="svc-drift", health_status="Degraded")
+    bb.count_aligner_pending.return_value = 0
+
+    with patch("src.agents.llm.create_adapter") as mock_create_adapter:
+        aligner = Aligner(bb)
+        await aligner._drain_once()
+
+    bb.create_event.assert_called_once()
+    assert bb.create_event.call_args.kwargs["service"] == "svc-drift"
+    mock_create_adapter.assert_not_called()
+    _assert_no_dead_aligner_symbols(aligner)
+
+
+@pytest.mark.asyncio
+async def test_t2_aligner_deterministic_escalation_intact_without_filter_state(monkeypatch):
+    """Given sustained degraded vs transient progressing anomalies with GCP_PROJECT set,
+    When Aligner drains pending items directly, Then sustained escalates and transient
+    self-resolves with zero LLM adapter instantiation."""
+    from src.agents.aligner import Aligner
+
+    monkeypatch.setenv("GCP_PROJECT", "test-gcp-project")
+    bb = _mock_blackboard()
+    degraded_meta = _health_meta(service="svc-sustained", severity="critical")
+    progressing_meta = _health_meta(service="svc-transient", severity="warning")
+
+    bb.drain_aligner_pending.return_value = ["svc-sustained|health", "svc-transient|health"]
+    bb.redis.hget.side_effect = lambda _key, field=None: (
+        json.dumps(degraded_meta) if field == "svc-sustained|health"
+        else json.dumps(progressing_meta) if field == "svc-transient|health"
+        else None
+    )
+    bb.get_service.side_effect = lambda name: (
+        Service(name="svc-sustained", health_status="Degraded")
+        if name == "svc-sustained"
+        else Service(name="svc-transient", health_status="Progressing")
+    )
+    bb.count_aligner_pending.return_value = 0
+
+    with patch("src.agents.llm.create_adapter") as mock_create_adapter:
+        aligner = Aligner(bb)
+        await aligner._drain_once()
+
+    bb.create_event.assert_called_once()
+    assert bb.create_event.call_args.kwargs["service"] == "svc-sustained"
+    bb.commit_aligner_signal.assert_any_call("svc-sustained|health")
+    bb.commit_aligner_signal.assert_any_call("svc-transient|health")
+    mock_create_adapter.assert_not_called()

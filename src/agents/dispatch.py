@@ -583,6 +583,8 @@ async def dispatch_to_agent(
                 elif msg_type == ERROR_SENTINEL_TYPE:
                     if msg.get("retryable") is True:
                         return (latest_callback_result, returned_session_id) if latest_callback_result else (RETRYABLE_SENTINEL, None)
+                    if latest_callback_result and meta_out is not None and not meta_out.salvaged_callback:
+                        meta_out.salvaged_callback = str(latest_callback_result)
                     return f"Error: {msg.get('message', 'Agent disconnected')}", returned_session_id
 
                 elif msg_type == "busy":
@@ -594,6 +596,10 @@ async def dispatch_to_agent(
 
         try:
             return await asyncio.wait_for(_consume_queue(), timeout=effective_timeout_s)
+        except asyncio.CancelledError:
+            if latest_callback_result and meta_out is not None and not meta_out.salvaged_callback:
+                meta_out.salvaged_callback = str(latest_callback_result)
+            raise
         except asyncio.TimeoutError:
             fmt_timeout = f"{round(effective_timeout_s, 2):g}"
             logger.error(
@@ -769,6 +775,8 @@ async def consume_wake_task(
             elif msg_type == ERROR_SENTINEL_TYPE:
                 if msg.get("retryable") is True:
                     return (latest_callback_result, returned_session_id) if latest_callback_result else (RETRYABLE_SENTINEL, None)
+                if latest_callback_result and meta_out is not None and not meta_out.salvaged_callback:
+                    meta_out.salvaged_callback = str(latest_callback_result)
                 return f"Error: {msg.get('message', 'Agent disconnected')}", returned_session_id
 
             elif msg_type == "busy":
@@ -780,6 +788,10 @@ async def consume_wake_task(
 
     try:
         return await asyncio.wait_for(_consume(), timeout=timeout_s)
+    except asyncio.CancelledError:
+        if latest_callback_result and meta_out is not None and not meta_out.salvaged_callback:
+            meta_out.salvaged_callback = str(latest_callback_result)
+        raise
     except asyncio.TimeoutError:
         logger.error(
             "consume_wake_task TIMEOUT after %ds for role=%s event=%s task=%s -- sidecar never responded",

@@ -1,13 +1,13 @@
 # BlackBoard/tests/test_headhunter_batch2_slice2c.py
 # @ai-rules:
 # 1. [Pattern]: 4-Layer Farley ATDD Specification for Batch 2 Slice 2C:
-#    T-13 (Redis snapshot persistence), NO_GITHUB_CONTEXT + Brain gated github skill follow-up,
+#    T-13 (Redis snapshot persistence), github_issue_context + Brain gated github skill follow-up,
 #    T-17 (darwin-github-ops skill, MR decoupling, rules 1:1 mirror, brain_skills, 07-headhunter.mdc),
 #    T-18 (Helm CLI lint/template matrix), T-20 (static AST boundary, main.py LOC, verify=False, graphify).
 # 2. [Constraint]: Zero live network or Redis; Helm tests require real `helm` CLI if installed.
 """
 4-Layer Farley ATDD Executable Specification — Batch 2 Slice 2C
-Covers T-13 (snapshot persistence), NO_GITHUB_CONTEXT follow-up, T-17, T-18, and T-20.
+Covers T-13 (snapshot persistence), github_issue_context gate/skill follow-up, T-17, T-18, and T-20.
 """
 from __future__ import annotations
 
@@ -472,17 +472,17 @@ class TestATDDT13SnapshotPersistence:
 
 
 # =============================================================================
-# Follow-up: NO_GITHUB_CONTEXT Gate & Brain Gated "github" Skill Injection
+# Follow-up: refresh_github_context Availability & Brain Gated "github" Skill Injection
 # =============================================================================
 
 
 class TestIssueContextGateAndSkillFollowup:
-    """Verify github_issue_context activates refresh_github_context gate and gated github skill."""
+    """Verify github_issue_context permits refresh_github_context and activates gated github skill."""
 
     def test_evaluate_gates_permits_refresh_github_context_for_github_issue_context_only(self):
         """Given an EventDocument with ONLY github_issue_context set (github_context=None)
         When evaluate_gates() runs in triage phase
-        Then refresh_github_context is NOT stripped by NO_GITHUB_CONTEXT."""
+        Then refresh_github_context is NOT stripped and remains available."""
         from src.agents.tool_gates import build_gate_context, evaluate_gates
         from src.models import EventDocument, EventEvidence, EventInput
 

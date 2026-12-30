@@ -31,6 +31,7 @@ from ..utils import redact_pii, redact_secrets_only
 from ..utils.jira_context import extract_jira_context, normalize_and_validate_jira_key
 from ..utils.maintainers import is_slack_recipient_allowed, resolve_maintainer_emails
 from ..utils.prompt_sanitize import sanitize_kargo_id, sanitize_untrusted_line
+from ..utils.vcs_target import parse_vcs_target_url
 from .tool_gates import NON_AGENT_ACTORS
 
 if TYPE_CHECKING:
@@ -882,25 +883,28 @@ async def handle_refresh_gitlab_context(
 
     override_project_id = None
     override_mr_iid = None
+    project_path = None
+    canonical_url = None
     mr_url = (args.get("mr_url") or "").strip()
     if mr_url:
-        parsed = headhunter.parse_mr_url(mr_url)
-        if parsed:
-            raw_pid, override_mr_iid = parsed
-            override_project_id = await headhunter.resolve_project_id(raw_pid)
-            if not override_project_id:
-                result_text = f"Could not resolve project from URL: {mr_url}"
-                turn = ConversationTurn(
-                    turn=(await ctx.next_turn_number(event_id)),
-                    actor="brain", action="tool_result",
-                    waitingFor="refresh_gitlab_context",
-                    evidence=result_text,
-                    response_parts=response_parts,
-                )
-                await ctx.append_and_broadcast(event_id, turn)
-                return True
-        else:
+        parsed_mr = parse_vcs_target_url(mr_url)
+        if parsed_mr is None or parsed_mr.get("platform") != "gitlab":
             result_text = f"Could not parse MR URL: {mr_url}"
+            turn = ConversationTurn(
+                turn=(await ctx.next_turn_number(event_id)),
+                actor="brain", action="tool_result",
+                waitingFor="refresh_gitlab_context",
+                evidence=result_text,
+                response_parts=response_parts,
+            )
+            await ctx.append_and_broadcast(event_id, turn)
+            return True
+        project_path = parsed_mr["project_path"]
+        override_mr_iid = int(parsed_mr["mr_id"])
+        canonical_url = parsed_mr["target_url"]
+        override_project_id = await headhunter.resolve_project_id(project_path)
+        if not override_project_id:
+            result_text = f"Could not resolve project from URL: {mr_url}"
             turn = ConversationTurn(
                 turn=(await ctx.next_turn_number(event_id)),
                 actor="brain", action="tool_result",
@@ -1021,7 +1025,8 @@ async def handle_refresh_gitlab_context(
             await bb.update_event_gitlab_context(event_id, {
                 "project_id": override_project_id,
                 "mr_iid": override_mr_iid,
-                "target_url": mr_url,
+                "project_path": project_path,
+                "target_url": canonical_url,
                 "mirrored_from_kargo": False,
             })
         if "error" in state:

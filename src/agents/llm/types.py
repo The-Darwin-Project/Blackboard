@@ -44,7 +44,7 @@ import re
 import sys
 from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
-from typing import Literal, Optional, Protocol
+from typing import Any, Literal, Optional, Protocol
 
 from ...utils.prompt_sanitize import CONTROL_TOKEN_NAMES, strip_control_tokens
 
@@ -124,6 +124,12 @@ PROVIDER_VERTEX_CLAUDE: str = "vertex_claude"
 PROVIDER_ENMAAS: str = "enmaas"
 
 DEFAULT_SIDECAR_CLI: str = "claude"
+
+
+def uses_gemini4_wire_protocol(model_name: str | None) -> bool:
+    """Return True for Gemini 4 wire-protocol models (gemini-4* and gemini-helium*)."""
+    m = (model_name or "").strip().lower()
+    return "gemini-4" in m or "gemini-helium" in m
 
 
 def get_default_role_cli_map() -> dict[str, str]:
@@ -478,6 +484,8 @@ class LLMPort(Protocol):
         ttfb_timeout_s: float | None = None,
         *,
         cache_control: Literal["default", "off"] = "default",
+        response_mime_type: Optional[str] = None,
+        response_schema: Any = None,
     ) -> LLMResponse: ...
 
     def generate_stream(
@@ -791,6 +799,15 @@ BRAIN_TOOL_SCHEMAS: list[dict] = [
                     "type": "string",
                     "description": "Summary of the plan for the user to review",
                 },
+                "category": {
+                    "type": "string",
+                    "enum": ["git_merge", "operational", "general"],
+                    "description": "Approval category: 'git_merge' for PR/MR merge approvals, 'operational' for non-merge cluster/service mutations, 'general' for other human confirmations.",
+                },
+                "target_url": {
+                    "type": "string",
+                    "description": "Optional HTTPS GitHub PR or GitLab MR URL to bind merge approval to (never pass head_sha; server resolves live HEAD SHA).",
+                },
                 "options": {
                     "type": "array",
                     "minItems": 2,
@@ -812,7 +829,7 @@ BRAIN_TOOL_SCHEMAS: list[dict] = [
                     },
                 },
             },
-            "required": ["plan_summary"],
+            "required": ["plan_summary", "category"],
         },
     },
     {

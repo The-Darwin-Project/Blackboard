@@ -120,3 +120,8 @@ ui/src/components/graph/constants.ts
 gemini-sidecar/*.sh
 gemini-sidecar/git-credential-darwin
 src/observers/nightwatcher_prompt.py
+
+# Non-architectural DarwinVCS internal HTTP/guard leaf helpers (entrypoint vcs-mcp.js stays indexed)
+gemini-sidecar/vcs-mcp-guard.js
+gemini-sidecar/vcs-mcp-github.js
+gemini-sidecar/vcs-mcp-gitlab.js

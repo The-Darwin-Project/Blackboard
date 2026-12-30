@@ -57,7 +57,7 @@ async def main():
         location=os.environ["GCP_LOCATION"],
     )
 
-    model = os.getenv("LLM_MODEL_KG_EXTRACTOR", "gemini-4-hydrogen")
+    model = os.getenv("LLM_MODEL_KG_EXTRACTOR", "gemini-helium")
 
     from src.agents.archivist import Archivist
     archivist = Archivist()
@@ -102,6 +102,7 @@ async def main():
     print(f"\nProcessing {len(memories)} events...\n")
 
     from src.agents.entity_extractor import _RESPONSE_SCHEMA, _EXTRACTION_PROMPT
+    from src.agents.llm import uses_gemini4_wire_protocol
 
     total_entities = 0
     total_rels = 0
@@ -141,7 +142,7 @@ async def main():
                 "response_mime_type": "application/json",
                 "response_schema": _RESPONSE_SCHEMA,
             }
-            if "gemini-4" in (model or "").lower():
+            if uses_gemini4_wire_protocol(model):
                 config_kwargs["thinking_config"] = types.ThinkingConfig(thinking_level="LOW")
             response = await client.aio.models.generate_content(
                 model=model,

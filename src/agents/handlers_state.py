@@ -32,7 +32,7 @@ from typing import TYPE_CHECKING
 
 from ..models import ConversationTurn, EventStatus, EventType, WRITE_IN_OPTION_ID, _resolve_domain, _resolve_phase
 from ..utils.prompt_sanitize import strip_xml_fences
-from .tool_gates import count_agent_waits_in_dispatch_epoch, has_unevaluated_close_blocker
+from .tool_gates import count_agent_waits_in_dispatch_epoch, find_unreturned_routed_agents, has_unevaluated_close_blocker
 
 _OPTION_ID_RE = re.compile(r"\A[a-zA-Z0-9_-]{1,64}\Z")
 
@@ -84,37 +84,56 @@ async def handle_close_event(
 # ---------------------------------------------------------------------------
 # request_user_approval
 # ---------------------------------------------------------------------------
+async def _reject_approval_request(ctx: ToolContext, event_id: str, thoughts: str) -> bool:
+    turn = ConversationTurn(
+        turn=0,
+        actor="brain",
+        action="tool_result",
+        thoughts=thoughts,
+        waitingFor="request_user_approval",
+    )
+    await ctx.append_and_broadcast(event_id, turn)
+    return True
+
+
 async def handle_request_user_approval(
     ctx: ToolContext, event_id: str, args: dict, response_parts: list[dict] | None,
 ) -> bool:
-    plan_summary = args.get("plan_summary", "")
-    bb = ctx.get_blackboard()
-    pre_park_event = await bb.get_event(event_id)
-    live_sha: str | None = None
-    if pre_park_event is not None:
-        from ..utils.vcs_approval import extract_context_head_sha, resolve_live_head_sha
-
-        try:
-            _, live_sha = await resolve_live_head_sha(pre_park_event)
-        except Exception as exc:
-            logger.warning(
-                "handle_request_user_approval: resolve_live_head_sha failed for %s (%s)",
-                event_id,
-                type(exc).__name__,
-            )
-        if not live_sha:
-            fallback_sha = extract_context_head_sha(pre_park_event)
-            if fallback_sha:
-                logger.warning(
-                    "handle_request_user_approval: falling back to cached context HEAD SHA %s for %s",
-                    fallback_sha[:8],
-                    event_id,
-                )
-                live_sha = fallback_sha
-
     from ..models import ApprovalOption, PendingApproval, ConversationTurn
     from ..state.approval_ops import synthesize_default_options
+    from ..utils.vcs_approval import _is_vcs_backed_event, resolve_live_head_sha
+    from ..utils.vcs_target import build_approval_binding, extract_evidence_vcs, parse_vcs_target_url
     import uuid
+
+    plan_summary = args.get("plan_summary", "")
+    raw_target = args.get("target_url")
+    if raw_target is not None and not isinstance(raw_target, str):
+        return await _reject_approval_request(ctx, event_id, "Invalid target_url: expected HTTPS PR/MR URL string.")
+    target_url = raw_target.strip() if isinstance(raw_target, str) and raw_target.strip() else None
+
+    valid_cats = ("git_merge", "operational", "general")
+    raw_category = args.get("category")
+    if raw_category is not None and raw_category not in valid_cats:
+        return await _reject_approval_request(ctx, event_id, f"Invalid category {raw_category!r}: must be one of {valid_cats}.")
+
+    bb = ctx.get_blackboard()
+    pre_park_event = await bb.get_event(event_id)
+    lookup_event = pre_park_event
+    if target_url is None and pre_park_event is not None and getattr(pre_park_event, "pending_approval", None) is not None:
+        if callable(getattr(type(pre_park_event), "model_copy", None)):
+            lookup_event = pre_park_event.model_copy(update={"pending_approval": None})
+        else:
+            from copy import copy
+            lookup_event = copy(pre_park_event)
+            lookup_event.pending_approval = None
+
+    if raw_category in valid_cats:
+        category = raw_category
+    else:
+        ev_obj = getattr(getattr(lookup_event, "event", None), "evidence", None)
+        ev_plat, _, _, _ = extract_evidence_vcs(ev_obj)
+        has_vcs = bool(target_url or ev_plat or (lookup_event is not None and _is_vcs_backed_event(lookup_event)))
+        category = "git_merge" if has_vcs else "general"
 
     raw_options = args.get("options")
     parsed_options = []
@@ -141,17 +160,112 @@ async def handle_request_user_approval(
                     if not opt.description:
                         opt.description = None
         except Exception as exc:
-            turn = ConversationTurn(
-                turn=0,
-                actor="brain",
-                action="tool_result",
-                thoughts=f"Invalid options provided: {exc}",
-                waitingFor="request_user_approval"
-            )
-            await ctx.append_and_broadcast(event_id, turn)
-            return True
+            return await _reject_approval_request(ctx, event_id, f"Invalid options provided: {exc}")
     else:
         parsed_options = synthesize_default_options()
+
+    live_mr_id: str | None = None
+    live_sha: str | None = None
+    parsed_target: dict[str, str] | None = None
+    if category == "git_merge" or target_url is not None:
+        if target_url is not None:
+            parsed_target = parse_vcs_target_url(target_url)
+            if parsed_target is None:
+                return await _reject_approval_request(ctx, event_id, f"Invalid or non-allowlisted VCS target_url: {target_url!r}")
+            if lookup_event is not None:
+                ev_plat, ev_repo, ev_mr, ev_url = extract_evidence_vcs(
+                    getattr(getattr(lookup_event, "event", None), "evidence", None)
+                )
+                if ev_plat is not None and (ev_mr or ev_url):
+                    ep_parsed = parse_vcs_target_url(ev_url) if isinstance(ev_url, str) and ev_url.strip() else None
+                    ep = ep_parsed["platform"] if ep_parsed else ev_plat
+                    er = (
+                        f"{ep_parsed['owner']}/{ep_parsed['repo']}"
+                        if ep == "github"
+                        else ep_parsed["project_path"]
+                    ) if ep_parsed else ev_repo
+                    em = ep_parsed["mr_id"] if ep_parsed else ev_mr
+                    c_plat = parsed_target["platform"]
+                    c_repo = (
+                        f"{parsed_target['owner']}/{parsed_target['repo']}"
+                        if c_plat == "github"
+                        else parsed_target["project_path"]
+                    )
+                    c_mr = parsed_target["mr_id"]
+                    if (
+                        ep != c_plat
+                        or (em and c_mr and str(em) != str(c_mr))
+                        or (er and c_repo and not str(er).isdigit() and str(er).lower() != c_repo.lower())
+                    ):
+                        return await _reject_approval_request(
+                            ctx, event_id, f"target_url {target_url!r} contradicts existing event VCS evidence."
+                        )
+        elif pre_park_event is not None and getattr(pre_park_event, "pending_approval", None) is not None:
+            ev_obj = getattr(getattr(lookup_event, "event", None), "evidence", None)
+            if extract_evidence_vcs(ev_obj)[0] is None and not _is_vcs_backed_event(lookup_event):
+                return await _reject_approval_request(
+                    ctx,
+                    event_id,
+                    "Cannot park VCS-bound approval: live HEAD SHA could not be resolved from VCS host "
+                    "(verify target_url or VCS context; cached head_sha is never used).",
+                )
+        if lookup_event is not None:
+            try:
+                live_mr_id, live_sha = await resolve_live_head_sha(lookup_event, target_url=target_url)
+            except Exception as exc:
+                logger.warning(
+                    "handle_request_user_approval: resolve_live_head_sha failed for %s (%s)",
+                    event_id,
+                    type(exc).__name__,
+                )
+                live_mr_id, live_sha = None, None
+        if not live_sha:
+            return await _reject_approval_request(
+                ctx,
+                event_id,
+                "Cannot park VCS-bound approval: live HEAD SHA could not be resolved from VCS host "
+                "(verify target_url or VCS context; cached head_sha is never used).",
+            )
+
+    t_plat = t_repo = t_mr = t_url = None
+    if parsed_target is not None:
+        t_plat = parsed_target["platform"]
+        t_repo = (
+            f"{parsed_target['owner']}/{parsed_target['repo']}"
+            if t_plat == "github"
+            else parsed_target["project_path"]
+        )
+        t_mr = live_mr_id or parsed_target["mr_id"]
+        t_url = parsed_target["target_url"]
+    elif category == "git_merge" and lookup_event is not None:
+        ev_plat, ev_repo, ev_mr, ev_url = extract_evidence_vcs(
+            getattr(getattr(lookup_event, "event", None), "evidence", None)
+        )
+        t_plat, t_repo, t_mr = ev_plat, ev_repo, (live_mr_id or ev_mr)
+        ev_parsed = parse_vcs_target_url(ev_url) if isinstance(ev_url, str) and ev_url.strip() else None
+        if ev_parsed is not None:
+            t_plat = ev_parsed["platform"]
+            t_repo = (
+                f"{ev_parsed['owner']}/{ev_parsed['repo']}"
+                if t_plat == "github"
+                else ev_parsed["project_path"]
+            )
+            t_url = ev_parsed["target_url"]
+        elif ev_plat == "github" and ev_repo and t_mr:
+            gh_canon = parse_vcs_target_url(f"https://github.com/{ev_repo}/pull/{t_mr}")
+            t_url = gh_canon["target_url"] if gh_canon else None
+            if gh_canon is not None:
+                t_repo = f"{gh_canon['owner']}/{gh_canon['repo']}"
+        else:
+            t_url = None
+        if isinstance(t_repo, str) and t_repo.strip().isdigit():
+            t_repo = None
+        if getattr(lookup_event, "source", None) in ("chat", "slack") and not t_repo:
+            return await _reject_approval_request(
+                ctx,
+                event_id,
+                "Cannot park chat/Slack git_merge approval without a canonical repository path; supply target_url.",
+            )
 
     approval_id = str(uuid.uuid4())
     pending = PendingApproval(
@@ -159,6 +273,11 @@ async def handle_request_user_approval(
         summary=plan_summary,
         options=parsed_options,
         requested_sha=live_sha,
+        category=category,
+        target_url=t_url,
+        target_platform=t_plat,
+        target_repo=t_repo,
+        target_mr_id=t_mr,
     )
 
     swept = await bb.park_for_approval(event_id, approval_requested_sha=live_sha, pending_approval=pending)
@@ -172,6 +291,7 @@ async def handle_request_user_approval(
     event = await bb.get_event(event_id)
     if event and event.status.value == "waiting_approval":
         ctx.mark_waiting_for_user(event_id)
+        binding = build_approval_binding(event)
         turn = ConversationTurn(
             turn=0,
             actor="brain",
@@ -181,12 +301,14 @@ async def handle_request_user_approval(
             waitingFor="user",
             approval_id=approval_id,
             approval_options=parsed_options,
+            approval_binding=binding,
         )
         await ctx.append_and_broadcast(event_id, turn)
         await ctx.broadcast({
             "type": "event_status_changed",
             "event_id": event_id,
             "status": event.status.value,
+            "approval_binding": binding,
         })
         if event.source in ("slack", "chat"):
             ctx.get_idle_timeout().schedule(event_id, warning_sec=ctx.get_conversation_timeout(event))
@@ -236,17 +358,32 @@ async def handle_wait_for_agent(
 ) -> bool:
     if not ctx.get_active_agent_for_event(event_id):
         logger.info("wait_for_agent rejected: no active agent for %s", event_id)
-        turn = ConversationTurn(
-            turn=0,
-            actor="brain",
-            action="tool_result",
-            thoughts=(
+        try:
+            event = await ctx.get_blackboard().get_event(event_id)
+        except Exception:
+            event = None
+        dead_agents = find_unreturned_routed_agents(event.conversation) if event else []
+        if dead_agents:
+            thoughts = (
+                f"No agent is currently running for this event. Prior dispatch(es) ({', '.join(dead_agents)}) "
+                "did NOT deliver results (interrupted before completion) and are no longer running. "
+                "Do NOT assume prior work completed. To continue: (1) inspect current state/side effects "
+                "and dispatch a fresh agent with select_agent if needed, or (2) defer the event with "
+                "defer_event to wait for an external process."
+            )
+        else:
+            thoughts = (
                 "No agent is currently running for this event. "
                 "The agent already delivered results above. To continue: "
                 "(1) dispatch another agent with select_agent, or "
                 "(2) defer the event with defer_event to wait for an "
                 "external process."
-            ),
+            )
+        turn = ConversationTurn(
+            turn=0,
+            actor="brain",
+            action="tool_result",
+            thoughts=thoughts,
             waitingFor="wait_for_agent",
             response_parts=response_parts,
         )
@@ -454,6 +591,7 @@ async def handle_classify_event(
         turn=0,
         actor="brain", action="triage",
         thoughts=thoughts,
+        taskForAgent={"domain": domain},
         response_parts=response_parts if _THOUGHT_SIG_V2 else None,
         timestamp=time.time(),
     )
@@ -473,6 +611,7 @@ async def handle_classify_event(
         turn=0,
         actor="brain", action="tool_result",
         evidence=directive,
+        taskForAgent={"domain": domain},
         waitingFor="classify_event",
         response_parts=response_parts if _THOUGHT_SIG_V2 else None,
         timestamp=time.time(),
@@ -603,7 +742,7 @@ async def handle_respond_to_jarvis(
         action="respond_jarvis",
         thoughts=response_text,
         waitingFor="respond_to_jarvis",
-        response_parts=response_parts,
+        response_parts=response_parts if _THOUGHT_SIG_V2 else None,
     )
     await ctx.append_and_broadcast(event_id, turn)
     await ctx.deliver_to_jarvis(event_id, response_text)

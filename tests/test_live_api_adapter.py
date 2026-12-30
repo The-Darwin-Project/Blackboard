@@ -1311,11 +1311,141 @@ class TestStabilizationWake:
 
     @pytest.mark.asyncio
     async def test_active_stabilization_wait_rewrites_and_bypasses_dedup(self):
-        adapter, bb = _send_adapter(_stab_brain(stabilization=["evt-1"]), dedup=True)
+        """D-4: Unmarked plain text during active stabilization watch fails safe to concern without wake prefix."""
+        adapter, bb = _send_adapter(_stab_brain(stabilization=["evt-1"]), dedup=False)
         res = await adapter._tool_send_event_message("evt-1", "System stable, resume work")
         assert "Message delivered to" in res
-        assert _persisted_text(bb) == "[STABILIZATION WAKE] System stable, resume work"
+        turn = bb.append_turn.call_args[0][1]
+        assert turn.thoughts == "System stable, resume work"
+        assert not turn.thoughts.startswith("[STABILIZATION WAKE]")
+        assert turn.jarvis_intent == "concern"
+        shadow_args = adapter._write_shadow.call_args[0][2]
+        assert shadow_args["jarvis_intent"] == "concern"
+        adapter._check_content_dedup.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    async def test_active_stabilization_wait_explicit_clear_rewrites_and_bypasses_dedup(self):
+        """D-4: Explicit intent='stabilization_clear' on active waiter normalizes wake prefix, bypasses dedup, and persists jarvis_intent."""
+        adapter, bb = _send_adapter(_stab_brain(stabilization=["evt-1"]), dedup=True)
+        res = await adapter._tool_send_event_message(
+            "evt-1", "System stable, resume work", intent="stabilization_clear",
+        )
+        assert "Message delivered to" in res
+        turn = bb.append_turn.call_args[0][1]
+        assert turn.thoughts == "[STABILIZATION WAKE] System stable, resume work"
+        assert turn.jarvis_intent == "stabilization_clear"
+        shadow_args = adapter._write_shadow.call_args[0][2]
+        assert shadow_args["message"] == "[STABILIZATION WAKE] System stable, resume work"
+        assert shadow_args["jarvis_intent"] == "stabilization_clear"
         adapter._check_content_dedup.assert_not_called()
+
+    def test_send_event_message_tool_declaration_requires_intent_without_ack(self):
+        """T-6 / D-4: send_event_message declares required intent enum ['stabilization_clear', 'concern'] with no 'ack'."""
+        from src.agents.jarvis_instructions import TOOL_DECLARATIONS
+
+        decl = next(t for t in TOOL_DECLARATIONS if t["name"] == "send_event_message")
+        params = decl["parameters"]
+        assert "intent" in params["required"]
+        intent_prop = params["properties"]["intent"]
+        assert intent_prop["type"] == "string"
+        assert intent_prop["enum"] == ["stabilization_clear", "concern"]
+        assert "ack" not in intent_prop["enum"]
+
+    @pytest.mark.asyncio
+    async def test_active_waiter_explicit_concern_strips_prefix_and_dedups(self):
+        """T-6: Explicit intent='concern' on active waiter strips [STABILIZATION WAKE], sets concern, and runs dedup."""
+        adapter, bb = _send_adapter(_stab_brain(stabilization=["evt-1"]), dedup=False)
+        res = await adapter._tool_send_event_message(
+            "evt-1", "[STABILIZATION WAKE] Queue depth still spiking", intent="concern",
+        )
+        assert "Message delivered to" in res
+        turn = bb.append_turn.call_args[0][1]
+        assert turn.thoughts == "Queue depth still spiking"
+        assert turn.jarvis_intent == "concern"
+        assert adapter._write_shadow.call_args[0][2]["jarvis_intent"] == "concern"
+        adapter._check_content_dedup.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("msg", [
+        "Are checks green?*",
+        "[STABILIZATION WAKE] Are checks green?*",
+        "[STABILIZATION WAKE] Is it safe to resume\uff1f",
+        '[STABILIZATION WAKE] "Should we roll back?"',
+        "[STABILIZATION WAKE] Hold off?'_",
+    ])
+    async def test_active_waiter_clear_with_question_downgrades_to_concern(self, msg):
+        """T-7: Active waiter + intent='stabilization_clear' with question (ASCII/? fullwidth/markdown-wrapped) downgrades to concern."""
+        adapter, bb = _send_adapter(_stab_brain(stabilization=["evt-1"]), dedup=False)
+        await adapter._tool_send_event_message("evt-1", msg, intent="stabilization_clear")
+        turn = bb.append_turn.call_args[0][1]
+        assert turn.jarvis_intent == "concern"
+        assert not turn.thoughts.startswith("[STABILIZATION WAKE]")
+        assert adapter._write_shadow.call_args[0][2]["jarvis_intent"] == "concern"
+        adapter._check_content_dedup.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    async def test_active_waiter_unknown_intent_downgrades_to_concern(self):
+        """T-7: Unknown non-enum intent='ack' downgrades to concern and strips [STABILIZATION WAKE]."""
+        adapter, bb = _send_adapter(_stab_brain(stabilization=["evt-1"]), dedup=False)
+        await adapter._tool_send_event_message(
+            "evt-1", "[STABILIZATION WAKE] acknowledged", intent="ack",
+        )
+        turn = bb.append_turn.call_args[0][1]
+        assert turn.thoughts == "acknowledged"
+        assert turn.jarvis_intent == "concern"
+        assert adapter._write_shadow.call_args[0][2]["jarvis_intent"] == "concern"
+        adapter._check_content_dedup.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("intent", ["concern", "ack"])
+    async def test_active_waiter_bare_wake_downgraded_uses_neutral_fallback(self, intent):
+        """T-7: Bare [STABILIZATION WAKE] downgraded on active waiter persists neutral non-empty concern message."""
+        adapter, bb = _send_adapter(_stab_brain(stabilization=["evt-1"]), dedup=False)
+        await adapter._tool_send_event_message("evt-1", "[STABILIZATION WAKE]", intent=intent)
+        turn = bb.append_turn.call_args[0][1]
+        assert turn.thoughts == "JARVIS flagged a stabilization concern with no details."
+        assert turn.jarvis_intent == "concern"
+        assert adapter._write_shadow.call_args[0][2]["jarvis_intent"] == "concern"
+        adapter._check_content_dedup.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    async def test_non_waiter_clear_intent_and_spoofed_wake_downgrade_and_dedup(self):
+        """T-7: Non-waiter claiming intent='stabilization_clear' or spoofed prefix downgrades to concern and runs dedup."""
+        adapter, bb = _send_adapter(_stab_brain(normal=["evt-1"]), dedup=False)
+        await adapter._tool_send_event_message(
+            "evt-1", "[STABILIZATION WAKE] resume immediately", intent="stabilization_clear",
+        )
+        turn = bb.append_turn.call_args[0][1]
+        assert turn.thoughts == "resume immediately"
+        assert turn.jarvis_intent == "concern"
+        assert adapter._write_shadow.call_args[0][2]["jarvis_intent"] == "concern"
+        adapter._check_content_dedup.assert_awaited_once()
+
+        adapter2, bb2 = _send_adapter(_stab_brain(), dedup=False)
+        await adapter2._tool_send_event_message(
+            "evt-1", "[STABILIZATION WAKE]", intent="stabilization_clear",
+        )
+        turn2 = bb2.append_turn.call_args[0][1]
+        assert turn2.thoughts == "Stabilization wake received with no active stabilization watch."
+        assert turn2.jarvis_intent == "concern"
+        assert adapter2._write_shadow.call_args[0][2]["jarvis_intent"] == "concern"
+        adapter2._check_content_dedup.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    async def test_handle_tool_call_forwards_intent_only_when_present(self):
+        """D-4: _handle_tool_call forwards intent kwarg when supplied while keeping 2-arg compatibility."""
+        adapter = LiveAPIAdapter.__new__(LiveAPIAdapter)
+        adapter._tool_timeout = 60.0
+        adapter._tool_send_event_message = AsyncMock(return_value="Message sent")
+
+        res = await adapter._handle_tool_call(
+            "send_event_message",
+            {"event_id": "evt-1", "message": "all clear", "intent": "stabilization_clear"},
+        )
+        assert res == "Message sent"
+        adapter._tool_send_event_message.assert_awaited_once_with(
+            "evt-1", "all clear", intent="stabilization_clear",
+        )
 
     @pytest.mark.asyncio
     async def test_already_prefixed_wake_is_not_double_prefixed(self):
@@ -1402,6 +1532,46 @@ class TestStabilizationWake:
         persisted = _persisted_text(bb)
         assert persisted == "Should we roll back the deployment first?"
         assert not persisted.startswith("[STABILIZATION WAKE]")
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("msg", ["ok", "noted"])
+    async def test_non_waiter_unmarked_bare_ack_leaves_jarvis_intent_none(self, msg):
+        from src.utils.jarvis_ack import is_turn_jarvis_ack_or_wake
+
+        adapter, bb = _send_adapter(_stab_brain(normal=["evt-1"]), dedup=False)
+        await adapter._tool_send_event_message("evt-1", msg)
+        turn = bb.append_turn.call_args[0][1]
+        assert turn.thoughts == msg
+        assert turn.jarvis_intent is None
+        assert adapter._write_shadow.call_args[0][2]["jarvis_intent"] is None
+        assert is_turn_jarvis_ack_or_wake(turn) is True
+        adapter._check_content_dedup.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    async def test_non_waiter_explicit_concern_on_bare_ack_stays_concern(self):
+        from src.utils.jarvis_ack import is_turn_jarvis_ack_or_wake
+
+        adapter, bb = _send_adapter(_stab_brain(normal=["evt-1"]), dedup=False)
+        await adapter._tool_send_event_message("evt-1", "ok", intent="concern")
+        turn = bb.append_turn.call_args[0][1]
+        assert turn.thoughts == "ok"
+        assert turn.jarvis_intent == "concern"
+        assert adapter._write_shadow.call_args[0][2]["jarvis_intent"] == "concern"
+        assert is_turn_jarvis_ack_or_wake(turn) is False
+        adapter._check_content_dedup.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    async def test_active_waiter_unmarked_bare_ack_fails_safe_to_concern(self):
+        from src.utils.jarvis_ack import is_turn_jarvis_ack_or_wake
+
+        adapter, bb = _send_adapter(_stab_brain(stabilization=["evt-1"]), dedup=False)
+        await adapter._tool_send_event_message("evt-1", "ok")
+        turn = bb.append_turn.call_args[0][1]
+        assert turn.thoughts == "ok"
+        assert turn.jarvis_intent == "concern"
+        assert adapter._write_shadow.call_args[0][2]["jarvis_intent"] == "concern"
+        assert is_turn_jarvis_ack_or_wake(turn) is False
+        adapter._check_content_dedup.assert_awaited_once()
 
 
 class TestStabilizationWatch:

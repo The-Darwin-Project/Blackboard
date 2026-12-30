@@ -39,12 +39,12 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Callable, Literal
+from typing import TYPE_CHECKING, Any, Callable, Literal, Sequence
 
 if TYPE_CHECKING:
     from ..models import EventDocument
 
-from src.utils.jarvis_ack import is_jarvis_acknowledgment, is_stabilization_wake
+from src.utils.jarvis_ack import is_turn_jarvis_ack_or_wake
 from src.utils.turn_decay import (  # noqa: F401 (re-exported)
     DECAY_MIN_CHARS,
     DEFAULT_TURN_DECAY_DISTANCE,
@@ -194,10 +194,6 @@ def _pred_no_kargo_context(ctx: GateContext) -> bool:
     return not ctx.has_kargo_context
 
 
-def _pred_no_github_context(ctx: GateContext) -> bool:
-    return not ctx.has_github_context
-
-
 def _pred_phase_jira_fetch(ctx: GateContext) -> bool:
     return ctx.brain_phase not in ("triage", "dispatch", "verify")
 
@@ -260,8 +256,7 @@ def _pred_jarvis_response(ctx: GateContext) -> bool:
     else:
         for t in reversed(ctx.conversation):
             if t.actor == "jarvis" and t.action in ("message", "insight"):
-                raw = str(getattr(t, "thoughts", None) or getattr(t, "result", None) or "")
-                if is_jarvis_acknowledgment(raw) or is_stabilization_wake(raw):
+                if is_turn_jarvis_ack_or_wake(t):
                     break
                 has_unanswered = True
                 break
@@ -330,12 +325,8 @@ def has_unevaluated_close_blocker(conversation: list) -> bool:
                 if thoughts_str.startswith("PHASE: CLOSE"):
                     break
         
-        if actor == "jarvis" and action == "message":
-            thoughts = t.get("thoughts") if isinstance(t, dict) else getattr(t, "thoughts", None)
-            result = t.get("result") if isinstance(t, dict) else getattr(t, "result", None)
-            raw = str(thoughts or result or "")
-            if is_jarvis_acknowledgment(raw) or is_stabilization_wake(raw):
-                continue
+        if actor == "jarvis" and action == "message" and is_turn_jarvis_ack_or_wake(t):
+            continue
 
         if actor == "jarvis" and action == "message" and (not status_val or status_val in ("sent", "delivered")):
             return True
@@ -372,6 +363,36 @@ def count_agent_waits_in_dispatch_epoch(conversation: list) -> int:
         ):
             count += 1
     return count
+
+
+def find_unreturned_routed_agents(conversation: Sequence[Any]) -> list[str]:
+    """Return routed agent names that have not yet emitted a terminal/reply turn."""
+    pending: list[str] = []
+    for t in conversation:
+        is_dict = isinstance(t, dict)
+        actor = t.get("actor") if is_dict else getattr(t, "actor", None)
+        action = t.get("action") if is_dict else getattr(t, "action", None)
+        if actor == "brain" and action == "route":
+            selected = t.get("selectedAgents") if is_dict else getattr(t, "selectedAgents", None)
+            routed: list[str] = []
+            if isinstance(selected, list):
+                routed = [a for a in selected if isinstance(a, str) and a]
+            if not routed:
+                task_for = t.get("taskForAgent") if is_dict else getattr(t, "taskForAgent", None)
+                if isinstance(task_for, dict):
+                    agent = task_for.get("agent")
+                    if isinstance(agent, str) and agent:
+                        routed = [agent]
+            for name in routed:
+                if name not in pending:
+                    pending.append(name)
+        elif (
+            actor not in NON_AGENT_ACTORS
+            and action in ("execute", "plan", "error", "cancel", "question", "busy")
+        ):
+            if actor in pending:
+                pending.remove(actor)
+    return pending
 
 
 def _pred_unevaluated_close(ctx: GateContext) -> bool:
@@ -426,13 +447,23 @@ def _pred_obs_plateau(ctx: GateContext) -> bool:
         action = t.get("action") if isinstance(t, dict) else getattr(t, "action", None)
         waiting = t.get("waitingFor") if isinstance(t, dict) else getattr(t, "waitingFor", None)
         if action == "tool_result" and waiting == "record_observation":
-            thoughts = t.get("thoughts") if isinstance(t, dict) else getattr(t, "thoughts", None)
-            if not thoughts:
-                break
-            m = _OBS_PLATEAU_RE.search(thoughts)
-            if not m:
-                break
-            key = (m.group(1), m.group(2))
+            tfa = t.get("taskForAgent") if isinstance(t, dict) else getattr(t, "taskForAgent", None)
+            if (
+                isinstance(tfa, dict)
+                and "obs_name" in tfa
+                and "obs_value" in tfa
+                and tfa["obs_name"] is not None
+                and tfa["obs_value"] is not None
+            ):
+                key = (str(tfa["obs_name"]), str(tfa["obs_value"]))
+            else:
+                thoughts = t.get("thoughts") if isinstance(t, dict) else getattr(t, "thoughts", None)
+                if not thoughts:
+                    break
+                m = _OBS_PLATEAU_RE.search(thoughts)
+                if not m:
+                    break
+                key = (m.group(1), m.group(2))
             if last_key is None:
                 last_key = key
             if key != last_key:
@@ -611,10 +642,6 @@ def _tools_kargo(_ctx: GateContext) -> set[str]:
     return {"refresh_kargo_context"}
 
 
-def _tools_github(_ctx: GateContext) -> set[str]:
-    return {"refresh_github_context"}
-
-
 def _tools_jira_fetch(_ctx: GateContext) -> set[str]:
     return {"fetch_jira_issue"}
 
@@ -777,10 +804,6 @@ def _msg_phase_jira_comment(tool: str, ctx: GateContext) -> str:
 
 def _msg_no_kargo_context(tool: str, _ctx: GateContext) -> str:
     return f"[GATE] {tool} unavailable. State: event has no Kargo context. Constraint: only available for Kargo-related events."
-
-
-def _msg_no_github_context(tool: str, _ctx: GateContext) -> str:
-    return f"[GATE] {tool} unavailable. State: event has no GitHub context. Supply pr_url to hydrate context."
 
 
 def _msg_phase_jira_fetch(tool: str, ctx: GateContext) -> str:
@@ -976,14 +999,6 @@ GATE_REGISTRY: list[GateDefinition] = [
         tools_affected=_tools_kargo,
         message=_msg_no_kargo_context,
         hint="agent-based exploration can discover Kargo stage and freight state.",
-    ),
-    GateDefinition(
-        gate_id="NO_GITHUB_CONTEXT",
-        mode="strip",
-        predicate=_pred_no_github_context,
-        tools_affected=_tools_github,
-        message=_msg_no_github_context,
-        hint="supply pr_url parameter to hydrate GitHub context on any event.",
     ),
     GateDefinition(
         gate_id="PHASE_JIRA_FETCH",

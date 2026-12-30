@@ -45,14 +45,16 @@ POST /chat/
 ## Conversation Queue
 
 ```text
-GET  /queue/active                    # List active events with metadata
+GET  /queue/active                    # List active events with metadata (includes pending_approval, approval_requested_sha, approved_mr_id, approved_mr_sha)
 GET  /queue/active/sidecar            # Internal D8 sidecar active-events list (unauthenticated headerless callback; RBAC if auth headers supplied)
-GET  /queue/waiting_approval           # Events parked for human approval (all sources)
-GET  /queue/{event_id}                # Full event document with conversation
+GET  /queue/waiting_approval           # Events parked for human approval (all sources; includes pending_approval, approval_requested_sha, approved_mr_id, approved_mr_sha)
+GET  /queue/{event_id}                # Full event document with conversation (includes approved_category, pending_approval)
+GET  /queue/{event_id}/approval       # Sidecar approval stamp ({approved, approved_by, approved_mr_id, approved_mr_sha, approval_requested_sha, approval_category, sha_drifted, event_id, status})
 GET  /queue/{event_id}/turns          # Paginated conversation turns (optional ?role=, ?since=)
 GET   /queue/{event_id}/report        # Generated markdown report for an event
 PATCH /queue/{event_id}/title         # Rename chat/slack event (creator, stateless approvers/admins, or IAM platform admins)
-POST  /queue/{event_id}/approve       # Approve a pending plan (optional {"expected_sha": "..."}; 409 on SHA drift)
+POST  /queue/{event_id}/approve       # Approve a pending plan (optional {"expected_sha": "..."}; 409 sha_drift/sha_unresolvable/stale_approval)
+POST /queue/{event_id}/decision       # Submit structured multi-option decision or write-in (409 sha_drift/sha_unresolvable/stale_approval)
 POST /queue/{event_id}/reject         # Reject a pending plan with reason
 POST /queue/{event_id}/close          # User-initiated force close
 POST /queue/{event_id}/plan-step      # Agent plan step status update
@@ -417,7 +419,13 @@ GET /dex/*                            # Proxies to internal Dex OIDC provider
 Only active when `DEX_ENABLED=true`.
 
 ## Multi-Option Approvals (VMER-2501)
-- `POST /queue/{event_id}/decision`: Submit a decision (`DecisionRequest`: `approval_id`, `option_id`, `message`, `write_in_text`, `image`, `reject_reason`, `expected_sha`).
+- `POST /queue/{event_id}/decision`: Submit a decision (`DecisionRequest`: `approval_id`, `option_id`, `message`, `write_in_text`, `image`, `reject_reason`, `expected_sha`). Returns `200` with `{"code": "ok", "approved_mr_id", "approved_mr_sha", "approval_binding"}` on success.
 - WebSocket `approval_decision` accepts the same `DecisionRequest` fields (`event_id`, `approval_id`, `option_id`, `message`, `write_in_text`, `image`, `reject_reason`, `expected_sha`) and broadcasts `turn_updated` for swept `pendingApproval` turns.
-- Legacy `/approve` and `/reject` shims (HTTP and WebSocket) route through `execute_approval_decision` when `pending_approval` is present.
+- Legacy `/approve` and `/reject` shims (HTTP and WebSocket) route through `execute_approval_decision` when `pending_approval` is present; `POST /queue/{event_id}/approve` returns `{status, event_id, approved_by, approved_mr_id, approved_mr_sha}`.
+- **Approval Target & SHA Binding (`PendingApproval`, `ApprovalResolution`, `EventDocument`, `approval_binding`):**
+  - `PendingApproval`: `approval_id`, `summary`, `options`, `requested_sha`, `category` (`"git_merge" | "operational" | "general"`), `target_url`, `target_platform`, `target_repo`, `target_mr_id`.
+  - `ApprovalResolution`: `approval_id`, `outcome`, `option_id`, `option_label`, `effect`, `write_in_text`, `resolved_by`, `resolved_at`, `approved_mr_id`, `approved_mr_sha`, `target_url`, `target_repo`, `category`.
+  - `EventDocument.approved_category`: records `"git_merge" | "operational" | "general"` at approval resolution time and is exposed as `approval_category` on `GET /queue/{event_id}/approval` (cleared when approval is superseded/rejected).
+  - `approval_binding` (`{category, vcs: {platform, repo, mr_id, target_url, sha} | null, binding_status: "bound" | "unbound_merge_risk" | "target_unreachable" | "not_applicable"}`) is attached to approval request/resolution `ConversationTurn`s, `POST /queue/{event_id}/decision` responses, and WS `event_status_changed` (`waiting_approval`) / `turn` frames.
+- **409 Drift & Staleness Error Payloads:** `POST /queue/{event_id}/decision` and `POST /queue/{event_id}/approve` return HTTP `409` with `{"code": "sha_drift" | "sha_unresolvable" | "stale_approval" | "closed" | "not_waiting" | "ambiguous_options", "detail": ...}`; `sha_drift` and `sha_unresolvable` include `"approval_requested_sha"` and `"live_sha"`. WebSocket `approval_decision` emits `{"type": "error", "kind": "sha_drift" | "sha_unresolvable" | "stale_approval" | ..., "event_id", "message", "approval_requested_sha"?, "live_sha"?, "option_id"?, "approval_id"?}`.
 - Event status transitions and approvals are atomic via Redis WATCH/MULTI/EXEC.

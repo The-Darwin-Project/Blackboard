@@ -794,3 +794,102 @@ describe('--normalize parameter expansion ${...} handling', () => {
     assert.equal(partsUnicode[3], '0');
   });
 });
+
+// =============================================================================
+// Batch 2 ATDD (Step 6 / T-8): approval_category cross-check & distinct
+// git_merge SHA refusal diagnostics
+// =============================================================================
+describe('ATDD Step 6 (T-8): approval_category cross-check and distinct git_merge SHA diagnostics', () => {
+  const SHA = 'a'.repeat(40);
+  const OTHER_SHA = 'b'.repeat(40);
+
+  it('Given operational command with approval_category present, When approval_category is git_merge or general, Then operational execution is REFUSED; operational is ALLOWED', () => {
+    for (const badCat of ['git_merge', 'general']) {
+      const v = mg.approvalVerdict(
+        { approved: true, approved_mr_sha: SHA, approval_category: badCat },
+        SHA,
+        'operational',
+      );
+      assert.equal(v.allow, false, `operational command must refuse approval_category=${badCat}`);
+      assert.match(v.reason, /^Operational mutation REFUSED/);
+      assert.match(v.reason, /category/i);
+      assert.ok(!v.reason.includes('Hint:'), 'operational refusal must not include git_merge Hint');
+    }
+
+    const ok = mg.approvalVerdict(
+      { approved: true, approved_mr_sha: null, approval_category: 'operational' },
+      '',
+      'operational',
+    );
+    assert.equal(ok.allow, true);
+    assert.equal(ok.reason, '');
+  });
+
+  it('Given git_merge command with approval_category present, When approval_category is operational or general, Then merge is REFUSED even with matching SHA; git_merge is ALLOWED', () => {
+    for (const badCat of ['operational', 'general']) {
+      const v = mg.approvalVerdict(
+        { approved: true, approved_mr_sha: SHA, approval_category: badCat },
+        SHA,
+        'git_merge',
+      );
+      assert.equal(v.allow, false, `git_merge command must refuse approval_category=${badCat}`);
+      assert.match(v.reason, /^Merge REFUSED:/);
+      assert.match(v.reason, /category/i);
+      assert.ok(v.reason.includes('Hint:'), 'git_merge refusal must include Hint');
+    }
+
+    const ok = mg.approvalVerdict(
+      { approved: true, approved_mr_sha: SHA, approval_category: 'git_merge' },
+      SHA,
+      'git_merge',
+    );
+    assert.equal(ok.allow, true);
+    assert.equal(ok.reason, '');
+  });
+
+  it('Given approval_category is absent, null, or undefined, When evaluating either command category, Then legacy compatibility is preserved', () => {
+    for (const record of [
+      { approved: true, approved_mr_sha: SHA },
+      { approved: true, approved_mr_sha: SHA, approval_category: null },
+      { approved: true, approved_mr_sha: SHA, approval_category: undefined },
+    ]) {
+      assert.equal(mg.approvalVerdict(record, SHA, 'git_merge').allow, true);
+      assert.equal(mg.approvalVerdict(record, SHA, 'operational').allow, true);
+    }
+  });
+
+  it('Given git_merge refusals for null approved_mr_sha, empty localSha, and mismatched SHAs, When approvalVerdict runs, Then each emits a distinct diagnostic preserving Merge REFUSED, differs, and Hint', () => {
+    const rNullApproved = mg.approvalVerdict({ approved: true, approved_mr_sha: null }, SHA, 'git_merge');
+    const rEmptyApproved = mg.approvalVerdict({ approved: true, approved_mr_sha: '' }, SHA, 'git_merge');
+    const rEmptyLocal = mg.approvalVerdict({ approved: true, approved_mr_sha: SHA }, '', 'git_merge');
+    const rNullLocal = mg.approvalVerdict({ approved: true, approved_mr_sha: SHA }, null, 'git_merge');
+    const rMismatch = mg.approvalVerdict({ approved: true, approved_mr_sha: SHA }, OTHER_SHA, 'git_merge');
+
+    for (const r of [rNullApproved, rEmptyApproved, rEmptyLocal, rNullLocal, rMismatch]) {
+      assert.equal(r.allow, false);
+      assert.match(r.reason, /^Merge REFUSED:/);
+      assert.ok(r.reason.toLowerCase().includes('differs'), `expected "differs" in: ${r.reason}`);
+      assert.ok(r.reason.includes('Hint:'), `expected "Hint:" in: ${r.reason}`);
+    }
+
+    assert.match(rNullApproved.reason, /(missing|no|null|unbound|empty|absent)/i);
+    assert.match(rEmptyLocal.reason, /(empty|missing|no|unavailable|unresolvable|not in)/i);
+    assert.ok(rMismatch.reason.includes(SHA) && rMismatch.reason.includes(OTHER_SHA));
+    assert.match(rMismatch.reason, /differs from authenticated approval SHA/);
+
+    // Strip interpolated values and Hint suffix to prove diagnostic templates are pairwise distinct
+    const normalize = (s) => s
+      .split('Hint:')[0]
+      .replaceAll(SHA, '<SHA>')
+      .replaceAll(OTHER_SHA, '<SHA>')
+      .replace(/\((?:null|undefined|<SHA>|)\)/g, '(<VAL>)')
+      .trim();
+
+    const tNull = normalize(rNullApproved.reason);
+    const tEmptyLocal = normalize(rEmptyLocal.reason);
+    const tMismatch = normalize(rMismatch.reason);
+    assert.notEqual(tNull, tEmptyLocal, 'null approved_mr_sha and empty localSha reasons must be distinct');
+    assert.notEqual(tNull, tMismatch, 'null approved_mr_sha and mismatch reasons must be distinct');
+    assert.notEqual(tEmptyLocal, tMismatch, 'empty localSha and mismatch reasons must be distinct');
+  });
+});

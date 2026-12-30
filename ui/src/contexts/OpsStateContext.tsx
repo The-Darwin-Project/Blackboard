@@ -23,7 +23,8 @@ import { useWorkspaceScope } from './WorkspaceScopeContext';
 import { useQueueInvalidation, useActiveEvents } from '../hooks/useQueue';
 import { useKargoStages, useKargoStagesInvalidation } from '../hooks/useKargo';
 import { getAgents, notifyOnboardingRequired } from '../api/client';
-import type { AgentRegistryEntry, ApprovalErrorKind, EventEvidence, KargoStageStatus, ConversationTurn } from '../api/types';
+import { nonEmptyStr } from '../utils/eventFormat';
+import type { AgentRegistryEntry, ApprovalErrorKind, EventEvidence, KargoStageStatus, ConversationTurn, OpsErrorState } from '../api/types';
 
 const EVIDENCE_SEVERITIES: readonly string[] = ['info', 'warning', 'critical'];
 const isEvidenceSeverity = (v: unknown): v is EventEvidence['brain_severity'] =>
@@ -49,14 +50,7 @@ export interface KargoEventResult {
   detail: string;
 }
 
-export interface ApprovalErrorState {
-  eventId?: string;
-  kind: ApprovalErrorKind;
-  message: string;
-  liveSha?: string;
-  optionId?: string;
-  approvalId?: string;
-}
+export type ApprovalErrorState = OpsErrorState;
 
 export interface OpsControl {
   selectedEventId: string | null;
@@ -78,7 +72,7 @@ export interface OpsControl {
   send: (data: Record<string, unknown>) => void;
   approvalError: ApprovalErrorState | null;
   dismissApprovalError: () => void;
-  confirmApprovalDrift: () => void;
+  confirmApprovalDrift: (targetEventId?: string, opts?: { liveSha?: string; optionId?: string; approvalId?: string }) => void;
 }
 
 const OpsControlContext = createContext<OpsControl | null>(null);
@@ -169,22 +163,45 @@ export function OpsControlProvider({ children }: { children: ReactNode }) {
 
   const { connected, send } = useWSConnection();
   const [approvalError, setApprovalError] = useState<ApprovalErrorState | null>(null);
-  const dismissApprovalError = useCallback(() => setApprovalError(null), []);
-  const confirmApprovalDrift = useCallback(() => {
-    if (!approvalError?.eventId || !approvalError.liveSha) return;
-    if (approvalError.optionId) {
+  const driftInFlightRef = useRef(false);
+  const driftTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const clearDriftInFlight = useCallback(() => {
+    driftInFlightRef.current = false;
+    if (driftTimerRef.current) {
+      clearTimeout(driftTimerRef.current);
+      driftTimerRef.current = null;
+    }
+  }, []);
+  useEffect(() => () => clearDriftInFlight(), [clearDriftInFlight]);
+  const dismissApprovalError = useCallback(() => {
+    clearDriftInFlight();
+    setApprovalError(null);
+  }, [clearDriftInFlight]);
+  const confirmApprovalDrift = useCallback((
+    targetEventId?: string,
+    opts?: { liveSha?: string; optionId?: string; approvalId?: string },
+  ) => {
+    if (!connected || driftInFlightRef.current) return;
+    const eventId = (typeof targetEventId === 'string' && targetEventId) ? targetEventId : approvalError?.eventId;
+    const liveSha = opts?.liveSha ?? approvalError?.liveSha;
+    const optionId = opts?.optionId ?? approvalError?.optionId;
+    const approvalId = opts?.approvalId ?? approvalError?.approvalId;
+    if (!eventId || !liveSha) return;
+    driftInFlightRef.current = true;
+    driftTimerRef.current = setTimeout(() => { clearDriftInFlight(); }, 10000);
+    if (optionId) {
       send({
         type: 'approval_decision',
-        event_id: approvalError.eventId,
-        option_id: approvalError.optionId,
-        ...(approvalError.approvalId ? { approval_id: approvalError.approvalId } : {}),
-        expected_sha: approvalError.liveSha
+        event_id: eventId,
+        option_id: optionId,
+        ...(approvalId ? { approval_id: approvalId } : {}),
+        expected_sha: liveSha,
       });
     } else {
-      send({ type: 'approve', event_id: approvalError.eventId, expected_sha: approvalError.liveSha });
+      send({ type: 'approve', event_id: eventId, expected_sha: liveSha });
     }
     setApprovalError(null);
-  }, [approvalError, send]);
+  }, [approvalError, connected, send, clearDriftInFlight]);
   const { invalidateActive, invalidateEvent, invalidateAll, invalidateClosed, invalidateWaitingApproval, invalidateHeadhunter, invalidateAligner, invalidateJenkins, optimisticRemoveEvent, optimisticPatchEvent, optimisticPatchTurn } = useQueueInvalidation();
   const { data: activeEvents } = useActiveEvents();
 
@@ -202,16 +219,37 @@ export function OpsControlProvider({ children }: { children: ReactNode }) {
 
   useEffect(() => {
     const onOpsError = (e: Event) => {
-      const detail = (e as CustomEvent<{ kind?: ApprovalErrorKind; message?: string; eventId?: string }>).detail;
+      const detail = (e as CustomEvent<{
+        kind?: ApprovalErrorKind;
+        message?: string;
+        eventId?: string;
+        liveSha?: string;
+        live_sha?: string;
+        approvalRequestedSha?: string;
+        approval_requested_sha?: string;
+        optionId?: string;
+        option_id?: string;
+        approvalId?: string;
+        approval_id?: string;
+      }>).detail;
       if (!detail?.message) return;
       const kind: ApprovalErrorKind = detail.kind && VALID_ERROR_KINDS.includes(detail.kind) ? detail.kind : 'auth_rejected';
-      setApprovalError({ eventId: detail.eventId, kind, message: detail.message });
+      clearDriftInFlight();
+      setApprovalError({
+        eventId: nonEmptyStr(detail.eventId),
+        kind,
+        message: detail.message,
+        liveSha: nonEmptyStr(detail.liveSha ?? detail.live_sha),
+        approvalRequestedSha: nonEmptyStr(detail.approvalRequestedSha ?? detail.approval_requested_sha),
+        optionId: nonEmptyStr(detail.optionId ?? detail.option_id),
+        approvalId: nonEmptyStr(detail.approvalId ?? detail.approval_id),
+      });
     };
     window.addEventListener('darwin:opsError', onOpsError);
     return () => window.removeEventListener('darwin:opsError', onOpsError);
-  }, []);
+  }, [clearDriftInFlight]);
 
-  useWSReconnect(() => { invalidateAll(); invalidateKargoStages(); invalidateHeadhunter(); invalidateAligner(); invalidateJenkins(); });
+  useWSReconnect(() => { clearDriftInFlight(); invalidateAll(); invalidateKargoStages(); invalidateHeadhunter(); invalidateAligner(); invalidateJenkins(); });
 
   useWSMessage((msg) => {
     if (msg.type === 'event_created' && msg.event_id) {
@@ -224,6 +262,7 @@ export function OpsControlProvider({ children }: { children: ReactNode }) {
       invalidateAligner();
       invalidateJenkins();
     } else if (msg.type === 'event_closed') {
+      clearDriftInFlight();
       const closedId = msg.event_id as string;
       if (closedId) {
         setApprovalError(prev => (prev?.eventId === closedId ? null : prev));
@@ -251,6 +290,7 @@ export function OpsControlProvider({ children }: { children: ReactNode }) {
         }
       }
     } else if (msg.type === 'event_status_changed') {
+      clearDriftInFlight();
       if (typeof msg.event_id === 'string' && msg.event_id) {
         setApprovalError(prev => (prev?.eventId === msg.event_id ? null : prev));
       }
@@ -273,6 +313,7 @@ export function OpsControlProvider({ children }: { children: ReactNode }) {
     } else if (msg.type === 'subscription_changed') {
       invalidateActive();
     } else if (msg.type === 'turn_updated') {
+      clearDriftInFlight();
       const event_id = typeof msg.event_id === 'string' ? msg.event_id : undefined;
       const turn = msg.turn && typeof msg.turn === 'object' && !Array.isArray(msg.turn) ? (msg.turn as ConversationTurn) : undefined;
       if (event_id && turn) {
@@ -311,14 +352,15 @@ export function OpsControlProvider({ children }: { children: ReactNode }) {
         return;
       }
       if (VALID_ERROR_KINDS.includes(kind as ApprovalErrorKind)) {
-        const str = (v: unknown): string | undefined => (typeof v === 'string' && v ? v : undefined);
+        clearDriftInFlight();
         setApprovalError({
-          eventId: str(msg.event_id),
+          eventId: nonEmptyStr(msg.event_id),
           kind: kind as ApprovalErrorKind,
-          message: str(msg.message) ?? 'Approval rejected',
-          liveSha: str(msg.live_sha),
-          optionId: str(msg.option_id),
-          approvalId: str(msg.approval_id),
+          message: nonEmptyStr(msg.message) ?? 'Approval rejected',
+          liveSha: nonEmptyStr(msg.live_sha),
+          approvalRequestedSha: nonEmptyStr(msg.approval_requested_sha),
+          optionId: nonEmptyStr(msg.option_id),
+          approvalId: nonEmptyStr(msg.approval_id),
         });
       }
     }
@@ -361,7 +403,7 @@ export function OpsControlProvider({ children }: { children: ReactNode }) {
         <div role="alert" className="fixed bottom-4 right-4 z-50 flex gap-2 rounded bg-slate-900 p-2 text-sm text-red-200">
           <span>{approvalError.message}</span>
           {approvalError.kind === 'sha_drift' && approvalError.liveSha && approvalError.eventId && (
-            <button type="button" onClick={confirmApprovalDrift} className="rounded bg-amber-600 px-2 py-1 text-xs text-white">
+            <button type="button" onClick={() => confirmApprovalDrift()} className="rounded bg-amber-600 px-2 py-1 text-xs text-white">
               Confirm New SHA
             </button>
           )}

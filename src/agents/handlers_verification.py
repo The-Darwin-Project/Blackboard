@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import logging
+import os
 import time
 from typing import TYPE_CHECKING
 
@@ -18,6 +19,11 @@ if TYPE_CHECKING:
     from .tool_router import ToolContext
 
 logger = logging.getLogger("darwin.brain")
+
+# Mirrors brain.py's _THOUGHT_SIG_V2 (duplicated, not imported -- this module's
+# @ai-rules forbid importing Brain). With V2 off, non-tool_result phase turns
+# must not persist response_parts: FC-bearing parts replay as unanswered FCs.
+_THOUGHT_SIG_V2 = os.environ.get("BRAIN_THOUGHT_SIG_V2", "false").lower() in ("true", "1", "yes")
 
 
 def can_transition_to_close(event_doc) -> tuple[bool, str | None]:
@@ -87,8 +93,9 @@ async def handle_set_phase(
             actor="brain",
             action="phase",
             thoughts=f"Phase: {phase.upper()} (confirmed). {reasoning}",
+            taskForAgent={"phase": phase},
             waitingFor="set_phase",
-            response_parts=response_parts,
+            response_parts=response_parts if _THOUGHT_SIG_V2 else None,
             timestamp=time.time(),
         )
         await ctx.append_and_broadcast(event_id, turn)
@@ -101,8 +108,9 @@ async def handle_set_phase(
         actor="brain",
         action="phase",
         thoughts=thoughts,
+        taskForAgent={"phase": phase},
         waitingFor="set_phase",
-        response_parts=response_parts,
+        response_parts=response_parts if _THOUGHT_SIG_V2 else None,
         timestamp=time.time(),
     )
     await ctx.append_and_broadcast(event_id, turn)

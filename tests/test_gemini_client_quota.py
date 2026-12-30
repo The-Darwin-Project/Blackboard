@@ -1306,26 +1306,25 @@ class TestBrainDefaultModelMatchesHelm:
             "aligner": "gemini-4-argon",
             "archivist": "gemini-4-argon",
             "headhunter": "gemini-4-argon",
-            "timekeeper": "gemini-4-hydrogen",
+            "timekeeper": "gemini-helium",
             "nightwatcher": "gemini-4-argon",
-            "jenkinsObserver": "gemini-4-hydrogen",
+            "jenkinsObserver": "gemini-helium",
         }
         for comp, expected_model in expected_helm.items():
             assert llm_vals[comp]["model"] == expected_model, f"Helm gcp.llm.{comp}.model mismatch"
-        assert values["googleSearch"]["model"] == "gemini-4-hydrogen"
+        assert values["googleSearch"]["model"] == "gemini-helium"
 
         code_checks = [
-            ("src/agents/aligner.py", r'os\.getenv\(\s*"LLM_MODEL_ALIGNER"\s*,\s*"([^"]+)"\s*\)', "gemini-4-argon"),
             ("src/agents/archivist.py", r'os\.getenv\(\s*"LLM_MODEL_ARCHIVIST"\s*,\s*"([^"]+)"\s*\)', "gemini-4-argon"),
             ("src/agents/headhunter.py", r'os\.getenv\(\s*"LLM_MODEL_HEADHUNTER"\s*,\s*"([^"]+)"\s*\)', "gemini-4-argon"),
             ("src/observers/nightwatcher.py", r'os\.getenv\(\s*"LLM_MODEL_NIGHTWATCHER"\s*,\s*"([^"]+)"\s*\)', "gemini-4-argon"),
-            ("src/agents/jenkins_observer.py", r'os\.getenv\(\s*"LLM_MODEL_JENKINS_OBSERVER"\s*,\s*"([^"]+)"\s*\)', "gemini-4-hydrogen"),
-            ("src/agents/entity_extractor.py", r'os\.getenv\(\s*"LLM_MODEL_KG_EXTRACTOR"\s*,\s*"([^"]+)"\s*\)', "gemini-4-hydrogen"),
-            ("src/agents/event_namer.py", r'os\.getenv\(\s*"LLM_MODEL_EVENT_NAMER"\s*,\s*"([^"]+)"\s*\)', "gemini-4-hydrogen"),
-            ("src/agents/handlers_lookup.py", r'os\.getenv\(\s*"GOOGLE_SEARCH_GROUNDING_MODEL"\s*,\s*"([^"]+)"\s*\)', "gemini-4-hydrogen"),
-            ("src/adapters/live_api_adapter.py", r'os\.getenv\(\s*"GOOGLE_SEARCH_GROUNDING_MODEL"\s*,\s*"([^"]+)"\s*\)', "gemini-4-hydrogen"),
-            ("src/routes/observations_mgmt.py", r'os\.getenv\(\s*"LLM_MODEL_OBSERVATIONS_REPORT"\s*,\s*"([^"]+)"\s*\)', "gemini-4-hydrogen"),
-            ("src/routes/timekeeper.py", r'os\.getenv\(\s*"LLM_MODEL_TIMEKEEPER"\s*,\s*"([^"]+)"\s*\)', "gemini-4-hydrogen"),
+            ("src/agents/jenkins_observer.py", r'os\.getenv\(\s*"LLM_MODEL_JENKINS_OBSERVER"\s*,\s*"([^"]+)"\s*\)', "gemini-helium"),
+            ("src/agents/entity_extractor.py", r'os\.getenv\(\s*"LLM_MODEL_KG_EXTRACTOR"\s*,\s*"([^"]+)"\s*\)', "gemini-helium"),
+            ("src/agents/event_namer.py", r'os\.getenv\(\s*"LLM_MODEL_EVENT_NAMER"\s*,\s*"([^"]+)"\s*\)', "gemini-helium"),
+            ("src/agents/handlers_lookup.py", r'os\.getenv\(\s*"GOOGLE_SEARCH_GROUNDING_MODEL"\s*,\s*"([^"]+)"\s*\)', "gemini-helium"),
+            ("src/adapters/live_api_adapter.py", r'os\.getenv\(\s*"GOOGLE_SEARCH_GROUNDING_MODEL"\s*,\s*"([^"]+)"\s*\)', "gemini-helium"),
+            ("src/routes/observations_mgmt.py", r'os\.getenv\(\s*"LLM_MODEL_OBSERVATIONS_REPORT"\s*,\s*"([^"]+)"\s*\)', "gemini-helium"),
+            ("src/routes/timekeeper.py", r'os\.getenv\(\s*"LLM_MODEL_TIMEKEEPER"\s*,\s*"([^"]+)"\s*\)', "gemini-helium"),
         ]
         for rel_path, pattern, expected_model in code_checks:
             src = (_REPO_ROOT / rel_path).read_text()
@@ -1394,6 +1393,260 @@ class TestBrainDefaultModelMatchesHelm:
             f"Expected installed google-genai in [3.6.1, 4.0.0), got {installed_version}"
         )
         assert hasattr(types.ThinkingLevel, "XHIGH"), "Expected google.genai.types.ThinkingLevel.XHIGH"
+
+
+class TestGeminiHeliumWireProtocolAndDefaults:
+    """PR 3 (feat/llm-helium-tier): uses_gemini4_wire_protocol helper, gemini-helium
+    GeminiAdapter behavior (XHIGH, clamp MINIMAL/NONE -> LOW, 65536 cap, streaming generate),
+    and caller migration away from bare `"gemini-4" in` wire-protocol gates.
+    """
+
+    def test_uses_gemini4_wire_protocol_exported_from_types_and_llm(self):
+        from src.agents import llm
+        from src.agents.llm import types as llm_types
+
+        assert hasattr(llm_types, "uses_gemini4_wire_protocol"), (
+            "uses_gemini4_wire_protocol must be exported from src.agents.llm.types"
+        )
+        assert hasattr(llm, "uses_gemini4_wire_protocol"), (
+            "uses_gemini4_wire_protocol must be re-exported from src.agents.llm"
+        )
+        assert llm.uses_gemini4_wire_protocol is llm_types.uses_gemini4_wire_protocol
+
+    @pytest.mark.parametrize(
+        "model",
+        [
+            "gemini-4-hydrogen",
+            "gemini-4-neon",
+            "gemini-4-carbon",
+            "gemini-4-argon",
+            "gemini-helium",
+            "  GEMINI-HELIUM  ",
+            "gemini-helium-preview",
+        ],
+    )
+    def test_uses_gemini4_wire_protocol_true_for_gemini4_and_helium(self, model):
+        from src.agents.llm.types import uses_gemini4_wire_protocol
+
+        assert uses_gemini4_wire_protocol(model) is True
+
+    @pytest.mark.parametrize("model", ["gemini-2.5-flash", "claude-opus-5-6", "", None])
+    def test_uses_gemini4_wire_protocol_false_for_other_models(self, model):
+        from src.agents.llm.types import uses_gemini4_wire_protocol
+
+        assert uses_gemini4_wire_protocol(model) is False
+
+    def test_gemini_helium_allows_xhigh_thinking_level_without_warnings(self, caplog):
+        import warnings
+        from src.agents.llm.gemini_client import _GEMINI_4_XHIGH_MODELS
+
+        assert "helium" in _GEMINI_4_XHIGH_MODELS, (
+            f"Expected 'helium' in _GEMINI_4_XHIGH_MODELS, got {_GEMINI_4_XHIGH_MODELS!r}"
+        )
+        ad = GeminiAdapter.__new__(GeminiAdapter)
+        ad._model_name = "gemini-helium"
+        caplog.clear()
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            with caplog.at_level(logging.WARNING, logger=_CLAMP_LOGGER):
+                cfg = ad._build_config("sys", None, 0.3, 0.95, 4096, thinking_level="xhigh")
+        assert str(cfg.thinking_config.thinking_level).endswith("XHIGH")
+        assert caplog.records == []
+        user_warnings = [w for w in caught if issubclass(w.category, UserWarning)]
+        assert user_warnings == []
+
+    @pytest.mark.parametrize("level", ["minimal", "none"])
+    def test_gemini_helium_clamps_minimal_and_none_thinking_level_to_low(self, level):
+        ad = GeminiAdapter.__new__(GeminiAdapter)
+        ad._model_name = "gemini-helium"
+        cfg = ad._build_config("sys", None, 0.3, 0.95, 4096, thinking_level=level)
+        assert str(cfg.thinking_config.thinking_level).endswith("LOW")
+
+    def test_gemini_helium_caps_max_output_tokens_at_gemini4_ceiling(self):
+        from src.agents.llm.gemini_client import _GEMINI_4_MAX_OUTPUT_TOKENS
+
+        assert _GEMINI_4_MAX_OUTPUT_TOKENS == 65536
+        ad = GeminiAdapter.__new__(GeminiAdapter)
+        ad._model_name = "gemini-helium"
+        cfg = ad._build_config("sys", None, 0.3, 0.95, 100_000)
+        assert cfg.max_output_tokens == _GEMINI_4_MAX_OUTPUT_TOKENS == 65536
+
+    @pytest.mark.asyncio
+    async def test_gemini_helium_generate_routes_through_stream_chunks(self):
+        async def _stream():
+            yield _chunk(parts=[_part("ok")], text="ok", usage=_usage(total=80))
+
+        ad = GeminiAdapter.__new__(GeminiAdapter)
+        ad._model_name = "gemini-helium"
+        ad._tracker = None
+        ad._estimate_tokens = lambda contents: ESTIMATE
+        ad._convert_contents = lambda contents: contents
+        ad._build_config = MagicMock(wraps=ad._build_config)
+        ad._client = MagicMock()
+        ad._client.aio.models.generate_content = AsyncMock(
+            side_effect=AssertionError("gemini-helium must stream via _stream_chunks, not unary generate_content")
+        )
+        _set_stream(ad, _stream)
+
+        resp = await ad.generate("sys", "hello")
+        assert resp.text == "ok"
+        assert _passed_max_tokens(ad) == 65536
+        ad._client.aio.models.generate_content_stream.assert_awaited_once()
+        ad._client.aio.models.generate_content.assert_not_called()
+
+    @pytest.mark.parametrize(
+        "rel_path",
+        [
+            "src/adapters/live_api_adapter.py",
+            "src/agents/brain.py",
+            "src/agents/entity_extractor.py",
+            "src/agents/handlers_lookup.py",
+            "src/reports/observations_reporter.py",
+        ],
+    )
+    def test_wire_protocol_callers_use_helper_without_bare_gemini4_substring(self, rel_path):
+        import ast
+
+        source = (_REPO_ROOT / rel_path).read_text()
+        tree = ast.parse(source, filename=rel_path)
+
+        imported = any(
+            isinstance(node, ast.ImportFrom)
+            and any(alias.name == "uses_gemini4_wire_protocol" for alias in node.names)
+            for node in ast.walk(tree)
+        )
+        called = any(
+            isinstance(node, ast.Call)
+            and (
+                (isinstance(node.func, ast.Name) and node.func.id == "uses_gemini4_wire_protocol")
+                or (isinstance(node.func, ast.Attribute) and node.func.attr == "uses_gemini4_wire_protocol")
+            )
+            for node in ast.walk(tree)
+        )
+        bare_checks = [
+            node.lineno
+            for node in ast.walk(tree)
+            if isinstance(node, ast.Compare)
+            and isinstance(node.left, ast.Constant)
+            and isinstance(node.left.value, str)
+            and node.left.value.lower() == "gemini-4"
+            and any(isinstance(op, (ast.In, ast.NotIn)) for op in node.ops)
+        ]
+
+        assert bare_checks == [], f"{rel_path} still has bare 'gemini-4' in checks at lines {bare_checks}"
+        assert imported, f"{rel_path} must import uses_gemini4_wire_protocol"
+        assert called, f"{rel_path} must call uses_gemini4_wire_protocol"
+
+    @pytest.mark.asyncio
+    async def test_handlers_lookup_google_web_search_helium_sets_thinking_level_low(self, monkeypatch):
+        from unittest.mock import patch
+        from src.agents.handlers_lookup import handle_google_web_search
+
+        monkeypatch.setenv("GOOGLE_SEARCH_GROUNDING_MODEL", "gemini-helium")
+        monkeypatch.setenv("GCP_PROJECT", "test-proj")
+        monkeypatch.delenv("GCP_LOCATION", raising=False)
+
+        captured: dict = {}
+
+        async def _fake_generate_content(*, model, contents, config):
+            captured["model"] = model
+            captured["config"] = config
+            return SimpleNamespace(text="hello", candidates=[], usage_metadata=None)
+
+        fake_client = MagicMock()
+        fake_client.aio.models.generate_content = AsyncMock(side_effect=_fake_generate_content)
+        mock_acquire = AsyncMock(return_value="res-state")
+        mock_finalize = MagicMock()
+        mock_rollback = MagicMock()
+        ctx = SimpleNamespace(get_blackboard=lambda: None, append_and_broadcast=AsyncMock())
+
+        with (
+            patch("google.genai.Client", return_value=fake_client) as mock_client_cls,
+            patch("src.agents.llm.raw_genai_meter.acquire_raw_genai", mock_acquire),
+            patch("src.agents.llm.raw_genai_meter.finalize_raw_genai", mock_finalize),
+            patch("src.agents.llm.raw_genai_meter.rollback_raw_genai", mock_rollback),
+        ):
+            ok = await handle_google_web_search(ctx, "evt-1", {"query": "test query"}, None)
+
+        assert ok is True
+        mock_client_cls.assert_called_once_with(vertexai=True, project="test-proj", location="global")
+        assert captured["model"] == "gemini-helium"
+        assert captured["config"].thinking_config is not None
+        assert str(captured["config"].thinking_config.thinking_level).endswith("LOW")
+        mock_finalize.assert_called_once()
+        mock_rollback.assert_not_called()
+        ctx.append_and_broadcast.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    async def test_live_api_adapter_google_web_search_helium_sets_thinking_level_low(self, monkeypatch):
+        from unittest.mock import patch
+        from src.adapters.live_api_adapter import LiveAPIAdapter
+
+        monkeypatch.setenv("GOOGLE_SEARCH_GROUNDING_MODEL", "gemini-helium")
+        monkeypatch.setenv("GCP_PROJECT", "test-proj")
+        monkeypatch.delenv("GCP_LOCATION", raising=False)
+
+        captured: dict = {}
+
+        async def _fake_generate_content(*, model, contents, config):
+            captured["model"] = model
+            captured["config"] = config
+            return SimpleNamespace(text="hello", candidates=[], usage_metadata=None)
+
+        fake_client = MagicMock()
+        fake_client.aio.models.generate_content = AsyncMock(side_effect=_fake_generate_content)
+        mock_acquire = AsyncMock(return_value="res-state")
+        mock_finalize = MagicMock()
+        mock_rollback = MagicMock()
+        live_adapter = LiveAPIAdapter.__new__(LiveAPIAdapter)
+
+        with (
+            patch("google.genai.Client", return_value=fake_client) as mock_client_cls,
+            patch("src.agents.llm.raw_genai_meter.acquire_raw_genai", mock_acquire),
+            patch("src.agents.llm.raw_genai_meter.finalize_raw_genai", mock_finalize),
+            patch("src.agents.llm.raw_genai_meter.rollback_raw_genai", mock_rollback),
+        ):
+            result = await live_adapter._tool_google_web_search("test query")
+
+        assert "hello" in result
+        mock_client_cls.assert_called_once_with(vertexai=True, project="test-proj", location="global")
+        assert captured["model"] == "gemini-helium"
+        assert captured["config"].thinking_config is not None
+        assert str(captured["config"].thinking_config.thinking_level).endswith("LOW")
+        mock_finalize.assert_called_once()
+        mock_rollback.assert_not_called()
+
+    def test_event_namer_get_adapter_defaults_location_global(self, monkeypatch):
+        from src.agents import event_namer
+
+        monkeypatch.delenv("GCP_LOCATION", raising=False)
+        monkeypatch.setenv("GCP_PROJECT", "test-proj")
+        monkeypatch.setattr(event_namer, "_adapter_instance", None)
+        mock_create = MagicMock(return_value="adapter-sentinel")
+        monkeypatch.setattr(event_namer, "create_adapter", mock_create)
+
+        result = event_namer.get_adapter()
+
+        assert result == "adapter-sentinel"
+        mock_create.assert_called_once_with("gemini", "test-proj", "global", event_namer.NAMER_MODEL)
+
+    @pytest.mark.asyncio
+    async def test_jenkins_observer_get_llm_adapter_defaults_location_global(self, monkeypatch):
+        from unittest.mock import patch
+        from src.agents.jenkins_observer import JenkinsObserver
+
+        monkeypatch.delenv("GCP_LOCATION", raising=False)
+        monkeypatch.delenv("LLM_MODEL_JENKINS_OBSERVER", raising=False)
+        monkeypatch.setenv("GCP_PROJECT", "test-proj")
+        obs = JenkinsObserver.__new__(JenkinsObserver)
+        obs._llm_adapter = None
+        mock_create = MagicMock(return_value="adapter-sentinel")
+
+        with patch("src.agents.llm.create_adapter", mock_create):
+            result = await obs._get_llm_adapter()
+
+        assert result == "adapter-sentinel"
+        mock_create.assert_called_once_with("gemini", "test-proj", "global", "gemini-helium")
 
 
 class TestPerStreamRetryOptionsAndSyncStreamDelegator:

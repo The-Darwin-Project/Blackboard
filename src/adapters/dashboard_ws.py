@@ -31,7 +31,7 @@ from pydantic import ValidationError
 
 from ..auth import (
     can_append_message, can_approve_event, get_user_from_websocket, prompt_display_name,
-    resolve_approval_identity,
+    resolve_approval_identity, warm_approval_target_binding,
 )
 from ..iam import binding_resolver as _binding_resolver
 from ..iam.authz_identity import has_stateless_admin, has_stateless_approver, resolve_principal_from_user
@@ -54,7 +54,8 @@ from ..utils.attachments import (
 from ..utils.attachment_limits import enforce_event_attachment_budget
 from ..utils.followup_creation import create_followup_event
 from ..utils.prompt_sanitize import fallback_title
-from ..utils.vcs_approval import check_approval_sha_drift, resolve_live_head_sha
+from ..utils.vcs_approval import check_approval_sha_drift, is_already_resolved_non_waiting, resolve_live_head_sha
+from ..utils.vcs_target import build_approval_binding
 
 if TYPE_CHECKING:
     from ..agents.brain import Brain
@@ -744,7 +745,9 @@ class DashboardWSAdapter:
                 head_sha_resolver=resolve_live_head_sha,
             )
             if outcome.kind != "ok":
-                if outcome.kind in ("unauthenticated", "forbidden"):
+                if outcome.kind == "iam_unavailable":
+                    kind = "iam_unavailable"
+                elif outcome.kind in ("unauthenticated", "forbidden"):
                     kind = "iam_unavailable" if getattr(live_user, "iam_degraded", False) is True else "auth_rejected"
                 elif outcome.kind == "auth_rejected" and getattr(live_user, "iam_degraded", False) is True:
                     kind = "iam_unavailable"
@@ -770,6 +773,16 @@ class DashboardWSAdapter:
                 })
             return
 
+        if self._auth_enabled:
+            warm_ok = await warm_approval_target_binding(event)
+            if not warm_ok and not (getattr(live_user, "is_platform_admin", False) or getattr(live_user, "break_glass_eligible", False)):
+                await ws.send_json({
+                    "type": "error",
+                    "kind": "iam_unavailable",
+                    "event_id": event_id,
+                    "message": "IAM binding lookup unavailable",
+                })
+                return
         if not can_approve_event(live_user, event, auth_enabled=self._auth_enabled):
             err_kind = "iam_unavailable" if getattr(live_user, "iam_degraded", False) is True else "auth_rejected"
             logger.warning(
@@ -781,6 +794,15 @@ class DashboardWSAdapter:
                 "kind": err_kind,
                 "event_id": event_id,
                 "message": "IAM service temporarily unavailable" if err_kind == "iam_unavailable" else "Forbidden: User not authorized to approve this event",
+            })
+            return
+
+        if is_already_resolved_non_waiting(event):
+            await ws.send_json({
+                "type": "error",
+                "kind": "not_waiting",
+                "event_id": event_id,
+                "message": f"Event {event_id} is not waiting for approval",
             })
             return
 
@@ -812,13 +834,16 @@ class DashboardWSAdapter:
         raw_fresh_req = getattr(fresh_event, "approval_requested_sha", None)
         fresh_req_sha = raw_fresh_req if isinstance(raw_fresh_req, str) else None
 
+        apv_cat = "git_merge" if mr_sha else None
         stamp_res = self._blackboard.stamp_event(
             event_id,
             _expected_requested_sha=fresh_req_sha,
+            _require_no_pending=True,
             approved_by=clean_by,
             approved_mr_id=mr_id,
             approved_mr_sha=mr_sha,
             approval_requested_sha=None,
+            approved_category=apv_cat,
         )
         stamped = await stamp_res if inspect.isawaitable(stamp_res) else stamp_res
         if stamped is False:
@@ -836,6 +861,8 @@ class DashboardWSAdapter:
         if mr_id and mr_sha:
             thought_msg = f"User approved plan for MR/PR !{mr_id} at HEAD {mr_sha[:8]}."
 
+        fresh_event.approved_category = apv_cat
+        binding = build_approval_binding(fresh_event, live_sha=mr_sha, live_mr_id=mr_id)
         turn = ConversationTurn(
             turn=len(fresh_event.conversation) + 1,
             actor="user",
@@ -845,6 +872,7 @@ class DashboardWSAdapter:
             approved_by=clean_by,
             approved_mr_id=mr_id,
             approved_mr_sha=mr_sha,
+            approval_binding=binding,
         )
         try:
             await self._blackboard.append_turn(event_id, turn)

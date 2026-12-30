@@ -281,6 +281,9 @@ export interface ActiveEvent {
   current_agent?: string | null;
   approval_requested_sha?: string | null;
   pending_approval?: PendingApproval | null;
+  approved_mr_id?: string | null;
+  approved_mr_sha?: string | null;
+  approved_category?: ApprovalCategory | null;
 }
 
 // =============================================================================
@@ -328,6 +331,10 @@ export interface ConversationTurn {
   approval_id?: string;
   approval_options?: ApprovalOption[];
   approval_resolution?: ApprovalResolution;
+  approval_binding?: ApprovalBinding | null;
+  approved_mr_id?: string | null;
+  approved_mr_sha?: string | null;
+  jarvis_intent?: 'stabilization_clear' | 'concern' | null;
 }
 
 export type EventSource = 'aligner' | 'chat' | 'slack' | 'headhunter' | 'timekeeper' | 'jarvis';
@@ -346,6 +353,34 @@ export type ApprovalErrorKind = 'sha_drift' | 'sha_unresolvable' | 'closed' | 's
 
 export type ApprovalEffect = 'approve' | 'steer' | 'reject';
 
+export type ApprovalCategory = 'git_merge' | 'operational' | 'general';
+
+export type ApprovalBindingStatus = 'bound' | 'unbound_merge_risk' | 'target_unreachable' | 'not_applicable';
+
+export interface ApprovalBindingVcs {
+  platform?: string | null;
+  repo?: string | null;
+  mr_id?: string | null;
+  target_url?: string | null;
+  sha?: string | null;
+}
+
+export interface ApprovalBinding {
+  category: ApprovalCategory;
+  binding_status: ApprovalBindingStatus;
+  vcs?: ApprovalBindingVcs | null;
+}
+
+export interface OpsErrorState {
+  eventId?: string;
+  kind: ApprovalErrorKind;
+  message: string;
+  liveSha?: string;
+  approvalRequestedSha?: string;
+  optionId?: string;
+  approvalId?: string;
+}
+
 export interface ApprovalOption {
   id: string;
   label: string;
@@ -356,15 +391,29 @@ export interface ApprovalOption {
 export interface PendingApproval {
   approval_id: string;
   options: ApprovalOption[];
+  summary?: string;
+  requested_sha?: string | null;
+  category?: ApprovalCategory | null;
+  target_url?: string | null;
+  target_platform?: string | null;
+  target_repo?: string | null;
+  target_mr_id?: string | null;
 }
 
 export interface ApprovalResolution {
-  outcome: 'option' | 'write_in' | 'error' | 'closed' | 'superseded';
+  approval_id?: string;
+  outcome: 'option' | 'write_in' | 'error' | 'closed' | 'superseded' | 'expired';
   option_id?: string;
   option_label?: string;
+  effect?: ApprovalEffect;
   write_in_text?: string;
   resolved_at?: number;
   resolved_by?: string;
+  approved_mr_id?: string | null;
+  approved_mr_sha?: string | null;
+  target_url?: string | null;
+  target_repo?: string | null;
+  category?: ApprovalCategory | null;
 }
 
 export interface DecisionPayload {
@@ -394,6 +443,10 @@ export interface EventDocument {
   team_id?: string | null;
   workspace_id?: string | null;
   approval_requested_sha?: string | null;
+  pending_approval?: PendingApproval | null;
+  approved_mr_id?: string | null;
+  approved_mr_sha?: string | null;
+  approved_category?: ApprovalCategory | null;
   closed_at?: number | null;
   doc_version?: number | null;
   followup_from?: string | null;

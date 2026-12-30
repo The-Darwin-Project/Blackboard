@@ -105,11 +105,12 @@ async def run_probe():
         location=os.environ["GCP_LOCATION"],
     )
 
-    model = os.getenv("LLM_MODEL_KG_EXTRACTOR", "gemini-4-hydrogen")
+    model = os.getenv("LLM_MODEL_KG_EXTRACTOR", "gemini-helium")
     print(f"Model: {model}")
     print(f"GCP_PROJECT: {os.environ.get('GCP_PROJECT')}")
 
     from src.agents.archivist import Archivist
+    from src.agents.llm import uses_gemini4_wire_protocol
     archivist = Archivist()
     if not await archivist._ensure_initialized():
         print("ERROR: Archivist init failed (check Qdrant + GCP credentials)")
@@ -153,7 +154,7 @@ async def run_probe():
                 "response_mime_type": "application/json",
                 "response_schema": EXTRACTION_SCHEMA,
             }
-            if "gemini-4" in (model or "").lower():
+            if uses_gemini4_wire_protocol(model):
                 config_kwargs["thinking_config"] = types.ThinkingConfig(thinking_level="LOW")
             response = await client.aio.models.generate_content(
                 model=model,

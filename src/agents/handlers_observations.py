@@ -41,15 +41,16 @@ async def handle_record_observation(
     reason = args.get("reason", "")
     result = await ctx.get_blackboard().record_observation(event_id, name, value, unit, reason=reason)
     note_suffix = " (global timeline skipped for private event)" if result.get("skipped_global") else ""
+    obs_value = f"{value}{(' ' + unit) if unit else ''}"
     turn = ConversationTurn(
         turn=(await ctx.next_turn_number(event_id)),
         actor="brain",
         action="tool_result",
         thoughts=(
-            f"Recorded observation '{name}' = {value}"
-            f"{(' ' + unit) if unit else ''}"
+            f"Recorded observation '{name}' = {obs_value}"
             f" (point #{result['count']}, event age {result['event_age_minutes']}m){note_suffix}"
         ),
+        taskForAgent={"obs_name": name, "obs_value": obs_value},
         waitingFor="record_observation",
         response_parts=response_parts,
     )

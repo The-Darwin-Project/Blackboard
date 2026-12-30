@@ -59,7 +59,7 @@ from redis.exceptions import ResponseError, WatchError
 
 
 from ..utils.jira_context import is_valid_jira_key
-from ..utils.vcs_approval import HEX_SHA_RE
+from ..utils.vcs_approval import HEX_SHA_RE, is_already_resolved_non_waiting
 from ..utils.attachment_limits import enforce_event_attachment_budget, AttachmentValidationError
 from .wip_meta import ActiveEventMeta
 from .archive_models import ColdLookupResult, ColdLookupStatus, TENANT_STAMP_FIELDS
@@ -2288,6 +2288,7 @@ return 1
         event_id: str,
         *,
         _expected_requested_sha: object = _UNSET,
+        _require_no_pending: bool = False,
         max_retries: int = _WATCH_MAX_RETRIES,
         **fields,
     ) -> bool:
@@ -2307,12 +2308,21 @@ return 1
                         await pipe.unwatch()
                         return False
                     event = EventDocument(**json.loads(data))
-                    if fields.get("approved_by") is not None and event.status in (
-                        EventStatus.CLOSED,
-                        EventStatus.RESOLVED,
-                    ):
-                        await pipe.unwatch()
-                        return False
+                    if fields.get("approved_by") is not None:
+                        has_turn_resolution = any(
+                            getattr(t, "approved_by", None) or getattr(t, "approval_resolution", None) is not None
+                            for t in (getattr(event, "conversation", None) or ())
+                        )
+                        if is_already_resolved_non_waiting(event) or (
+                            _require_no_pending
+                            and (
+                                getattr(event, "pending_approval", None) is not None
+                                or bool(getattr(event, "approved_by", None))
+                                or has_turn_resolution
+                            )
+                        ):
+                            await pipe.unwatch()
+                            return False
                     if _expected_requested_sha is not _UNSET and (
                         getattr(event, "approval_requested_sha", None) != _expected_requested_sha
                     ):
@@ -3280,6 +3290,7 @@ return 1
                     event.approved_by = None
                     event.approved_mr_id = None
                     event.approved_mr_sha = None
+                    event.approved_category = None
                     event.approval_requested_sha = approval_requested_sha
                     event.pending_approval = pending_approval
                     swept_turns = sweep_dangling_approvals(event, "superseded")
@@ -3306,6 +3317,7 @@ return 1
             approved_by=None,
             approved_mr_id=None,
             approved_mr_sha=None,
+            approved_category=None,
             approval_requested_sha=None,
         )
 
@@ -3420,23 +3432,27 @@ return 1
                             return ApprovalCommitResult(code="image_too_large", request_turn=req_turn, user_turn=eff_turn, event_doc=event)
 
                     if effect == "approve":
-                        if expected_sha is not None:
+                        if expected_sha:
                             if not approved_mr_sha or expected_sha != approved_mr_sha:
                                 await pipe.unwatch()
                                 return ApprovalCommitResult(code="sha_conflict", request_turn=req_turn, user_turn=eff_turn, event_doc=event)
-                        elif approved_mr_sha and event.approval_requested_sha and event.approval_requested_sha != approved_mr_sha:
+                        elif event.approval_requested_sha and (not approved_mr_sha or event.approval_requested_sha != approved_mr_sha):
                             await pipe.unwatch()
                             return ApprovalCommitResult(code="sha_conflict", request_turn=req_turn, user_turn=eff_turn, event_doc=event)
                         event.approved_by = approved_by
                         event.approved_mr_id = approved_mr_id
                         event.approved_mr_sha = approved_mr_sha
+                        event.approved_category = eff_res.category
                     else:
                         event.approved_by = None
                         event.approved_mr_id = None
                         event.approved_mr_sha = None
+                        event.approved_category = None
 
                     req_turn.pendingApproval = False
                     req_turn.approval_resolution = eff_res
+                    if getattr(eff_turn, "approval_binding", None) is not None:
+                        req_turn.approval_binding = eff_turn.approval_binding
                     event.pending_approval = None
                     event.approval_requested_sha = None
                     event.status = EventStatus.ACTIVE
