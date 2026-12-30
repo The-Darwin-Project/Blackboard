@@ -446,67 +446,39 @@ def _sanitize_attachment_filename(filename: object) -> tuple[str, str]:
 
 def _extract_raw_attachment_markdown(event: object, source: str) -> str:
     """Extract raw unescaped, untruncated markdown from event ConversationTurn objects."""
-    if event is None:
+    if event is None or source != "latest_agent_report":
         return ""
     conversation = getattr(event, "conversation", None) or []
-    if source == "latest_agent_report":
-        by_actor: dict[str, str] = {}
-        last_body = ""
-        for turn in conversation:
-            actor = getattr(turn, "actor", None)
-            action = getattr(turn, "action", None)
-            if not actor or actor in NON_AGENT_ACTORS or actor == "cortex" or action not in ("execute", "plan"):
-                continue
-            for field_name in ("plan", "result", "evidence", "thoughts"):
-                val = getattr(turn, field_name, None)
-                if isinstance(val, str) and val.strip():
-                    existing = by_actor.get(actor)
-                    if existing is not None and len(existing) >= 1000 and len(val) < 200:
-                        break
-                    by_actor[actor] = val
-                    last_body = val
-                    break
-        if not by_actor:
-            return ""
-        deliverables = list(by_actor.items())
-        if len(deliverables) == 1:
-            return deliverables[0][1]
-        joined = "\n\n---\n\n".join(f"<!-- {actor} -->\n{body}" for actor, body in deliverables)
-        if len(joined.encode("utf-8")) > _MAX_ATTACHMENT_BYTES:
-            return last_body
-        return joined
-
-    max_bytes = 2 * _MAX_ATTACHMENT_BYTES
-    sections: list[str] = []
-    total_bytes = 0
+    by_actor: dict[str, str] = {}
+    last_body = ""
     for turn in conversation:
-        actor = getattr(turn, "actor", None) or "unknown"
-        action = getattr(turn, "action", None) or "unknown"
-        if actor in ("system", "brain", "cortex") or action in ("steering", "tool_result"):
+        actor = getattr(turn, "actor", None)
+        action = getattr(turn, "action", None)
+        if not actor or actor in NON_AGENT_ACTORS or actor == "cortex" or action not in ("execute", "plan"):
             continue
-        turn_num = getattr(turn, "turn", 0)
-        plan_val = getattr(turn, "plan", None)
-        result_val = getattr(turn, "result", None)
-        bodies: list[str] = []
         for field_name in ("plan", "result", "evidence", "thoughts"):
             val = getattr(turn, field_name, None)
-            if not (isinstance(val, str) and val.strip()):
-                continue
-            if (
-                field_name == "result"
-                and isinstance(plan_val, str)
-                and plan_val.strip()
-                and (plan_val == result_val or plan_val.startswith(result_val))
-            ):
-                continue
-            bodies.append(val)
-        if bodies:
-            section = f"## Turn {turn_num} ({actor} / {action})\n\n" + "\n\n".join(bodies)
-            sections.append(section)
-            total_bytes += len(section.encode("utf-8")) + 2
-            if total_bytes > max_bytes:
+            if isinstance(val, str) and val.strip():
+                existing = by_actor.get(actor)
+                if existing is not None and len(existing) >= 1000 and len(val) < 200:
+                    combined = f"{existing}\n\n### Follow-up\n\n{val}"
+                    by_actor.pop(actor, None)
+                    by_actor[actor] = combined
+                    last_body = combined
+                else:
+                    by_actor.pop(actor, None)
+                    by_actor[actor] = val
+                    last_body = val
                 break
-    return "\n\n".join(sections)
+    if not by_actor:
+        return ""
+    deliverables = list(by_actor.items())
+    if len(deliverables) == 1:
+        return deliverables[0][1]
+    joined = "\n\n---\n\n".join(f"<!-- {actor} -->\n{body}" for actor, body in deliverables)
+    if len(joined.encode("utf-8")) > _MAX_ATTACHMENT_BYTES:
+        return last_body
+    return joined
 
 
 # ---------------------------------------------------------------------------
@@ -722,7 +694,7 @@ async def _prepare_jira_attachment(
         safe_name, mime_type = _sanitize_attachment_filename(filename)
         if source is None or source == "":
             resolved_source = "content" if (isinstance(content, str) and content.strip()) else "latest_agent_report"
-        elif source in ("content", "latest_agent_report", "event_markdown"):
+        elif source in ("content", "latest_agent_report"):
             resolved_source = source
         else:
             raise ValueError(f"Invalid attachment source: {source!r}")

@@ -481,10 +481,13 @@ class TestRedactAdditionalSecretFormats:
         for raw, expected in cases:
             assert redact_secrets_only(raw) == expected, f"Failed for {raw!r}"
 
-        assert redact_secrets_only("Secret: app-auth") == "Secret: app-auth"
-        assert redact_secrets_only("- **Secret:** app-auth") == "- **Secret:** app-auth"
-        assert redact_secrets_only("token count is 5") == "token count is 5"
+        assert redact_secrets_only("Bearer\nsupersecrettoken99") == "Bearer [redacted-token]"
         assert redact_secrets_only('Bearer\n"key": 1') == 'Bearer\n"key": 1'
+        assert redact_secrets_only("secret: correct-horse-battery-staple") == "secret:[redacted-secret]"
+        assert redact_secrets_only("- **Secret:** correct-horse-battery-staple") == "- **Secret:** [redacted-secret]"
+        assert redact_secrets_only("secretName: app-auth") == "secretName: app-auth"
+        assert redact_secrets_only("secretKeyRef: app-auth") == "secretKeyRef: app-auth"
+        assert redact_secrets_only("token count is 5") == "token count is 5"
 
     def test_repeated_unclosed_begin_is_linear_and_redacts(self):
         import time
@@ -517,7 +520,9 @@ class TestRedactAdditionalSecretFormats:
         for raw, expected in redacted_cases:
             assert redact_secrets_only(raw) == expected, f"Failed for {raw!r}"
 
-        assert redact_secrets_only("Secret: app-auth") == "Secret: app-auth"
-        assert redact_secrets_only("- **Secret:** app-auth") == "- **Secret:** app-auth"
+        assert redact_secrets_only("secret: correct-horse-battery-staple") == "secret:[redacted-secret]"
+        assert redact_secrets_only("- **Secret:** correct-horse-battery-staple") == "- **Secret:** [redacted-secret]"
+        assert redact_secrets_only("secretName: app-auth") == "secretName: app-auth"
+        assert redact_secrets_only("secretKeyRef: app-auth") == "secretKeyRef: app-auth"
         assert redact_secrets_only("token=[redacted-github-token]") == "token=[redacted-github-token]"
         assert redact_secrets_only("token=[redacted-email]") == "token=[redacted-email]"

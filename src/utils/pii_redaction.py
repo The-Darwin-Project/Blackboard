@@ -53,16 +53,13 @@ _ANTHROPIC_KEY_RE = re.compile(r"(?<![A-Za-z0-9_-])sk-ant-[A-Za-z0-9_-]{16,}+(?!
 _STRIPE_KEY_RE = re.compile(r"(?<![A-Za-z0-9_-])sk_(?:live|test)_[A-Za-z0-9]{16,}+(?![A-Za-z0-9_-])")
 _OPENAI_KEY_RE = re.compile(r"(?<![A-Za-z0-9_-])sk-(?:(?:proj|svcacct|admin|None)-[A-Za-z0-9_-]{16,}+|[A-Za-z0-9]{20,}+)(?![A-Za-z0-9_-])")
 _BEARER_TOKEN_RE = re.compile(
-    r"\bBearer[ \t]++(?:\"[A-Za-z0-9\-._~+/!@#$%^&*=]{8,}+\"|'[A-Za-z0-9\-._~+/!@#$%^&*=]{8,}+'|`[A-Za-z0-9\-._~+/!@#$%^&*=]{8,}+`|[A-Za-z0-9\-._~+/!@#$%^&*]{8,}+=*+)",
+    r"\bBearer\s++(?:\"[A-Za-z0-9\-._~+/!@#$%^&*=]{8,}+\"|'[A-Za-z0-9\-._~+/!@#$%^&*=]{8,}+'|`[A-Za-z0-9\-._~+/!@#$%^&*=]{8,}+`|[A-Za-z0-9\-._~+/!@#$%^&*]{8,}+=*+)",
     re.IGNORECASE,
 )
 _BASIC_AUTH_RE = re.compile(
     r"\bBasic[ \t]++(?:\"([A-Za-z0-9+/]{8,}={0,2})\"|'([A-Za-z0-9+/]{8,}={0,2})'|`([A-Za-z0-9+/]{8,}={0,2})`|([A-Za-z0-9+/]{8,}={0,2}))(?![A-Za-z0-9+/=])",
     re.IGNORECASE,
 )
-_K8S_NAME_RE = re.compile(r"^[a-z]{2,20}(?:-[a-z]{2,20}){1,3}$")
-_HEX_ONLY_RE = re.compile(r"^[0-9a-f-]+$")
-_SECRET_KEYWORD_RE = re.compile(r"(?:secret|password|passwd|token|key|pass)", re.IGNORECASE)
 _BASIC_PROSE_RE = re.compile(r"[A-Za-z][a-z]{7,}")
 # Catch-all for "key=value"/"key: value" secrets (api_key, token, secret, password, ...).
 # Codereview finding: `\b` before the keyword failed on SCREAMING_SNAKE_CASE names
@@ -140,17 +137,6 @@ def _redact_token_secrets(text: str) -> str:
         key = m.group(1)
         kq = m.group(2)
         sep = m.group(3)
-        unquoted_val = m.group(7)
-        if (
-            key.lower() == "secret"
-            and (m.start() == 0 or m.string[m.start() - 1] not in ("_", "-"))
-            and ":" in sep
-            and unquoted_val
-            and _K8S_NAME_RE.fullmatch(unquoted_val)
-            and not _HEX_ONLY_RE.fullmatch(unquoted_val)
-            and not _SECRET_KEYWORD_RE.search(unquoted_val)
-        ):
-            return m.group(0)
         if kq:
             return f"{key}{kq}{sep}{kq}[redacted-secret]{kq}"
         if "*" in sep:

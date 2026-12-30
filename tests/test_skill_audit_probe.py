@@ -1260,7 +1260,7 @@ class TestVmer3180Batch2SystemicWaveAndToolPriors:
         attach_props = attach_schema["input_schema"]["properties"]
         assert {"issue_key", "filename", "content", "source"} <= set(attach_props)
         assert attach_schema["input_schema"]["required"] == ["issue_key", "filename"]
-        assert attach_props["source"]["enum"] == ["content", "latest_agent_report", "event_markdown"]
+        assert attach_props["source"]["enum"] == ["content", "latest_agent_report"]
         assert "always/01-function-rules.md" in loader.get_tool_skills("attach_jira_file")
 
         # select_agent: agent_name description scopes explorer read-only and routes Kargo/write to sysadmin.

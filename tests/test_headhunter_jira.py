@@ -1341,7 +1341,7 @@ class TestAttachJiraFileAndSecurity:
             "DB_PASSWORD=super_db_pw_123",
             "URL: https://deploy:hunter2pass@git.example.com/org/repo.git",
             "- **Secret:** actual_secret_value123",
-            "Secret: app-auth",
+            "secretName: app-auth",
             "token count is 5",
             "-----BEGIN RSA PRIVATE KEY-----",
             "MIIEowIBAAKCAQEA0Z3VS5JJcds3xfn/ygWyF8PbnGy0AHB7M",
@@ -1385,7 +1385,7 @@ class TestAttachJiraFileAndSecurity:
         assert "[REDACTED_PRIVATE_KEY]" in uploaded
         assert "[REDACTED]" in uploaded
         assert "- **Secret:** [redacted-secret]" in uploaded
-        assert "Secret: app-auth" in uploaded
+        assert "secretName: app-auth" in uploaded
         assert "token count is 5" in uploaded
         for leaked in (
             "eyJhbGciOiJIUzI1NiJ9.supersecret.payload",
@@ -1520,47 +1520,33 @@ class TestAttachJiraFileAndSecurity:
             assert excluded not in uploaded
 
     @pytest.mark.asyncio
-    async def test_t4_event_markdown_filters_dedups_and_redacts(self, monkeypatch):
-        """T-4/R2-5: event_markdown filters system/steering/tool_result, dedups plan/result, redacts secrets."""
+    async def test_t4_event_markdown_rejected_locally_without_http(self, monkeypatch):
+        """Finding #4: source='event_markdown' is rejected locally with zero outbound HTTP calls."""
         from src.agents.handlers_integration import handle_attach_jira_file
         from src.models import ConversationTurn
 
         _set_jira_env(monkeypatch)
-        plan_text = "Raw <xml attr=\"1\"> & 'text' DB_PASSWORD=super_db_pw_123\n" * 25
         event = _make_jira_event(
             "PROJ-3256",
             conversation=[
-                ConversationTurn(turn=1, actor="system", action="evidence", evidence="NOISE SYSTEM"),
-                ConversationTurn(turn=2, actor="brain", action="steering", thoughts="NOISE STEERING"),
-                ConversationTurn(turn=3, actor="brain", action="tool_result", thoughts="NOISE TOOL RESULT"),
-                ConversationTurn(turn=4, actor="architect", action="plan", plan=plan_text, result=plan_text[:120]),
-                ConversationTurn(turn=5, actor="sysadmin", action="execute", result="Verified <stage> & ready."),
+                ConversationTurn(turn=1, actor="architect", action="plan", plan="Valid report"),
             ],
         )
         ctx = _make_jira_ctx(event=event)
 
         with patch("src.agents.handlers_integration.httpx.AsyncClient") as mock_client_cls:
-            mock_client = AsyncMock()
-            mock_client.post = AsyncMock(return_value=_attachment_ok_resp("1003", "PROJ-3256-event.md"))
-            mock_client_cls.return_value.__aenter__.return_value = mock_client
-
             ret = await handle_attach_jira_file(
                 ctx,
-                "evt-t4-ev",
+                "evt-t4-ev-rej",
                 {"issue_key": "PROJ-3256", "filename": "PROJ-3256-event.md", "source": "event_markdown"},
                 None,
             )
 
         assert ret is True
-        _, raw_bytes, _ = mock_client.post.call_args.kwargs["files"]["file"]
-        uploaded = raw_bytes.decode("utf-8")
-        assert '<xml attr="1">' in uploaded
-        assert "Verified <stage> & ready." in uploaded
-        assert "super_db_pw_123" not in uploaded
-        assert "[redacted-secret]" in uploaded
-        assert uploaded.count("Raw <xml attr=\"1\">") == 25
-        for noise in ("NOISE SYSTEM", "NOISE STEERING", "NOISE TOOL RESULT"):
-            assert noise not in uploaded
+        mock_client_cls.assert_not_called()
+        thoughts = ctx.append_and_broadcast.call_args[0][1].thoughts
+        assert "invalid attachment source" in thoughts.lower()
+        assert "event_markdown" in thoughts
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
@@ -2239,7 +2225,7 @@ class TestRound2JiraRegressionChecks:
         assert "STALE ARCH" not in uploaded
         assert "FINAL ARCH" in uploaded
         assert "SYS LIVE" in uploaded
-        assert uploaded.index("FINAL ARCH") < uploaded.index("SYS LIVE")
+        assert uploaded.index("SYS LIVE") < uploaded.index("FINAL ARCH")
 
         # Overflow fallback (>512KB joined -> uses final synthesis turn alone)
         half_plus = (_MAX_ATTACHMENT_BYTES // 2) + 10_000
@@ -2263,32 +2249,27 @@ class TestRound2JiraRegressionChecks:
         assert uploaded_big == "A" * half_plus
 
     @pytest.mark.asyncio
-    async def test_r2_event_markdown_excludes_brain_cortex_and_short_circuits(self):
-        """R2-HIGH-9/R2-5: event_markdown skips brain/cortex thoughts and stops past 2x max bytes."""
-        from src.agents.handlers_integration import _MAX_ATTACHMENT_BYTES, _extract_raw_attachment_markdown
+    async def test_r2_latest_agent_report_excludes_user_brain_cortex_and_non_report_sources(self):
+        """Finding #4: latest_agent_report excludes user/brain/cortex turns; unknown sources return empty."""
+        from src.agents.handlers_integration import _extract_raw_attachment_markdown
         from src.models import ConversationTurn
 
         evt = _make_jira_event(
             "PROJ-3256",
             conversation=[
-                ConversationTurn(turn=1, actor="brain", action="triage", thoughts="BRAIN NOISE"),
-                ConversationTurn(turn=2, actor="cortex", action="plan", thoughts="CORTEX NOISE"),
-                ConversationTurn(turn=3, actor="architect", action="plan", plan="KEEP ARCH"),
+                ConversationTurn(turn=1, actor="user", action="execute", result="USER CHAT NOISE"),
+                ConversationTurn(turn=2, actor="user", action="approval", thoughts="USER APPROVAL NOISE"),
+                ConversationTurn(turn=3, actor="brain", action="triage", thoughts="BRAIN NOISE"),
+                ConversationTurn(turn=4, actor="cortex", action="plan", thoughts="CORTEX NOISE"),
+                ConversationTurn(turn=5, actor="architect", action="plan", plan="KEEP ARCH"),
             ],
         )
-        out = _extract_raw_attachment_markdown(evt, "event_markdown")
-        assert "KEEP ARCH" in out
-        assert "BRAIN NOISE" not in out
-        assert "CORTEX NOISE" not in out
+        out = _extract_raw_attachment_markdown(evt, "latest_agent_report")
+        assert out == "KEEP ARCH"
+        for noise in ("USER CHAT NOISE", "USER APPROVAL NOISE", "BRAIN NOISE", "CORTEX NOISE"):
+            assert noise not in out
 
-        chunk = "X" * 300_000
-        evt_huge = _make_jira_event(
-            "PROJ-3256",
-            conversation=[ConversationTurn(turn=i, actor="architect", action="plan", plan=chunk) for i in range(1, 7)],
-        )
-        out_huge = _extract_raw_attachment_markdown(evt_huge, "event_markdown")
-        assert out_huge.count("## Turn ") == 4
-        assert len(out_huge.encode("utf-8")) > 2 * _MAX_ATTACHMENT_BYTES
+        assert _extract_raw_attachment_markdown(evt, "event_markdown") == ""
 
     @pytest.mark.asyncio
     async def test_r2_follow_redirects_false_on_get_jira_reporter_and_invalid_args(self, monkeypatch):
@@ -2339,22 +2320,22 @@ class TestRound2JiraRegressionChecks:
             mock_client_cls.assert_not_called()
 
     @pytest.mark.asyncio
-    async def test_bot_fix_substantial_report_protected_and_overflow_uses_most_recent(self, monkeypatch):
-        """Bot-fix: substantial (>=1000-char) report not overwritten by tiny (<200-char) ack; overflow uses last_body."""
+    async def test_bot_fix_substantial_report_retains_followup_and_overflow_uses_most_recent(self, monkeypatch):
+        """Finding #5: >=1000-char report retains newer <200-char follow-up; overflow uses last_body."""
         from src.agents.handlers_integration import _MAX_ATTACHMENT_BYTES, handle_attach_jira_file
         from src.models import ConversationTurn
 
         _set_jira_env(monkeypatch)
         big_report = "# Full Architect Analysis\n" + ("evidence line\n" * 90)
         assert len(big_report) >= 1000
-        tiny_ack = "Done, see above."
-        assert len(tiny_ack) < 200
+        follow_up = "FAILED: post-check error"
+        assert len(follow_up) < 200
 
         evt_ack = _make_jira_event(
             "PROJ-3256",
             conversation=[
                 ConversationTurn(turn=1, actor="architect", action="execute", plan=big_report),
-                ConversationTurn(turn=2, actor="architect", action="execute", result=tiny_ack),
+                ConversationTurn(turn=2, actor="architect", action="execute", result=follow_up),
             ],
         )
         ctx_ack = _make_jira_ctx(event=evt_ack)
@@ -2366,8 +2347,9 @@ class TestRound2JiraRegressionChecks:
                 ctx_ack, "evt-botfix-ack", {"issue_key": "PROJ-3256", "filename": "r.md"}, None,
             ) is True
         uploaded_ack = mock_client.post.call_args.kwargs["files"]["file"][1].decode("utf-8")
-        assert uploaded_ack == big_report
-        assert tiny_ack not in uploaded_ack
+        assert big_report in uploaded_ack
+        assert follow_up in uploaded_ack
+        assert uploaded_ack == f"{big_report}\n\n### Follow-up\n\n{follow_up}"
 
         # Overflow: architect ran first, sysadmin second, architect posted updated >=1000-char report third
         half_plus = (_MAX_ATTACHMENT_BYTES // 2) + 10_000
@@ -2391,6 +2373,27 @@ class TestRound2JiraRegressionChecks:
         uploaded_ov = mock_client.post.call_args.kwargs["files"]["file"][1].decode("utf-8")
         assert uploaded_ov == final_arch
         assert "S" not in uploaded_ov
+
+        # Overflow where most recent update is a <200-char follow-up on architect's earlier report
+        evt_ov_fu = _make_jira_event(
+            "PROJ-3256",
+            conversation=[
+                ConversationTurn(turn=1, actor="architect", action="execute", plan=big_report),
+                ConversationTurn(turn=2, actor="sysadmin", action="execute", result="S" * _MAX_ATTACHMENT_BYTES),
+                ConversationTurn(turn=3, actor="architect", action="execute", result=follow_up),
+            ],
+        )
+        ctx_ov_fu = _make_jira_ctx(event=evt_ov_fu)
+        with patch("src.agents.handlers_integration.httpx.AsyncClient") as mock_client_cls:
+            mock_client = AsyncMock()
+            mock_client.post = AsyncMock(return_value=_attachment_ok_resp("2005", "r.md"))
+            mock_client_cls.return_value.__aenter__.return_value = mock_client
+            assert await handle_attach_jira_file(
+                ctx_ov_fu, "evt-botfix-ov-fu", {"issue_key": "PROJ-3256", "filename": "r.md"}, None,
+            ) is True
+        uploaded_ov_fu = mock_client.post.call_args.kwargs["files"]["file"][1].decode("utf-8")
+        assert uploaded_ov_fu == f"{big_report}\n\n### Follow-up\n\n{follow_up}"
+        assert "S" not in uploaded_ov_fu
 
 
 

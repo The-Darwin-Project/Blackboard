@@ -1100,8 +1100,8 @@ BRAIN_TOOL_SCHEMAS: list[dict] = [
         "name": "attach_jira_file",
         "description": (
             "Upload a UTF-8 text, markdown, or JSON file attachment to a Jira issue. "
-            "Accepts explicit file text, raw unescaped markdown from the latest deliverable "
-            "turn per specialist, or raw unescaped conversation markdown for the event. "
+            "Accepts explicit file text or raw unescaped markdown from the latest deliverable "
+            "turn per specialist. "
             "Scrubs common credential patterns before upload and returns a diagnostic "
             "result if validation or the Jira upload fails."
         ),
@@ -1122,11 +1122,10 @@ BRAIN_TOOL_SCHEMAS: list[dict] = [
                 },
                 "source": {
                     "type": "string",
-                    "enum": ["content", "latest_agent_report", "event_markdown"],
+                    "enum": ["content", "latest_agent_report"],
                     "description": (
-                        "Content source selection: explicit content, raw unescaped markdown "
-                        "from the latest deliverable turn per specialist, or raw unescaped "
-                        "conversation markdown for the event. When omitted, defaults to "
+                        "Content source selection: explicit content or raw unescaped markdown "
+                        "from the latest deliverable turn per specialist. When omitted, defaults to "
                         "'content' when content is non-empty, otherwise 'latest_agent_report'."
                     ),
                 },
