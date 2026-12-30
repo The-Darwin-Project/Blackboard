@@ -237,6 +237,7 @@ _TOOL_TO_BEHAVIOR: dict[str, str] = {
     "fetch_jira_issue": "fetching a Jira issue",
     "comment_jira_issue": "commenting on a Jira issue",
     "transition_jira_issue": "transitioning a Jira issue",
+    "attach_jira_file": "attaching a markdown file to a Jira issue",
     "post_sticky_note": "posting a sticky note",
     "read_sticky_notes": "reading sticky notes",
     "recall_pruned_turns": "recalling pruned conversation turns",

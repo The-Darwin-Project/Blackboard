@@ -453,3 +453,105 @@ class TestRedactAdditionalSecretFormats:
         redact_secrets_only(payload)
         dt = time.perf_counter() - t0
         assert dt < 0.5
+
+    def test_extended_token_prefixes_quoted_bearer_and_markdown_bold(self):
+        from src.utils.pii_redaction import redact_secrets_only
+
+        cases = [
+            ("github_pat" + "_11ABCDEFG0123456789_abcdefghijklmnop", "[redacted-github-token]"),
+            ("github_pat" + "_" + ("a" * 300), "[redacted-github-token]"),
+            ("glrt" + "-abc123DEF456_7890=", "[redacted-gitlab-token]"),
+            ("glrt" + "-" + ("b" * 300), "[redacted-gitlab-token]"),
+            ("gldt" + "-abc123DEF456_7890=", "[redacted-gitlab-token]"),
+            ("glot" + "-abc123DEF456_7890=", "[redacted-gitlab-token]"),
+            ("glpat" + "-abcdef12345678901234=", "[redacted-gitlab-token]"),
+            ("ATATT3x" + "FfGF0123456789abcdefABCDEF_01234", "[redacted-atlassian-token]"),
+            ("ATATT3x" + ("c" * 300), "[redacted-atlassian-token]"),
+            ("ATATT3x" + "FfGF0123:abc+def/0123456789.xy=", "[redacted-atlassian-token]"),
+            ('Authorization: Bearer "supersecretquotedtoken99"', "Authorization: Bearer [redacted-token]"),
+            ("Authorization: Bearer 'singlequotedtoken99'", "Authorization: Bearer [redacted-token]"),
+            ('Authorization: Basic "dXNlcjpwYXNzMTIzNDU2"', "Authorization: Basic [redacted-token]"),
+            ("Bearer `backtickedtoken99`", "Bearer [redacted-token]"),
+            ("- **Token:** `backticked_secret_99`", "- **Token:** [redacted-secret]"),
+            ("`password`: `backticked_pw_99`", "`password`: `[redacted-secret]`"),
+            ('{"clientSecret": "my_client_secret_99"}', '{"clientSecret": "[redacted-secret]"}'),
+            ('{"accessToken": "my_access_token_99"}', '{"accessToken": "[redacted-secret]"}'),
+            ("- **Secret:** actual_secret_value123", "- **Secret:** [redacted-secret]"),
+        ]
+        for raw, expected in cases:
+            assert redact_secrets_only(raw) == expected, f"Failed for {raw!r}"
+
+        assert redact_secrets_only("Bearer\nsupersecrettoken99") == "Bearer [redacted-token]"
+        assert redact_secrets_only('Bearer\n"key": 1') == 'Bearer\n"key": 1'
+        assert redact_secrets_only("secret: correct-horse-battery-staple") == "secret:[redacted-secret]"
+        assert redact_secrets_only("- **Secret:** correct-horse-battery-staple") == "- **Secret:** [redacted-secret]"
+        assert redact_secrets_only("secretName: app-auth") == "secretName: app-auth"
+        assert redact_secrets_only("secretKeyRef: app-auth") == "secretKeyRef: app-auth"
+        assert redact_secrets_only("token count is 5") == "token count is 5"
+
+    def test_repeated_unclosed_begin_is_linear_and_redacts(self):
+        import time
+
+        from src.utils.pii_redaction import redact_secrets_only
+
+        payload = "-----BEGIN PRIVATE KEY-----" * 5_000
+        t0 = time.perf_counter()
+        out = redact_secrets_only(payload)
+        dt = time.perf_counter() - t0
+        assert out == "[REDACTED_PRIVATE_KEY]"
+        assert dt < 0.25, f"redact_secrets_only took {dt:.3f}s on repeated unclosed BEGIN"
+
+    def test_bot_fix_k8s_exemption_punctuation_openshift_gitlab_and_marker_preservation(self):
+        from src.utils.pii_redaction import redact_secrets_only
+
+        redacted_cases = [
+            ("secret: 550e8400-e29b-41d4-a716-446655440000", "secret:[redacted-secret]"),
+            ("client_secret: 550e8400-e29b-41d4-a716-446655440000", "client_secret:[redacted-secret]"),
+            ("db-secret: my-prod-pass-1234", "db-secret:[redacted-secret]"),
+            ("secret: dead-beef-cafe-babe", "secret:[redacted-secret]"),
+            ("password: abc)def?123", "password:[redacted-secret]"),
+            ('"password": "p(a)s[s]?123"', '"password": "[redacted-secret]"'),
+            ("sha256" + "~" + ("A" * 43), "[redacted-openshift-token]"),
+            ("glcbt" + "-abc123DEF456_7890=", "[redacted-gitlab-token]"),
+            ("glptt" + "-abc123DEF456_7890=", "[redacted-gitlab-token]"),
+            ("gloas" + "-abc123DEF456_7890=", "[redacted-gitlab-token]"),
+            ("client-key-data: LS0tLS1CRUdJTiBSU0EgUFJJVkFURSBLRVktLS0tLQ==", "client-key-data:[redacted-secret]"),
+        ]
+        for raw, expected in redacted_cases:
+            assert redact_secrets_only(raw) == expected, f"Failed for {raw!r}"
+
+        assert redact_secrets_only("secret: correct-horse-battery-staple") == "secret:[redacted-secret]"
+        assert redact_secrets_only("- **Secret:** correct-horse-battery-staple") == "- **Secret:** [redacted-secret]"
+        assert redact_secrets_only("secretName: app-auth") == "secretName: app-auth"
+        assert redact_secrets_only("secretKeyRef: app-auth") == "secretKeyRef: app-auth"
+        assert redact_secrets_only("token=[redacted-github-token]") == "token=[redacted-github-token]"
+        assert redact_secrets_only("token=[redacted-email]") == "token=[redacted-email]"
+
+    @pytest.mark.parametrize(
+        "payload",
+        [
+            "secret={password=myrealsecret123}",
+            "secret=(password=myrealsecret123)",
+            "secret=[password=myrealsecret123]",
+            'secret={"password":"myrealsecret123"}',
+            "secret: [token:myrealsecret123]",
+            "authorization=outer(token=myrealsecret123)",
+        ],
+    )
+    def test_f2_nested_key_value_secrets_redacted(self, payload):
+        assert "myrealsecret123" not in redact_secrets_only(payload)
+        assert "myrealsecret123" not in redact_pii(payload)
+
+    def test_f2_password_with_inner_parens_still_redacted(self):
+        assert redact_secrets_only("password: abc(def)123") == "password:[redacted-secret]"
+        assert redact_pii("password: abc(def)123") == "password:[redacted-secret]"
+
+    def test_f1_quoted_key_after_bearer_or_basic_not_consumed_as_token(self):
+        assert redact_secrets_only('Bearer\n"password": "myrealsecret123"') == 'Bearer\n"password": "[redacted-secret]"'
+        assert redact_secrets_only('Basic "password": "myrealsecret123"') == 'Basic "password": "[redacted-secret]"'
+        assert redact_secrets_only('Bearer "secret_key"="myrealsecret123"') == 'Bearer "secret_key"="[redacted-secret]"'
+        assert redact_secrets_only('Authorization: Bearer "supersecretquotedtoken99"') == "Authorization: Bearer [redacted-token]"
+
+    def test_f10_container_delimited_unquoted_values_not_consumed(self):
+        assert redact_secrets_only("clientSecret: {abcdefghij}") == "clientSecret: {abcdefghij}"
+        assert redact_secrets_only("clientSecret: (abcdefghij)") == "clientSecret: (abcdefghij)"

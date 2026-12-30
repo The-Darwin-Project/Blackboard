@@ -600,6 +600,9 @@ def _make_ctx() -> MagicMock:
     ctx = MagicMock()
     ctx.next_turn_number = AsyncMock(return_value=1)
     ctx.append_and_broadcast = AsyncMock(return_value=1)
+    bb = MagicMock()
+    bb.get_event = AsyncMock(return_value=None)
+    ctx.get_blackboard.return_value = bb
     return ctx
 
 
@@ -1051,5 +1054,1562 @@ class TestBrainPlanToolChoiceAndAnalysisReuse:
         state = await jira_head._get_issue_state("VMER-2452")
         assert state["phase"] == "analyzed"
         assert state["analysis"] == "Fresh analysis"
+
+
+# =========================================================================
+# Jira Markdown Attachments, Skill Cap, Validation & Close Order (Phase 3)
+# =========================================================================
+
+def _make_jira_event(issue_key: str = "PROJ-3256", conversation=None, subject_type: str = "jira"):
+    """Build a minimal EventDocument-like namespace bound to a Jira issue key."""
+    from types import SimpleNamespace
+
+    evidence = SimpleNamespace(jira_context={"issue_key": issue_key}) if issue_key else SimpleNamespace(jira_context={})
+    return SimpleNamespace(
+        subject_type=subject_type,
+        event=SimpleNamespace(evidence=evidence),
+        conversation=list(conversation or []),
+    )
+
+
+def _make_jira_ctx(event=None) -> MagicMock:
+    """Build a ToolContext mock with an in-memory blackboard event lookup."""
+    ctx = _make_ctx()
+    bb = MagicMock()
+    bb.get_event = AsyncMock(return_value=event)
+    ctx.get_blackboard = MagicMock(return_value=bb)
+    return ctx
+
+
+def _set_jira_env(monkeypatch, url: str = "https://jira.example.com") -> None:
+    monkeypatch.setenv("JIRA_URL", url)
+    monkeypatch.setenv("JIRA_EMAIL", "bot@example.com")
+    monkeypatch.setenv("JIRA_API_TOKEN", "test-token")
+    monkeypatch.delenv("JIRA_ALLOWED_HOSTS", raising=False)
+
+
+def _attachment_ok_resp(att_id: str = "10001", filename: str = "report.md", status: int = 200) -> MagicMock:
+    payload = [{"id": att_id, "filename": filename}]
+    resp = MagicMock(status_code=status, text=json.dumps(payload))
+    resp.json = MagicMock(return_value=payload)
+    return resp
+
+
+class TestHeadhunterJiraSkillCap:
+    """T-1 & T-2 + SEC-3/SEC-PRE/C4-4/C1-9 for HeadhunterJira."""
+
+    @pytest.mark.asyncio
+    async def test_t1_accepts_and_caches_18kb_skill(self, jira_head):
+        """T-1: An 18,000-char skill is accepted and cached without refetch."""
+        skill_body = "# Grooming Skill\n" + ("x" * (18_000 - len("# Grooming Skill\n")))
+        assert len(skill_body) == 18_000
+        jira_head._skill_urls = {"darwin_groom": "https://example.com/groom.md"}
+
+        mock_resp = MagicMock(status_code=200, text=skill_body)
+        with patch("src.agents.headhunter_jira.httpx.AsyncClient") as mock_client_cls:
+            mock_client = AsyncMock()
+            mock_client.get = AsyncMock(return_value=mock_resp)
+            mock_client_cls.return_value.__aenter__.return_value = mock_client
+
+            first = await jira_head._fetch_skill("darwin_groom")
+            second = await jira_head._fetch_skill("darwin_groom")
+
+        assert first == skill_body
+        assert second == skill_body
+        assert jira_head._skill_cache["darwin_groom"]["content"] == skill_body
+        mock_client.get.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    async def test_t2_oversized_skill_returns_none_without_poisoning_cache(self, jira_head):
+        """T-2: >20480-char skill returns None, never caches BA prompt, and allows later valid fetch."""
+        oversized = "# Too Big\n" + ("y" * 20_481)
+        valid = "# Valid Skill\n" + ("z" * 18_000)
+        assert len(oversized) > 20_480
+        jira_head._skill_urls = {"darwin_groom": "https://example.com/groom.md"}
+
+        resp_big = MagicMock(status_code=200, text=oversized)
+        resp_ok = MagicMock(status_code=200, text=valid)
+
+        with patch("src.agents.headhunter_jira.httpx.AsyncClient") as mock_client_cls:
+            mock_client = AsyncMock()
+            mock_client.get = AsyncMock(side_effect=[resp_big, resp_ok])
+            mock_client_cls.return_value.__aenter__.return_value = mock_client
+
+            first = await jira_head._fetch_skill("darwin_groom")
+            assert first is None
+            assert "darwin_groom" not in jira_head._skill_cache
+
+            second = await jira_head._fetch_skill("darwin_groom")
+            assert second == valid
+            assert jira_head._skill_cache["darwin_groom"]["content"] == valid
+            assert mock_client.get.await_count == 2
+
+    @pytest.mark.asyncio
+    async def test_skill_cap_exact_boundary_via_resolve_system_prompt(self, jira_head):
+        """Exact 20,480-char boundary passes via _resolve_system_prompt; 20,481 falls back."""
+        from src.agents.headhunter_jira import BUSINESS_ANALYST_SYSTEM_PROMPT
+
+        exact = "a" * 20_480
+        over = "b" * 20_481
+        jira_head._skill_urls = {"darwin_groom": "https://example.com/groom.md"}
+        issue = _make_issue(labels=["darwin", "darwin_groom"])
+
+        with patch("src.agents.headhunter_jira.httpx.AsyncClient") as mock_client_cls:
+            mock_client = AsyncMock()
+            mock_client.get = AsyncMock(return_value=MagicMock(status_code=200, text=exact))
+            mock_client_cls.return_value.__aenter__.return_value = mock_client
+            assert await jira_head._resolve_system_prompt(issue) == exact
+
+        jira_head._skill_cache.clear()
+        with patch("src.agents.headhunter_jira.httpx.AsyncClient") as mock_client_cls:
+            mock_client = AsyncMock()
+            mock_client.get = AsyncMock(return_value=MagicMock(status_code=200, text=over))
+            mock_client_cls.return_value.__aenter__.return_value = mock_client
+            assert await jira_head._resolve_system_prompt(issue) == BUSINESS_ANALYST_SYSTEM_PROMPT
+
+    @pytest.mark.asyncio
+    async def test_fetch_skill_tls_no_redirect_untrusted_token_and_stale_cache(self, jira_head, monkeypatch, tmp_path):
+        """R2-HIGH-5/C4-R2-5/C4-R2-6: HTTPS-only, fail-closed GITLAB_HOST, TLS CA, HTML/error stale cache & 60s cooldown."""
+        import time
+
+        import httpx
+
+        from src.utils.tls import resolve_ca_bundle
+
+        token_file = tmp_path / "gl_token"
+        token_file.write_text("glpat" + "-secret-token-value", encoding="utf-8")
+        monkeypatch.setenv("GITLAB_TOKEN_PATH", str(token_file))
+
+        # Fail closed when GITLAB_HOST is unset (even if hostname contains 'gitlab')
+        monkeypatch.delenv("GITLAB_HOST", raising=False)
+        assert jira_head._is_trusted_gitlab_url("https://gitlab.evil.com/org/repo/-/raw/main/s.md") is False
+        assert jira_head._is_trusted_gitlab_url("http://gitlab.internal.example/org/repo/-/raw/main/s.md") is False
+
+        # Reject non-HTTPS skill URL without making outbound call
+        jira_head._skill_urls = {"darwin_http": "http://example.com/skill.md"}
+        with patch("src.agents.headhunter_jira.httpx.AsyncClient") as mock_client_cls:
+            assert await jira_head._fetch_skill("darwin_http") is None
+            mock_client_cls.assert_not_called()
+
+        # Exact GITLAB_HOST match sends PRIVATE-TOKEN and rewrites to API URL
+        monkeypatch.setenv("GITLAB_HOST", "gitlab.internal.example")
+        trusted_url = "https://gitlab.internal.example/org/repo/-/raw/main/skill.md"
+        assert jira_head._is_trusted_gitlab_url(trusted_url) is True
+        assert jira_head._is_trusted_gitlab_url("https://evil.com/gitlab/skill.md") is False
+        jira_head._skill_urls = {"darwin_gl": trusted_url}
+        with patch("src.agents.headhunter_jira.httpx.AsyncClient") as mock_client_cls:
+            mock_client = AsyncMock()
+            mock_client.get = AsyncMock(return_value=MagicMock(status_code=200, text="# GL"))
+            mock_client_cls.return_value.__aenter__.return_value = mock_client
+            assert await jira_head._fetch_skill("darwin_gl") == "# GL"
+        assert mock_client.get.call_args.kwargs["headers"]["PRIVATE-TOKEN"] == "glpat" + "-secret-token-value"
+        assert "/api/v4/projects/" in mock_client.get.call_args.args[0]
+
+        # Untrusted URL gets no PRIVATE-TOKEN, uses resolve_ca_bundle() and follow_redirects=False
+        evil_url = "https://evil.com/gitlab/skill.md"
+        jira_head._skill_urls = {"darwin_groom": evil_url}
+        with patch("src.agents.headhunter_jira.httpx.AsyncClient") as mock_client_cls:
+            mock_client = AsyncMock()
+            mock_client.get = AsyncMock(return_value=MagicMock(status_code=200, text="# OK"))
+            mock_client_cls.return_value.__aenter__.return_value = mock_client
+            result = await jira_head._fetch_skill("darwin_groom")
+
+        assert result == "# OK"
+        client_kwargs = mock_client_cls.call_args.kwargs
+        assert client_kwargs["verify"] == resolve_ca_bundle()
+        assert client_kwargs["verify"] is not False
+        assert client_kwargs["follow_redirects"] is False
+        assert "PRIVATE-TOKEN" not in mock_client.get.call_args.kwargs["headers"]
+
+        # GITLAB_SSL_VERIFY=false raises ValueError (not swallowed)
+        monkeypatch.setenv("GITLAB_SSL_VERIFY", "false")
+        jira_head._skill_cache.clear()
+        jira_head._skill_fail_ts.clear()
+        with pytest.raises(ValueError):
+            await jira_head._fetch_skill("darwin_groom")
+        monkeypatch.delenv("GITLAB_SSL_VERIFY", raising=False)
+
+        # HTML-200 falls through to 1h stale cache
+        jira_head._skill_cache["darwin_groom"] = {"content": "# Cached", "ts": time.time() - 600}
+        jira_head._skill_fail_ts.clear()
+        with patch("src.agents.headhunter_jira.httpx.AsyncClient") as mock_client_cls:
+            mock_client = AsyncMock()
+            mock_client.get = AsyncMock(return_value=MagicMock(status_code=200, text="<!DOCTYPE html>login"))
+            mock_client_cls.return_value.__aenter__.return_value = mock_client
+            assert await jira_head._fetch_skill("darwin_groom") == "# Cached"
+
+        # 60s failure cooldown skips second outbound call
+        with patch("src.agents.headhunter_jira.httpx.AsyncClient") as mock_client_cls:
+            assert await jira_head._fetch_skill("darwin_groom") == "# Cached"
+            mock_client_cls.assert_not_called()
+
+        # ConnectError falls back to stale cache; expired stale cache (>=3600s) returns None
+        jira_head._skill_fail_ts.clear()
+        with patch("src.agents.headhunter_jira.httpx.AsyncClient") as mock_client_cls:
+            mock_client = AsyncMock()
+            mock_client.get = AsyncMock(side_effect=httpx.ConnectError("down"))
+            mock_client_cls.return_value.__aenter__.return_value = mock_client
+            assert await jira_head._fetch_skill("darwin_groom") == "# Cached"
+
+        jira_head._skill_cache["darwin_groom"] = {"content": "# TooOld", "ts": time.time() - 3601}
+        jira_head._skill_fail_ts.clear()
+        with patch("src.agents.headhunter_jira.httpx.AsyncClient") as mock_client_cls:
+            mock_client = AsyncMock()
+            mock_client.get = AsyncMock(return_value=MagicMock(status_code=500, text="Server Error"))
+            mock_client_cls.return_value.__aenter__.return_value = mock_client
+            assert await jira_head._fetch_skill("darwin_groom") is None
+
+    @pytest.mark.asyncio
+    async def test_post_comment_defangs_concrete_sentinels_and_preserves_placeholders(self, jira_head):
+        """R2-HIGH-6/C1-R2-3: Pre+post-ADF defanging scrubs concrete/escaped/unbracketed sentinels, preserves safe placeholders."""
+        from src.agents.headhunter_jira import _defang_planning_sentinels
+
+        raw_body = "\n\n".join([
+            "[DARWIN-AUTO-CLOSE: Obsolete]",
+            "[DARWIN\\-AUTO-CLOSE: Obsolete]",
+            "[DARWIN-CLOSE-PARENT: PROJ-1 | Done]",
+            "[DARWIN-STORY-POINTS: 5]",
+            "DARWIN-STORY-POINTS: 5",
+            "[DARWIN_GROOM_PLAN_READY]",
+            "[DARWIN-AUTO-CLOSE: <RESOLUTION_NAME>]",
+            "[DARWIN-CLOSE-PARENT: <ISSUE_KEY> | <RESOLUTION_NAME>]",
+            "[DARWIN-STORY-POINTS: <SP_NUM>]",
+            "[DARWIN-AUTO-CLOSE:...]",
+        ])
+        defanged = _defang_planning_sentinels(raw_body)
+        assert "DARWIN_DEFANGED_AUTO-CLOSE: Obsolete" in defanged
+        assert "DARWIN_DEFANGED_CLOSE-PARENT: PROJ-1 | Done" in defanged
+        assert "DARWIN_DEFANGED_STORY-POINTS: 5" in defanged
+        assert "[DARWIN-AUTO-CLOSE: <RESOLUTION_NAME>]" in defanged
+        assert "[DARWIN-CLOSE-PARENT: <ISSUE_KEY> | <RESOLUTION_NAME>]" in defanged
+        assert "[DARWIN-STORY-POINTS: <SP_NUM>]" in defanged
+
+        mock_resp = MagicMock()
+        mock_resp.json = MagicMock(return_value={"id": "c-defang"})
+        with patch.object(jira_head, "_post", new_callable=AsyncMock, return_value=mock_resp) as mock_post:
+            cid = await jira_head.post_comment("PROJ-99", raw_body)
+
+        assert cid == "c-defang"
+        posted_text = json.dumps(mock_post.call_args.args[1])
+        assert "DARWIN-AUTO-CLOSE: Obsolete" not in posted_text
+        assert "DARWIN-CLOSE-PARENT: PROJ-1 | Done" not in posted_text
+        assert "DARWIN-STORY-POINTS: 5" not in posted_text
+        assert "DARWIN_DEFANGED_AUTO-CLOSE: Obsolete" in posted_text
+        assert "DARWIN_DEFANGED_CLOSE-PARENT: PROJ-1 | Done" in posted_text
+        assert "DARWIN_DEFANGED_STORY-POINTS: 5" in posted_text
+        assert "[DARWIN_GROOM_PLAN_READY]" in posted_text
+        assert "[DARWIN-AUTO-CLOSE: <RESOLUTION_NAME>]" in posted_text
+        assert "[DARWIN-CLOSE-PARENT: <ISSUE_KEY> | <RESOLUTION_NAME>]" in posted_text
+        assert "[DARWIN-STORY-POINTS: <SP_NUM>]" in posted_text
+        assert "[DARWIN-AUTO-CLOSE:...]" in posted_text
+
+
+class TestAttachJiraFileAndSecurity:
+    """T-3..T-6 + Security R2 / Wave 1 invariants for attach_jira_file."""
+
+    @pytest.mark.asyncio
+    async def test_t3_explicit_content_multipart_headers_and_secret_redaction(self, monkeypatch):
+        """T-3: Multipart POST omits Content-Type, sets X-Atlassian-Token: no-check, redacts secrets."""
+        from src.agents.handlers_integration import handle_attach_jira_file
+
+        _set_jira_env(monkeypatch)
+        ctx = _make_jira_ctx(event=_make_jira_event("PROJ-3232"))
+        gl_tok = "glpat" + "-AbCdEf12345678901234"
+        glrt_tok = "glrt" + "-abc123DEF456_7890"
+        ghp_tok = "ghp" + "_1234567890abcdefghijklmnopqrstuvwxyz"
+        ghfg_tok = "github_pat" + "_11ABCDEFG0123456789_abcdefghijklmnop"
+        slack_tok = "xoxb" + "-1234567890-1234567890-AbCdEfGhIj"
+        aws_tok = "AKIA" + "IOSFODNN7EXAMPLE"
+        gcp_tok = "AIza" + "SyD-1234567890abcdefghijklmnopqrstu"
+        atl_tok = "ATATT3x" + "FfGF0123456789abcdefABCDEF_01234"
+        secret_md = "\n".join([
+            "# Triage Report",
+            "Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.supersecret.payload",
+            'Authorization: Bearer "quotedbearertoken99"',
+            "Authorization: Basic dXNlcjpzdXBlcnNlY3JldHBhc3M=",
+            "Standalone Bearer standalonetoken99",
+            f"GitLab: {gl_tok}=",
+            f"GitLabRunner: {glrt_tok}=",
+            f"GitHub: {ghp_tok}",
+            f"GitHubFG: {ghfg_tok}",
+            f"Slack: {slack_tok}",
+            f"AWS: {aws_tok}",
+            f"Google: {gcp_tok}",
+            f"Atlassian: {atl_tok}",
+            '{"api_key": "my_json_key_99999"}',
+            "JIRA_API_TOKEN=super_jira_tok_123",
+            "DB_PASSWORD=super_db_pw_123",
+            "URL: https://deploy:hunter2pass@git.example.com/org/repo.git",
+            "- **Secret:** actual_secret_value123",
+            "secretName: app-auth",
+            "token count is 5",
+            "-----BEGIN RSA PRIVATE KEY-----",
+            "MIIEowIBAAKCAQEA0Z3VS5JJcds3xfn/ygWyF8PbnGy0AHB7M",
+            "-----END RSA PRIVATE KEY-----",
+        ])
+
+        mock_resp = _attachment_ok_resp("1001", "PROJ-3232-darwin-triage.md", status=201)
+        with patch("src.agents.handlers_integration.httpx.AsyncClient") as mock_client_cls:
+            mock_client = AsyncMock()
+            mock_client.post = AsyncMock(return_value=mock_resp)
+            mock_client_cls.return_value.__aenter__.return_value = mock_client
+
+            ret = await handle_attach_jira_file(
+                ctx,
+                "evt-t3",
+                {
+                    "issue_key": "PROJ-3232",
+                    "filename": "PROJ-3232-darwin-triage.md",
+                    "content": secret_md,
+                    "source": "content",
+                },
+                None,
+            )
+
+        assert ret is True
+        assert mock_client_cls.call_args.kwargs["follow_redirects"] is False
+        mock_client.post.assert_awaited_once()
+        call = mock_client.post.call_args
+        assert call.args[0] == "https://jira.example.com/rest/api/3/issue/PROJ-3232/attachments"
+
+        headers = call.kwargs["headers"]
+        assert headers.get("X-Atlassian-Token") == "no-check"
+        assert headers.get("Authorization", "").startswith("Basic ")
+        assert all(k.lower() != "content-type" for k in headers), f"Unexpected Content-Type header: {headers}"
+
+        filename, raw_bytes, mime_type = call.kwargs["files"]["file"]
+        assert filename == "PROJ-3232-darwin-triage.md"
+        assert mime_type == "text/markdown; charset=utf-8"
+        uploaded = raw_bytes.decode("utf-8")
+        assert "[redacted-" in uploaded
+        assert "[REDACTED_PRIVATE_KEY]" in uploaded
+        assert "[REDACTED]" in uploaded
+        assert "- **Secret:** [redacted-secret]" in uploaded
+        assert "secretName: app-auth" in uploaded
+        assert "token count is 5" in uploaded
+        for leaked in (
+            "eyJhbGciOiJIUzI1NiJ9.supersecret.payload",
+            "quotedbearertoken99",
+            "dXNlcjpzdXBlcnNlY3JldHBhc3M=",
+            "standalonetoken99",
+            gl_tok,
+            glrt_tok,
+            ghp_tok,
+            ghfg_tok,
+            slack_tok,
+            aws_tok,
+            gcp_tok,
+            atl_tok,
+            "my_json_key_99999",
+            "super_jira_tok_123",
+            "super_db_pw_123",
+            "hunter2pass",
+            "actual_secret_value123",
+            "MIIEowIBAAKCAQEA0Z3VS5JJcds3xfn/ygWyF8PbnGy0AHB7M",
+        ):
+            assert leaked not in uploaded, f"Secret leaked in attachment: {leaked}"
+
+    @pytest.mark.asyncio
+    async def test_t3_comment_jira_issue_redacts_secrets_before_posting(self, monkeypatch):
+        """SEC-1/C1-7: comment_jira_issue scrubs secrets via redact_secrets_only before ADF conversion."""
+        from src.agents.handlers_integration import handle_comment_jira_issue
+
+        _set_jira_env(monkeypatch)
+        ctx = _make_jira_ctx(event=_make_jira_event("PROJ-3232"))
+        gl_tok = "glpat" + "-AbCdEf12345678901234"
+        with patch("src.agents.handlers_integration.httpx.AsyncClient") as mock_client_cls:
+            mock_client = AsyncMock()
+            mock_client.post = AsyncMock(return_value=MagicMock(status_code=201))
+            mock_client_cls.return_value.__aenter__.return_value = mock_client
+
+            ret = await handle_comment_jira_issue(
+                ctx,
+                "evt-t3-comment",
+                {
+                    "issue_key": "PROJ-3232",
+                    "comment": f"Found token {gl_tok}= and - **Secret:** actual_secret_value123",
+                },
+                None,
+            )
+
+        assert ret is True
+        adf_text = json.dumps(mock_client.post.call_args.kwargs["json"])
+        assert gl_tok not in adf_text
+        assert "actual_secret_value123" not in adf_text
+        assert "[redacted-gitlab-token]" in adf_text
+        assert "[redacted-secret]" in adf_text
+
+    def test_t3_redact_secrets_linear_bounded_and_actually_redacts(self):
+        """SEC-1/C1-3: redact_secrets_only redacts every pathological 100KB payload in CI-stable linear time."""
+        import time
+
+        from src.utils import redact_secrets_only
+
+        size = 100_000
+        cases = [
+            (("Authorization: Bearer " + ("A" * (size - 32)))[:size], "Bearer [redacted-token]"),
+            (("-----BEGIN PRIVATE KEY-----\n" + ("M" * (size - 40)))[:size], "[REDACTED_PRIVATE_KEY]"),
+            ((("token=" + ("a" * 120) + " ") * 800)[:size], "[redacted-secret]"),
+            ((("password=" + ("p" * 64) + "\n") * 1400)[:size], "[redacted-secret]"),
+        ]
+        for payload, expected_marker in cases:
+            start = time.perf_counter()
+            redacted = redact_secrets_only(payload)
+            elapsed = time.perf_counter() - start
+            assert expected_marker in redacted
+            assert elapsed < 0.25, f"redact_secrets_only took {elapsed:.3f}s (>0.25s) on {len(payload)} bytes"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("source_arg", [None, "latest_agent_report"])
+    async def test_t4_latest_agent_report_preserves_multi_specialist_and_filters_noise(self, monkeypatch, source_arg):
+        """T-4/R1-3: latest_agent_report preserves architect + sysadmin deliverables, excludes brain/cortex/user/tool_result."""
+        from src.agents.handlers_integration import handle_attach_jira_file
+        from src.models import ConversationTurn
+
+        _set_jira_env(monkeypatch)
+        gl_tok = "glpat" + "-AbCdEf12345678901234"
+        architect_md = (
+            "# Architect Triage\n\n"
+            f"Check <tag> & \"quotes\" & 'single' with {gl_tok}=.\n\n"
+            "```python\n"
+            "if a < 1 and b > 0:\n"
+            "    print('ok & done')\n"
+            "```\n\n"
+            + ("Detailed evidence line with <angle> & \"data\".\n" * 40)
+        )
+        sysadmin_md = "## Sysadmin Live Check\nStage healthy <v4.18>."
+        event = _make_jira_event(
+            "PROJ-3256",
+            conversation=[
+                ConversationTurn(turn=1, actor="brain", action="execute", result="WRONG BRAIN TURN"),
+                ConversationTurn(turn=2, actor="cortex", action="execute", result="WRONG CORTEX TURN"),
+                ConversationTurn(turn=3, actor="architect", action="tool_result", result="WRONG TOOL RESULT TURN"),
+                ConversationTurn(turn=4, actor="architect", action="execute", plan=architect_md),
+                ConversationTurn(turn=5, actor="sysadmin", action="execute", result=sysadmin_md),
+                ConversationTurn(turn=6, actor="user", action="execute", result="WRONG USER TURN"),
+            ],
+        )
+        ctx = _make_jira_ctx(event=event)
+        args = {"issue_key": "PROJ-3256", "filename": "PROJ-3256-darwin-triage.md"}
+        if source_arg is not None:
+            args["source"] = source_arg
+
+        with patch("src.agents.handlers_integration.httpx.AsyncClient") as mock_client_cls:
+            mock_client = AsyncMock()
+            mock_client.post = AsyncMock(return_value=_attachment_ok_resp("1002", "PROJ-3256-darwin-triage.md"))
+            mock_client_cls.return_value.__aenter__.return_value = mock_client
+
+            ret = await handle_attach_jira_file(ctx, "evt-t4", args, None)
+
+        assert ret is True
+        _, raw_bytes, _ = mock_client.post.call_args.kwargs["files"]["file"]
+        uploaded = raw_bytes.decode("utf-8")
+        assert "<tag>" in uploaded
+        assert "a < 1 and b > 0:" in uploaded
+        assert "<!-- architect (turn 4) -->" in uploaded
+        assert "<!-- sysadmin (turn 5) -->" in uploaded
+        assert "Stage healthy <v4.18>." in uploaded
+        assert "[redacted-gitlab-token]" in uploaded
+        assert gl_tok not in uploaded
+        assert "&lt;" not in uploaded
+        assert "&gt;" not in uploaded
+        assert "&amp;" not in uploaded
+        assert "&quot;" not in uploaded
+        assert len(uploaded) > 1000
+        for excluded in ("WRONG BRAIN TURN", "WRONG CORTEX TURN", "WRONG TOOL RESULT TURN", "WRONG USER TURN"):
+            assert excluded not in uploaded
+
+    @pytest.mark.asyncio
+    async def test_t4_event_markdown_rejected_locally_without_http(self, monkeypatch):
+        """Finding #4: source='event_markdown' is rejected locally with zero outbound HTTP calls."""
+        from src.agents.handlers_integration import handle_attach_jira_file
+        from src.models import ConversationTurn
+
+        _set_jira_env(monkeypatch)
+        event = _make_jira_event(
+            "PROJ-3256",
+            conversation=[
+                ConversationTurn(turn=1, actor="architect", action="plan", plan="Valid report"),
+            ],
+        )
+        ctx = _make_jira_ctx(event=event)
+
+        with patch("src.agents.handlers_integration.httpx.AsyncClient") as mock_client_cls:
+            ret = await handle_attach_jira_file(
+                ctx,
+                "evt-t4-ev-rej",
+                {"issue_key": "PROJ-3256", "filename": "PROJ-3256-event.md", "source": "event_markdown"},
+                None,
+            )
+
+        assert ret is True
+        mock_client_cls.assert_not_called()
+        thoughts = ctx.append_and_broadcast.call_args[0][1].thoughts
+        assert "invalid attachment source" in thoughts.lower()
+        assert "event_markdown" in thoughts
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "issue_key,filename,content,source,jira_url,expected_err_substr",
+        [
+            ("../PROJ-1", "report.md", "ok", "content", "https://jira.example.com", "invalid jira issue key"),
+            ("PROJ 1", "report.md", "ok", "content", "https://jira.example.com", "invalid jira issue key"),
+            ("PROJ-1/comment", "report.md", "ok", "content", "https://jira.example.com", "invalid jira issue key"),
+            ("PROJ-1\r\nX-Injected: 1", "report.md", "ok", "content", "https://jira.example.com", "invalid jira issue key"),
+            ("PROJ-１２３", "report.md", "ok", "content", "https://jira.example.com", "invalid jira issue key"),
+            ("", "report.md", "ok", "content", "https://jira.example.com", "invalid jira issue key"),
+            ("PROJ-1", "../secret.md", "ok", "content", "https://jira.example.com", "invalid filename"),
+            ("PROJ-1", "sub/report.md", "ok", "content", "https://jira.example.com", "invalid filename"),
+            ("PROJ-1", "sub\\report.md", "ok", "content", "https://jira.example.com", "invalid filename"),
+            ("PROJ-1", "bad\x00name.md", "ok", "content", "https://jira.example.com", "invalid filename"),
+            ("PROJ-1", 'bad"name.md', "ok", "content", "https://jira.example.com", "invalid filename"),
+            ("PROJ-1", "bad;name.md", "ok", "content", "https://jira.example.com", "invalid filename"),
+            ("PROJ-1", "bad\u0085name.md", "ok", "content", "https://jira.example.com", "invalid filename"),
+            ("PROJ-1", "", "ok", "content", "https://jira.example.com", "invalid filename"),
+            ("PROJ-1", ("a" * 253) + ".md", "ok", "content", "https://jira.example.com", "invalid filename"),
+            ("PROJ-1", "script.py", "ok", "content", "https://jira.example.com", "invalid filename extension"),
+            ("PROJ-1", "report.html", "ok", "content", "https://jira.example.com", "invalid filename extension"),
+            ("PROJ-1", "noext", "ok", "content", "https://jira.example.com", "invalid filename extension"),
+            ("PROJ-1", "report.md", "", "content", "https://jira.example.com", "content is empty"),
+            ("PROJ-1", "report.md", "   \n\t", "content", "https://jira.example.com", "content is empty"),
+            ("PROJ-1", "report.md", "ok", "bogus", "https://jira.example.com", "invalid attachment source"),
+            ("PROJ-1", "report.md", "é" * (260 * 1024), "content", "https://jira.example.com", "exceeds maximum"),
+            ("PROJ-1", "report.md", "x" * (2 * 512 * 1024 + 1), "content", "https://jira.example.com", "pre-redaction size"),
+            ("PROJ-1", "report.md", "token=12345678 " * 33_000, "content", "https://jira.example.com", "exceeds maximum"),
+            ("PROJ-1", "report.md", "ok", "content", "http://jira.example.com", "scheme must be https"),
+            ("PROJ-1", "report.md", "ok", "content", "https://user:pass@jira.example.com", "userinfo"),
+            ("PROJ-1", "report.md", "ok", "content", "https://jira.example.com:8443", "disallowed port"),
+            ("PROJ-1", "report.md", "ok", "content", "https://jira.example.com?foo=bar", "disallowed characters"),
+            ("PROJ-1", "report.md", "ok", "content", "https://jira.example.com#frag", "disallowed characters"),
+            ("PROJ-1", "report.md", "ok", "content", "https://jira.example.com\\@evil.com", "disallowed characters"),
+            ("PROJ-1", "report.md", "ok", "content", "https://169.254.169.254", "ip literal"),
+            ("PROJ-1", "report.md", "ok", "content", "https://127.0.0.1", "ip literal"),
+            ("PROJ-1", "report.md", "ok", "content", "https://[::1]", "ip literal"),
+            ("PROJ-1", "report.md", "ok", "content", "https://localhost", "disallowed host"),
+            ("PROJ-1", "report.md", "ok", "content", "https://.atlassian.net", "valid fqdn"),
+        ],
+    )
+    async def test_t5_rejects_invalid_inputs_before_network_call(
+        self, monkeypatch, issue_key, filename, content, source, jira_url, expected_err_substr,
+    ):
+        """T-5: Invalid key/url/filename/size/source/explicit-empty content fail locally with 0 HTTP calls."""
+        from src.models import ConversationTurn
+        from src.agents.handlers_integration import handle_attach_jira_file
+
+        _set_jira_env(monkeypatch, url=jira_url)
+        event = _make_jira_event(
+            "PROJ-1",
+            conversation=[ConversationTurn(turn=1, actor="architect", action="plan", plan="fallback report")],
+        )
+        ctx = _make_jira_ctx(event=event)
+
+        with patch("src.agents.handlers_integration.httpx.AsyncClient") as mock_client_cls:
+            ret = await handle_attach_jira_file(
+                ctx,
+                "evt-t5",
+                {"issue_key": issue_key, "filename": filename, "content": content, "source": source},
+                None,
+            )
+
+        assert ret is True
+        mock_client_cls.assert_not_called()
+        turn = ctx.append_and_broadcast.call_args[0][1]
+        assert turn.action == "tool_result"
+        assert turn.waitingFor == "attach_jira_file"
+        assert expected_err_substr in turn.thoughts.lower()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "filename,expected_mime",
+        [
+            ("REPORT.MD", "text/markdown; charset=utf-8"),
+            ("notes.TXT", "text/plain; charset=utf-8"),
+            ("data.Json", "application/json; charset=utf-8"),
+        ],
+    )
+    async def test_t5_allows_case_insensitive_extensions_and_context_path(self, monkeypatch, filename, expected_mime):
+        """T-5: Case-insensitive .md/.txt/.json accepted and safe Jira context path preserved."""
+        from src.agents.handlers_integration import handle_attach_jira_file
+
+        _set_jira_env(monkeypatch, url="https://jira.example.com/jira")
+        ctx = _make_jira_ctx(event=_make_jira_event("PROJ-3256"))
+        with patch("src.agents.handlers_integration.httpx.AsyncClient") as mock_client_cls:
+            mock_client = AsyncMock()
+            mock_client.post = AsyncMock(return_value=_attachment_ok_resp("1004", filename))
+            mock_client_cls.return_value.__aenter__.return_value = mock_client
+
+            ret = await handle_attach_jira_file(
+                ctx,
+                "evt-t5-ext",
+                {"issue_key": "PROJ-3256", "filename": filename, "content": "ok", "source": "content"},
+                None,
+            )
+
+        assert ret is True
+        assert mock_client.post.call_args.args[0] == "https://jira.example.com/jira/rest/api/3/issue/PROJ-3256/attachments"
+        fname, _, mime = mock_client.post.call_args.kwargs["files"]["file"]
+        assert fname == filename
+        assert mime == expected_mime
+
+    @pytest.mark.asyncio
+    async def test_t5_size_exact_limit_and_post_redaction_shrinkage(self, monkeypatch):
+        """T-5: Exact 512KB payload succeeds, and >512KB PEM payload shrinking under limit succeeds."""
+        from src.agents.handlers_integration import _MAX_ATTACHMENT_BYTES, handle_attach_jira_file
+
+        _set_jira_env(monkeypatch)
+        ctx = _make_jira_ctx(event=_make_jira_event("PROJ-3256"))
+        exact_payload = "x" * _MAX_ATTACHMENT_BYTES
+        shrunk_pem = "-----BEGIN PRIVATE KEY-----\n" + ("M" * (_MAX_ATTACHMENT_BYTES + 20_000)) + "\n-----END PRIVATE KEY-----"
+
+        with patch("src.agents.handlers_integration.httpx.AsyncClient") as mock_client_cls:
+            mock_client = AsyncMock()
+            mock_client.post = AsyncMock(return_value=_attachment_ok_resp("1005", "ok.md"))
+            mock_client_cls.return_value.__aenter__.return_value = mock_client
+
+            assert await handle_attach_jira_file(
+                ctx, "evt-t5-exact", {"issue_key": "PROJ-3256", "filename": "ok.md", "content": exact_payload}, None,
+            ) is True
+            assert await handle_attach_jira_file(
+                ctx, "evt-t5-shrink", {"issue_key": "PROJ-3256", "filename": "ok.md", "content": shrunk_pem}, None,
+            ) is True
+            assert mock_client.post.await_count == 2
+
+        _, shrunk_bytes, _ = mock_client.post.await_args_list[1].kwargs["files"]["file"]
+        assert shrunk_bytes == b"[REDACTED_PRIVATE_KEY]"
+
+    @pytest.mark.asyncio
+    async def test_t5_whitespace_content_omitted_source_falls_back_and_missing_env(self, monkeypatch):
+        """T-5: Omitted source with whitespace content falls back to latest_agent_report; missing env fails cleanly."""
+        from src.agents.handlers_integration import handle_attach_jira_file
+        from src.models import ConversationTurn
+
+        _set_jira_env(monkeypatch)
+        event = _make_jira_event(
+            "PROJ-3256",
+            conversation=[ConversationTurn(turn=1, actor="architect", action="plan", plan="# Fallback Plan")],
+        )
+        ctx = _make_jira_ctx(event=event)
+        with patch("src.agents.handlers_integration.httpx.AsyncClient") as mock_client_cls:
+            mock_client = AsyncMock()
+            mock_client.post = AsyncMock(return_value=_attachment_ok_resp("1006", "f.md"))
+            mock_client_cls.return_value.__aenter__.return_value = mock_client
+            assert await handle_attach_jira_file(
+                ctx, "evt-t5-ws", {"issue_key": "PROJ-3256", "filename": "f.md", "content": "   \n"}, None,
+            ) is True
+
+        _, raw_bytes, _ = mock_client.post.call_args.kwargs["files"]["file"]
+        assert raw_bytes == b"# Fallback Plan"
+
+        monkeypatch.delenv("JIRA_API_TOKEN", raising=False)
+        with patch("src.agents.handlers_integration.httpx.AsyncClient") as mock_client_cls:
+            assert await handle_attach_jira_file(
+                ctx, "evt-t5-noenv", {"issue_key": "PROJ-3256", "filename": "f.md", "content": "hi"}, None,
+            ) is True
+            mock_client_cls.assert_not_called()
+        assert "not configured" in ctx.append_and_broadcast.call_args[0][1].thoughts.lower()
+
+    def test_t5_validate_jira_base_url_allowlist_and_reconstruction(self, monkeypatch):
+        """R2-HIGH-4: Strict allowlist (no .atlassian.net bypass), inet_aton/internal-suffix/path guards."""
+        from src.agents.handlers_integration import _validate_jira_base_url
+
+        monkeypatch.setenv("JIRA_ALLOWED_HOSTS", "jira.example.com")
+        assert _validate_jira_base_url("https://jira.example.com/") == "https://jira.example.com"
+        assert _validate_jira_base_url("https://jira.example.com/jira/") == "https://jira.example.com/jira"
+        assert _validate_jira_base_url("https://custom.corp.example", allowed_hosts={"custom.corp.example"}) == "https://custom.corp.example"
+
+        reject_cases = [
+            ("http://jira.example.com", "scheme must be https"),
+            ("https://evil.example.com", "not allowlisted"),
+            ("https://evil.atlassian.net", "not allowlisted"),
+            ("https://example.atlassian.net.evil.com", "not allowlisted"),
+            ("https://.atlassian.net", "valid FQDN"),
+            ("https://user:pass@jira.example.com", "userinfo"),
+            ("https://jira.example.com:8443", "disallowed port"),
+            ("https://jira.example.com?q=1", "disallowed characters"),
+            ("https://jira.example.com#frag", "disallowed characters"),
+            ("https://jira.example.com\\@evil.com", "disallowed characters"),
+            ("https://jira.example.com/../etc", "unsafe base path"),
+            ("https://jira.example.com/%2e%2e/etc", "percent-encoding"),
+            ("https://jira.example.com/jira;params", "path parameters"),
+            ("https://jira.example.com//bad", "unsafe base path"),
+            ("https://localhost", "disallowed host"),
+            ("https://sub.localhost", "disallowed host"),
+            ("https://169.254.169.254", "IP literal"),
+            ("https://[::1]", "IP literal"),
+            ("https://127.1", "IPv4 literal"),
+            ("https://0177.0.0.1", "IPv4 literal"),
+            ("https://0x7f.0.0.1", "IPv4 literal"),
+            ("https://169.254.43518", "IPv4 literal"),
+        ]
+        for bad_url, msg in reject_cases:
+            with pytest.raises(ValueError, match=msg):
+                _validate_jira_base_url(bad_url)
+
+        monkeypatch.delenv("JIRA_ALLOWED_HOSTS", raising=False)
+        for internal_url in (
+            "https://metadata.google.internal",
+            "https://kubernetes.default.svc.cluster.local",
+        ):
+            with pytest.raises(ValueError, match="internal host"):
+                _validate_jira_base_url(internal_url)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "handler_name,extra_args",
+        [
+            ("handle_attach_jira_file", {"filename": "r.md", "content": "# ok"}),
+            ("handle_comment_jira_issue", {"comment": "Hi"}),
+            ("handle_transition_jira_issue", {"target_status": "Dev Complete"}),
+        ],
+    )
+    async def test_sec2_event_binding_blocks_cross_issue_idor(self, monkeypatch, handler_name, extra_args):
+        """SEC-2: Jira-bound event rejects mismatched issue_key with 0 outbound HTTP calls."""
+        import src.agents.handlers_integration as hi
+
+        _set_jira_env(monkeypatch)
+        ctx = _make_jira_ctx(event=_make_jira_event("PROJ-100"))
+        handler = getattr(hi, handler_name)
+        with patch("src.agents.handlers_integration.httpx.AsyncClient") as mock_client_cls:
+            ret = await handler(ctx, "evt-idor", {"issue_key": "PROJ-999", **extra_args}, None)
+
+        assert ret is True
+        mock_client_cls.assert_not_called()
+        assert "does not match bound event issue" in ctx.append_and_broadcast.call_args[0][1].thoughts.lower()
+
+    @pytest.mark.asyncio
+    async def test_sec2_attach_rejects_non_jira_event(self, monkeypatch):
+        """SEC-2: handle_attach_jira_file fails closed on non-Jira events."""
+        from src.agents.handlers_integration import handle_attach_jira_file
+
+        _set_jira_env(monkeypatch)
+        ctx = _make_jira_ctx(event=_make_jira_event(issue_key="", subject_type="service"))
+        with patch("src.agents.handlers_integration.httpx.AsyncClient") as mock_client_cls:
+            ret = await handle_attach_jira_file(
+                ctx, "evt-nonjira", {"issue_key": "PROJ-100", "filename": "r.md", "content": "# ok"}, None,
+            )
+
+        assert ret is True
+        mock_client_cls.assert_not_called()
+        assert "not bound to a jira issue" in ctx.append_and_broadcast.call_args[0][1].thoughts.lower()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "side_effect,expected_hint",
+        [
+            (MagicMock(status_code=403, text="Forbidden"), "403"),
+            (MagicMock(status_code=404, text="Not Found"), "404"),
+            (MagicMock(status_code=413, text="Payload Too Large"), "413"),
+            (MagicMock(status_code=415, text="Unsupported Media Type"), "415"),
+            (MagicMock(status_code=200, text="[]", json=MagicMock(return_value=[])), "unexpected body"),
+            (MagicMock(status_code=200, text="<html>Login</html>", json=MagicMock(side_effect=ValueError("bad json"))), "unexpected body"),
+            ("timeout", "timeout"),
+            ("connect", "connecterror"),
+        ],
+    )
+    async def test_t6_upload_outage_and_bad_bodies_degrade_gracefully(self, monkeypatch, side_effect, expected_hint):
+        """T-6/C2-4: 403/404/413/415/empty-200/HTML-200/timeout/ConnectError return True with proceed hint."""
+        import httpx
+
+        from src.agents.handlers_integration import handle_attach_jira_file
+
+        _set_jira_env(monkeypatch)
+        ctx = _make_jira_ctx(event=_make_jira_event("PROJ-3256"))
+        with patch("src.agents.handlers_integration.httpx.AsyncClient") as mock_client_cls:
+            mock_client = AsyncMock()
+            if side_effect == "timeout":
+                mock_client.post = AsyncMock(side_effect=httpx.TimeoutException("timed out"))
+            elif side_effect == "connect":
+                mock_client.post = AsyncMock(side_effect=httpx.ConnectError("connection refused"))
+            else:
+                mock_client.post = AsyncMock(return_value=side_effect)
+            mock_client_cls.return_value.__aenter__.return_value = mock_client
+
+            ret = await handle_attach_jira_file(
+                ctx,
+                "evt-t6",
+                {"issue_key": "PROJ-3256", "filename": "PROJ-3256-darwin-triage.md", "content": "# ok"},
+                None,
+            )
+
+        assert ret is True
+        turn = ctx.append_and_broadcast.call_args[0][1]
+        assert turn.action == "tool_result"
+        assert turn.waitingFor == "attach_jira_file"
+        assert expected_hint in turn.thoughts.lower()
+        assert "proceed with closing comment" in turn.thoughts.lower()
+
+    @pytest.mark.asyncio
+    async def test_t6_blackboard_get_event_error_degrades_gracefully(self, monkeypatch):
+        """T-6/R1-4: Redis/Blackboard get_event() exception returns True with proceed hint."""
+        from src.agents.handlers_integration import handle_attach_jira_file
+
+        _set_jira_env(monkeypatch)
+        ctx = _make_jira_ctx()
+        ctx.get_blackboard.return_value.get_event = AsyncMock(side_effect=RuntimeError("redis down"))
+        with patch("src.agents.handlers_integration.httpx.AsyncClient") as mock_client_cls:
+            ret = await handle_attach_jira_file(
+                ctx, "evt-t6-bb", {"issue_key": "PROJ-3256", "filename": "r.md", "content": "# ok"}, None,
+            )
+
+        assert ret is True
+        mock_client_cls.assert_not_called()
+        thoughts = ctx.append_and_broadcast.call_args[0][1].thoughts.lower()
+        assert "runtimeerror" in thoughts
+        assert "proceed with closing comment" in thoughts
+
+
+class TestJiraHandlersKeyAndUrlHardening:
+    """T-7: normalize_and_validate_jira_key + _validate_jira_base_url across all 4 Jira handlers."""
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "handler_name,extra_args",
+        [
+            ("handle_fetch_jira_issue", {}),
+            ("handle_comment_jira_issue", {"comment": "Summary", "mention_reporter": True}),
+            ("handle_transition_jira_issue", {"target_status": "Dev Complete"}),
+            ("handle_attach_jira_file", {"filename": "PROJ-3256-darwin-triage.md", "content": "# ok"}),
+        ],
+    )
+    async def test_t7_lowercase_key_normalizes_and_succeeds(self, monkeypatch, handler_name, extra_args):
+        """T-7/C1-6: Valid lowercase/whitespace key normalizes across all 4 handlers incl. mention_reporter."""
+        import src.agents.handlers_integration as hi
+
+        _set_jira_env(monkeypatch)
+        ctx = _make_jira_ctx(event=_make_jira_event("PROJ-3256"))
+        handler = getattr(hi, handler_name)
+        args = {"issue_key": "  proj-3256\n", **extra_args}
+
+        with patch("src.agents.handlers_integration.httpx.AsyncClient") as mock_client_cls:
+            mock_client = AsyncMock()
+            if handler_name == "handle_fetch_jira_issue":
+                mock_client.get = AsyncMock(return_value=MagicMock(
+                    status_code=200,
+                    json=lambda: {"key": "PROJ-3256", "fields": {"summary": "OK", "status": {"name": "Planning"}}},
+                ))
+            elif handler_name == "handle_comment_jira_issue":
+                mock_client.get = AsyncMock(return_value=MagicMock(
+                    status_code=200,
+                    json=lambda: {"fields": {"reporter": {"accountId": "acct-rep-1"}}},
+                ))
+                mock_client.post = AsyncMock(return_value=MagicMock(status_code=201))
+            elif handler_name == "handle_transition_jira_issue":
+                mock_client.get = AsyncMock(return_value=MagicMock(
+                    status_code=200,
+                    json=lambda: {"transitions": [{"id": "31", "name": "Dev Complete"}]},
+                ))
+                mock_client.post = AsyncMock(return_value=MagicMock(status_code=204))
+            else:
+                mock_client.post = AsyncMock(return_value=_attachment_ok_resp("1007", "PROJ-3256-darwin-triage.md"))
+            mock_client_cls.return_value.__aenter__.return_value = mock_client
+
+            ret = await handler(ctx, "evt-t7-ok", args, None)
+
+        assert ret is True
+        called_urls = [c.args[0] for c in mock_client.get.await_args_list] + [
+            c.args[0] for c in mock_client.post.await_args_list
+        ]
+        assert called_urls
+        assert all("/rest/api/3/issue/PROJ-3256" in u for u in called_urls), called_urls
+        if handler_name == "handle_comment_jira_issue":
+            assert "acct-rep-1" in json.dumps(mock_client.post.call_args.kwargs["json"])
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "handler_name,extra_args",
+        [
+            ("handle_fetch_jira_issue", {}),
+            ("handle_comment_jira_issue", {"comment": "Summary"}),
+            ("handle_transition_jira_issue", {"target_status": "Dev Complete"}),
+        ],
+    )
+    @pytest.mark.parametrize(
+        "bad_key,jira_url,expected_err_substr",
+        [
+            ("../PROJ-1", "https://jira.example.com", "invalid jira issue key"),
+            ("PROJ 1", "https://jira.example.com", "invalid jira issue key"),
+            ("PROJ-１２３", "https://jira.example.com", "invalid jira issue key"),
+            ("PROJ-1\r\nEvil", "https://jira.example.com", "invalid jira issue key"),
+            ("", "https://jira.example.com", "invalid jira issue key"),
+            ("PROJ-3256", "http://jira.example.com", "scheme must be https"),
+            ("PROJ-3256", "https://user:pass@jira.example.com", "userinfo"),
+            ("PROJ-3256", "https://jira.example.com:8443", "disallowed port"),
+            ("PROJ-3256", "https://jira.example.com?x=1", "disallowed characters"),
+            ("PROJ-3256", "https://jira.example.com#f", "disallowed characters"),
+            ("PROJ-3256", "https://jira.example.com\\x", "disallowed characters"),
+            ("PROJ-3256", "https://127.0.0.1", "ip literal"),
+        ],
+    )
+    async def test_t7_malformed_key_or_unsafe_url_makes_zero_outbound_calls(
+        self, monkeypatch, handler_name, extra_args, bad_key, jira_url, expected_err_substr,
+    ):
+        """T-7: Malformed keys and unsafe JIRA_URLs are rejected locally with 0 outbound HTTP calls."""
+        import src.agents.handlers_integration as hi
+
+        _set_jira_env(monkeypatch, url=jira_url)
+        ctx = _make_jira_ctx()
+        handler = getattr(hi, handler_name)
+        args = {"issue_key": bad_key, **extra_args}
+
+        with patch("src.agents.handlers_integration.httpx.AsyncClient") as mock_client_cls:
+            ret = await handler(ctx, "evt-t7-bad", args, None)
+
+        assert ret is True
+        mock_client_cls.assert_not_called()
+        turn = ctx.append_and_broadcast.call_args[0][1]
+        assert turn.action == "tool_result"
+        assert expected_err_substr in turn.thoughts.lower()
+
+
+class TestJiraGroomCloseSkillContractAndOrder:
+    """T-8: Deterministic skill-contract check on source/headhunter_jira.md + HANDLER_REGISTRY replay."""
+
+    def test_t8_headhunter_jira_skill_contract(self):
+        """T-8: headhunter_jira.md orders attach -> Dev Complete -> concise final comment -> close_event."""
+        from pathlib import Path
+
+        skill_path = Path(__file__).parent.parent / "src" / "agents" / "brain_skills" / "source" / "headhunter_jira.md"
+        text = skill_path.read_text(encoding="utf-8")
+        body = text.split("---", 2)[2] if text.startswith("---") else text
+        assert "attach_jira_file" not in body, "Skill body must describe behavior without literal tool name"
+
+        close_section = body.split("## Close Protocol", 1)[1].split("\n## ", 1)[0]
+        low = close_section.lower()
+        idx_attach = low.index("attach")
+        idx_dev_complete = low.index("dev complete")
+        idx_comment = low.index("final summary comment")
+        idx_close = low.index("close_event")
+        assert idx_attach < idx_dev_complete < idx_comment < idx_close, (
+            f"Expected attach < Dev Complete < final summary comment < close_event, got "
+            f"{(idx_attach, idx_dev_complete, idx_comment, idx_close)}"
+        )
+        assert "concise" in low or "short" in low
+        assert ".md" in body or "markdown report" in body.lower()
+
+        comm_section = body.split("## Communication", 1)[1].split("\n## ", 1)[0].lower()
+        assert "attach" in comm_section and ("before" in comm_section or "darwin-triage.md" in comm_section)
+
+    @pytest.mark.asyncio
+    async def test_t8_registry_close_sequence_with_auto_pulled_report(self, monkeypatch):
+        """T-8/C1-1: Dispatch close sequence via HANDLER_REGISTRY using source='latest_agent_report'."""
+        import src.agents.brain  # noqa: F401
+        from src.agents.tool_router import HANDLER_REGISTRY
+        from src.models import ConversationTurn
+
+        _set_jira_env(monkeypatch)
+        event = _make_jira_event(
+            "PROJ-3256",
+            conversation=[
+                ConversationTurn(turn=1, actor="architect", action="execute", plan="# Full Triage\nEvidence <ok>."),
+            ],
+        )
+        ctx = _make_jira_ctx(event=event)
+        call_log: list[tuple[str, str, dict]] = []
+
+        async def _fake_get(url, **kw):
+            call_log.append(("GET", url, kw))
+            return MagicMock(status_code=200, json=lambda: {"transitions": [{"id": "31", "name": "Dev Complete"}]})
+
+        async def _fake_post(url, **kw):
+            call_log.append(("POST", url, kw))
+            if url.endswith("/attachments"):
+                return _attachment_ok_resp("1010", "PROJ-3256-darwin-triage.md")
+            return MagicMock(status_code=200)
+
+        with patch("src.agents.handlers_integration.httpx.AsyncClient") as mock_client_cls:
+            mock_client = AsyncMock()
+            mock_client.get = AsyncMock(side_effect=_fake_get)
+            mock_client.post = AsyncMock(side_effect=_fake_post)
+            mock_client_cls.return_value.__aenter__.return_value = mock_client
+
+            assert await HANDLER_REGISTRY["attach_jira_file"](
+                ctx, "evt-t8",
+                {"issue_key": "PROJ-3256", "filename": "PROJ-3256-darwin-triage.md", "source": "latest_agent_report"},
+                None,
+            ) is True
+            assert await HANDLER_REGISTRY["transition_jira_issue"](
+                ctx, "evt-t8",
+                {"issue_key": "PROJ-3256", "target_status": "Dev Complete"},
+                None,
+            ) is True
+            assert await HANDLER_REGISTRY["comment_jira_issue"](
+                ctx, "evt-t8",
+                {"issue_key": "PROJ-3256", "comment": "## Verdict\nReady. See PROJ-3256-darwin-triage.md."},
+                None,
+            ) is True
+
+        posts = [(url, kw) for method, url, kw in call_log if method == "POST"]
+        assert [u for u, _ in posts] == [
+            "https://jira.example.com/rest/api/3/issue/PROJ-3256/attachments",
+            "https://jira.example.com/rest/api/3/issue/PROJ-3256/transitions",
+            "https://jira.example.com/rest/api/3/issue/PROJ-3256/comment",
+        ]
+        _, raw_bytes, _ = posts[0][1]["files"]["file"]
+        assert raw_bytes == b"# Full Triage\nEvidence <ok>."
+        assert posts[1][1]["json"] == {"transition": {"id": "31"}}
+        assert "PROJ-3256-darwin-triage.md" in json.dumps(posts[2][1]["json"])
+
+    @pytest.mark.asyncio
+    async def test_t8_attach_500_does_not_block_transition_and_comment(self, monkeypatch):
+        """T-8/C1-1: HTTP 500 on attach degrades gracefully so Dev Complete + final comment still run."""
+        import src.agents.brain  # noqa: F401
+        from src.agents.tool_router import HANDLER_REGISTRY
+
+        _set_jira_env(monkeypatch)
+        ctx = _make_jira_ctx(event=_make_jira_event("PROJ-3256"))
+        posts: list[str] = []
+
+        async def _fake_get(url, **kw):
+            return MagicMock(status_code=200, json=lambda: {"transitions": [{"id": "31", "name": "Dev Complete"}]})
+
+        async def _fake_post(url, **kw):
+            posts.append(url)
+            if url.endswith("/attachments"):
+                return MagicMock(status_code=500, text="Internal Server Error")
+            return MagicMock(status_code=200)
+
+        with patch("src.agents.handlers_integration.httpx.AsyncClient") as mock_client_cls:
+            mock_client = AsyncMock()
+            mock_client.get = AsyncMock(side_effect=_fake_get)
+            mock_client.post = AsyncMock(side_effect=_fake_post)
+            mock_client_cls.return_value.__aenter__.return_value = mock_client
+
+            assert await HANDLER_REGISTRY["attach_jira_file"](
+                ctx, "evt-t8-500",
+                {"issue_key": "PROJ-3256", "filename": "PROJ-3256-darwin-triage.md", "content": "# Full"},
+                None,
+            ) is True
+            assert await HANDLER_REGISTRY["transition_jira_issue"](
+                ctx, "evt-t8-500",
+                {"issue_key": "PROJ-3256", "target_status": "Dev Complete"},
+                None,
+            ) is True
+            assert await HANDLER_REGISTRY["comment_jira_issue"](
+                ctx, "evt-t8-500",
+                {"issue_key": "PROJ-3256", "comment": "## Verdict\nAttachment failed; see notes."},
+                None,
+            ) is True
+
+        assert posts == [
+            "https://jira.example.com/rest/api/3/issue/PROJ-3256/attachments",
+            "https://jira.example.com/rest/api/3/issue/PROJ-3256/transitions",
+            "https://jira.example.com/rest/api/3/issue/PROJ-3256/comment",
+        ]
+        attach_turn = ctx.append_and_broadcast.await_args_list[0].args[1]
+        assert "500" in attach_turn.thoughts
+        assert "proceed with closing comment" in attach_turn.thoughts.lower()
+
+
+class TestRound2JiraRegressionChecks:
+    """R2 Wave 2 regression coverage for fetch, binding, redaction, extraction, and redirects."""
+
+    @pytest.mark.asyncio
+    async def test_r2_fetch_sibling_issue_on_bound_jira_event_succeeds(self, monkeypatch):
+        """R2-HIGH-2: Read-only handle_fetch_jira_issue allows sibling/parent reads."""
+        from src.agents.handlers_integration import handle_fetch_jira_issue
+
+        _set_jira_env(monkeypatch)
+        ctx = _make_jira_ctx(event=_make_jira_event("PROJ-100"))
+        with patch("src.agents.handlers_integration.httpx.AsyncClient") as mock_client_cls:
+            mock_client = AsyncMock()
+            mock_client.get = AsyncMock(return_value=MagicMock(
+                status_code=200,
+                json=lambda: {"key": "PROJ-200", "fields": {"summary": "Parent", "status": {"name": "Open"}}},
+            ))
+            mock_client_cls.return_value.__aenter__.return_value = mock_client
+            ret = await handle_fetch_jira_issue(ctx, "evt-r2-fetch", {"issue_key": "PROJ-200"}, None)
+
+        assert ret is True
+        assert mock_client.get.call_args.args[0] == "https://jira.example.com/rest/api/3/issue/PROJ-200"
+        assert mock_client_cls.call_args.kwargs["follow_redirects"] is False
+        assert "PROJ-200" in ctx.append_and_broadcast.call_args[0][1].thoughts
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "handler_name,extra_args",
+        [
+            ("handle_comment_jira_issue", {"comment": "Status update"}),
+            ("handle_transition_jira_issue", {"target_status": "Dev Complete"}),
+        ],
+    )
+    async def test_r2_comment_and_transition_get_event_error_degrades_gracefully(
+        self, monkeypatch, handler_name, extra_args,
+    ):
+        """R2-HIGH-3: Redis get_event() RuntimeError fails closed with 0 HTTP calls and redacted text."""
+        import src.agents.handlers_integration as hi
+
+        _set_jira_env(monkeypatch)
+        ctx = _make_jira_ctx()
+        ctx.get_blackboard.return_value.get_event = AsyncMock(
+            side_effect=RuntimeError("redis failed user@example.com")
+        )
+        handler = getattr(hi, handler_name)
+        with patch("src.agents.handlers_integration.httpx.AsyncClient") as mock_client_cls:
+            ret = await handler(ctx, "evt-r2-err", {"issue_key": "PROJ-100", **extra_args}, None)
+
+        assert ret is True
+        mock_client_cls.assert_not_called()
+        thoughts = ctx.append_and_broadcast.call_args[0][1].thoughts
+        assert "RuntimeError" in thoughts
+        assert "user@example.com" not in thoughts
+
+    @pytest.mark.asyncio
+    async def test_r2_binding_matrix_transition_comment_and_malformed_jira_event(self, monkeypatch):
+        """R2-HIGH-9: transition denies non-Jira; malformed Jira event fails closed; service comment allowed."""
+        from src.agents.handlers_integration import (
+            handle_attach_jira_file,
+            handle_comment_jira_issue,
+            handle_transition_jira_issue,
+        )
+
+        _set_jira_env(monkeypatch)
+        service_evt = _make_jira_event(issue_key="", subject_type="service")
+        malformed_jira_evt = _make_jira_event(issue_key="", subject_type="jira")
+
+        # transition denies non-Jira event (require_jira_event=True)
+        with patch("src.agents.handlers_integration.httpx.AsyncClient") as mock_client_cls:
+            ctx = _make_jira_ctx(event=service_evt)
+            assert await handle_transition_jira_issue(
+                ctx, "evt-r2-tr-svc", {"issue_key": "PROJ-100", "target_status": "Dev Complete"}, None,
+            ) is True
+            mock_client_cls.assert_not_called()
+            assert "not bound to a jira issue" in ctx.append_and_broadcast.call_args[0][1].thoughts.lower()
+
+        # malformed Jira event (subject_type="jira", no issue_key) fails closed across comment, transition, attach
+        for fn, args in (
+            (handle_comment_jira_issue, {"issue_key": "PROJ-100", "comment": "hi"}),
+            (handle_transition_jira_issue, {"issue_key": "PROJ-100", "target_status": "Dev Complete"}),
+            (handle_attach_jira_file, {"issue_key": "PROJ-100", "filename": "r.md", "content": "# ok"}),
+        ):
+            with patch("src.agents.handlers_integration.httpx.AsyncClient") as mock_client_cls:
+                ctx = _make_jira_ctx(event=malformed_jira_evt)
+                assert await fn(ctx, "evt-r2-bad-jira", args, None) is True
+                mock_client_cls.assert_not_called()
+                assert "missing a bound issue key" in ctx.append_and_broadcast.call_args[0][1].thoughts.lower()
+
+        # non-Jira service event still allowed on handle_comment_jira_issue (require_jira_event=False)
+        with patch("src.agents.handlers_integration.httpx.AsyncClient") as mock_client_cls:
+            mock_client = AsyncMock()
+            mock_client.post = AsyncMock(return_value=MagicMock(status_code=201))
+            mock_client_cls.return_value.__aenter__.return_value = mock_client
+            ctx = _make_jira_ctx(event=service_evt)
+            assert await handle_comment_jira_issue(
+                ctx, "evt-r2-cmt-svc", {"issue_key": "PROJ-100", "comment": "note"}, None,
+            ) is True
+            mock_client.post.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    async def test_r2_latest_agent_report_per_actor_and_overflow_fallback(self, monkeypatch):
+        """F1/F16: Preserves all deliverable specialist turns chronologically; trims oldest with notice if >512KiB."""
+        from src.agents.handlers_integration import _MAX_ATTACHMENT_BYTES, handle_attach_jira_file
+        from src.models import ConversationTurn
+
+        _set_jira_env(monkeypatch)
+        evt = _make_jira_event(
+            "PROJ-3256",
+            conversation=[
+                ConversationTurn(turn=1, actor="architect", action="execute", plan="FIRST ARCH"),
+                ConversationTurn(turn=2, actor="sysadmin", action="execute", result="SYS LIVE"),
+                ConversationTurn(turn=3, actor="architect", action="execute", plan="FINAL ARCH"),
+            ],
+        )
+        ctx = _make_jira_ctx(event=evt)
+        with patch("src.agents.handlers_integration.httpx.AsyncClient") as mock_client_cls:
+            mock_client = AsyncMock()
+            mock_client.post = AsyncMock(return_value=_attachment_ok_resp("2001", "r.md"))
+            mock_client_cls.return_value.__aenter__.return_value = mock_client
+            assert await handle_attach_jira_file(
+                ctx, "evt-r2-per-actor", {"issue_key": "PROJ-3256", "filename": "r.md"}, None,
+            ) is True
+        uploaded = mock_client.post.call_args.kwargs["files"]["file"][1].decode("utf-8")
+        assert uploaded == (
+            "<!-- architect (turn 1) -->\nFIRST ARCH"
+            "\n\n---\n\n"
+            "<!-- sysadmin (turn 2) -->\nSYS LIVE"
+            "\n\n---\n\n"
+            "<!-- architect (turn 3) -->\nFINAL ARCH"
+        )
+        thoughts_ok = ctx.append_and_broadcast.call_args[0][1].thoughts
+        assert "omitted" not in thoughts_ok
+
+        # Overflow fallback (>512KiB joined -> retains newest section(s) that fit and notes omission)
+        half_plus = (_MAX_ATTACHMENT_BYTES // 2) + 10_000
+        evt_big = _make_jira_event(
+            "PROJ-3256",
+            conversation=[
+                ConversationTurn(turn=1, actor="sysadmin", action="execute", result="S" * half_plus),
+                ConversationTurn(turn=2, actor="architect", action="execute", plan="A" * half_plus),
+            ],
+        )
+        ctx_big = _make_jira_ctx(event=evt_big)
+        with patch("src.agents.handlers_integration.httpx.AsyncClient") as mock_client_cls:
+            mock_client = AsyncMock()
+            mock_client.post = AsyncMock(return_value=_attachment_ok_resp("2002", "r.md"))
+            mock_client_cls.return_value.__aenter__.return_value = mock_client
+            assert await handle_attach_jira_file(
+                ctx_big, "evt-r2-overflow", {"issue_key": "PROJ-3256", "filename": "r.md"}, None,
+            ) is True
+        uploaded_big = mock_client.post.call_args.kwargs["files"]["file"][1].decode("utf-8")
+        assert "S" not in uploaded_big
+        assert uploaded_big == f"<!-- architect (turn 2) -->\n{'A' * half_plus}"
+        thoughts_big = ctx_big.append_and_broadcast.call_args[0][1].thoughts
+        assert "omitted 1 earlier deliverable turn(s)" in thoughts_big
+        assert "sysadmin" in thoughts_big
+
+    @pytest.mark.asyncio
+    async def test_r2_latest_agent_report_excludes_user_brain_cortex_and_non_report_sources(self):
+        """Finding #4: latest_agent_report excludes user/brain/cortex turns; unknown sources return empty."""
+        from src.agents.handlers_integration import _extract_raw_attachment_markdown
+        from src.models import ConversationTurn
+
+        evt = _make_jira_event(
+            "PROJ-3256",
+            conversation=[
+                ConversationTurn(turn=1, actor="user", action="execute", result="USER CHAT NOISE"),
+                ConversationTurn(turn=2, actor="user", action="approval", thoughts="USER APPROVAL NOISE"),
+                ConversationTurn(turn=3, actor="brain", action="triage", thoughts="BRAIN NOISE"),
+                ConversationTurn(turn=4, actor="cortex", action="plan", thoughts="CORTEX NOISE"),
+                ConversationTurn(turn=5, actor="architect", action="plan", plan="KEEP ARCH"),
+            ],
+        )
+        out = _extract_raw_attachment_markdown(evt, "latest_agent_report")
+        assert out == "KEEP ARCH"
+        for noise in ("USER CHAT NOISE", "USER APPROVAL NOISE", "BRAIN NOISE", "CORTEX NOISE"):
+            assert noise not in out
+
+        assert _extract_raw_attachment_markdown(evt, "event_markdown") == ""
+
+    @pytest.mark.asyncio
+    async def test_r2_follow_redirects_false_on_get_jira_reporter_and_invalid_args(self, monkeypatch):
+        """C1-R2-5/C6-R2-10: _get_jira_reporter uses follow_redirects=False; bad comment/target_status/empty report rejected."""
+        from src.agents.handlers_integration import (
+            _get_jira_reporter,
+            handle_attach_jira_file,
+            handle_comment_jira_issue,
+            handle_transition_jira_issue,
+        )
+
+        _set_jira_env(monkeypatch)
+        with patch("src.agents.handlers_integration.httpx.AsyncClient") as mock_client_cls:
+            mock_client = AsyncMock()
+            mock_client.get = AsyncMock(return_value=MagicMock(
+                status_code=200, json=lambda: {"fields": {"reporter": {"accountId": "rep-1"}}},
+            ))
+            mock_client_cls.return_value.__aenter__.return_value = mock_client
+            assert await _get_jira_reporter("PROJ-1", "https://jira.example.com", "Basic abc") == "rep-1"
+            assert mock_client_cls.call_args.kwargs["follow_redirects"] is False
+
+        for bad_val in ("", "   \n", None, 123):
+            with patch("src.agents.handlers_integration.httpx.AsyncClient") as mock_client_cls:
+                ctx = _make_jira_ctx(event=_make_jira_event("PROJ-100"))
+                assert await handle_comment_jira_issue(
+                    ctx, "evt-bad-cmt", {"issue_key": "PROJ-100", "comment": bad_val}, None,
+                ) is True
+                assert await handle_transition_jira_issue(
+                    ctx, "evt-bad-tr", {"issue_key": "PROJ-100", "target_status": bad_val}, None,
+                ) is True
+                mock_client_cls.assert_not_called()
+
+        # event is None and empty latest_agent_report error paths on attach
+        with patch("src.agents.handlers_integration.httpx.AsyncClient") as mock_client_cls:
+            ctx_none = _make_jira_ctx(event=None)
+            assert await handle_attach_jira_file(
+                ctx_none, "evt-none", {"issue_key": "PROJ-100", "filename": "r.md", "content": "# ok"}, None,
+            ) is True
+            assert "not found" in ctx_none.append_and_broadcast.call_args[0][1].thoughts.lower()
+
+            ctx_empty = _make_jira_ctx(event=_make_jira_event("PROJ-100", conversation=[]))
+            assert await handle_attach_jira_file(
+                ctx_empty, "evt-empty", {"issue_key": "PROJ-100", "filename": "r.md"}, None,
+            ) is True
+            thoughts_empty = ctx_empty.append_and_broadcast.call_args[0][1].thoughts.lower()
+            assert "no content found" in thoughts_empty
+            assert "proceed with closing comment" in thoughts_empty
+            mock_client_cls.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_bot_fix_substantial_report_retains_followup_and_overflow_uses_most_recent(self, monkeypatch):
+        """F1/F16: Chronological retention across turns; overflow keeps newest fitting sections with omission notice."""
+        from src.agents.handlers_integration import _MAX_ATTACHMENT_BYTES, handle_attach_jira_file
+        from src.models import ConversationTurn
+
+        _set_jira_env(monkeypatch)
+        big_report = "# Full Architect Analysis\n" + ("evidence line\n" * 90)
+        assert len(big_report) >= 1000
+        follow_up = "FAILED: post-check error"
+        assert len(follow_up) < 200
+
+        evt_ack = _make_jira_event(
+            "PROJ-3256",
+            conversation=[
+                ConversationTurn(turn=1, actor="architect", action="execute", plan=big_report),
+                ConversationTurn(turn=2, actor="architect", action="execute", result=follow_up),
+            ],
+        )
+        ctx_ack = _make_jira_ctx(event=evt_ack)
+        with patch("src.agents.handlers_integration.httpx.AsyncClient") as mock_client_cls:
+            mock_client = AsyncMock()
+            mock_client.post = AsyncMock(return_value=_attachment_ok_resp("2003", "r.md"))
+            mock_client_cls.return_value.__aenter__.return_value = mock_client
+            assert await handle_attach_jira_file(
+                ctx_ack, "evt-botfix-ack", {"issue_key": "PROJ-3256", "filename": "r.md"}, None,
+            ) is True
+        uploaded_ack = mock_client.post.call_args.kwargs["files"]["file"][1].decode("utf-8")
+        assert uploaded_ack == (
+            f"<!-- architect (turn 1) -->\n{big_report}"
+            "\n\n---\n\n"
+            f"<!-- architect (turn 2) -->\n{follow_up}"
+        )
+
+        # Overflow: architect ran first, sysadmin second, architect posted updated >=1000-char report third
+        half_plus = (_MAX_ATTACHMENT_BYTES // 2) + 10_000
+        final_arch = "F" * half_plus
+        evt_overflow = _make_jira_event(
+            "PROJ-3256",
+            conversation=[
+                ConversationTurn(turn=1, actor="architect", action="execute", plan="A" * 1200),
+                ConversationTurn(turn=2, actor="sysadmin", action="execute", result="S" * half_plus),
+                ConversationTurn(turn=3, actor="architect", action="execute", plan=final_arch),
+            ],
+        )
+        ctx_ov = _make_jira_ctx(event=evt_overflow)
+        with patch("src.agents.handlers_integration.httpx.AsyncClient") as mock_client_cls:
+            mock_client = AsyncMock()
+            mock_client.post = AsyncMock(return_value=_attachment_ok_resp("2004", "r.md"))
+            mock_client_cls.return_value.__aenter__.return_value = mock_client
+            assert await handle_attach_jira_file(
+                ctx_ov, "evt-botfix-ov", {"issue_key": "PROJ-3256", "filename": "r.md"}, None,
+            ) is True
+        uploaded_ov = mock_client.post.call_args.kwargs["files"]["file"][1].decode("utf-8")
+        assert uploaded_ov == f"<!-- architect (turn 3) -->\n{final_arch}"
+        assert "S" not in uploaded_ov
+        thoughts_ov = ctx_ov.append_and_broadcast.call_args[0][1].thoughts
+        assert "omitted 2 earlier deliverable turn(s)" in thoughts_ov
+        assert "architect, sysadmin" in thoughts_ov
+
+        # Overflow where newest turn fits alone after an oversized middle turn
+        evt_ov_fu = _make_jira_event(
+            "PROJ-3256",
+            conversation=[
+                ConversationTurn(turn=1, actor="architect", action="execute", plan=big_report),
+                ConversationTurn(turn=2, actor="sysadmin", action="execute", result="S" * _MAX_ATTACHMENT_BYTES),
+                ConversationTurn(turn=3, actor="architect", action="execute", result=follow_up),
+            ],
+        )
+        ctx_ov_fu = _make_jira_ctx(event=evt_ov_fu)
+        with patch("src.agents.handlers_integration.httpx.AsyncClient") as mock_client_cls:
+            mock_client = AsyncMock()
+            mock_client.post = AsyncMock(return_value=_attachment_ok_resp("2005", "r.md"))
+            mock_client_cls.return_value.__aenter__.return_value = mock_client
+            assert await handle_attach_jira_file(
+                ctx_ov_fu, "evt-botfix-ov-fu", {"issue_key": "PROJ-3256", "filename": "r.md"}, None,
+            ) is True
+        uploaded_ov_fu = mock_client.post.call_args.kwargs["files"]["file"][1].decode("utf-8")
+        assert uploaded_ov_fu == f"<!-- architect (turn 3) -->\n{follow_up}"
+        assert "S" not in uploaded_ov_fu
+        thoughts_ov_fu = ctx_ov_fu.append_and_broadcast.call_args[0][1].thoughts
+        assert "omitted 2 earlier deliverable turn(s)" in thoughts_ov_fu
+        assert "architect, sysadmin" in thoughts_ov_fu
+
+    @pytest.mark.asyncio
+    async def test_f10_excludes_non_deliverable_specialist_actions(self):
+        """F10: Non-execute/plan specialist actions are excluded from latest_agent_report."""
+        from src.agents.handlers_integration import _extract_raw_attachment_markdown
+        from src.models import ConversationTurn
+
+        evt = _make_jira_event(
+            "PROJ-3256",
+            conversation=[
+                ConversationTurn(turn=1, actor="architect", action="tool_result", result="TOOL NOISE"),
+                ConversationTurn(turn=2, actor="architect", action="steering", thoughts="STEERING NOISE"),
+                ConversationTurn(turn=3, actor="architect", action="thought", thoughts="THOUGHT NOISE"),
+                ConversationTurn(turn=4, actor="architect", action="message", thoughts="MESSAGE NOISE"),
+                ConversationTurn(turn=5, actor="architect", action="execute", result="DELIVERABLE"),
+            ],
+        )
+        out = _extract_raw_attachment_markdown(evt, "latest_agent_report")
+        assert out == "DELIVERABLE"
+        for noise in ("TOOL NOISE", "STEERING NOISE", "THOUGHT NOISE", "MESSAGE NOISE"):
+            assert noise not in out
+
+    @pytest.mark.asyncio
+    async def test_f1_preserves_medium_and_large_reports_with_followups_and_dedupes_consecutive(self):
+        """F1: 500+300 and >=1000+>=200 turns both retain earlier & later turns; exact consecutive dupes skipped."""
+        from src.agents.handlers_integration import _extract_raw_attachment_markdown
+        from src.models import ConversationTurn
+
+        report_500 = "R" * 500
+        followup_300 = "F" * 300
+        evt_mid = _make_jira_event(
+            "PROJ-3256",
+            conversation=[
+                ConversationTurn(turn=1, actor="architect", action="execute", plan=report_500),
+                ConversationTurn(turn=2, actor="architect", action="execute", plan=report_500),
+                ConversationTurn(turn=3, actor="architect", action="execute", result=followup_300),
+            ],
+        )
+        out_mid = _extract_raw_attachment_markdown(evt_mid, "latest_agent_report")
+        assert out_mid == (
+            f"<!-- architect (turn 1) -->\n{report_500}"
+            "\n\n---\n\n"
+            f"<!-- architect (turn 3) -->\n{followup_300}"
+        )
+
+        report_1200 = "L" * 1200
+        followup_250 = "N" * 250
+        evt_big = _make_jira_event(
+            "PROJ-3256",
+            conversation=[
+                ConversationTurn(turn=1, actor="architect", action="plan", plan=report_1200),
+                ConversationTurn(turn=2, actor="architect", action="execute", result=followup_250),
+            ],
+        )
+        out_big = _extract_raw_attachment_markdown(evt_big, "latest_agent_report")
+        assert out_big == (
+            f"<!-- architect (turn 1) -->\n{report_1200}"
+            "\n\n---\n\n"
+            f"<!-- architect (turn 2) -->\n{followup_250}"
+        )
+
+    @pytest.mark.asyncio
+    async def test_f16_trimming_notice_and_post_redaction_oversize_hint(self, monkeypatch):
+        """F16: Trimming emits omitted count/actors; post-redaction oversize includes closing-comment hint."""
+        from src.agents.handlers_integration import _MAX_ATTACHMENT_BYTES, handle_attach_jira_file
+        from src.models import ConversationTurn
+
+        _set_jira_env(monkeypatch)
+        # Multi-turn where newest single section fits after trimming two earlier actors
+        evt_trim = _make_jira_event(
+            "PROJ-3256",
+            conversation=[
+                ConversationTurn(turn=1, actor="sysadmin", action="execute", result="X" * 200_000),
+                ConversationTurn(turn=2, actor="qe", action="execute", result="Y" * 200_000),
+                ConversationTurn(turn=3, actor="architect", action="execute", plan="Z" * 200_000),
+            ],
+        )
+        ctx_trim = _make_jira_ctx(event=evt_trim)
+        with patch("src.agents.handlers_integration.httpx.AsyncClient") as mock_client_cls:
+            mock_client = AsyncMock()
+            mock_client.post = AsyncMock(return_value=_attachment_ok_resp("2006", "r.md"))
+            mock_client_cls.return_value.__aenter__.return_value = mock_client
+            assert await handle_attach_jira_file(
+                ctx_trim, "evt-f16-trim", {"issue_key": "PROJ-3256", "filename": "r.md"}, None,
+            ) is True
+        thoughts_trim = ctx_trim.append_and_broadcast.call_args[0][1].thoughts
+        assert "omitted 1 earlier deliverable turn(s) (sysadmin)" in thoughts_trim
+
+        # Post-redaction oversize (single raw content > 512 KiB and <= 1 MiB)
+        evt_ov = _make_jira_event("PROJ-3256", conversation=[])
+        ctx_ov = _make_jira_ctx(event=evt_ov)
+        with patch("src.agents.handlers_integration.httpx.AsyncClient") as mock_client_cls:
+            assert await handle_attach_jira_file(
+                ctx_ov,
+                "evt-f16-post-ov",
+                {"issue_key": "PROJ-3256", "filename": "r.md", "content": "B" * (_MAX_ATTACHMENT_BYTES + 100)},
+                None,
+            ) is True
+            mock_client_cls.assert_not_called()
+        thoughts_ov = ctx_ov.append_and_broadcast.call_args[0][1].thoughts
+        assert "exceeds maximum" in thoughts_ov
+        assert "Proceed with closing comment and note the missing attachment." in thoughts_ov
+
+    @pytest.mark.asyncio
+    async def test_f2a_unclosed_pem_in_turn1_does_not_eat_turn2(self, monkeypatch):
+        """F2a: Per-section redaction isolates an unclosed PEM header to its own turn."""
+        from src.agents.handlers_integration import handle_attach_jira_file
+        from src.models import ConversationTurn
+
+        _set_jira_env(monkeypatch)
+        evt = _make_jira_event(
+            "PROJ-3256",
+            conversation=[
+                ConversationTurn(
+                    turn=1,
+                    actor="sysadmin",
+                    action="execute",
+                    result="-----BEGIN PRIVATE KEY-----\nSECRET_PAYLOAD",
+                ),
+                ConversationTurn(
+                    turn=2,
+                    actor="qe",
+                    action="execute",
+                    result="## Clean Verification\nAll green.",
+                ),
+            ],
+        )
+        ctx = _make_jira_ctx(event=evt)
+        with patch("src.agents.handlers_integration.httpx.AsyncClient") as mock_client_cls:
+            mock_client = AsyncMock()
+            mock_client.post = AsyncMock(return_value=_attachment_ok_resp("3001", "r.md"))
+            mock_client_cls.return_value.__aenter__.return_value = mock_client
+            assert await handle_attach_jira_file(
+                ctx, "evt-f2a", {"issue_key": "PROJ-3256", "filename": "r.md"}, None,
+            ) is True
+        uploaded = mock_client.post.call_args.kwargs["files"]["file"][1].decode("utf-8")
+        assert "SECRET_PAYLOAD" not in uploaded
+        assert "[REDACTED_PRIVATE_KEY]" in uploaded
+        assert "## Clean Verification\nAll green." in uploaded
+
+    @pytest.mark.asyncio
+    async def test_f2b_redaction_expansion_trims_oldest_turn_post_redaction(self, monkeypatch):
+        """F2b: Packing happens post-redaction so redaction expansion stays within 512 KiB."""
+        from src.agents.handlers_integration import _MAX_ATTACHMENT_BYTES, handle_attach_jira_file
+        from src.models import ConversationTurn
+
+        _set_jira_env(monkeypatch)
+        chunk = "token:12345678\n"
+        # ~315 KiB raw across two turns fits <=512 KiB pre-redaction,
+        # but expands to ~525 KiB (>512 KiB) once redacted to "token:[redacted-secret]\n".
+        turn1_body = chunk * 12_000
+        turn2_body = chunk * 10_000
+        assert len((turn1_body + turn2_body).encode("utf-8")) < _MAX_ATTACHMENT_BYTES
+        evt = _make_jira_event(
+            "PROJ-3256",
+            conversation=[
+                ConversationTurn(turn=1, actor="sysadmin", action="execute", result=turn1_body),
+                ConversationTurn(turn=2, actor="architect", action="execute", plan=turn2_body),
+            ],
+        )
+        ctx = _make_jira_ctx(event=evt)
+        with patch("src.agents.handlers_integration.httpx.AsyncClient") as mock_client_cls:
+            mock_client = AsyncMock()
+            mock_client.post = AsyncMock(return_value=_attachment_ok_resp("3002", "r.md"))
+            mock_client_cls.return_value.__aenter__.return_value = mock_client
+            assert await handle_attach_jira_file(
+                ctx, "evt-f2b", {"issue_key": "PROJ-3256", "filename": "r.md"}, None,
+            ) is True
+        raw_uploaded = mock_client.post.call_args.kwargs["files"]["file"][1]
+        assert len(raw_uploaded) <= _MAX_ATTACHMENT_BYTES
+        uploaded = raw_uploaded.decode("utf-8")
+        assert "12345678" not in uploaded
+        assert "<!-- architect (turn 2) -->" in uploaded
+        assert "<!-- sysadmin (turn 1) -->" not in uploaded
+        thoughts = ctx.append_and_broadcast.call_args[0][1].thoughts
+        assert "omitted 1 earlier deliverable turn(s) (sysadmin)" in thoughts
+
+    @pytest.mark.asyncio
+    async def test_f9_oversized_newest_turn_rejects_with_closing_comment_hint(self, monkeypatch):
+        """F9: Single newest turn >512 KiB rejects cleanly with hint and zero HTTP calls."""
+        from src.agents.handlers_integration import _MAX_ATTACHMENT_BYTES, handle_attach_jira_file
+        from src.models import ConversationTurn
+
+        _set_jira_env(monkeypatch)
+        evt = _make_jira_event(
+            "PROJ-3256",
+            conversation=[
+                ConversationTurn(turn=1, actor="architect", action="execute", plan="small report"),
+                ConversationTurn(turn=2, actor="sysadmin", action="execute", result="X" * (_MAX_ATTACHMENT_BYTES + 100)),
+            ],
+        )
+        ctx = _make_jira_ctx(event=evt)
+        with patch("src.agents.handlers_integration.httpx.AsyncClient") as mock_client_cls:
+            assert await handle_attach_jira_file(
+                ctx, "evt-f9", {"issue_key": "PROJ-3256", "filename": "r.md"}, None,
+            ) is True
+            mock_client_cls.assert_not_called()
+        thoughts = ctx.append_and_broadcast.call_args[0][1].thoughts
+        assert "exceeds maximum" in thoughts
+        assert "Proceed with closing comment and note the missing attachment." in thoughts
+
 
 

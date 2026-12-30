@@ -76,7 +76,10 @@ When NOT to comment during execution:
 - Intermediate steps that haven't produced actionable results yet
 - Every defer/wake cycle -- only when state actually changes
 
-On close: post final status (success/failure/escalation), mentioning the reporter.
+On close: attach the full specialist markdown report as `<ISSUE_KEY>-darwin-triage.md`
+(or a mission-appropriate `.md` filename) before posting the final comment so the
+Jira comment itself stays short, clean, and human-readable with key findings,
+action items, and a pointer to the attached file.
 
 Tag the issue reporter in the closing comment so they receive a notification.
 No maintainer Slack notification needed -- the Jira issue IS the communication
@@ -123,9 +126,10 @@ must resolve before the event is complete.
 Investigation windows drift -- act on refreshed state, not triage state.
 
 The close sequence is strict and terminal:
-1. Transition the Jira issue status to reflect completion
-2. Post ONE final summary comment (with reporter mention)
-3. Call close_event immediately after -- do not post additional comments
+1. When a specialist markdown report/plan was produced, attach it as `<ISSUE_KEY>-darwin-triage.md` (or a mission-appropriate `.md` filename; if upload fails, note it and proceed)
+2. Transition the Jira issue status to `Dev Complete`
+3. Post ONE concise final summary comment (with reporter mention and reference to the attached file)
+4. Call close_event immediately after -- do not post additional comments
 
 After posting the closing comment, the event is done. Additional comments
 are noise. If the close comment succeeded, proceed to close_event.

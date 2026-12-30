@@ -631,7 +631,7 @@ def _tools_wait_loop(_ctx: GateContext) -> set[str]:
 
 
 def _tools_jira_comment(_ctx: GateContext) -> set[str]:
-    return {"comment_jira_issue", "transition_jira_issue"}
+    return {"comment_jira_issue", "transition_jira_issue", "attach_jira_file"}
 
 
 def _tools_wait_for_agent(_ctx: GateContext) -> set[str]:

@@ -2,8 +2,8 @@
 // @ai-rules:
 // 1. [Constraint]: Executive hemisphere neurons are hardcoded -- they mirror Brain tool declarations.
 // 2. [Pattern]: Tool groups map to functional clusters in the Brain's tool dispatcher.
-// 3. [Gotcha]: Keep in sync with Brain's function tool list in brain.py.
-// 4. [Pattern]: PHASE_TOOL_PRIORITY mirrors Brain's _phase_tool_priority in brain.py.
+// 3. [Gotcha]: Keep in sync with BRAIN_TOOL_SCHEMAS in src/agents/llm/types.py.
+// 4. [Pattern]: PHASE_TOOL_PRIORITY mirrors Brain tool phase gating in src/agents/tool_gates.py (GATE_REGISTRY).
 import type { Neuron } from './types';
 
 export const TOOL_GROUPS: Record<string, string[]> = {
@@ -11,7 +11,7 @@ export const TOOL_GROUPS: Record<string, string[]> = {
   classification: ['classify_event', 'set_phase'],
   routing: ['select_agent', 'create_plan', 'message_agent', 'reply_to_agent'],
   lifecycle: ['defer_event', 'wait_for_user', 'close_event'],
-  communication: ['notify_user_slack', 'report_incident', 'get_plan_progress'],
+  communication: ['notify_user_slack', 'report_incident', 'get_plan_progress', 'comment_jira_issue', 'transition_jira_issue', 'attach_jira_file'],
 };
 
 export const PHASES = ['triage', 'dispatch', 'verify', 'escalate', 'close'];
@@ -20,7 +20,7 @@ export const DOMAINS = ['clear', 'complicated', 'complex', 'chaotic', 'casual', 
 
 const PHASE_TOOL_PRIORITY: Record<string, string[]> = {
   triage: ['refresh_gitlab_context', 'refresh_kargo_context'],
-  dispatch: ['select_agent', 'create_plan', 'message_agent', 'reply_to_agent', 'defer_event', 'comment_jira_issue', 'transition_jira_issue'],
+  dispatch: ['select_agent', 'create_plan', 'message_agent', 'reply_to_agent', 'defer_event', 'comment_jira_issue', 'transition_jira_issue', 'attach_jira_file'],
   verify: ['refresh_gitlab_context', 'refresh_kargo_context', 'get_plan_progress', 'defer_event'],
   escalate: ['report_incident', 'notify_user_slack', 'close_event', 'defer_event'],
   close: ['close_event', 'notify_user_slack', 'post_sticky_note', 'hold_watch'],
@@ -106,6 +106,7 @@ export const NEURON_DESCRIPTIONS: Record<string, string> = {
   'tool:get_plan_progress': 'Check execution status of the current plan',
   'tool:comment_jira_issue': 'Post a comment on a Jira issue',
   'tool:transition_jira_issue': 'Move a Jira issue to a new status',
+  'tool:attach_jira_file': 'Attach a markdown, text, or JSON file to a Jira issue',
   'tool:post_sticky_note': 'Leave a cross-event sticky note for future reference',
   'tool:hold_watch': 'Park meta-event and watch queue membership changes',
   // Phases
@@ -193,7 +194,7 @@ export function getStructuralEdges(): StructuralEdge[] {
     edges.push({ source: `phase:${PHASES[i]}`, target: `phase:${PHASES[i + 1]}` });
   }
 
-  // Phase -> tools (from Brain's _phase_tool_priority)
+  // Phase -> tools (mirrors GATE_REGISTRY in src/agents/tool_gates.py)
   for (const [phase, tools] of Object.entries(PHASE_TOOL_PRIORITY)) {
     for (const tool of tools) {
       edges.push({ source: `phase:${phase}`, target: `tool:${tool}` });

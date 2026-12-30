@@ -3,7 +3,7 @@
 # 1. [Pattern]: Headhunter Jira daemon head; lazy Claude adapter; AIR GAP (httpx only, no k8s).
 # 2. [Pattern]: Two-phase poll: Planning -> analyze+comment (caches analysis in Redis), To Do -> Brain event (reuses Redis/bot-comment analysis or resolves label skill).
 # 3. [Pattern]: Re-eval gate: watchers @mentioning bot trigger re-analysis (ADF recursive walk).
-# 4. [Constraint]: All config from env vars. Label-driven skills (HEADHUNTER_JIRA_SKILL_<LABEL>, 5m cache, 10KB cap -> BA fallback).
+# 4. [Constraint]: All config from env vars. Label-driven skills (HEADHUNTER_JIRA_SKILL_<LABEL>, 5m cache, 1h stale fallback, 60s fail cooldown, 20480-char cap -> return None without caching BA fallback; HTTPS + GITLAB_HOST pinning + resolve_ca_bundle(), follow_redirects=False). Pre- and post-ADF Planning sentinel defanging runs in post_comment().
 # 5. [Pattern]: Global WIP flow gate (MAX_ACTIVE_EVENTS), Redis state (darwin:headhunter:jira:{key}, 7d TTL), and bounded 1-shot duplicate-close recovery (duplicate_retried: True).
 # 6. [Pattern]: Cold-start recovery anchors to latest bot comment (0 Jira calls, 10/cycle cap) and runs reeval check same cycle with per-issue try/except isolation.
 # 7. [Pattern]: Plan generation uses produce_execution_plan tool with tool_choice={"type": "auto"} (Claude 5.x rejects "tool"/"any"); both tool and YAML-fallback paths fail closed via _validate_plan_yaml().
@@ -15,15 +15,19 @@ import base64
 import json
 import logging
 import os
+import re
 import time
 from collections.abc import Awaitable, Callable
 from typing import TYPE_CHECKING, Any
+from urllib.parse import urlparse
 
 import httpx
 
 from ..state.wip_meta import fetch_active_events_meta, is_automated_wip_event
 from ..utils.adf import adf_to_markdown
 from ..utils.jira_context import extract_jira_context
+from ..utils.pii_redaction import redact_pii
+from ..utils.tls import normalize_gitlab_host, resolve_ca_bundle
 
 if TYPE_CHECKING:
     from ..state.blackboard import BlackboardState
@@ -215,6 +219,43 @@ def _walk_adf_mentions(body: dict | list) -> set[str]:
     return mentions
 
 
+_DEFANG_SENTINEL_RE = re.compile(
+    r"DARWIN-(AUTO-CLOSE|CLOSE-PARENT|STORY-POINTS):([ \t]*([^\r\n\]}*`]*))",
+    re.IGNORECASE,
+)
+_SAFE_SENTINEL_PLACEHOLDERS = {
+    "AUTO-CLOSE": frozenset({"...", "<RESOLUTION_NAME>", "<Resolution>"}),
+    "CLOSE-PARENT": frozenset({"...", "<ISSUE_KEY> | <RESOLUTION_NAME>", "<ISSUE_KEY> | <Resolution>"}),
+    "STORY-POINTS": frozenset({"...", "<SP_NUM>", "<N>"}),
+}
+
+
+def _defang_planning_sentinels(body_text: str) -> str:
+    """Defang Rule 5/6 sentinels case-insensitively with or without brackets, keeping safe placeholders."""
+    if not body_text or "darwin-" not in body_text.lower():
+        return body_text
+
+    def _repl(m: re.Match[str]) -> str:
+        kind = m.group(1).upper()
+        val = m.group(3).strip()
+        if val in _SAFE_SENTINEL_PLACEHOLDERS[kind]:
+            return m.group(0)
+        return f"DARWIN_DEFANGED_{m.group(1)}:{m.group(2)}"
+
+    return _DEFANG_SENTINEL_RE.sub(_repl, body_text)
+
+
+def _defang_adf_sentinels(node: Any) -> Any:
+    """Recursively defang sentinel text in rendered ADF text nodes (catches post-markdown unescaping)."""
+    if isinstance(node, dict):
+        if node.get("type") == "text" and isinstance(node.get("text"), str):
+            return {**node, "text": _defang_planning_sentinels(node["text"])}
+        return {k: _defang_adf_sentinels(v) for k, v in node.items()}
+    if isinstance(node, list):
+        return [_defang_adf_sentinels(item) for item in node]
+    return node
+
+
 # ---------------------------------------------------------------------------
 # HeadhunterJira
 # ---------------------------------------------------------------------------
@@ -244,6 +285,7 @@ class HeadhunterJira:
                 label = key[len("HEADHUNTER_JIRA_SKILL_"):].lower()
                 self._skill_urls[label] = value
         self._skill_cache: dict[str, dict] = {}
+        self._skill_fail_ts: dict[str, float] = {}
         if self._skill_urls:
             logger.info(f"Jira skill labels configured: {list(self._skill_urls.keys())}")
         # Redis-backed state -- survives pod restarts
@@ -295,43 +337,85 @@ class HeadhunterJira:
     # Label-Driven Skill Resolution
     # =========================================================================
 
+    @staticmethod
+    def _is_trusted_gitlab_url(url: str) -> bool:
+        """True iff url is HTTPS without userinfo and matches configured GITLAB_HOST and port."""
+        raw_gitlab = normalize_gitlab_host(os.getenv("GITLAB_HOST", "")).lower()
+        if not raw_gitlab:
+            return False
+        parsed = urlparse(url)
+        if parsed.scheme != "https" or parsed.username is not None or parsed.password is not None:
+            return False
+        gl_parsed = urlparse(f"https://{raw_gitlab}")
+        gl_host = (gl_parsed.hostname or "").lower()
+        if not gl_host:
+            return False
+        try:
+            gl_port = gl_parsed.port
+            url_port = parsed.port
+        except ValueError:
+            return False
+        if (parsed.hostname or "").lower() != gl_host:
+            return False
+        return (url_port in (None, 443)) if gl_port in (None, 443) else (url_port == gl_port)
+
     async def _fetch_skill(self, label: str) -> str | None:
-        """Fetch skill content from git raw URL. 5-min in-memory cache."""
+        """Fetch skill content from HTTPS git raw URL. 5m cache, 60s fail cooldown, 1h stale fallback."""
         url = self._skill_urls.get(label)
         if not url:
             return None
+        if urlparse(url).scheme != "https":
+            logger.warning("Skill URL for '%s' rejected (scheme must be https): %s", label, redact_pii(url))
+            return None
+        now = time.time()
         cached = self._skill_cache.get(label)
-        if cached and (time.time() - cached["ts"]) < 300:
+        if cached and (now - cached["ts"]) < 300:
             return cached["content"]
+        last_fail = self._skill_fail_ts.get(label, 0.0)
+        if last_fail and (now - last_fail) < 60:
+            if cached and (now - cached["ts"]) < 3600:
+                return cached["content"]
+            return None
+        ca_bundle = resolve_ca_bundle()
         try:
             headers = {}
+            trusted_gitlab = self._is_trusted_gitlab_url(url)
             gitlab_token_path = os.getenv("GITLAB_TOKEN_PATH", "")
-            if gitlab_token_path and "gitlab" in url.lower():
+            if gitlab_token_path and trusted_gitlab:
                 try:
                     with open(gitlab_token_path) as f:
                         headers["PRIVATE-TOKEN"] = f.read().strip()
                 except OSError:
                     pass
-            fetch_url = self._to_gitlab_api_url(url) if "gitlab" in url.lower() else url
-            async with httpx.AsyncClient(timeout=10, verify=False, follow_redirects=True) as client:
+            fetch_url = self._to_gitlab_api_url(url) if trusted_gitlab else url
+            async with httpx.AsyncClient(timeout=10, verify=ca_bundle, follow_redirects=False) as client:
                 resp = await client.get(fetch_url, headers=headers)
                 if resp.status_code == 200:
                     content = resp.text
                     if content.strip().startswith("<!DOCTYPE") or "<html" in content[:200]:
-                        logger.warning(f"Skill fetch for '{label}' returned HTML (login page?) -- token may be expired")
-                        return None
-                    if len(content) > 10240:
+                        logger.warning("Skill fetch for '%s' returned HTML (login page?) -- token may be expired", label)
+                        self._skill_fail_ts[label] = time.time()
+                    elif len(content) > 20480:
                         logger.warning(
-                            f"Skill URL {url} exceeds 10KB ({len(content)} bytes), using fallback"
+                            "Skill URL %s exceeds 20480 chars (%d chars), returning None without caching fallback",
+                            redact_pii(url),
+                            len(content),
                         )
-                        self._skill_cache[label] = {"content": BUSINESS_ANALYST_SYSTEM_PROMPT, "ts": time.time()}
                         return None
-                    self._skill_cache[label] = {"content": content, "ts": time.time()}
-                    logger.debug(f"Skill fetched for label '{label}' ({len(content)} chars)")
-                    return content
-                logger.warning(f"Skill fetch returned {resp.status_code} for '{label}'")
+                    else:
+                        self._skill_cache[label] = {"content": content, "ts": time.time()}
+                        self._skill_fail_ts.pop(label, None)
+                        logger.debug("Skill fetched for label '%s' (%d chars)", label, len(content))
+                        return content
+                else:
+                    logger.warning("Skill fetch returned %d for '%s'", resp.status_code, label)
+                    self._skill_fail_ts[label] = time.time()
         except Exception as e:
-            logger.warning(f"Skill fetch failed for '{label}': {e}")
+            logger.warning("Skill fetch failed for '%s': %s", label, redact_pii(str(e))[:200])
+            self._skill_fail_ts[label] = time.time()
+        if cached and (time.time() - cached["ts"]) < 3600:
+            logger.warning("Returning stale cached skill for '%s' after fetch failure", label)
+            return cached["content"]
         return None
 
     @staticmethod
@@ -661,7 +745,8 @@ class HeadhunterJira:
     async def post_comment(self, issue_key: str, body_text: str) -> str:
         """Post a structured comment to a Jira issue. Converts markdown to ADF."""
         from marklassian import markdown_to_adf
-        adf_doc = markdown_to_adf(body_text)
+        safe_body = _defang_planning_sentinels(body_text)
+        adf_doc = _defang_adf_sentinels(markdown_to_adf(safe_body))
         adf_body = {"body": adf_doc}
         resp = await self._post(f"/rest/api/3/issue/{issue_key}/comment", adf_body)
         return resp.json().get("id", "")

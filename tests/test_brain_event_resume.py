@@ -63,6 +63,7 @@ EXPECTED_NON_IDEMPOTENT_TOOLS = frozenset({
     "report_incident",
     "comment_jira_issue",
     "transition_jira_issue",
+    "attach_jira_file",
     "notify_user_slack",
     "retrigger_jenkins_build",
     "request_user_approval",
@@ -77,7 +78,7 @@ def _expected_resume_prompt(next_attempt: int, max_resumes: int) -> str:
     return (
         f"Brain restarted while this event was active (resume {next_attempt}/{max_resumes}). "
         "Inspect current event history, linked PR/Jira/Slack state, and any pending agent work "
-        "BEFORE acting. Do NOT blindly retry mutating actions (comments, transitions, "
+        "BEFORE acting. Do NOT blindly retry mutating actions (comments, attachments, transitions, "
         "notifications, rebuilds, closes, or agent dispatches) that may have already executed "
         "before the restart."
     )

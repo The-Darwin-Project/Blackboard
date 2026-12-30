@@ -6,26 +6,33 @@
 # 4. [Constraint]: Called within per-event asyncio.Lock — MUST NOT re-acquire.
 # 5. [Gotcha]: notify_user_slack uses _resolve_slack_user (extracted as standalone helper).
 # 6. [Constraint]: handle_ask_release_ai enforces ancestry loop guard and dynamic caller identity ({event_id}@{domain}) with PII redaction on all error streams.
+# 7. [Security]: Jira handlers validate URLs (strict alpha-TLD RFC 1123 HTTPS, socket.inet_aton + internal-suffix reject, strict JIRA_ALLOWED_HOSTS, safe path, follow_redirects=False), keys (normalize_and_validate_jira_key), filenames (ASCII basename .md/.txt/.json), mutating event binding (_check_jira_event_binding; fetch stays open for sibling/parent reads), and redact secrets via redact_secrets_only before outbound comment/attachment calls; attachments use multipart POST without Content-Type and validate JSON id.
 """Group D: 12 external integration tool handlers."""
 from __future__ import annotations
 
 import asyncio
+import base64
 import inspect
+import ipaddress
 import json
 import logging
 import os
 import re
+import socket
 import time
 from typing import TYPE_CHECKING
+from urllib.parse import unquote, urlparse
 
 import httpx
 
 from ..models import ConversationTurn
 from ..slack_gate import SlackAccessGate
-from ..utils import redact_pii
+from ..utils import redact_pii, redact_secrets_only
+from ..utils.jira_context import extract_jira_context, normalize_and_validate_jira_key
 from ..utils.maintainers import is_slack_recipient_allowed, resolve_maintainer_emails
 from ..utils.prompt_sanitize import sanitize_kargo_id, sanitize_untrusted_line
 from ..utils.vcs_target import parse_vcs_target_url
+from .tool_gates import NON_AGENT_ACTORS
 
 if TYPE_CHECKING:
     from .tool_router import ToolContext
@@ -290,48 +297,268 @@ async def handle_notify_user_slack(
 
 
 # ---------------------------------------------------------------------------
+# Jira validation, redaction, and attachment helpers
+# ---------------------------------------------------------------------------
+_MAX_ATTACHMENT_BYTES = 512 * 1024
+_ATTACHMENT_MIME_TYPES: dict[str, str] = {
+    ".md": "text/markdown; charset=utf-8",
+    ".txt": "text/plain; charset=utf-8",
+    ".json": "application/json; charset=utf-8",
+}
+_RFC1123_FQDN_RE = re.compile(
+    r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*\.[a-z]{2,63}$"
+)
+_INTERNAL_DNS_SUFFIXES = (".internal", ".local", ".svc", ".cluster.local", ".lan", ".home", ".arpa")
+_SAFE_BASE_PATH_RE = re.compile(r"(?:/[A-Za-z0-9._-]+)*")
+_SAFE_FILENAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,250}$")
+_CTRL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f]")
+
+
+def _validate_jira_base_url(jira_url: object, *, allowed_hosts: set[str] | None = None) -> str:
+    """Validate Jira base URL (HTTPS alpha-TLD FQDN, safe path, strict allowlist; no IP/internal)."""
+    if not isinstance(jira_url, str):
+        raise ValueError("Invalid JIRA_URL: expected a string.")
+    raw = jira_url.strip()
+    if not raw or not raw.isascii() or "\\" in raw or "?" in raw or "#" in raw or _CTRL_CHARS_RE.search(raw):
+        raise ValueError("Invalid JIRA_URL: contains disallowed characters.")
+    parsed = urlparse(raw)
+    if parsed.scheme != "https":
+        raise ValueError("Invalid JIRA_URL: scheme must be https.")
+    if parsed.username is not None or parsed.password is not None:
+        raise ValueError("Invalid JIRA_URL: userinfo is not allowed.")
+    if parsed.params:
+        raise ValueError("Invalid JIRA_URL: path parameters are not allowed.")
+    try:
+        port = parsed.port
+    except ValueError as exc:
+        raise ValueError("Invalid JIRA_URL: malformed port.") from exc
+    if port not in (None, 443):
+        raise ValueError(f"Invalid JIRA_URL: disallowed port {port}.")
+    hostname = (parsed.hostname or "").lower()
+    if not hostname or hostname == "localhost" or hostname.endswith(".localhost"):
+        raise ValueError(f"Invalid JIRA_URL: disallowed host '{hostname}'.")
+    try:
+        ipaddress.ip_address(hostname)
+    except ValueError:
+        pass
+    else:
+        raise ValueError(f"Invalid JIRA_URL: IP literal '{hostname}' is not allowed.")
+    try:
+        socket.inet_aton(hostname)
+    except OSError:
+        pass
+    else:
+        raise ValueError(f"Invalid JIRA_URL: IPv4 literal '{hostname}' is not allowed.")
+    if not _RFC1123_FQDN_RE.fullmatch(hostname):
+        raise ValueError(f"Invalid JIRA_URL: host '{hostname}' is not a valid FQDN.")
+    if allowed_hosts is None:
+        env_allow = os.getenv("JIRA_ALLOWED_HOSTS", "")
+        effective_allow = {h.strip().lower() for h in env_allow.split(",") if h.strip()}
+    else:
+        effective_allow = {h.strip().lower() for h in allowed_hosts if h.strip()}
+    if effective_allow:
+        if hostname not in effective_allow:
+            raise ValueError(f"Invalid JIRA_URL: host '{hostname}' is not allowlisted.")
+    elif any(hostname.endswith(sfx) for sfx in _INTERNAL_DNS_SUFFIXES):
+        raise ValueError(f"Invalid JIRA_URL: internal host '{hostname}' is not allowed.")
+    clean_path = parsed.path.rstrip("/")
+    if clean_path:
+        if "%" in clean_path:
+            raise ValueError("Invalid JIRA_URL: percent-encoding is not allowed in base path.")
+        decoded = unquote(clean_path)
+        if "//" in decoded or any(seg in (".", "..") for seg in decoded.split("/")):
+            raise ValueError("Invalid JIRA_URL: unsafe base path.")
+        if not _SAFE_BASE_PATH_RE.fullmatch(clean_path):
+            raise ValueError("Invalid JIRA_URL: disallowed characters in base path.")
+    return f"https://{hostname}{clean_path}"
+
+
+def _prepare_jira_request(issue_key: object) -> tuple[str, str, str] | None:
+    """Return (safe_jira_url, safe_key, auth_header), or None when Jira is not configured."""
+    jira_url = os.getenv("JIRA_URL", "")
+    jira_email = os.getenv("JIRA_EMAIL", "")
+    jira_token = os.getenv("JIRA_API_TOKEN", "")
+    if not jira_url or not jira_token:
+        return None
+    safe_key = normalize_and_validate_jira_key(issue_key)
+    safe_jira_url = _validate_jira_base_url(jira_url)
+    auth = base64.b64encode(f"{jira_email}:{jira_token}".encode()).decode()
+    return safe_jira_url, safe_key, f"Basic {auth}"
+
+
+async def _check_jira_event_binding(
+    ctx: ToolContext,
+    event_id: str,
+    safe_key: str,
+    *,
+    require_jira_event: bool,
+) -> object | None:
+    """Verify the target Jira issue key matches the event's bound jira_context."""
+    event = await ctx.get_blackboard().get_event(event_id)
+    if require_jira_event and event is None:
+        raise ValueError(f"Event '{event_id}' not found for Jira event binding check.")
+    if event is not None:
+        is_jira, bound_key = extract_jira_context(event)
+        if is_jira and not bound_key:
+            raise ValueError(f"Jira event '{event_id}' is missing a bound issue key.")
+        if bound_key and safe_key != bound_key:
+            raise ValueError(f"Issue key '{safe_key}' does not match bound event issue '{bound_key}'.")
+        if require_jira_event and not (is_jira and bound_key):
+            raise ValueError(f"Event '{event_id}' is not bound to a Jira issue.")
+    return event
+
+
+async def _emit_tool_result(
+    ctx: ToolContext,
+    event_id: str,
+    tool_name: str,
+    result_text: str,
+    response_parts: list[dict] | None,
+) -> bool:
+    """Append and broadcast a Brain tool_result ConversationTurn and return True."""
+    turn = ConversationTurn(
+        turn=(await ctx.next_turn_number(event_id)),
+        actor="brain",
+        action="tool_result",
+        waitingFor=tool_name,
+        thoughts=result_text,
+        response_parts=response_parts,
+    )
+    await ctx.append_and_broadcast(event_id, turn)
+    return True
+
+
+def _sanitize_attachment_filename(filename: object) -> tuple[str, str]:
+    """Validate strict ASCII basename-only filename and return (safe_name, mime_type)."""
+    if not isinstance(filename, str):
+        raise ValueError("Invalid filename: expected a string.")
+    name = filename.strip()
+    if not name or not name.isascii() or ".." in name or not _SAFE_FILENAME_RE.fullmatch(name):
+        raise ValueError(f"Invalid filename: {filename!r}")
+    if len(name.encode("utf-8")) > 255 or os.path.basename(name) != name:
+        raise ValueError(f"Invalid filename: {filename!r}")
+    stem, ext = os.path.splitext(name)
+    mime_type = _ATTACHMENT_MIME_TYPES.get(ext.lower())
+    if not stem or not mime_type:
+        raise ValueError(f"Invalid filename extension: {filename!r} (allowed: .md, .txt, .json)")
+    return name, mime_type
+
+
+def _extract_raw_attachment_markdown_with_meta(
+    event: object,
+    source: str,
+    *,
+    redact: bool = False,
+) -> tuple[str, str]:
+    """Extract raw unescaped, untruncated markdown from deliverable ConversationTurn objects."""
+    if event is None or source != "latest_agent_report":
+        return "", ""
+    conversation = getattr(event, "conversation", None) or []
+    deliverables: list[tuple[int, str, str]] = []
+    last_raw: tuple[str, str] | None = None
+    for idx, turn in enumerate(conversation, start=1):
+        actor = getattr(turn, "actor", None)
+        action = getattr(turn, "action", None)
+        if not actor or actor in NON_AGENT_ACTORS or actor == "cortex" or action not in ("execute", "plan"):
+            continue
+        for field_name in ("plan", "result", "evidence", "thoughts"):
+            val = getattr(turn, field_name, None)
+            if isinstance(val, str) and val.strip():
+                if last_raw == (actor, val):
+                    break
+                last_raw = (actor, val)
+                if redact:
+                    raw_bytes = len(val.encode("utf-8"))
+                    if raw_bytes > 2 * _MAX_ATTACHMENT_BYTES:
+                        raise ValueError(
+                            f"Attachment pre-redaction size ({raw_bytes} bytes) exceeds limit ({2 * _MAX_ATTACHMENT_BYTES} bytes)."
+                        )
+                    body = redact_secrets_only(val)
+                    if not body.strip():
+                        break
+                else:
+                    body = val
+                turn_num = getattr(turn, "turn", 0) or idx
+                deliverables.append((turn_num, actor, body))
+                break
+    if not deliverables:
+        return "", ""
+    if len(deliverables) == 1:
+        return deliverables[0][2], ""
+    sep = "\n\n---\n\n"
+    sep_bytes = len(sep.encode("utf-8"))
+    sections = [f"<!-- {actor} (turn {turn_num}) -->\n{body}" for turn_num, actor, body in deliverables]
+    joined = sep.join(sections)
+    if len(joined.encode("utf-8")) <= _MAX_ATTACHMENT_BYTES:
+        return joined, ""
+    kept_sections: list[str] = []
+    total_bytes = 0
+    cut_idx = len(sections)
+    for idx in range(len(sections) - 1, -1, -1):
+        sec = sections[idx]
+        sec_bytes = len(sec.encode("utf-8"))
+        added = sec_bytes if not kept_sections else sep_bytes + sec_bytes
+        if total_bytes + added <= _MAX_ATTACHMENT_BYTES:
+            kept_sections.append(sec)
+            total_bytes += added
+            cut_idx = idx
+        else:
+            break
+    if not kept_sections:
+        omitted = deliverables[:-1]
+        result_text = deliverables[-1][2]
+    else:
+        kept_sections.reverse()
+        omitted = deliverables[:cut_idx]
+        result_text = sep.join(kept_sections)
+    omitted_actors = list(dict.fromkeys(a for _, a, _ in omitted))
+    trimming_notice = (
+        f"Note: omitted {len(omitted)} earlier deliverable turn(s) "
+        f"({', '.join(omitted_actors)}) to stay within the 512 KiB attachment limit."
+    )
+    return result_text, trimming_notice
+
+
+def _extract_raw_attachment_markdown(event: object, source: str) -> str:
+    """Extract raw unescaped, untruncated markdown from event ConversationTurn objects."""
+    return _extract_raw_attachment_markdown_with_meta(event, source)[0]
+
+
+# ---------------------------------------------------------------------------
 # fetch_jira_issue
 # ---------------------------------------------------------------------------
 async def handle_fetch_jira_issue(
     ctx: ToolContext, event_id: str, args: dict, response_parts: list[dict] | None,
 ) -> bool:
     issue_key = args.get("issue_key", "")
-    jira_url = os.getenv("JIRA_URL", "")
-    jira_email = os.getenv("JIRA_EMAIL", "")
-    jira_token = os.getenv("JIRA_API_TOKEN", "")
-    if not jira_url or not jira_token:
-        result_text = "Jira not configured (JIRA_URL or JIRA_API_TOKEN missing). Proceeding without Jira context."
+    try:
+        prepared = _prepare_jira_request(issue_key)
+    except ValueError as exc:
+        result_text = f"Invalid Jira fetch request: {exc}. No outbound call made."
     else:
-        try:
-            import base64
-            auth = base64.b64encode(f"{jira_email}:{jira_token}".encode()).decode()
-            async with httpx.AsyncClient(timeout=15) as client:
-                resp = await client.get(
-                    f"{jira_url}/rest/api/3/issue/{issue_key}",
-                    headers={"Authorization": f"Basic {auth}"},
-                    params={"fields": "summary,description,status,comment,issuelinks,subtasks,labels,fixVersions"},
-                )
-            if resp.status_code == 404:
-                result_text = f"Jira issue {issue_key} not found."
-            elif resp.status_code == 429:
-                result_text = "Jira rate limited. Proceeding without additional context."
-            elif resp.status_code >= 400:
-                result_text = f"Jira fetch failed ({resp.status_code}). Proceeding without context."
-            else:
-                from .headhunter_jira import format_jira_for_llm
-                result_text = format_jira_for_llm(resp.json())
-        except Exception as e:
-            result_text = f"Jira fetch error: {e}. Proceeding without context."
-    turn = ConversationTurn(
-        turn=(await ctx.next_turn_number(event_id)),
-        actor="brain",
-        action="tool_result",
-        waitingFor="fetch_jira_issue",
-        thoughts=result_text,
-        response_parts=response_parts,
-    )
-    await ctx.append_and_broadcast(event_id, turn)
-    return True
+        if prepared is None:
+            result_text = "Jira not configured (JIRA_URL or JIRA_API_TOKEN missing). Proceeding without Jira context."
+        else:
+            safe_jira_url, safe_key, auth_header = prepared
+            try:
+                async with httpx.AsyncClient(timeout=15, follow_redirects=False) as client:
+                    resp = await client.get(
+                        f"{safe_jira_url}/rest/api/3/issue/{safe_key}",
+                        headers={"Authorization": auth_header},
+                        params={"fields": "summary,description,status,comment,issuelinks,subtasks,labels,fixVersions"},
+                    )
+                if resp.status_code == 404:
+                    result_text = f"Jira issue {safe_key} not found."
+                elif resp.status_code == 429:
+                    result_text = "Jira rate limited. Proceeding without additional context."
+                elif resp.status_code >= 400:
+                    result_text = f"Jira fetch failed ({resp.status_code}). Proceeding without context."
+                else:
+                    from .headhunter_jira import format_jira_for_llm
+                    result_text = format_jira_for_llm(resp.json())
+            except Exception as e:
+                result_text = f"Jira fetch error ({type(e).__name__}): {redact_pii(str(e))[:200]}. Proceeding without context."
+    return await _emit_tool_result(ctx, event_id, "fetch_jira_issue", result_text, response_parts)
 
 
 # ---------------------------------------------------------------------------
@@ -343,79 +570,82 @@ async def handle_comment_jira_issue(
     issue_key = args.get("issue_key", "")
     comment_text = args.get("comment", "")
     mention_reporter = args.get("mention_reporter", False)
-    jira_url = os.getenv("JIRA_URL", "")
-    jira_email = os.getenv("JIRA_EMAIL", "")
-    jira_token = os.getenv("JIRA_API_TOKEN", "")
-    if not jira_url or not jira_token:
-        result_text = "Cannot comment on Jira: not configured."
+    try:
+        prepared = _prepare_jira_request(issue_key)
+    except ValueError as exc:
+        result_text = f"Invalid Jira comment request: {exc}. No outbound call made."
     else:
-        try:
-            import base64
-            from marklassian import markdown_to_adf
-            auth = base64.b64encode(f"{jira_email}:{jira_token}".encode()).decode()
-            adf_doc = markdown_to_adf(comment_text)
-            if mention_reporter:
-                reporter_id = await _get_jira_reporter(issue_key, jira_url, jira_email, jira_token)
-                if reporter_id:
-                    mention_node = {"type": "paragraph", "content": [
-                        {"type": "mention", "attrs": {"id": reporter_id, "text": "@reporter", "accessLevel": ""}},
-                        {"type": "text", "text": " "},
-                    ]}
-                    adf_doc["content"].insert(0, mention_node)
-            adf_body = {"body": adf_doc}
-            async with httpx.AsyncClient(timeout=15) as client:
-                resp = await client.post(
-                    f"{jira_url}/rest/api/3/issue/{issue_key}/comment",
-                    headers={"Authorization": f"Basic {auth}", "Content-Type": "application/json"},
-                    json=adf_body,
-                )
-            if resp.status_code < 300:
-                result_text = f"Comment posted to {issue_key}. Jira communication complete -- proceed with next action."
-                # Unconditional on content: every comment posted through this handler is authored
-                # by the bot's own Jira account (fixed jira_email/jira_token), so the anti-loop
-                # guard in headhunter_jira.py ALWAYS skips it for re-analysis triggering --
-                # regardless of what the text says. A substring/mention check on comment_text
-                # can't change that, so gate only on whether the bot-account feature is configured.
-                if os.getenv("HEADHUNTER_JIRA_BOT_ACCOUNT_ID", ""):
-                    result_text += (
-                        " Note: this comment was posted as the bot's own Jira account."
-                        " The Headhunter Jira daemon ignores bot-authored comments for"
-                        " re-analysis triggering. If you intended to request re-analysis,"
-                        " a human watcher must @mention the bot from their own Jira account."
-                    )
-                    logger.info(f"comment_jira_issue: comment posted to {issue_key} as bot account (bot-authored comments do not trigger reeval)")
+        if prepared is None:
+            result_text = "Cannot comment on Jira: not configured."
+        elif not isinstance(comment_text, str) or not comment_text.strip():
+            result_text = "Invalid Jira comment request: comment must be a non-empty string. No outbound call made."
+        else:
+            safe_jira_url, safe_key, auth_header = prepared
+            try:
+                await _check_jira_event_binding(ctx, event_id, safe_key, require_jira_event=False)
+            except ValueError as exc:
+                result_text = f"Invalid Jira comment request: {exc}. No outbound call made."
+            except Exception as exc:
+                result_text = f"Jira comment binding error ({type(exc).__name__}): {redact_pii(str(exc))[:200]}. No outbound call made."
             else:
-                result_text = f"Failed to comment on {issue_key}: {resp.status_code}"
-        except Exception as e:
-            result_text = f"Jira comment error: {e}"
-    logger.info(f"comment_jira_issue: event={event_id} issue={issue_key} result={result_text[:100]}")
-    turn = ConversationTurn(
-        turn=(await ctx.next_turn_number(event_id)),
-        actor="brain",
-        action="tool_result",
-        waitingFor="comment_jira_issue",
-        thoughts=result_text,
-        response_parts=response_parts,
+                try:
+                    from marklassian import markdown_to_adf
+                    safe_comment = redact_secrets_only(comment_text)
+                    adf_doc = markdown_to_adf(safe_comment)
+                    if mention_reporter:
+                        reporter_id = await _get_jira_reporter(safe_key, safe_jira_url, auth_header)
+                        if reporter_id:
+                            mention_node = {"type": "paragraph", "content": [
+                                {"type": "mention", "attrs": {"id": reporter_id, "text": "@reporter", "accessLevel": ""}},
+                                {"type": "text", "text": " "},
+                            ]}
+                            adf_doc["content"].insert(0, mention_node)
+                    adf_body = {"body": adf_doc}
+                    async with httpx.AsyncClient(timeout=15, follow_redirects=False) as client:
+                        resp = await client.post(
+                            f"{safe_jira_url}/rest/api/3/issue/{safe_key}/comment",
+                            headers={"Authorization": auth_header, "Content-Type": "application/json"},
+                            json=adf_body,
+                        )
+                    if resp.status_code < 300:
+                        result_text = f"Comment posted to {safe_key}. Jira communication complete -- proceed with next action."
+                        if os.getenv("HEADHUNTER_JIRA_BOT_ACCOUNT_ID", ""):
+                            result_text += (
+                                " Note: this comment was posted as the bot's own Jira account."
+                                " The Headhunter Jira daemon ignores bot-authored comments for"
+                                " re-analysis triggering. If you intended to request re-analysis,"
+                                " a human watcher must @mention the bot from their own Jira account."
+                            )
+                            logger.info(
+                                "comment_jira_issue: comment posted to %s as bot account (bot-authored comments do not trigger reeval)",
+                                safe_key,
+                            )
+                    else:
+                        result_text = f"Failed to comment on {safe_key}: {resp.status_code}"
+                except Exception as e:
+                    result_text = f"Jira comment error ({type(e).__name__}): {redact_pii(str(e))[:200]}"
+    logger.info(
+        "comment_jira_issue: event=%s issue=%r result=%s",
+        event_id,
+        sanitize_untrusted_line(issue_key, max_len=64),
+        sanitize_untrusted_line(result_text, max_len=100),
     )
-    await ctx.append_and_broadcast(event_id, turn)
-    return True
+    return await _emit_tool_result(ctx, event_id, "comment_jira_issue", result_text, response_parts)
 
 
-async def _get_jira_reporter(issue_key: str, jira_url: str, jira_email: str, jira_token: str) -> str:
+async def _get_jira_reporter(issue_key: str, jira_url: str, auth_header: str) -> str:
     """Fetch the reporter accountId for a Jira issue."""
     try:
-        import base64
-        auth = base64.b64encode(f"{jira_email}:{jira_token}".encode()).decode()
-        async with httpx.AsyncClient(timeout=10) as client:
+        async with httpx.AsyncClient(timeout=10, follow_redirects=False) as client:
             resp = await client.get(
                 f"{jira_url}/rest/api/3/issue/{issue_key}",
-                headers={"Authorization": f"Basic {auth}"},
+                headers={"Authorization": auth_header},
                 params={"fields": "reporter"},
             )
         if resp.status_code < 300:
             return resp.json().get("fields", {}).get("reporter", {}).get("accountId", "")
     except Exception as e:
-        logger.debug(f"Failed to fetch reporter for {issue_key}: {e}")
+        logger.debug("Failed to fetch reporter for %r: %s", sanitize_untrusted_line(issue_key, max_len=64), redact_pii(str(e))[:120])
     return ""
 
 
@@ -427,56 +657,194 @@ async def handle_transition_jira_issue(
 ) -> bool:
     issue_key = args.get("issue_key", "")
     target_status = args.get("target_status", "")
-    jira_url = os.getenv("JIRA_URL", "")
-    jira_email = os.getenv("JIRA_EMAIL", "")
-    jira_token = os.getenv("JIRA_API_TOKEN", "")
-    if not jira_url or not jira_token:
-        result_text = "Cannot transition Jira issue: not configured."
+    try:
+        prepared = _prepare_jira_request(issue_key)
+    except ValueError as exc:
+        result_text = f"Invalid Jira transition request: {exc}. No outbound call made."
     else:
-        try:
-            import base64
-            auth = base64.b64encode(f"{jira_email}:{jira_token}".encode()).decode()
-            headers = {"Authorization": f"Basic {auth}", "Content-Type": "application/json"}
-            async with httpx.AsyncClient(timeout=15) as client:
-                tr_resp = await client.get(
-                    f"{jira_url}/rest/api/3/issue/{issue_key}/transitions",
-                    headers=headers,
-                )
-            if tr_resp.status_code >= 400:
-                result_text = f"Failed to get transitions for {issue_key}: {tr_resp.status_code}"
+        if prepared is None:
+            result_text = "Cannot transition Jira issue: not configured."
+        elif not isinstance(target_status, str) or not target_status.strip():
+            result_text = "Invalid Jira transition request: target_status must be a non-empty string. No outbound call made."
+        else:
+            safe_jira_url, safe_key, auth_header = prepared
+            try:
+                await _check_jira_event_binding(ctx, event_id, safe_key, require_jira_event=True)
+            except ValueError as exc:
+                result_text = f"Invalid Jira transition request: {exc}. No outbound call made."
+            except Exception as exc:
+                result_text = f"Jira transition binding error ({type(exc).__name__}): {redact_pii(str(exc))[:200]}. No outbound call made."
             else:
-                transitions = tr_resp.json().get("transitions", [])
-                match = next(
-                    (t for t in transitions if t["name"].lower() == target_status.lower()),
-                    None,
-                )
-                if not match:
-                    available = [t["name"] for t in transitions]
-                    result_text = f"Transition '{target_status}' not available for {issue_key}. Available: {available}"
-                else:
-                    async with httpx.AsyncClient(timeout=15) as client:
-                        post_resp = await client.post(
-                            f"{jira_url}/rest/api/3/issue/{issue_key}/transitions",
+                try:
+                    headers = {"Authorization": auth_header, "Content-Type": "application/json"}
+                    async with httpx.AsyncClient(timeout=15, follow_redirects=False) as client:
+                        tr_resp = await client.get(
+                            f"{safe_jira_url}/rest/api/3/issue/{safe_key}/transitions",
                             headers=headers,
-                            json={"transition": {"id": match["id"]}},
                         )
-                    if post_resp.status_code < 300:
-                        result_text = f"{issue_key} transitioned to '{target_status}'. Jira status updated -- proceed with next action."
+                    if tr_resp.status_code >= 400:
+                        result_text = f"Failed to get transitions for {safe_key}: {tr_resp.status_code}"
                     else:
-                        result_text = f"Transition failed for {issue_key}: {post_resp.status_code}"
-        except Exception as e:
-            result_text = f"Jira transition error: {e}"
-    logger.info(f"transition_jira_issue: event={event_id} issue={issue_key} target={target_status} result={result_text[:100]}")
-    turn = ConversationTurn(
-        turn=(await ctx.next_turn_number(event_id)),
-        actor="brain",
-        action="tool_result",
-        waitingFor="transition_jira_issue",
-        thoughts=result_text,
-        response_parts=response_parts,
+                        transitions = tr_resp.json().get("transitions", [])
+                        match = next(
+                            (t for t in transitions if t["name"].lower() == target_status.lower()),
+                            None,
+                        )
+                        if not match:
+                            available = [t["name"] for t in transitions]
+                            result_text = f"Transition '{target_status}' not available for {safe_key}. Available: {available}"
+                        else:
+                            async with httpx.AsyncClient(timeout=15, follow_redirects=False) as client:
+                                post_resp = await client.post(
+                                    f"{safe_jira_url}/rest/api/3/issue/{safe_key}/transitions",
+                                    headers=headers,
+                                    json={"transition": {"id": match["id"]}},
+                                )
+                            if post_resp.status_code < 300:
+                                result_text = f"{safe_key} transitioned to '{target_status}'. Jira status updated -- proceed with next action."
+                            else:
+                                result_text = f"Transition failed for {safe_key}: {post_resp.status_code}"
+                except Exception as e:
+                    result_text = f"Jira transition error ({type(e).__name__}): {redact_pii(str(e))[:200]}"
+    logger.info(
+        "transition_jira_issue: event=%s issue=%r target=%r result=%s",
+        event_id,
+        sanitize_untrusted_line(issue_key, max_len=64),
+        sanitize_untrusted_line(target_status, max_len=64),
+        sanitize_untrusted_line(result_text, max_len=100),
     )
-    await ctx.append_and_broadcast(event_id, turn)
-    return True
+    return await _emit_tool_result(ctx, event_id, "transition_jira_issue", result_text, response_parts)
+
+
+# ---------------------------------------------------------------------------
+# attach_jira_file
+# ---------------------------------------------------------------------------
+async def _prepare_jira_attachment(
+    ctx: ToolContext,
+    event_id: str,
+    args: dict,
+) -> tuple[str, str, str, str, bytes, str, str] | str:
+    """Validate, bind, extract, and redact a Jira attachment. Returns tuple or diagnostic string."""
+    issue_key = args.get("issue_key", "")
+    filename = args.get("filename", "")
+    content = args.get("content")
+    source = args.get("source")
+    try:
+        prepared = _prepare_jira_request(issue_key)
+        if prepared is None:
+            return "Cannot attach file to Jira: not configured."
+        safe_jira_url, safe_key, auth_header = prepared
+        safe_name, mime_type = _sanitize_attachment_filename(filename)
+        if source is None or source == "":
+            resolved_source = "content" if (isinstance(content, str) and content.strip()) else "latest_agent_report"
+        elif source in ("content", "latest_agent_report"):
+            resolved_source = source
+        else:
+            raise ValueError(f"Invalid attachment source: {source!r}")
+        event = await _check_jira_event_binding(ctx, event_id, safe_key, require_jira_event=True)
+        if resolved_source == "content":
+            if not isinstance(content, str) or not content.strip():
+                raise ValueError("Attachment content is empty for source='content'.")
+            pre_bytes = len(content.encode("utf-8"))
+            if pre_bytes > 2 * _MAX_ATTACHMENT_BYTES:
+                raise ValueError(
+                    f"Attachment pre-redaction size ({pre_bytes} bytes) exceeds limit ({2 * _MAX_ATTACHMENT_BYTES} bytes)."
+                )
+            redacted_text = redact_secrets_only(content)
+            if not redacted_text.strip():
+                raise ValueError("Attachment content is empty after redaction.")
+            trimming_notice = ""
+        else:
+            redacted_text, trimming_notice = _extract_raw_attachment_markdown_with_meta(
+                event, resolved_source, redact=True,
+            )
+            if not redacted_text.strip():
+                raise ValueError(
+                    f"No content found for source='{resolved_source}'. "
+                    "Proceed with closing comment and note the missing attachment."
+                )
+        raw_bytes = redacted_text.encode("utf-8")
+        if len(raw_bytes) > _MAX_ATTACHMENT_BYTES:
+            raise ValueError(
+                f"Attachment size ({len(raw_bytes)} bytes) exceeds maximum ({_MAX_ATTACHMENT_BYTES} bytes). "
+                "Proceed with closing comment and note the missing attachment."
+            )
+        return safe_jira_url, safe_key, auth_header, safe_name, raw_bytes, mime_type, trimming_notice
+    except ValueError as exc:
+        return f"Invalid Jira attachment request: {exc}. No outbound call made."
+    except Exception as exc:
+        return (
+            f"Jira attachment preparation error ({type(exc).__name__}): {redact_pii(str(exc))[:200]}. "
+            "Proceed with closing comment and note the missing attachment."
+        )
+
+
+async def _post_jira_attachment(
+    safe_jira_url: str,
+    safe_key: str,
+    auth_header: str,
+    safe_name: str,
+    raw_bytes: bytes,
+    mime_type: str,
+    trimming_notice: str = "",
+) -> str:
+    """Execute multipart attachment POST and validate Jira response body."""
+    try:
+        async with httpx.AsyncClient(timeout=30, follow_redirects=False) as client:
+            resp = await client.post(
+                f"{safe_jira_url}/rest/api/3/issue/{safe_key}/attachments",
+                headers={
+                    "Authorization": auth_header,
+                    "X-Atlassian-Token": "no-check",
+                },
+                files={"file": (safe_name, raw_bytes, mime_type)},
+            )
+        if resp.status_code in (200, 201):
+            try:
+                data = resp.json()
+            except Exception:
+                data = None
+            if isinstance(data, list) and data and isinstance(data[0], dict) and data[0].get("id"):
+                msg = f"Attached '{safe_name}' ({len(raw_bytes)} bytes) to {safe_key}."
+                if trimming_notice:
+                    msg = f"{msg} {trimming_notice}"
+                return msg
+            return (
+                f"Jira attachment upload returned unexpected body for '{safe_name}' on {safe_key}. "
+                "Proceed with closing comment and note the missing attachment."
+            )
+        return (
+            f"Failed to attach '{safe_name}' to {safe_key}: HTTP {resp.status_code}. "
+            "Proceed with closing comment and note the missing attachment."
+        )
+    except httpx.TimeoutException:
+        return (
+            f"Jira attachment upload timeout for '{safe_name}' on {safe_key}. "
+            "Proceed with closing comment and note the missing attachment."
+        )
+    except Exception as e:
+        return (
+            f"Jira attachment upload error ({type(e).__name__}): {redact_pii(str(e))[:200]}. "
+            "Proceed with closing comment and note the missing attachment."
+        )
+
+
+async def handle_attach_jira_file(
+    ctx: ToolContext, event_id: str, args: dict, response_parts: list[dict] | None,
+) -> bool:
+    prep = await _prepare_jira_attachment(ctx, event_id, args)
+    if isinstance(prep, str):
+        result_text = prep
+    else:
+        result_text = await _post_jira_attachment(*prep)
+    logger.info(
+        "attach_jira_file: event=%s issue=%r file=%r result=%s",
+        event_id,
+        sanitize_untrusted_line(args.get("issue_key", ""), max_len=64),
+        sanitize_untrusted_line(args.get("filename", ""), max_len=256),
+        sanitize_untrusted_line(result_text, max_len=100),
+    )
+    return await _emit_tool_result(ctx, event_id, "attach_jira_file", result_text, response_parts)
 
 
 async def _reject_context_conflict(
@@ -1796,6 +2164,7 @@ HANDLER_REGISTRY["notify_user_slack"] = handle_notify_user_slack
 HANDLER_REGISTRY["fetch_jira_issue"] = handle_fetch_jira_issue
 HANDLER_REGISTRY["comment_jira_issue"] = handle_comment_jira_issue
 HANDLER_REGISTRY["transition_jira_issue"] = handle_transition_jira_issue
+HANDLER_REGISTRY["attach_jira_file"] = handle_attach_jira_file
 HANDLER_REGISTRY["refresh_gitlab_context"] = handle_refresh_gitlab_context
 HANDLER_REGISTRY["refresh_kargo_context"] = handle_refresh_kargo_context
 HANDLER_REGISTRY["refresh_github_context"] = handle_refresh_github_context

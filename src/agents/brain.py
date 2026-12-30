@@ -1073,6 +1073,7 @@ _NON_IDEMPOTENT_TOOLS = frozenset({
     "report_incident",
     "comment_jira_issue",
     "transition_jira_issue",
+    "attach_jira_file",
     "notify_user_slack",
     "retrigger_jenkins_build",
     "request_user_approval",
@@ -8834,7 +8835,7 @@ class Brain:
         resume_thoughts = (
             f"Brain restarted while this event was active (resume {resume_count + 1}/{max_resumes}). "
             "Inspect current event history, linked PR/Jira/Slack state, and any pending agent work "
-            "BEFORE acting. Do NOT blindly retry mutating actions (comments, transitions, notifications, "
+            "BEFORE acting. Do NOT blindly retry mutating actions (comments, attachments, transitions, notifications, "
             "rebuilds, closes, or agent dispatches) that may have already executed before the restart."
         )
         dead_agents = find_unreturned_routed_agents(event.conversation)

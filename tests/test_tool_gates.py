@@ -203,11 +203,25 @@ class TestPhaseJiraComment:
         ctx = _ctx(brain_phase="triage")
         result = evaluate_gates(ALL_SCHEMAS, ctx)
         assert "comment_jira_issue" not in _names(result)
+        assert "attach_jira_file" not in _names(result)
+
+    def test_keeps_jira_comment_in_dispatch(self):
+        ctx = _ctx(brain_phase="dispatch")
+        result = evaluate_gates(ALL_SCHEMAS, ctx)
+        assert "comment_jira_issue" in _names(result)
+        assert "attach_jira_file" in _names(result)
 
     def test_keeps_jira_comment_in_verify(self):
         ctx = _ctx(brain_phase="verify")
         result = evaluate_gates(ALL_SCHEMAS, ctx)
         assert "comment_jira_issue" in _names(result)
+        assert "attach_jira_file" in _names(result)
+
+    def test_keeps_jira_comment_in_close(self):
+        ctx = _ctx(brain_phase="close")
+        result = evaluate_gates(ALL_SCHEMAS, ctx)
+        assert "comment_jira_issue" in _names(result)
+        assert "attach_jira_file" in _names(result)
 
 
 class TestNoKargoContext:

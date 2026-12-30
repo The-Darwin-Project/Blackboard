@@ -188,12 +188,16 @@ Practical implication: comment naturally, tag the bot when you need attention.
 When the work finishes, the bot enforces a strict, single-shot close
 sequence so your inbox isn't flooded:
 
-1. **Status transitions to `Dev Complete`** — used for both success and
+1. **Full markdown report attached** — the full triage/analysis/plan report is
+   uploaded as a Jira attachment (for example, `<ISSUE_KEY>-darwin-triage.md`)
+   with common credential patterns scrubbed before upload. If the attachment
+   upload fails, the bot notes the failure and continues closing.
+2. **Status transitions to `Dev Complete`** — used for both success and
    failure/escalation outcomes. (There is no separate "failed" status; check
    the closing comment for the actual outcome.)
-2. **Exactly one final summary comment** is posted, and the **issue
-   reporter is @mentioned** in it so they get notified.
-3. No further comments are posted after that — the event is done.
+3. **Exactly one concise final summary comment** is posted, mentioning the
+   **issue reporter** and referencing the attached markdown file.
+4. No further comments are posted after that — the event is done.
 
 If something couldn't be resolved automatically, the closing comment
 contains findings/escalation details instead of a "done" confirmation — read
@@ -209,7 +213,7 @@ the comment text, not just the status, to know the real outcome.
 | Move Status to `To Do` | Approval — generates execution plan, creates live event, FRIDAY starts dispatching agents |
 | (automatic) | Status → `In Progress` when execution starts |
 | (automatic) | Milestone comments during execution (not every step) |
-| (automatic) | Status → `Dev Complete` + one final comment mentioning you, when finished |
+| (automatic) | Full `.md` report attached, status → `Dev Complete`, and one concise final comment mentioning you when finished |
 
 ## 9. Things That Won't Happen (By Design)
 
