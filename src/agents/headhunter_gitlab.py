@@ -47,7 +47,7 @@ if TYPE_CHECKING:
 from ..utils import vcs_approval as _vcs_approval
 from ..utils.prompt_sanitize import sanitize_untrusted_block, sanitize_untrusted_line
 from .headhunter_models import PlatformBreakerStatus, PlatformQueueItem, PlatformSnapshot
-from .headhunter_utils import BoolOutcome as _QueueResult, _DESC_SAFETY_CAP
+from .headhunter_utils import BoolOutcome as _QueueResult, _DESC_SAFETY_CAP, build_feedback_comment
 
 logger = logging.getLogger(__name__)
 
@@ -1993,23 +1993,36 @@ class GitLabPlatform:
                     json={"body": outcome},
                 )
             except Exception as exc:
-                logger.warning(f"GitLab MR comment request failed for {event.id}: {exc}")
+                logger.warning(
+                    "GitLab MR comment request failed for %s (%s!%s): %s",
+                    event.id, project_id, mr_iid, type(exc).__name__,
+                )
                 return
             if resp.status_code in _RETRYABLE_STATUSES or resp.status_code >= 500:
                 if resp.status_code == 401:
                     self._invalidate_token()
-                logger.warning(f"GitLab MR comment transient failure ({resp.status_code}) for {event.id}")
+                logger.warning(
+                    "GitLab MR comment transient failure (%s) for %s (%s!%s)",
+                    resp.status_code, event.id, project_id, mr_iid,
+                )
                 return
             if resp.status_code == 404:
                 logger.info(f"Feedback skip: MR !{mr_iid} not found (deleted?)")
             elif resp.status_code == 403:
-                logger.warning(f"MR comment forbidden (403) for {event.id}: {resp.text[:200]}")
+                logger.warning(
+                    "MR comment forbidden (403) for %s (%s!%s)",
+                    event.id, project_id, mr_iid,
+                )
             elif 400 <= resp.status_code < 500:
                 logger.warning(
-                    f"MR comment permanent client error ({resp.status_code}) for {event.id}: {resp.text[:200]}"
+                    "MR comment permanent client error (%s) for %s (%s!%s)",
+                    resp.status_code, event.id, project_id, mr_iid,
                 )
             elif not resp.is_success:
-                logger.warning(f"MR comment failed ({resp.status_code}): {resp.text[:200]}")
+                logger.warning(
+                    "MR comment failed (%s) for %s (%s!%s)",
+                    resp.status_code, event.id, project_id, mr_iid,
+                )
                 return
             await self.blackboard.mark_feedback_note_sent(event.id)
 
@@ -2350,26 +2363,6 @@ class GitLabPlatform:
         return project_path.rsplit("/", 1)[-1] if "/" in project_path else project_path or "general"
 
     @staticmethod
-    def _build_feedback_comment(event, close_reason: str) -> str:
+    def _build_feedback_comment(event, close_reason: str = "") -> str:
         """Build structured GitLab MR comment from event outcome."""
-        actions = []
-        for t in event.conversation:
-            if t.actor in ("user", "brain"):
-                continue
-            if t.action == "execute" and t.result:
-                ts = time.strftime("%H:%M", time.gmtime(t.timestamp)) if t.timestamp else ""
-                first_line = t.result.strip().split("\n")[0].replace("#", "").strip()
-                actions.append(f"- `{ts}` {first_line[:150]}")
-
-        close_turn = event.conversation[-1] if event.conversation else None
-        close_summary = (close_turn.thoughts or "") if close_turn else ""
-
-        turns = len(event.conversation)
-        lines = [f"**Darwin** ({turns} turns)"]
-        if close_summary:
-            lines.append(f"\n{close_summary}")
-        if actions:
-            lines.append("\n**Trace (UTC):**")
-            lines.extend(actions[:5])
-
-        return "\n".join(lines)
+        return build_feedback_comment(event, close_reason)

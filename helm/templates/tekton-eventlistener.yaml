@@ -136,6 +136,20 @@ spec:
                       name: {{ .Values.gitlab.existingSecret | default (printf "%s-gitlab" .Release.Name) }}
                       key: host
                 {{- end }}
+                {{- if and $.Values.gitlab (hasKey $.Values.gitlab "sslVerify") (not (kindIs "invalid" $.Values.gitlab.sslVerify)) }}
+                {{- if or (kindIs "slice" $.Values.gitlab.sslVerify) (kindIs "map" $.Values.gitlab.sslVerify) }}
+                {{- fail (printf "gitlab.sslVerify must be a string or bool, got %s" (kindOf $.Values.gitlab.sslVerify)) }}
+                {{- end }}
+                {{- $sslVerify := trim (toString $.Values.gitlab.sslVerify) }}
+                {{- if ne $sslVerify "" }}
+                {{- $sslLower := lower $sslVerify }}
+                {{- if or (eq $sslLower "false") (eq $sslLower "0") (eq $sslLower "no") (eq $sslLower "off") }}
+                {{- fail (printf "gitlab.sslVerify=%q is forbidden: disabling TLS verification (GITLAB_SSL_VERIFY=false/0/no/off) is insecure; provide a CA bundle path or leave empty" $sslVerify) }}
+                {{- end }}
+                - name: GITLAB_SSL_VERIFY
+                  value: {{ $sslVerify | quote }}
+                {{- end }}
+                {{- end }}
                 {{- if .Values.argocd.enabled }}
                 - name: ARGOCD_SERVER
                   value: {{ .Values.argocd.server | quote }}
@@ -155,6 +169,14 @@ spec:
                   value: "{{ .Values.jenkinsObserver.jenkins.insecureTls }}"
                 {{- end }}
                 {{- include "darwin.skillsCatalogEnv" . | nindent 16 }}
+                {{- if and $.Values.trustedCaBundle $.Values.trustedCaBundle.enabled }}
+                - name: SSL_CERT_FILE
+                  value: "/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem"
+                - name: REQUESTS_CA_BUNDLE
+                  value: "/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem"
+                - name: NODE_EXTRA_CA_CERTS
+                  value: "/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem"
+                {{- end }}
               computeResources:
                 requests:
                   memory: {{ .Values.sidecars.resources.requests.memory | default "256Mi" | quote }}
@@ -163,6 +185,12 @@ spec:
                   memory: {{ .Values.sidecars.resources.limits.memory | default "6Gi" | quote }}
                   cpu: {{ .Values.sidecars.resources.limits.cpu | default "6" | quote }}
               volumeMounts:
+                {{- if and $.Values.trustedCaBundle $.Values.trustedCaBundle.enabled }}
+                - name: trusted-ca-bundle
+                  mountPath: /etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem
+                  subPath: ca-bundle.crt
+                  readOnly: true
+                {{- end }}
                 {{- if or .Values.gcp.agentExistingSecret .Values.gcp.existingSecret }}
                 - name: gcp-sa-key
                   mountPath: /var/secrets/google
@@ -220,6 +248,11 @@ spec:
                 - name: workspace
                   mountPath: /data/workspace
           volumes:
+            {{- if and $.Values.trustedCaBundle $.Values.trustedCaBundle.enabled }}
+            - name: trusted-ca-bundle
+              configMap:
+                name: {{ $.Values.trustedCaBundle.configMapName | default "config-trusted-cabundle" }}
+            {{- end }}
             {{- if or .Values.gcp.agentExistingSecret .Values.gcp.existingSecret }}
             - name: gcp-sa-key
               secret:
@@ -413,6 +446,20 @@ spec:
                       name: {{ $.Values.gitlab.existingSecret | default (printf "%s-gitlab" $.Release.Name) }}
                       key: host
                 {{- end }}
+                {{- if and $.Values.gitlab (hasKey $.Values.gitlab "sslVerify") (not (kindIs "invalid" $.Values.gitlab.sslVerify)) }}
+                {{- if or (kindIs "slice" $.Values.gitlab.sslVerify) (kindIs "map" $.Values.gitlab.sslVerify) }}
+                {{- fail (printf "gitlab.sslVerify must be a string or bool, got %s" (kindOf $.Values.gitlab.sslVerify)) }}
+                {{- end }}
+                {{- $sslVerify := trim (toString $.Values.gitlab.sslVerify) }}
+                {{- if ne $sslVerify "" }}
+                {{- $sslLower := lower $sslVerify }}
+                {{- if or (eq $sslLower "false") (eq $sslLower "0") (eq $sslLower "no") (eq $sslLower "off") }}
+                {{- fail (printf "gitlab.sslVerify=%q is forbidden: disabling TLS verification (GITLAB_SSL_VERIFY=false/0/no/off) is insecure; provide a CA bundle path or leave empty" $sslVerify) }}
+                {{- end }}
+                - name: GITLAB_SSL_VERIFY
+                  value: {{ $sslVerify | quote }}
+                {{- end }}
+                {{- end }}
                 {{- if and $.Values.argocd.enabled (has $role (list "architect" "sysadmin")) }}
                 - name: ARGOCD_SERVER
                   value: {{ $.Values.argocd.server | quote }}
@@ -432,6 +479,14 @@ spec:
                   value: "{{ $.Values.jenkinsObserver.jenkins.insecureTls }}"
                 {{- end }}
                 {{- include "darwin.skillsCatalogEnv" $ | nindent 16 }}
+                {{- if and $.Values.trustedCaBundle $.Values.trustedCaBundle.enabled }}
+                - name: SSL_CERT_FILE
+                  value: "/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem"
+                - name: REQUESTS_CA_BUNDLE
+                  value: "/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem"
+                - name: NODE_EXTRA_CA_CERTS
+                  value: "/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem"
+                {{- end }}
               computeResources:
                 requests:
                   memory: {{ $.Values.ephemeralAgents.squad.resources.requests.memory | default $.Values.sidecars.resources.requests.memory | default "256Mi" | quote }}
@@ -440,6 +495,12 @@ spec:
                   memory: {{ $.Values.ephemeralAgents.squad.resources.limits.memory | default $.Values.sidecars.resources.limits.memory | default "6Gi" | quote }}
                   cpu: {{ $.Values.ephemeralAgents.squad.resources.limits.cpu | default $.Values.sidecars.resources.limits.cpu | default "6" | quote }}
               volumeMounts:
+                {{- if and $.Values.trustedCaBundle $.Values.trustedCaBundle.enabled }}
+                - name: trusted-ca-bundle
+                  mountPath: /etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem
+                  subPath: ca-bundle.crt
+                  readOnly: true
+                {{- end }}
                 {{- if or $.Values.gcp.agentExistingSecret $.Values.gcp.existingSecret }}
                 - name: gcp-sa-key
                   mountPath: /var/secrets/google
@@ -526,6 +587,11 @@ spec:
                 done
                 echo "Squad keeper observed termination/idle sentinels, exiting."
           volumes:
+            {{- if and $.Values.trustedCaBundle $.Values.trustedCaBundle.enabled }}
+            - name: trusted-ca-bundle
+              configMap:
+                name: {{ $.Values.trustedCaBundle.configMapName | default "config-trusted-cabundle" }}
+            {{- end }}
             {{- if or .Values.gcp.agentExistingSecret .Values.gcp.existingSecret }}
             - name: gcp-sa-key
               secret:

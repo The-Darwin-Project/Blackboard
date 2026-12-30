@@ -538,3 +538,349 @@ class TestHeadhunterMultiHeadContractT19:
         assert "GitHub Issue: #233" in issue_header
         assert "Legacy Issue Title" in issue_header
         assert "Legacy issue body text" in issue_header
+
+
+# =============================================================================
+# Layer 1: Shared Closing Receipt & Quick-Action Neutralization (T-8, T-12)
+# =============================================================================
+
+
+class TestBuildFeedbackCommentContractT8:
+    """T-8: Shared zero-import build_feedback_comment() parity and edge cases."""
+
+    @staticmethod
+    def _make_turn(
+        turn: int,
+        actor: str,
+        action: str,
+        *,
+        result: str | None = None,
+        thoughts: str | None = None,
+        timestamp: object = None,
+    ):
+        return SimpleNamespace(
+            turn=turn,
+            actor=actor,
+            action=action,
+            result=result,
+            thoughts=thoughts,
+            timestamp=timestamp,
+        )
+
+    def test_build_feedback_comment_parity_and_header(self):
+        """Given an event with mixed actors, >5 execute turns, # headings, >150-char result, and
+        single-digit UTC timestamp
+        When build_feedback_comment() runs for shared util, GitLab, and GitHub
+        Then all three match verbatim with exact **Darwin** ({turns} turns) header and :02d padding."""
+        import src.agents.headhunter_utils as hh_utils
+        from src.agents.headhunter_github import GitHubPlatform
+        from src.agents.headhunter_gitlab import GitLabPlatform
+
+        long_line = "# " + ("x" * 200)
+        turns = [
+            self._make_turn(1, "user", "comment", result="ignore user"),
+            self._make_turn(2, "brain", "plan", result="ignore brain"),
+            self._make_turn(3, "developer", "execute", result=f"{long_line}\nsecond", timestamp=65.9),
+            self._make_turn(4, "developer", "execute", result="step 2", timestamp=3665.2),
+            self._make_turn(5, "developer", "execute", result="step 3", timestamp=7325),
+            self._make_turn(6, "developer", "execute", result="step 4", timestamp=10985),
+            self._make_turn(7, "developer", "execute", result="step 5", timestamp=14645),
+            self._make_turn(8, "developer", "execute", result="step 6 capped", timestamp=18305),
+            self._make_turn(9, "brain", "close", thoughts="Final summary"),
+        ]
+        ev = SimpleNamespace(id="evt-t8-parity", conversation=turns)
+
+        shared = hh_utils.build_feedback_comment(ev, "resolved")
+        gl = GitLabPlatform._build_feedback_comment(ev, "resolved")
+        gh = GitHubPlatform._build_feedback_comment(ev, "resolved")
+
+        assert shared == gl
+        assert shared == gh
+        assert shared.startswith("**Darwin** (9 turns)")
+        assert "[evt-" not in shared
+        assert "\nFinal summary" in shared
+        assert "\n**Trace (UTC):**" in shared
+        assert "- `00:01` " + ("x" * 150) in shared
+        assert "#" not in shared.split("**Trace (UTC):**", 1)[1]
+        assert "step 6 capped" not in shared
+        trace_lines = [ln for ln in shared.split("**Trace (UTC):**", 1)[1].splitlines() if ln.startswith("- ")]
+        assert len(trace_lines) == 5
+
+    @pytest.mark.parametrize("ts", [0, None, False, True, float("nan"), float("inf")])
+    def test_build_feedback_comment_timestamp_edge_cases(self, ts):
+        """Given edge timestamp values (0, None, bool, NaN, inf)
+        When build_feedback_comment() formats an execute turn
+        Then it never raises and omits the timestamp gracefully."""
+        import src.agents.headhunter_utils as hh_utils
+
+        ev = SimpleNamespace(
+            id="evt-t8-ts",
+            conversation=[
+                self._make_turn(1, "developer", "execute", result="ran check", timestamp=ts),
+                self._make_turn(2, "brain", "close", thoughts="done"),
+            ],
+        )
+        out = hh_utils.build_feedback_comment(ev, "resolved")
+        assert "- `` ran check" in out
+
+    def test_build_feedback_comment_empty_conversation_and_none_thoughts(self):
+        """Given empty conversation or close_turn with thoughts=None
+        When build_feedback_comment() runs
+        Then header renders cleanly without None text or Trace block."""
+        import src.agents.headhunter_utils as hh_utils
+
+        empty_ev = SimpleNamespace(id="evt-t8-empty", conversation=[])
+        assert hh_utils.build_feedback_comment(empty_ev, "") == "**Darwin** (0 turns)"
+
+        none_ev = SimpleNamespace(
+            id="evt-t8-none",
+            conversation=[self._make_turn(1, "brain", "close", thoughts=None)],
+        )
+        assert hh_utils.build_feedback_comment(none_ev, "resolved") == "**Darwin** (1 turns)"
+
+    def test_headhunter_utils_ast_imports_strictly_bounded(self):
+        """Given src/agents/headhunter_utils.py
+        When parsed with ast
+        Then imports remain strictly within {__future__, os, re} with zero relative imports."""
+        import ast
+        from pathlib import Path
+
+        path = Path(__file__).parent.parent / "src" / "agents" / "headhunter_utils.py"
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        imported: set[str] = set()
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                imported.update(alias.name.split(".")[0] for alias in node.names)
+            elif isinstance(node, ast.ImportFrom):
+                assert node.level == 0
+                if node.module:
+                    imported.add(node.module.split(".")[0])
+        assert imported <= {"__future__", "os", "re"}
+
+
+class TestSanitizeVcsTextQuickActionNeutralizationT12:
+    """T-12: Second-order quick-action neutralization in _sanitize_vcs_text & build_feedback_comment."""
+
+    def test_sanitize_vcs_text_escapes_line_leading_quick_actions(self):
+        """Given line-leading /merge, /approve, /lgtm, /close commands
+        When _sanitize_vcs_text(..., single_line=False) runs
+        Then each command is backslash-escaped without breaking mid-line paths."""
+        import re
+        import src.agents.headhunter_utils as hh_utils
+
+        raw = "/merge\n  /approve\n\t/lgtm\n/close\nsee /path/to/file and foo /merge"
+        out = hh_utils._sanitize_vcs_text(raw, single_line=False)
+        assert re.search(r"(?m)^[^\S\r\n]*/(?:merge|approve|lgtm|close)\b", out) is None
+        assert "\\/merge" in out
+        assert "  \\/approve" in out
+        assert "\t\\/lgtm" in out
+        assert "\\/close" in out
+        assert "see /path/to/file and foo /merge" in out
+
+    @pytest.mark.parametrize(
+        "sep",
+        ["\r", "\x0b", "\x0c", "\u0085", "\u2028", "\u2029"],
+    )
+    def test_sanitize_vcs_text_normalizes_alt_line_separators(self, sep):
+        """Given alternative Unicode/control line separators before /merge
+        When _sanitize_vcs_text() runs
+        Then multi-line normalizes to newline and escapes; single_line collapses to space."""
+        import re
+        import src.agents.headhunter_utils as hh_utils
+
+        raw = f"note{sep}/merge"
+        multi = hh_utils._sanitize_vcs_text(raw, single_line=False)
+        assert sep not in multi
+        assert multi == "note\n\\/merge"
+        assert re.search(r"(?m)^[^\S\r\n]*/merge\b", multi) is None
+
+        single = hh_utils._sanitize_vcs_text(raw, single_line=True)
+        assert sep not in single
+        assert "\n" not in single
+        assert single == "note /merge"
+        assert re.search(r"(?m)^[^\S\r\n]*/merge\b", single) is None
+
+    @pytest.mark.parametrize("invis", ["\u200b", "\U000e0001"])
+    def test_sanitize_vcs_text_strips_invisibles_including_plane14_before_escape(self, invis):
+        """Given invisible chars (including plane-14 tag chars) preceding /merge
+        When _sanitize_vcs_text() runs
+        Then invisibles are stripped before backslash-escaping /merge."""
+        import src.agents.headhunter_utils as hh_utils
+
+        out = hh_utils._sanitize_vcs_text(f"{invis}/merge", single_line=False)
+        assert invis not in out
+        assert out == "\\/merge"
+
+    def test_sanitize_vcs_text_odd_backtick_lines_still_escape(self):
+        """Given an unmatched backtick on a preceding line
+        When _sanitize_vcs_text() runs
+        Then /merge on the next line is still backslash-escaped without altering backtick parity."""
+        import src.agents.headhunter_utils as hh_utils
+
+        raw = "`/foo\n/merge"
+        out = hh_utils._sanitize_vcs_text(raw, single_line=False)
+        assert out == "`/foo\n\\/merge"
+        assert out.endswith("\n\\/merge")
+        assert out.count("`") == 1
+
+    def test_build_feedback_comment_neutralizes_close_summary_and_actions(self):
+        """Given closing thoughts and execute actions quoting quick actions and bypass chars
+        When build_feedback_comment() runs
+        Then neither close_summary nor trace actions contain unescaped line-leading commands."""
+        import re
+        import src.agents.headhunter_utils as hh_utils
+
+        ev = SimpleNamespace(
+            id="evt-t12-receipt",
+            conversation=[
+                SimpleNamespace(
+                    turn=1, actor="developer", action="execute",
+                    result="/merge\nsecond line", thoughts=None, timestamp=120,
+                ),
+                SimpleNamespace(
+                    turn=2, actor="developer", action="execute",
+                    result="\r/close\u2028/lgtm", thoughts=None, timestamp=180,
+                ),
+                SimpleNamespace(
+                    turn=3, actor="developer", action="execute",
+                    result="\U000e0001/approve", thoughts=None, timestamp=240,
+                ),
+                SimpleNamespace(
+                    turn=4, actor="brain", action="close",
+                    result=None,
+                    thoughts=(
+                        "D-4 error:\n/merge\r/approve\x0b/lgtm\x0c/close"
+                        "\u0085/merge\u2028/merge\u2029/merge\n\u200b/close\n\U000e0001/merge\n`/foo\n/merge"
+                    ),
+                    timestamp=300,
+                ),
+            ],
+        )
+        out = hh_utils.build_feedback_comment(ev, "resolved")
+        assert re.search(r"(?m)^[^\S\r\n]*/(?:merge|approve|lgtm|close)\b", out) is None
+        for bad in ("\r", "\x0b", "\x0c", "\u0085", "\u2028", "\u2029", "\u200b", "\U000e0001"):
+            assert bad not in out
+        assert "\\/merge" in out
+        assert "\\/approve" in out
+        assert "\\/lgtm" in out
+        assert "\\/close" in out
+
+    def test_sanitize_vcs_text_preserves_paragraph_breaks_multiline(self):
+        """C6-2: multi-line mode preserves \\n\\n paragraph breaks and normalizes \\r\\n\\r\\n."""
+        import src.agents.headhunter_utils as hh_utils
+
+        assert hh_utils._sanitize_vcs_text("para1\n\npara2", single_line=False) == "para1\n\npara2"
+        assert hh_utils._sanitize_vcs_text("para1\r\n\r\npara2", single_line=False) == "para1\n\npara2"
+        assert hh_utils._sanitize_vcs_text("para1\n\npara2", single_line=True) == "para1 para2"
+
+    def test_sanitize_vcs_text_redacts_secrets_and_preserves_bearer_prose(self):
+        """R6-2/R5-3/C6-3: redacts tokens (incl. ZW-obfuscated & Bearer [REDACTED]eyJ...) while keeping prose."""
+        import src.agents.headhunter_utils as hh_utils
+
+        gh_tok = "ghp" + "_AbCdEf1234567890"
+        gh_pat = "github" + "_pat_11AAABBBCCC_xyz"
+        gl_tok = ("glpat" + "-") + "SecretToken_999"
+        gl_dot = "glpat" + ".01.123456789"
+        gl_runner = "GR1348941" + "AbCdEf_1234"
+        pem_hdr = "-----BEGIN RSA" + " PRIVATE KEY-----"
+        bearer_jwt = "Bearer " + "eyJhbGciOiJIUzI1NiJ9.payload123"
+        bearer_bypass = "Bearer [REDACTED]" + "eyJhbGciOiJIUzI1NiJ9.payload123"
+        zw_tok = "gh\u200bp" + "_Obfuscated999"
+
+        for secret in (gh_tok, gh_pat, gl_tok, gl_dot, gl_runner, pem_hdr, zw_tok):
+            out = hh_utils._sanitize_vcs_text(f"err: {secret}", single_line=False)
+            assert secret not in out
+            assert "[REDACTED]" in out
+
+        assert hh_utils._sanitize_vcs_text(bearer_jwt) == "Bearer [REDACTED]"
+        assert hh_utils._sanitize_vcs_text(bearer_bypass) == "Bearer [REDACTED]"
+
+        for prose in (
+            "missing bearer token",
+            "Authorization: Bearer <token>",
+            "Bearer [REDACTED]",
+            "Missing Bearer authentication_header check",
+        ):
+            assert hh_utils._sanitize_vcs_text(prose) == prose
+
+        ev = SimpleNamespace(
+            id="evt-c6-3-secrets",
+            conversation=[
+                SimpleNamespace(
+                    turn=1, actor="developer", action="execute",
+                    result=f"curl {gh_tok} {bearer_bypass}", thoughts=None, timestamp=60,
+                ),
+                SimpleNamespace(
+                    turn=2, actor="developer", action="execute",
+                    result=12345, thoughts=None, timestamp=120,
+                ),
+                SimpleNamespace(
+                    turn=3, actor="brain", action="close",
+                    result=None, thoughts=f"leaked {gl_tok} and {pem_hdr}", timestamp=180,
+                ),
+            ],
+        )
+        rendered = hh_utils.build_feedback_comment(ev)
+        for leak in (gh_tok, gl_tok, pem_hdr, "eyJhbGciOiJIUzI1NiJ9"):
+            assert leak not in rendered
+        assert "12345" in rendered
+
+    def test_build_feedback_comment_truncates_oversized_close_summary(self):
+        """C4-5: close_summary > 60000 chars truncates cleanly, keeping total < 65536 with header and trace."""
+        import src.agents.headhunter_utils as hh_utils
+
+        ev = SimpleNamespace(
+            id="evt-c4-5-cap",
+            conversation=[
+                SimpleNamespace(
+                    turn=1, actor="developer", action="execute",
+                    result="ran checks", thoughts=None, timestamp=60,
+                ),
+                SimpleNamespace(
+                    turn=2, actor="brain", action="close",
+                    result=None, thoughts="x" * 70_000, timestamp=120,
+                ),
+            ],
+        )
+        out = hh_utils.build_feedback_comment(ev)
+        assert len(out) < 65536
+        assert out.startswith("**Darwin** (2 turns)")
+        assert "... [truncated]" in out
+        assert "**Trace (UTC):**" in out
+        assert "ran checks" in out
+
+    @pytest.mark.parametrize("bad_ts", [-1, float("-inf"), "123"])
+    def test_build_feedback_comment_invalid_timestamps_render_empty(self, bad_ts):
+        """C1-9: negative, -inf, and string timestamps render empty clock slot."""
+        import src.agents.headhunter_utils as hh_utils
+
+        ev = SimpleNamespace(
+            id="evt-c1-9-ts",
+            conversation=[
+                SimpleNamespace(
+                    turn=1, actor="developer", action="execute",
+                    result="done", thoughts=None, timestamp=bad_ts,
+                ),
+            ],
+        )
+        out = hh_utils.build_feedback_comment(ev)
+        assert "- `` done" in out
+
+    def test_build_feedback_comment_invisible_only_result(self):
+        """C1-9: invisible-only t.result='\\u200b\\r\\n' does not crash or emit raw invisibles."""
+        import src.agents.headhunter_utils as hh_utils
+
+        ev = SimpleNamespace(
+            id="evt-c1-9-invis",
+            conversation=[
+                SimpleNamespace(
+                    turn=1, actor="developer", action="execute",
+                    result="\u200b\r\n", thoughts=None, timestamp=60,
+                ),
+            ],
+        )
+        out = hh_utils.build_feedback_comment(ev)
+        assert "\u200b" not in out
+        assert "\r" not in out
+        assert "- `00:01` " in out
+

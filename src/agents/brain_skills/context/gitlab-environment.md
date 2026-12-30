@@ -44,3 +44,7 @@ execution state.
 Maintainer contacts are pre-resolved in event evidence. When human action
 is needed (approval, conflict resolution, decision), reach them via the
 available notification channels.
+
+## Feedback
+
+On event close, the Headhunter feedback loop posts a concise closing receipt (`**Darwin** ({turns} turns)`) on the MR summarizing the turn count and trace outcome. The feedback is only posted for non-stale, non-duplicate resolutions. For formal review events, this closing receipt stays symmetrically alongside the agent-posted formatted review comment and does not replace it.

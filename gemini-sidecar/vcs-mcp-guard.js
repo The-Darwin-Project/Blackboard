@@ -1,19 +1,19 @@
 // gemini-sidecar/vcs-mcp-guard.js
 // @ai-rules:
-// 1. [Security]: Fail-closed validation, quick-action/Prow guard, secret file checks, and token redaction.
-// 2. [Constraint]: Zero npm deps (Node 22 built-ins). Delegates quick-action check to ./hooks/merge-guard-api.
+// 1. [Security]: Fail-closed validation, quick-action/Prow guard, secret file checks, outbound secret/token payload rejection, and token redaction.
+// 2. [Constraint]: Zero npm deps (Node 22 built-ins). Delegates quick-action/canonicalization to ./hooks/merge-guard-api.
 'use strict';
 
-const fs = require('fs');
-const path = require('path');
-const https = require('https');
-const { textHasUnsafeVcsCommand } = require('./hooks/merge-guard-api');
+const fs = require('fs'), path = require('path'), https = require('https');
+const { textHasUnsafeVcsCommand, canonicalizeVcsText } = require('./hooks/merge-guard-api');
 
 const MAX_BODY = 65536, MAX_BYTES = 5 * 1024 * 1024, REQ_TIMEOUT_MS = 30000;
 const FORBIDDEN_KEYS = new Set(['__proto__', 'constructor', 'prototype', 'tostring', 'valueof', '_default']);
-const SEG_RE = /^[A-Za-z0-9_.-]+$/;
-const SHA_RE = /^[0-9a-f]{40}$/i;
-
+const SEG_RE = /^[A-Za-z0-9_.-]+$/, SHA_RE = /^[0-9a-f]{40}$/i;
+const TOKEN_SRC = '\\b(?:gh[pousr]_[A-Za-z0-9_]+|github_pat_[A-Za-z0-9_]+|gl(?:pat|dt|rt|oas|cbt|ft|imt|soat|agent|ffct)-[A-Za-z0-9_-]+|glpat\\.[0-9A-Za-z._-]+|GR1348941[A-Za-z0-9_-]+)\\b|-----BEGIN [A-Z0-9 -]*PRIVATE KEY(?: BLOCK)?-----';
+const SECRET_CHECK_RE = new RegExp(TOKEN_SRC, 'i'), REDACT_RE = new RegExp(TOKEN_SRC, 'gi');
+const BEARER_RE = /[Bb][Ee][Aa][Rr][Ee][Rr]\s+`?(?:\[REDACTED\](?=[A-Za-z0-9._~+/=-])|<(?![A-Za-z0-9_-]{1,20}>(?![A-Za-z0-9._~+/=-]))|(?![\[<]))(?:(?=[A-Za-z0-9._~+/=-]*[0-9.+/=])[A-Za-z0-9._~+/=-]{16,}|(?=[A-Za-z]*[a-z])(?=[A-Za-z]*[A-Z])[A-Za-z]{16,})/;
+const hasSecret = (s) => SECRET_CHECK_RE.test(s) || BEARER_RE.test(s), cleanSecrets = (a) => (Array.isArray(a) ? a : []).filter((s) => typeof s === 'string' && s.trim()).map((s) => s.trim());
 const isPlainObj = (v) => Boolean(v) && typeof v === 'object' && !Array.isArray(v), hasOwn = (o, k) => Object.prototype.hasOwnProperty.call(o, k);
 const noCtrl = (s) => typeof s === 'string' && !/[\r\n\0]/.test(s), clipBody = (s, max = 4000) => { const t = String(s ?? ''); return t.length > max ? `${t.slice(0, max)}... [truncated]` : t; };
 
@@ -37,12 +37,12 @@ const hasUnsafeVcsCommand = (text) => textHasUnsafeVcsCommand(text);
 function validateCommentBody(body) {
   if (typeof body !== 'string' || !body.trim() || body.length > MAX_BODY || body.includes('\0')) throw new Error('Invalid comment body');
   if (hasUnsafeVcsCommand(body)) throw new Error('Blocked unsafe VCS quick-action or Prow command');
+  if (hasSecret(body) || hasSecret(canonicalizeVcsText(body))) throw new Error('Blocked secret pattern in comment body');
   return body;
 }
 function redactTokens(str, extra = []) {
-  let out = String(str ?? '').replace(/\b(?:gh[pousr]_[A-Za-z0-9_]+|github_pat_[A-Za-z0-9_]+|glpat-[A-Za-z0-9_-]+)\b/g, '[REDACTED]');
-  out = out.replace(/Bearer\s+\S+/gi, 'Bearer [REDACTED]');
-  for (const tok of extra) if (tok) out = out.split(tok).join('[REDACTED]');
+  let out = String(str ?? '').replace(REDACT_RE, '[REDACTED]').replace(/Bearer\s+\S+/gi, 'Bearer [REDACTED]');
+  for (const t of cleanSecrets(extra)) { const e = JSON.stringify(t).slice(1, -1); out = out.split(t).join('[REDACTED]'); if (e !== t) out = out.split(e).join('[REDACTED]'); }
   return out;
 }
 function safeReadSecretFile(filePath, { isK8sSecret = false, allowedParent = '' } = {}) {
@@ -66,7 +66,9 @@ function safeReadSecretFile(filePath, { isK8sSecret = false, allowedParent = '' 
   return fs.readFileSync(filePath, 'utf8');
 }
 function httpsJson(urlObj, { method = 'GET', headers = {}, body, agent, timeout = REQ_TIMEOUT_MS, secrets = [] } = {}) {
-  const payload = body === undefined ? null : Buffer.from(JSON.stringify(body));
+  const raw = body === undefined ? '' : JSON.stringify(body), payload = raw ? Buffer.from(raw) : null;
+  const toks = cleanSecrets(secrets), canon = raw ? canonicalizeVcsText(raw) : '';
+  if (raw && toks.some((t) => { const e = JSON.stringify(t).slice(1, -1); return raw.includes(t) || raw.includes(e) || canon.includes(t) || canon.includes(e); })) return Promise.reject(new Error('Blocked secret token in outbound VCS payload'));
   const hdrs = payload ? { ...headers, 'Content-Type': 'application/json', 'Content-Length': payload.length } : headers;
   return new Promise((resolve, reject) => {
     let done = false, timer;

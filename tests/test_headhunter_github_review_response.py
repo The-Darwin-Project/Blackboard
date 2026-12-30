@@ -629,6 +629,8 @@ class TestEventCreation:
         evt.conversation = [turn]
         platform.blackboard = AsyncMock()
         platform.blackboard.is_feedback_sent = AsyncMock(return_value=False)
+        platform.blackboard.is_feedback_note_sent = AsyncMock(return_value=False)
+        platform.blackboard.mark_feedback_note_sent = AsyncMock()
         await platform.post_feedback(evt)
         assert not [p for p, _ in client.posts if "/labels" in p]
         assert client.deletes == []

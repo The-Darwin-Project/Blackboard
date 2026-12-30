@@ -300,6 +300,10 @@ function registerMCPsAndHooks(settings, cli) {
     if (process.env.GITLAB_INSECURE_TLS !== undefined) vcsEnv.GITLAB_INSECURE_TLS = process.env.GITLAB_INSECURE_TLS;
     if (process.env.GITLAB_CA_CERT_PATH !== undefined) vcsEnv.GITLAB_CA_CERT_PATH = process.env.GITLAB_CA_CERT_PATH;
     if (process.env.GITLAB_SSL_VERIFY !== undefined) vcsEnv.GITLAB_SSL_VERIFY = process.env.GITLAB_SSL_VERIFY;
+    const sslCertFile = (process.env.SSL_CERT_FILE || '').trim();
+    if (sslCertFile) vcsEnv.SSL_CERT_FILE = sslCertFile;
+    const nodeExtraCa = (process.env.NODE_EXTRA_CA_CERTS || '').trim();
+    if (nodeExtraCa) vcsEnv.NODE_EXTRA_CA_CERTS = nodeExtraCa;
     const vcsConfig = {
         command: nodeCmd, args: [path.join(__dirname, 'vcs-mcp.js')],
         env: vcsEnv,

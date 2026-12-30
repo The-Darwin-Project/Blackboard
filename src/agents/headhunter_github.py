@@ -17,14 +17,17 @@
 #    ALL label/comment/context call sites -- direct ID lookup, falling back to repo->installation cache.
 # 8. [Pattern]: Label/comment helpers never raise; _add_labels() and _remove_label() return _LabelResult
 #    (truthy on success, .permanent distinguishes permanent 403/404 from transient errors) so callers
-#    can enforce add-before-remove ordering and retry on failure. URL-encode labels in DELETE path.
+#    can enforce add-before-remove ordering and retry on failure. _post_comment_outcome() returns
+#    BoolOutcome (permanent for 4xx except 401/408/429); _post_comment() wraps it as literal bool.
+#    URL-encode labels in DELETE path.
 # 9. [Pattern]: 429/5xx propagate to circuit breaker. Only 422 (search not indexed) is silently caught.
 # 10. [Pattern]: Re-trigger via darwin-done + SHA comparison (Redis HASH darwin:github:pr_sha).
 # 11. [Pattern]: _queue_pr() ADD new label BEFORE removing old (prevents orphan on partial failure).
 # 12. [Pattern]: get_platform_snapshot() exposes normalized pending/queued PRs and Issues for Redis snapshots & /headhunter/pending.
 # 13. [Gotcha]: Issue dedup uses separate Redis namespace darwin:github:issue:{owner}:{repo}:{number}.
 # 14. [Constraint]: Skill URL 10KB cap -- >10240 bytes falls back to _EMERGENCY_ISSUE_SI + returns warning.
-# 15. [Pattern]: close_reason sanitized via re.sub([<>@`])[:200] before posting to GitHub.
+# 15. [Pattern]: close_reason sanitized via _sanitize_vcs_text(..., single_line=True).strip() +
+#     re.sub([<>@`])[:200] before posting to GitHub.
 # 16. [Pattern]: post_issue_feedback guards via is_feedback_sent() at entry (defense-in-depth dedup).
 # 17. [Pattern]: set_github_issue_processed called BEFORE label swap -- dedup survives label API failures.
 # 18. [Pattern]: domain is always "disorder" -- FRIDAY classifies during triage, not headhunter.
@@ -52,7 +55,8 @@
 #     feedback unseen (retry next cycle); returning False there would mark maintainer feedback seen for 7 days.
 # 26. [Pattern]: _handle_round_cap creates the maintainer event FIRST (NX key rolled back in a guarded try/except
 #     if that fails, no comment posted yet => no duplicates), then posts the PR comment best-effort.
-#     _post_comment returns bool (True only if posted) and never raises.
+#     _post_comment_outcome returns BoolOutcome (permanent vs transient); _post_comment returns literal
+#     bool (True only if posted) and never raises.
 """
 GitHub Platform Adapter for Headhunter.
 
@@ -78,7 +82,15 @@ if TYPE_CHECKING:
     from ..state.blackboard import BlackboardState
 
 from .headhunter_models import PlatformBreakerStatus, PlatformQueueItem, PlatformSnapshot
-from .headhunter_utils import BoolOutcome as _LabelResult, _COMMENT_LIMIT, _DESC_SAFETY_CAP, _safe_int
+from .headhunter_utils import (
+    BoolOutcome,
+    BoolOutcome as _LabelResult,
+    _COMMENT_LIMIT,
+    _DESC_SAFETY_CAP,
+    _safe_int,
+    _sanitize_vcs_text,
+    build_feedback_comment,
+)
 from ..utils.prompt_sanitize import sanitize_untrusted_block, sanitize_untrusted_line
 from ..utils.vcs_approval import HEX_SHA_RE
 
@@ -1811,11 +1823,20 @@ class GitHubPlatform:
 
         close_turn = event.conversation[-1] if event.conversation else None
         close_reason = (close_turn.evidence or "resolved") if close_turn else "resolved"
-        close_reason = re.sub(r'[<>@`]', '', close_reason)[:200]
-        if close_reason not in ("stale", "duplicate"):
+        close_reason = re.sub(r'[<>@`]', '', _sanitize_vcs_text(close_reason, single_line=True).strip())[:200]
+        if close_reason in ("stale", "duplicate"):
+            if not await self.blackboard.is_feedback_note_sent(event.id):
+                await self.blackboard.mark_feedback_note_sent(event.id)
+        elif not await self.blackboard.is_feedback_note_sent(event.id):
             turns = len(event.conversation)
-            await self._post_comment(installation_id, owner, repo, number,
-                f"**Darwin** closed this issue ({turns} turns). Outcome: {close_reason}")
+            outcome = await self._post_comment_outcome(
+                installation_id, owner, repo, number,
+                f"**Darwin** closed this issue ({turns} turns). Outcome: {close_reason}",
+                event_id=event.id,
+            )
+            if not outcome and not outcome.permanent:
+                return
+            await self.blackboard.mark_feedback_note_sent(event.id)
 
         await self.blackboard.mark_feedback_sent(event.id)
 
@@ -1838,18 +1859,26 @@ class GitHubPlatform:
 
         close_turn = event.conversation[-1] if event.conversation else None
         close_reason = (close_turn.evidence or "resolved") if close_turn else "resolved"
-        close_reason = re.sub(r'[<>@`]', '', close_reason)[:200]
+        close_reason = re.sub(r'[<>@`]', '', _sanitize_vcs_text(close_reason, single_line=True).strip())[:200]
 
         action = gh_ctx.get("action", "")
         if action in _NO_LABEL_ACTIONS:
             # Review-response events never entered the darwin-review state machine: no
             # darwin-active/done labels and no pr_sha store (a stored SHA + darwin-done
             # would let a later human push start an unintended full darwin-review).
-            if action != "review_round_cap" and close_reason not in ("stale", "duplicate"):
-                await self._post_comment(
-                    installation_id, owner, repo, pr_number,
-                    self._build_feedback_comment(event, close_reason),
-                )
+            if action != "review_round_cap":
+                if close_reason in ("stale", "duplicate"):
+                    if not await self.blackboard.is_feedback_note_sent(event.id):
+                        await self.blackboard.mark_feedback_note_sent(event.id)
+                elif not await self.blackboard.is_feedback_note_sent(event.id):
+                    outcome = await self._post_comment_outcome(
+                        installation_id, owner, repo, pr_number,
+                        self._build_feedback_comment(event, close_reason),
+                        event_id=event.id,
+                    )
+                    if not outcome and not outcome.permanent:
+                        return
+                    await self.blackboard.mark_feedback_note_sent(event.id)
             await self.blackboard.mark_feedback_sent(event.id)
             return
 
@@ -1888,6 +1917,20 @@ class GitHubPlatform:
             await self._remove_label(installation_id, owner, repo, pr_number, self._trigger_label)
             await self._remove_label(installation_id, owner, repo, pr_number, self._queued_label)
 
+        # Comment Phase BEFORE live HEAD SHA fetch so transient comment failure returns early
+        # without calling GET /pulls/{pr} or overwriting pr_sha with a newer human commit.
+        if close_reason in ("stale", "duplicate"):
+            if not await self.blackboard.is_feedback_note_sent(event.id):
+                await self.blackboard.mark_feedback_note_sent(event.id)
+        elif not await self.blackboard.is_feedback_note_sent(event.id):
+            comment_body = self._build_feedback_comment(event, close_reason)
+            outcome = await self._post_comment_outcome(
+                installation_id, owner, repo, pr_number, comment_body, event_id=event.id,
+            )
+            if not outcome and not outcome.permanent:
+                return
+            await self.blackboard.mark_feedback_note_sent(event.id)
+
         # Fetch live HEAD SHA — evidence value is stale if FRIDAY pushed commits during review
         head_sha = ""
         try:
@@ -1904,10 +1947,6 @@ class GitHubPlatform:
                 await self.blackboard.set_github_pr_sha(owner, repo, pr_number, head_sha)
             except Exception as e:
                 logger.warning(f"SHA store failed for {owner}/{repo}#{pr_number}: {e}")
-
-        if close_reason not in ("stale", "duplicate"):
-            comment_body = self._build_feedback_comment(event, close_reason)
-            await self._post_comment(installation_id, owner, repo, pr_number, comment_body)
 
         await self.blackboard.mark_feedback_sent(event.id)
 
@@ -2870,19 +2909,60 @@ class GitHubPlatform:
             logger.warning(f"Label remove error for {owner}/{repo}#{pr_number}: {e}")
         return _LabelResult(False)
 
-    async def _post_comment(self, installation_id: str, owner: str, repo: str, pr_number: int, body: str) -> bool:
-        """Best-effort: post comment on PR. Never raises; returns True only if the comment was posted."""
-        client = await self._resolve_client(installation_id, owner, repo)
+    async def _post_comment_outcome(
+        self,
+        installation_id: str,
+        owner: str,
+        repo: str,
+        pr_number: int,
+        body: str,
+        *,
+        event_id: str = "",
+    ) -> BoolOutcome:
+        """Best-effort: post comment on PR/issue. Never raises; distinguishes permanent vs transient failure."""
+        eid = event_id or "unknown"
+        try:
+            client = await self._resolve_client(installation_id, owner, repo)
+        except Exception as e:
+            logger.warning(
+                "Comment client resolution error for %s (%s/%s#%s): %s",
+                eid, owner, repo, pr_number, type(e).__name__,
+            )
+            return BoolOutcome(False, permanent=False)
         if not client:
-            return False
+            logger.warning(
+                "Comment post skipped (no client) for %s (%s/%s#%s)",
+                eid, owner, repo, pr_number,
+            )
+            return BoolOutcome(False, permanent=False)
         try:
             await client.post(f"/repos/{owner}/{repo}/issues/{pr_number}/comments", json={"body": body})
-            return True
+            return BoolOutcome(True)
         except httpx.HTTPStatusError as e:
-            logger.warning(f"Comment post failed ({e.response.status_code}) for {owner}/{repo}#{pr_number}")
+            status = e.response.status_code
+            logger.warning(
+                "Comment post failed (%s) for %s (%s/%s#%s)",
+                status, eid, owner, repo, pr_number,
+            )
+            if status == 403:
+                headers = getattr(e.response, "headers", None)
+                if headers is not None and (
+                    headers.get("retry-after") or headers.get("x-ratelimit-remaining") == "0"
+                ):
+                    return BoolOutcome(False, permanent=False)
+            if 400 <= status < 500 and status not in (401, 408, 429):
+                return BoolOutcome(False, permanent=True)
+            return BoolOutcome(False, permanent=False)
         except Exception as e:
-            logger.warning(f"Comment error for {owner}/{repo}#{pr_number}: {e}")
-        return False
+            logger.warning(
+                "Comment error for %s (%s/%s#%s): %s",
+                eid, owner, repo, pr_number, type(e).__name__,
+            )
+            return BoolOutcome(False, permanent=False)
+
+    async def _post_comment(self, installation_id: str, owner: str, repo: str, pr_number: int, body: str) -> bool:
+        """Best-effort: post comment on PR. Never raises; returns True only if the comment was posted."""
+        return bool(await self._post_comment_outcome(installation_id, owner, repo, pr_number, body))
 
     # =========================================================================
     # Internal Helpers
@@ -2897,27 +2977,6 @@ class GitHubPlatform:
         return {"source": "static", "emails": []}
 
     @staticmethod
-    def _build_feedback_comment(event, close_reason: str) -> str:
+    def _build_feedback_comment(event, close_reason: str = "") -> str:
         """Build structured GitHub PR comment from event outcome."""
-        import time as _time
-        actions = []
-        for t in event.conversation:
-            if t.actor in ("user", "brain"):
-                continue
-            if t.action == "execute" and t.result:
-                ts = _time.strftime("%H:%M", _time.gmtime(t.timestamp)) if t.timestamp else ""
-                first_line = t.result.strip().split("\n")[0].replace("#", "").strip()
-                actions.append(f"- `{ts}` {first_line[:150]}")
-
-        close_turn = event.conversation[-1] if event.conversation else None
-        close_summary = (close_turn.thoughts or "") if close_turn else ""
-
-        turns = len(event.conversation)
-        lines = [f"**Darwin** ({turns} turns)"]
-        if close_summary:
-            lines.append(f"\n{close_summary}")
-        if actions:
-            lines.append("\n**Trace (UTC):**")
-            lines.extend(actions[:5])
-
-        return "\n".join(lines)
+        return build_feedback_comment(event, close_reason)
