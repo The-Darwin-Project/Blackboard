@@ -2023,7 +2023,7 @@ class TestGitlabNumericProjectIdVsCanonicalPathH2:
         assert gl_ctx["target_url"] == "https://gitlab.example.com/group/repo/-/merge_requests/7"
 
     @pytest.mark.asyncio
-    async def test_refresh_gitlab_context_cross_project_numeric_only_clears_stale_project_path(self, monkeypatch):
+    async def test_refresh_gitlab_context_rejects_numeric_api_url_fail_closed(self, monkeypatch):
         """S1: Given an event with stale gitlab_context.project_path and a numeric API URL
         that loose headhunter.parse_mr_url parses as (999, 12) while strict parse_vcs_target_url returns None
         When handle_refresh_gitlab_context runs
@@ -2265,3 +2265,79 @@ class TestGitlabNumericProjectIdVsCanonicalPathH2:
         assert persisted.pending_approval is None
         ctx.append_and_broadcast.assert_awaited_once()
         assert ctx.append_and_broadcast.call_args.args[1].action == "tool_result"
+
+    @pytest.mark.asyncio
+    async def test_f7_refresh_gitlab_context_rejects_non_gitlab_url_and_unresolved_project(self, monkeypatch):
+        """F7: Given handle_refresh_gitlab_context with (A) a GitHub PR URL or (B) a valid GitLab MR URL
+        whose resolve_project_id returns None, both fail closed without calling update_event_gitlab_context
+        or refresh_mr_state, and record the expected tool_result diagnostic."""
+        from src.agents.handlers_integration import handle_refresh_gitlab_context
+        from src.models import EventDocument, EventEvidence, EventInput, EventStatus
+
+        monkeypatch.setenv("GITLAB_HOST", "gitlab.example.com")
+
+        # Subcase A: GitHub PR URL fails closed
+        evt_a = EventDocument(
+            id="evt-f7-non-gitlab",
+            source="chat",
+            service="chat",
+            status=EventStatus.ACTIVE,
+            event=EventInput(
+                reason="Check PR with gitlab tool",
+                evidence=EventEvidence(display_text="chat", source_type="chat"),
+            ),
+        )
+        headhunter_a = MagicMock()
+        headhunter_a.resolve_project_id = AsyncMock(return_value=12345)
+        headhunter_a.refresh_mr_state = AsyncMock()
+        bb_a, ctx_a = self._make_bb_and_ctx(event=evt_a, headhunter=headhunter_a)
+        await self._seed(bb_a, evt_a)
+        bb_a.update_event_gitlab_context = AsyncMock(wraps=bb_a.update_event_gitlab_context)
+
+        res_a = await handle_refresh_gitlab_context(
+            ctx_a,
+            evt_a.id,
+            {"mr_url": "https://github.com/org/repo/pull/7"},
+            None,
+        )
+        assert res_a is True
+        headhunter_a.resolve_project_id.assert_not_awaited()
+        headhunter_a.refresh_mr_state.assert_not_awaited()
+        bb_a.update_event_gitlab_context.assert_not_awaited()
+        ctx_a.append_and_broadcast.assert_awaited_once()
+        turn_a = ctx_a.append_and_broadcast.call_args.args[1]
+        assert turn_a.action == "tool_result"
+        assert "Could not parse MR URL" in (turn_a.evidence or "")
+
+        # Subcase B: Valid GitLab MR URL with resolve_project_id -> None fails closed
+        evt_b = EventDocument(
+            id="evt-f7-unresolved-project",
+            source="chat",
+            service="chat",
+            status=EventStatus.ACTIVE,
+            event=EventInput(
+                reason="Unresolved GitLab project",
+                evidence=EventEvidence(display_text="chat", source_type="chat"),
+            ),
+        )
+        headhunter_b = MagicMock()
+        headhunter_b.resolve_project_id = AsyncMock(return_value=None)
+        headhunter_b.refresh_mr_state = AsyncMock()
+        bb_b, ctx_b = self._make_bb_and_ctx(event=evt_b, headhunter=headhunter_b)
+        await self._seed(bb_b, evt_b)
+        bb_b.update_event_gitlab_context = AsyncMock(wraps=bb_b.update_event_gitlab_context)
+
+        res_b = await handle_refresh_gitlab_context(
+            ctx_b,
+            evt_b.id,
+            {"mr_url": "https://gitlab.example.com/group/repo/-/merge_requests/7"},
+            None,
+        )
+        assert res_b is True
+        headhunter_b.resolve_project_id.assert_awaited_once_with("group/repo")
+        headhunter_b.refresh_mr_state.assert_not_awaited()
+        bb_b.update_event_gitlab_context.assert_not_awaited()
+        ctx_b.append_and_broadcast.assert_awaited_once()
+        turn_b = ctx_b.append_and_broadcast.call_args.args[1]
+        assert turn_b.action == "tool_result"
+        assert "Could not resolve project from URL" in (turn_b.evidence or "")

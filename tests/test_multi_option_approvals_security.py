@@ -1682,3 +1682,200 @@ class TestApprovalHardeningH3MaMb:
         persisted = await blackboard.get_event(evt.id)
         assert persisted.approved_by == "alice@redhat.com"
         assert persisted.approved_mr_sha == "sha-alice"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("flag_name", ["is_platform_admin", "break_glass_eligible"])
+    async def test_f6_execute_approval_decision_allows_admin_and_break_glass_under_cold_iam_outage(
+        self, monkeypatch, blackboard, mock_brain, flag_name
+    ):
+        """F6: execute_approval_decision succeeds (outcome.kind == 'ok') under cold IAM binding
+        cache outage for callers with is_platform_admin=True or break_glass_eligible=True."""
+        monkeypatch.setenv("IAM_ENABLED", "true")
+        monkeypatch.setattr(auth, "DEX_ENABLED", True)
+        monkeypatch.setattr(auth, "APPROVER_GROUPS", frozenset({"maintainers"}))
+        monkeypatch.setattr(auth, "OBS_ADMIN_GROUPS", frozenset())
+        monkeypatch.setattr(binding_resolver, "_CACHE", None)
+        monkeypatch.setattr(binding_resolver, "_FAIL_UNTIL", 0.0)
+        monkeypatch.setattr(binding_resolver, "_FAIL_REPO_ID", 0)
+
+        failing_repo = MagicMock()
+        failing_repo.list_bindings = AsyncMock(side_effect=RuntimeError("pg down"))
+        failing_repo.list_teams = AsyncMock(side_effect=RuntimeError("pg down"))
+        monkeypatch.setattr(binding_resolver, "get_iam_repo", lambda: failing_repo)
+        monkeypatch.setattr("src.iam.runtime.get_iam_repo", lambda: failing_repo)
+
+        sha = "deadbeef12345678"
+        evt = _make_chat_approval_event(
+            f"evt-f6-exec-{flag_name}",
+            category="git_merge",
+            target_platform="github",
+            target_repo="org/team-repo",
+            target_url="https://github.com/org/team-repo/pull/7",
+            requested_sha=sha,
+            created_by_email="alice@redhat.com",
+            workspace_scope="private",
+            workspace_id="private:alice@redhat.com",
+        )
+        await _seed_event(blackboard, evt)
+
+        caller = PrincipalContext(
+            user_id="u-alice",
+            email="alice@redhat.com",
+            display_name="Alice",
+            roles=["maintainers"],
+            team_memberships=(),
+            is_platform_admin=(flag_name == "is_platform_admin"),
+            iam_degraded=False,
+            break_glass_eligible=(flag_name == "break_glass_eligible"),
+        )
+
+        outcome = await execute_approval_decision(
+            blackboard=blackboard,
+            brain=mock_brain,
+            event_id=evt.id,
+            user=caller,
+            auth_enabled=True,
+            req=DecisionRequest(approval_id="apv-rbac", option_id="o1", expected_sha=sha),
+            head_sha_resolver=AsyncMock(return_value=("7", sha)),
+        )
+
+        assert outcome.kind == "ok"
+        mock_brain.complete_approval_resume.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    async def test_f8_stamp_event_require_no_pending_rejects_concurrent_park_mid_watch(self, blackboard):
+        """F8: Competing park_for_approval inside stamp_event's WATCH window triggers WatchError retry
+        and _require_no_pending=True returns False while preserving pending_approval and approved_by=None;
+        likewise competing stamp_event(..., approved_by=...) inside WATCH rejects the second writer."""
+        evt = EventDocument(
+            id="evt-f8-mid-watch-park",
+            source="chat",
+            status=EventStatus.WAITING_APPROVAL,
+            service="test-svc",
+            pending_approval=None,
+            event=EventInput(
+                reason="mid-watch park race",
+                evidence=EventEvidence(display_text="t", source_type="chat", domain="complicated", severity="info"),
+            ),
+        )
+        await _seed_event(blackboard, evt)
+
+        orig_pipeline = blackboard.redis.pipeline
+        injected = False
+        watch_errors = 0
+
+        def _wrapping_pipeline_park(*args, **kwargs):
+            pipe = orig_pipeline(*args, **kwargs)
+            if not injected:
+                orig_get = pipe.get
+                orig_execute = pipe.execute
+
+                async def _get_then_park(*g_args, **g_kwargs):
+                    nonlocal injected
+                    data = await orig_get(*g_args, **g_kwargs)
+                    if not injected:
+                        injected = True
+                        await blackboard.park_for_approval(
+                            evt.id,
+                            approval_requested_sha="deadbeef12345678",
+                            pending_approval=PendingApproval(
+                                approval_id="apv-f8-race",
+                                summary="Confirm merge",
+                                options=[ApprovalOption(id="o1", label="Approve", effect="approve")],
+                                requested_sha="deadbeef12345678",
+                            ),
+                        )
+                    return data
+
+                async def _execute_counting_watch_error(*e_args, **e_kwargs):
+                    nonlocal watch_errors
+                    try:
+                        return await orig_execute(*e_args, **e_kwargs)
+                    except WatchError:
+                        watch_errors += 1
+                        raise
+
+                pipe.get = _get_then_park
+                pipe.execute = _execute_counting_watch_error
+            return pipe
+
+        blackboard.redis.pipeline = _wrapping_pipeline_park
+        try:
+            res = await blackboard.stamp_event(
+                evt.id,
+                approved_by="alice@redhat.com",
+                _require_no_pending=True,
+            )
+        finally:
+            blackboard.redis.pipeline = orig_pipeline
+
+        assert res is False
+        assert watch_errors >= 1
+        persisted = await blackboard.get_event(evt.id)
+        assert persisted.pending_approval is not None
+        assert persisted.pending_approval.approval_id == "apv-f8-race"
+        assert persisted.approved_by is None
+
+        # Paired check: competing stamp_event(..., approved_by=...) inside WATCH window
+        evt2 = EventDocument(
+            id="evt-f8-mid-watch-stamp",
+            source="chat",
+            status=EventStatus.ACTIVE,
+            service="test-svc",
+            pending_approval=None,
+            event=EventInput(
+                reason="mid-watch stamp race",
+                evidence=EventEvidence(display_text="t", source_type="chat", domain="complicated", severity="info"),
+            ),
+        )
+        await _seed_event(blackboard, evt2)
+
+        injected_stamp = False
+        stamp_watch_errors = 0
+        competing_res = None
+
+        def _wrapping_pipeline_stamp(*args, **kwargs):
+            pipe = orig_pipeline(*args, **kwargs)
+            if not injected_stamp:
+                orig_get = pipe.get
+                orig_execute = pipe.execute
+
+                async def _get_then_stamp(*g_args, **g_kwargs):
+                    nonlocal injected_stamp, competing_res
+                    data = await orig_get(*g_args, **g_kwargs)
+                    if not injected_stamp:
+                        injected_stamp = True
+                        competing_res = await blackboard.stamp_event(
+                            evt2.id,
+                            approved_by="bob@redhat.com",
+                            _require_no_pending=True,
+                        )
+                    return data
+
+                async def _execute_counting_watch_error(*e_args, **e_kwargs):
+                    nonlocal stamp_watch_errors
+                    try:
+                        return await orig_execute(*e_args, **e_kwargs)
+                    except WatchError:
+                        stamp_watch_errors += 1
+                        raise
+
+                pipe.get = _get_then_stamp
+                pipe.execute = _execute_counting_watch_error
+            return pipe
+
+        blackboard.redis.pipeline = _wrapping_pipeline_stamp
+        try:
+            second_res = await blackboard.stamp_event(
+                evt2.id,
+                approved_by="alice@redhat.com",
+                _require_no_pending=True,
+            )
+        finally:
+            blackboard.redis.pipeline = orig_pipeline
+
+        assert competing_res is True
+        assert second_res is False
+        assert stamp_watch_errors >= 1
+        persisted2 = await blackboard.get_event(evt2.id)
+        assert persisted2.approved_by == "bob@redhat.com"
