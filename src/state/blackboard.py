@@ -59,7 +59,7 @@ from redis.exceptions import ResponseError, WatchError
 
 
 from ..utils.jira_context import is_valid_jira_key
-from ..utils.vcs_approval import HEX_SHA_RE
+from ..utils.vcs_approval import HEX_SHA_RE, is_already_resolved_non_waiting
 from ..utils.attachment_limits import enforce_event_attachment_budget, AttachmentValidationError
 from .wip_meta import ActiveEventMeta
 from .archive_models import ColdLookupResult, ColdLookupStatus, TENANT_STAMP_FIELDS
@@ -2288,6 +2288,7 @@ return 1
         event_id: str,
         *,
         _expected_requested_sha: object = _UNSET,
+        _require_no_pending: bool = False,
         max_retries: int = _WATCH_MAX_RETRIES,
         **fields,
     ) -> bool:
@@ -2307,12 +2308,21 @@ return 1
                         await pipe.unwatch()
                         return False
                     event = EventDocument(**json.loads(data))
-                    if fields.get("approved_by") is not None and event.status in (
-                        EventStatus.CLOSED,
-                        EventStatus.RESOLVED,
-                    ):
-                        await pipe.unwatch()
-                        return False
+                    if fields.get("approved_by") is not None:
+                        has_turn_resolution = any(
+                            getattr(t, "approved_by", None) or getattr(t, "approval_resolution", None) is not None
+                            for t in (getattr(event, "conversation", None) or ())
+                        )
+                        if is_already_resolved_non_waiting(event) or (
+                            _require_no_pending
+                            and (
+                                getattr(event, "pending_approval", None) is not None
+                                or bool(getattr(event, "approved_by", None))
+                                or has_turn_resolution
+                            )
+                        ):
+                            await pipe.unwatch()
+                            return False
                     if _expected_requested_sha is not _UNSET and (
                         getattr(event, "approval_requested_sha", None) != _expected_requested_sha
                     ):

@@ -298,6 +298,7 @@ async def lifespan(app: FastAPI):
                 await oidc_adapter.start()
                 set_oidc_adapter(oidc_adapter)
                 app.state.oidc_adapter = oidc_adapter
+            _auth.warn_if_non_iam_approver_groups_empty()
 
             # Headhunter close signal must exist before Brain startup cleanup runs stale closures
             # (start_event_loop runs below after all channels/observers/IAM/incident adapters start).

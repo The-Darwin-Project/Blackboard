@@ -68,6 +68,7 @@ from ..utils.attachment_limits import enforce_event_attachment_budget, Attachmen
 from ..dependencies import get_archivist, get_blackboard, get_brain
 from ..auth import (
     UserContext,
+    approval_denial_detail,
     can_approve_event,
     can_override_domain,
     can_rename_event,
@@ -569,7 +570,13 @@ async def approve_event(
             assert_onboarded(user, stateless_break_glass=has_stateless_approver(user))
 
     if auth_enabled:
-        await warm_approval_target_binding(event)
+        warm_ok = await warm_approval_target_binding(event)
+        if not warm_ok and not (
+            getattr(user, "is_platform_admin", False)
+            or getattr(user, "break_glass_eligible", False)
+            or has_stateless_approver(user)
+        ):
+            raise HTTPException(status_code=503, detail="iam_unavailable")
     if not can_approve_event(user, event, auth_enabled=auth_enabled):
         if getattr(user, "iam_degraded", False) is True:
             raise HTTPException(status_code=503, detail="iam_unavailable")
@@ -577,7 +584,7 @@ async def approve_event(
             "Forbidden approval attempt on event %s by user %s (roles=%s)",
             event_id, user.email, user.roles,
         )
-        raise HTTPException(status_code=403, detail="Forbidden: User not authorized to approve this event")
+        raise HTTPException(status_code=403, detail=approval_denial_detail(event, action="approve"))
 
     expected_sha = body.expected_sha if isinstance(body, ApproveRequest) else None
     if isinstance(getattr(event, "pending_approval", None), PendingApproval):
@@ -642,6 +649,7 @@ async def approve_event(
     stamp_res = blackboard.stamp_event(
         event_id,
         _expected_requested_sha=fresh_req_sha,
+        _require_no_pending=True,
         approved_by=clean_by,
         approved_mr_id=mr_id,
         approved_mr_sha=mr_sha,
@@ -725,7 +733,13 @@ async def reject_event(
             assert_onboarded(user, stateless_break_glass=has_stateless_approver(user))
 
     if auth_enabled:
-        await warm_approval_target_binding(event)
+        warm_ok = await warm_approval_target_binding(event)
+        if not warm_ok and not (
+            getattr(user, "is_platform_admin", False)
+            or getattr(user, "break_glass_eligible", False)
+            or has_stateless_approver(user)
+        ):
+            raise HTTPException(status_code=503, detail="iam_unavailable")
     if not can_approve_event(user, event, auth_enabled=auth_enabled):
         if getattr(user, "iam_degraded", False) is True:
             raise HTTPException(status_code=503, detail="iam_unavailable")
@@ -733,7 +747,7 @@ async def reject_event(
             "Forbidden rejection attempt on event %s by user %s (roles=%s)",
             event_id, user.email, user.roles,
         )
-        raise HTTPException(status_code=403, detail="Forbidden: User not authorized to reject this event")
+        raise HTTPException(status_code=403, detail=approval_denial_detail(event, action="reject"))
 
     if body.image:
         img_err = validate_image_attachment(body.image)

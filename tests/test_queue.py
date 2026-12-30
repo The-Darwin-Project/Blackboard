@@ -3682,3 +3682,222 @@ class TestLegacyQueueApprovalCategoryRegressions:
         assert sent["event_id"] == event.id
         mock_bb.stamp_event.assert_not_awaited()
         mock_bb.append_turn.assert_not_awaited()
+
+
+class TestQueueApprovalHardeningH3MaMb:
+    """Red-First ATDD scenarios for H3 (403 role guidance), M-a (503 iam_unavailable), and M-b (legacy _require_no_pending)."""
+
+    @staticmethod
+    def _make_git_merge_event(event_id: str, *, workspace_scope: str = "private") -> object:
+        from src.models import ApprovalOption, ConversationTurn, EventStatus, PendingApproval
+
+        opts = [
+            ApprovalOption(id="o1", label="Merge", effect="approve"),
+            ApprovalOption(id="o2", label="Reject", effect="reject"),
+        ]
+        ev = _make_event_document(event_id, created_by_email="alice@redhat.com")
+        ev.status = EventStatus.WAITING_APPROVAL
+        ev.workspace_scope = workspace_scope
+        ev.workspace_id = "private:alice@redhat.com" if workspace_scope == "private" else "global"
+        ev.pending_approval = PendingApproval(
+            approval_id=f"apv-{event_id}",
+            summary="Merge PR #7?",
+            options=opts,
+            requested_sha="deadbeef12345678",
+            category="git_merge",
+            target_platform="github",
+            target_repo="org/team-repo",
+            target_mr_id="7",
+            target_url="https://github.com/org/team-repo/pull/7",
+        )
+        ev.conversation = [
+            ConversationTurn(
+                turn=1,
+                actor="brain",
+                action="request_approval",
+                pendingApproval=True,
+                approval_id=f"apv-{event_id}",
+                approval_options=opts,
+            )
+        ]
+        return ev
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("endpoint", ["approve", "reject"])
+    @pytest.mark.parametrize("iam_enabled", [False, True])
+    async def test_h3_queue_git_merge_403_detail_names_required_role(
+        self, monkeypatch, endpoint, iam_enabled
+    ):
+        """H3: POST /queue/{id}/approve and /reject return 403 detail naming the required role on git_merge denials."""
+        from src.iam import binding_resolver
+        from src.iam.models import PrincipalContext, TeamMembershipClaim
+
+        monkeypatch.setattr("src.auth.DEX_ENABLED", True)
+        monkeypatch.setattr(
+            "src.auth._validate_jwt",
+            lambda _t: {"sub": "u-alice", "email": "alice@redhat.com", "name": "Alice", "groups": []},
+        )
+        monkeypatch.setattr("src.routes.queue.is_onboarding_enforced", lambda: False)
+
+        if iam_enabled:
+            monkeypatch.setenv("IAM_ENABLED", "true")
+            monkeypatch.setattr("src.auth.APPROVER_GROUPS", frozenset())
+            monkeypatch.setattr("src.auth.OBS_ADMIN_GROUPS", frozenset())
+            alice_member = PrincipalContext(
+                user_id="u-alice",
+                email="alice@redhat.com",
+                display_name="Alice",
+                team_memberships=(TeamMembershipClaim("team-alpha", "member"),),
+            )
+            monkeypatch.setattr("src.routes.queue.resolve_principal_from_user", AsyncMock(return_value=alice_member))
+            bindings = {("github_repo", "org/team-repo"): "team-alpha"}
+            monkeypatch.setattr(binding_resolver, "get_cached_bindings", lambda: dict(bindings))
+            monkeypatch.setattr(binding_resolver, "resolve_bound_team", AsyncMock(return_value="team-alpha"))
+        else:
+            monkeypatch.setenv("IAM_ENABLED", "false")
+            monkeypatch.setattr("src.auth.APPROVER_GROUPS", frozenset({"maintainers"}))
+            monkeypatch.setattr("src.auth.OBS_ADMIN_GROUPS", frozenset({"obs-admins"}))
+
+        event = self._make_git_merge_event(f"evt-h3-q-{endpoint}-{iam_enabled}")
+        mock_bb = AsyncMock()
+        mock_bb.get_event = AsyncMock(return_value=event)
+        mock_brain = MagicMock()
+
+        with patch("src.main.lifespan") as mock_lifespan:
+            mock_lifespan.return_value.__aenter__ = AsyncMock()
+            mock_lifespan.return_value.__aexit__ = AsyncMock()
+            from src import dependencies
+            from src.main import app
+
+            app.dependency_overrides[dependencies.get_blackboard] = lambda: mock_bb
+            app.dependency_overrides[dependencies.get_brain] = lambda: mock_brain
+            try:
+                async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+                    resp = await client.post(
+                        f"/queue/{event.id}/{endpoint}",
+                        json={"reason": "no"} if endpoint == "reject" else {},
+                        headers={"Authorization": "Bearer valid-jwt"},
+                    )
+            finally:
+                app.dependency_overrides.clear()
+
+        assert resp.status_code == 403
+        detail = resp.json()["detail"]
+        if iam_enabled:
+            low = detail.lower()
+            assert "maintainer" in low
+            assert "team_admin" in low or "team admin" in low
+            assert "platform_admin" in low or "platform admin" in low
+        else:
+            assert "APPROVER_GROUPS" in detail
+            assert "OBS_ADMIN_GROUPS" in detail
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("endpoint", ["approve", "reject"])
+    async def test_ma_queue_cold_iam_binding_outage_returns_503_for_non_admin(self, monkeypatch, endpoint):
+        """M-a: When is_tenancy_enforced() is True, get_iam_repo() is non-None, and resolve_bound_team
+        fails leaving binding_resolver._CACHE is None, POST /queue/{id}/approve and /reject return 503 iam_unavailable
+        for a non-admin caller instead of falling back to unbound private rules."""
+        import fakeredis.aioredis
+        from src.iam import binding_resolver
+        from src.iam.models import PrincipalContext, TeamMembershipClaim
+        from src.state.blackboard import BlackboardState
+
+        monkeypatch.setenv("IAM_ENABLED", "true")
+        monkeypatch.setattr("src.auth.DEX_ENABLED", True)
+        monkeypatch.setattr("src.auth.APPROVER_GROUPS", frozenset())
+        monkeypatch.setattr("src.auth.OBS_ADMIN_GROUPS", frozenset())
+        monkeypatch.setattr(
+            "src.auth._validate_jwt",
+            lambda _t: {"sub": "u-alice", "email": "alice@redhat.com", "name": "Alice", "groups": []},
+        )
+        monkeypatch.setattr("src.routes.queue.is_onboarding_enforced", lambda: False)
+
+        alice_other_team_maintainer = PrincipalContext(
+            user_id="u-alice",
+            email="alice@redhat.com",
+            display_name="Alice",
+            team_memberships=(TeamMembershipClaim("team-beta", "maintainer"),),
+            is_platform_admin=False,
+            iam_degraded=False,
+        )
+        monkeypatch.setattr(
+            "src.routes.queue.resolve_principal_from_user",
+            AsyncMock(return_value=alice_other_team_maintainer),
+        )
+
+        monkeypatch.setattr(binding_resolver, "_CACHE", None)
+        monkeypatch.setattr(binding_resolver, "_FAIL_UNTIL", 0.0)
+        monkeypatch.setattr(binding_resolver, "_FAIL_REPO_ID", 0)
+        failing_repo = MagicMock()
+        failing_repo.list_bindings = AsyncMock(side_effect=RuntimeError("pg down"))
+        failing_repo.list_teams = AsyncMock(side_effect=RuntimeError("pg down"))
+        monkeypatch.setattr(binding_resolver, "get_iam_repo", lambda: failing_repo)
+        monkeypatch.setattr("src.iam.runtime.get_iam_repo", lambda: failing_repo)
+
+        event = self._make_git_merge_event(f"evt-ma-q-{endpoint}", workspace_scope="private")
+        bb = BlackboardState(fakeredis.aioredis.FakeRedis(decode_responses=True))
+        await bb.redis.set(f"{bb.EVENT_PREFIX}{event.id}", event.model_dump_json())
+        await bb.redis.sadd(bb.EVENT_ACTIVE, event.id)
+        await bb.redis.sadd(bb.EVENT_WAITING_APPROVAL, event.id)
+        bb.stamp_event = AsyncMock(wraps=bb.stamp_event)
+        bb.resolve_approval_decision = AsyncMock(wraps=bb.resolve_approval_decision)
+
+        mock_brain = MagicMock()
+        mock_brain.complete_approval_resume = AsyncMock()
+        mock_brain.clear_waiting = MagicMock()
+        mock_brain.resume_if_parked = AsyncMock(return_value=True)
+        mock_brain.enqueue_for_processing = MagicMock(return_value=True)
+
+        with patch("src.main.lifespan") as mock_lifespan:
+            mock_lifespan.return_value.__aenter__ = AsyncMock()
+            mock_lifespan.return_value.__aexit__ = AsyncMock()
+            from src import dependencies
+            from src.main import app
+
+            app.dependency_overrides[dependencies.get_blackboard] = lambda: bb
+            app.dependency_overrides[dependencies.get_brain] = lambda: mock_brain
+            try:
+                with (
+                    patch("src.utils.vcs_approval.resolve_live_head_sha", AsyncMock(return_value=("7", "deadbeef12345678"))),
+                    patch("src.routes.queue.resolve_live_head_sha", AsyncMock(return_value=("7", "deadbeef12345678"))),
+                ):
+                    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+                        resp = await client.post(
+                            f"/queue/{event.id}/{endpoint}",
+                            json={"reason": "no"} if endpoint == "reject" else {},
+                            headers={"Authorization": "Bearer valid-jwt"},
+                        )
+            finally:
+                app.dependency_overrides.clear()
+
+        assert resp.status_code == 503
+        assert resp.json()["detail"] == "iam_unavailable"
+        bb.stamp_event.assert_not_awaited()
+        bb.resolve_approval_decision.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_mb_legacy_approve_passes_require_no_pending_to_stamp_event(self):
+        """M-b: Legacy POST /queue/{id}/approve passes _require_no_pending=True to blackboard.stamp_event."""
+        from src.models import EventStatus
+
+        event = _make_event_document("evt-mb-legacy-flag")
+        event.status = EventStatus.WAITING_APPROVAL
+        event.pending_approval = None
+
+        mock_bb = AsyncMock()
+        mock_bb.get_event = AsyncMock(return_value=event)
+        mock_bb.stamp_event = AsyncMock(return_value=True)
+        mock_bb.append_turn = AsyncMock(return_value=1)
+
+        mock_brain = MagicMock()
+        mock_brain.clear_waiting = MagicMock()
+        mock_brain.resume_if_parked = AsyncMock(return_value=True)
+        mock_brain.enqueue_for_processing = MagicMock(return_value=True)
+
+        with patch("src.routes.queue.resolve_live_head_sha", AsyncMock(return_value=(None, None))):
+            resp = await _post_with_mocked_deps("/queue/evt-mb-legacy-flag/approve", mock_bb, mock_brain)
+
+        assert resp.status_code == 200
+        mock_bb.stamp_event.assert_awaited_once()
+        assert mock_bb.stamp_event.call_args.kwargs.get("_require_no_pending") is True

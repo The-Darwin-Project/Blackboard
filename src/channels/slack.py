@@ -590,6 +590,7 @@ class SlackChannel:
         stamp_res = self._blackboard.stamp_event(
             event_id,
             _expected_requested_sha=fresh_req_sha,
+            _require_no_pending=True,
             approved_by=clean_ident_str,
             approved_mr_id=mr_id,
             approved_mr_sha=mr_sha,

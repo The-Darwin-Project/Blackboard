@@ -439,6 +439,14 @@ def _repo_from_vcs_url(url: Any) -> tuple[str | None, str | None]:
     return parsed.get("platform"), repo
 
 
+def _normalize_vcs_repo(repo: Any) -> str | None:
+    """Return canonical owner/repo or group/project path, rejecting blank or numeric-only IDs."""
+    if not isinstance(repo, str):
+        return None
+    s = repo.strip()
+    return s if s and not s.isdigit() and "/" in s else None
+
+
 def _interactive_git_merge_target(event: Any) -> tuple[str | None, str | None] | None:
     """Return (resource_type, repo) for interactive git_merge approvals, or None."""
     if getattr(event, "source", None) not in ("chat", "slack"):
@@ -448,11 +456,20 @@ def _interactive_git_merge_target(event: Any) -> tuple[str | None, str | None] |
         if getattr(pending, "category", None) != "git_merge":
             return None
         plat = getattr(pending, "target_platform", None) or None
-        repo = getattr(pending, "target_repo", None) or None
+        repo = _normalize_vcs_repo(getattr(pending, "target_repo", None))
         if not (plat and repo):
             url_plat, url_repo = _repo_from_vcs_url(getattr(pending, "target_url", None))
             plat = plat or url_plat
-            repo = repo or url_repo
+            repo = repo or _normalize_vcs_repo(url_repo)
+        if not repo:
+            from .utils.vcs_target import extract_evidence_vcs
+
+            ev = getattr(getattr(event, "event", None), "evidence", None) or getattr(event, "evidence", None)
+            ev_plat, ev_repo, _mr_id, ev_url = extract_evidence_vcs(ev)
+            if not plat or ev_plat == plat:
+                _, ev_url_repo = _repo_from_vcs_url(ev_url)
+                plat = plat or ev_plat
+                repo = _normalize_vcs_repo(ev_url_repo or ev_repo)
     else:
         from .utils.vcs_target import extract_evidence_vcs
 
@@ -462,28 +479,43 @@ def _interactive_git_merge_target(event: Any) -> tuple[str | None, str | None] |
             return None
         plat = ev_plat
         _, url_repo = _repo_from_vcs_url(ev_url)
-        repo = url_repo or ev_repo
+        repo = _normalize_vcs_repo(url_repo or ev_repo)
     rtype = {"github": "github_repo", "gitlab": "gitlab_repo"}.get(str(plat).lower()) if plat else None
-    repo_clean = (str(repo).strip() or None) if repo else None
-    return (rtype, repo_clean) if (rtype and repo_clean) else (rtype, None)
+    return (rtype, repo) if (rtype and repo) else (rtype, None)
 
 
-async def warm_approval_target_binding(event: Any) -> None:
-    """Warm IAM repo binding cache before pure can_approve_event evaluation."""
-    from .iam.binding_resolver import resolve_bound_team
-    from .iam.runtime import is_iam_enabled
+async def warm_approval_target_binding(event: Any) -> bool:
+    """Warm IAM repo binding cache before pure can_approve_event evaluation.
 
-    if is_iam_enabled() and (target := _interactive_git_merge_target(event)):
-        rtype, repo = target
-        if rtype and repo:
-            try:
-                await resolve_bound_team([(rtype, repo)])
-            except Exception as exc:
-                logger.warning(
-                    "Failed to warm IAM repo binding cache for event %s: %s",
-                    getattr(event, "id", "?"),
-                    exc,
-                )
+    Returns False when tenancy is enforced, IAM repo is initialized, and the
+    local binding cache remains cold (None) after lookup/error; True otherwise.
+    """
+    from .iam import binding_resolver
+    from .iam.runtime import get_iam_repo, is_iam_enabled, is_tenancy_enforced
+
+    if not (is_iam_enabled() and (target := _interactive_git_merge_target(event))):
+        return True
+    rtype, repo = target
+    if not (rtype and repo):
+        return True
+    try:
+        await binding_resolver.resolve_bound_team([(rtype, repo)])
+    except Exception as exc:
+        logger.warning(
+            "Failed to warm IAM repo binding cache for event %s: %s",
+            getattr(event, "id", "?"),
+            exc,
+        )
+        if is_tenancy_enforced() and get_iam_repo() is not None and getattr(binding_resolver, "_CACHE", None) is None:
+            return False
+        return True
+    if is_tenancy_enforced() and get_iam_repo() is not None and getattr(binding_resolver, "_CACHE", None) is None:
+        logger.warning(
+            "IAM repo binding cache remains cold for event %s during tenancy enforcement",
+            getattr(event, "id", "?"),
+        )
+        return False
+    return True
 
 
 def can_approve_event(
@@ -499,6 +531,9 @@ def can_approve_event(
     - auth_enabled=False (dev/local): open to all.
     - auth_enabled=True:
         * Caller MUST have authenticated identity (non-empty email).
+        * Interactive chat/Slack git_merge approvals:
+            - IAM mode: bound repo team maintainer/team_admin or platform admin (unresolvable repo fails closed).
+            - Non-IAM mode: requires APPROVER_GROUPS or OBS_ADMIN_GROUPS membership.
         * Owned event (created_by_email is set): creator may approve, OR users with approver/admin role.
         * Unowned/automation event (created_by_email is None): requires maintainer/admin role in APPROVER_GROUPS (or OBS_ADMIN_GROUPS).
     """
@@ -532,11 +567,11 @@ def can_approve_event(
             from .iam.binding_resolver import get_cached_bindings, normalize_resource_key
 
             rtype, repo = merge_target
-            bound_team = (
-                get_cached_bindings().get((rtype, normalize_resource_key(rtype, repo)))
-                if (rtype and repo)
-                else None
-            )
+            if not (rtype and repo):
+                if getattr(user, "iam_degraded", False) is True:
+                    return bool(getattr(user, "break_glass_eligible", False) is True) or has_approver_role
+                return False
+            bound_team = get_cached_bindings().get((rtype, normalize_resource_key(rtype, repo)))
             if bound_team is not None:
                 if user.has_team_role(bound_team, "maintainer"):
                     return True
@@ -581,6 +616,36 @@ def can_approve_event(
 
     # Unowned / automated event requires maintainer or admin group membership
     return has_approver_role
+
+
+def approval_denial_detail(event: Any, *, action: str = "approve") -> str:
+    """Return an actionable 403 detail string naming required roles for approval denials."""
+    if _interactive_git_merge_target(event) is not None:
+        from .iam.runtime import is_iam_enabled
+
+        if is_iam_enabled():
+            return (
+                f"Forbidden: Interactive git_merge {action} requires bound team maintainer, "
+                "team_admin, or platform_admin role."
+            )
+        return (
+            f"Forbidden: Interactive git_merge {action} requires membership in "
+            "APPROVER_GROUPS or OBS_ADMIN_GROUPS."
+        )
+    return f"Forbidden: User not authorized to {action} this event"
+
+
+def warn_if_non_iam_approver_groups_empty() -> bool:
+    """Warn at startup if auth is enabled without IAM and no approver groups are configured."""
+    from .iam.runtime import is_iam_enabled
+
+    if is_auth_enabled() and not is_iam_enabled() and not (APPROVER_GROUPS or OBS_ADMIN_GROUPS):
+        logger.warning(
+            "Auth is enabled with IAM disabled, but both APPROVER_GROUPS and OBS_ADMIN_GROUPS are empty; "
+            "all unowned and interactive git_merge approvals will fail closed (403)."
+        )
+        return True
+    return False
 
 
 def can_rename_event(

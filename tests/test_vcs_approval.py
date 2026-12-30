@@ -1938,3 +1938,233 @@ class TestVcsTargetReviewRegressions:
             approval_requested_sha=SHA,
         )
         assert build_approval_binding(ev_noncanon_gh)["vcs"]["target_url"] == "https://github.com/org/repo/pull/5"
+
+
+# =========================================================================
+# H2 ATDD: GitLab numeric project_id vs canonical project_path
+# =========================================================================
+
+
+class TestGitlabNumericProjectIdVsCanonicalPathH2:
+    """Layer 1-4 ATDD scenarios for H2 targeting handlers_integration & handlers_state."""
+
+    @staticmethod
+    def _make_bb_and_ctx(*, event, headhunter=None):
+        import fakeredis.aioredis
+        from src.state.blackboard import BlackboardState
+
+        bb = BlackboardState(fakeredis.aioredis.FakeRedis(decode_responses=True))
+        ctx = MagicMock()
+        ctx.get_blackboard = MagicMock(return_value=bb)
+        ctx.get_agent_instance = MagicMock(return_value=headhunter)
+        ctx.get_state_watcher = MagicMock(return_value=None)
+        ctx.next_turn_number = AsyncMock(return_value=1)
+        ctx.append_and_broadcast = AsyncMock(return_value=1)
+        ctx.broadcast = AsyncMock()
+        ctx.mark_waiting_for_user = MagicMock()
+        ctx.get_idle_timeout = MagicMock(return_value=MagicMock(schedule=MagicMock()))
+        ctx.get_conversation_timeout = MagicMock(return_value=300)
+        return bb, ctx
+
+    @staticmethod
+    async def _seed(bb, evt):
+        await bb.redis.set(f"{bb.EVENT_PREFIX}{evt.id}", evt.model_dump_json())
+        await bb.redis.sadd(bb.EVENT_ACTIVE, evt.id)
+
+    @pytest.mark.asyncio
+    async def test_refresh_gitlab_context_persists_project_path_and_canonical_target_url(self, monkeypatch):
+        """Given refresh_gitlab_context(mr_url=...) with a non-canonical GitLab MR URL
+        When handle_refresh_gitlab_context persists updated context
+        Then bb.update_event_gitlab_context persists canonical project_path and canonical target_url."""
+        from src.agents.handlers_integration import handle_refresh_gitlab_context
+        from src.models import EventDocument, EventEvidence, EventInput, EventStatus
+
+        monkeypatch.setenv("GITLAB_HOST", "gitlab.example.com")
+        evt = EventDocument(
+            id="evt-h2-gl-refresh-canon",
+            source="chat",
+            service="chat",
+            status=EventStatus.ACTIVE,
+            event=EventInput(
+                reason="Check MR",
+                evidence=EventEvidence(display_text="chat", source_type="chat"),
+            ),
+        )
+        headhunter = MagicMock()
+        headhunter.parse_mr_url = MagicMock(return_value=("group/repo", 7))
+        headhunter.resolve_project_id = AsyncMock(return_value=12345)
+        headhunter.refresh_mr_state = AsyncMock(
+            return_value={
+                "mr_state": "opened",
+                "pipeline_status": "success",
+                "pipeline_id": 10,
+                "merge_status": "can_be_merged",
+                "severity": "info",
+            }
+        )
+        bb, ctx = self._make_bb_and_ctx(event=evt, headhunter=headhunter)
+        await self._seed(bb, evt)
+        bb.update_event_gitlab_context = AsyncMock(wraps=bb.update_event_gitlab_context)
+
+        mr_url = "https://gitlab.example.com/group/repo/-/merge_requests/7/diffs"
+        result = await handle_refresh_gitlab_context(ctx, evt.id, {"mr_url": mr_url}, None)
+
+        assert result is True
+        bb.update_event_gitlab_context.assert_awaited_once()
+        updates = bb.update_event_gitlab_context.await_args.args[1]
+        assert updates["project_id"] == 12345
+        assert updates["mr_iid"] == 7
+        assert updates["project_path"] == "group/repo"
+        assert updates["target_url"] == "https://gitlab.example.com/group/repo/-/merge_requests/7"
+
+        persisted = await bb.get_event(evt.id)
+        gl_ctx = persisted.event.evidence.gitlab_context
+        assert gl_ctx["project_path"] == "group/repo"
+        assert gl_ctx["target_url"] == "https://gitlab.example.com/group/repo/-/merge_requests/7"
+
+    @pytest.mark.asyncio
+    async def test_refresh_gitlab_context_cross_project_numeric_only_clears_stale_project_path(self, monkeypatch):
+        """Given an event with stale gitlab_context.project_path and a cross-project refresh URL
+        that headhunter.parse_mr_url parses as numeric id while parse_vcs_target_url returns None
+        When handle_refresh_gitlab_context updates gitlab_context
+        Then stale project_path is cleared to None."""
+        from src.agents.handlers_integration import handle_refresh_gitlab_context
+        from src.models import EventDocument, EventEvidence, EventInput, EventStatus
+
+        monkeypatch.setenv("GITLAB_HOST", "gitlab.example.com")
+        evt = EventDocument(
+            id="evt-h2-gl-refresh-stale",
+            source="chat",
+            service="chat",
+            status=EventStatus.ACTIVE,
+            event=EventInput(
+                reason="Cross-project MR",
+                evidence=EventEvidence(
+                    display_text="chat",
+                    source_type="chat",
+                    gitlab_context={
+                        "project_id": "111",
+                        "project_path": "old-group/old-repo",
+                        "mr_iid": 1,
+                        "target_url": "https://gitlab.example.com/old-group/old-repo/-/merge_requests/1",
+                    },
+                ),
+            ),
+        )
+        headhunter = MagicMock()
+        headhunter.parse_mr_url = MagicMock(return_value=(999, 12))
+        headhunter.resolve_project_id = AsyncMock(return_value=999)
+        headhunter.refresh_mr_state = AsyncMock(
+            return_value={
+                "mr_state": "opened",
+                "pipeline_status": "success",
+                "pipeline_id": 20,
+                "merge_status": "can_be_merged",
+                "severity": "info",
+            }
+        )
+        bb, ctx = self._make_bb_and_ctx(event=evt, headhunter=headhunter)
+        await self._seed(bb, evt)
+        bb.update_event_gitlab_context = AsyncMock(wraps=bb.update_event_gitlab_context)
+
+        numeric_api_url = "https://gitlab.example.com/api/v4/projects/999/merge_requests/12"
+        result = await handle_refresh_gitlab_context(ctx, evt.id, {"mr_url": numeric_api_url}, None)
+
+        assert result is True
+        bb.update_event_gitlab_context.assert_awaited_once()
+        updates = bb.update_event_gitlab_context.await_args.args[1]
+        assert updates["project_id"] == 999
+        assert updates["mr_iid"] == 12
+        assert "project_path" in updates
+        assert updates["project_path"] is None
+
+        persisted = await bb.get_event(evt.id)
+        assert persisted.event.evidence.gitlab_context.get("project_path") is None
+
+    @pytest.mark.asyncio
+    async def test_handle_request_user_approval_gitlab_chat_derives_target_repo_from_target_url(self, monkeypatch):
+        """Given a GitLab chat event with numeric project_id='12345' and canonical target_url
+        When handle_request_user_approval(..., category='git_merge') parks the event
+        Then pending_approval.target_repo is 'group/repo' (never '12345')."""
+        from src.agents.handlers_state import handle_request_user_approval
+        from src.models import EventDocument, EventEvidence, EventInput, EventStatus
+
+        monkeypatch.setenv("GITLAB_HOST", "gitlab.example.com")
+        target_url = "https://gitlab.example.com/group/repo/-/merge_requests/7"
+        evt = EventDocument(
+            id="evt-h2-chat-gl-repo",
+            source="chat",
+            service="chat",
+            status=EventStatus.ACTIVE,
+            event=EventInput(
+                reason="Merge GitLab MR",
+                evidence=EventEvidence(
+                    display_text="gl",
+                    source_type="chat",
+                    gitlab_context={"project_id": "12345", "mr_iid": 7, "target_url": target_url},
+                ),
+            ),
+        )
+        bb, ctx = self._make_bb_and_ctx(event=evt)
+        await self._seed(bb, evt)
+
+        with patch("src.utils.vcs_approval.resolve_live_head_sha", AsyncMock(return_value=("7", "deadbeef12345678"))):
+            res = await handle_request_user_approval(
+                ctx,
+                evt.id,
+                {"plan_summary": "Merge MR !7", "category": "git_merge"},
+                None,
+            )
+
+        assert res is False
+        persisted = await bb.get_event(evt.id)
+        assert persisted.pending_approval is not None
+        assert persisted.pending_approval.target_platform == "gitlab"
+        assert persisted.pending_approval.target_repo == "group/repo"
+        assert persisted.pending_approval.target_url == target_url
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("source", ["chat", "slack"])
+    async def test_handle_request_user_approval_numeric_only_gitlab_interactive_fails_closed(
+        self, monkeypatch, source
+    ):
+        """Given a chat/slack event whose GitLab evidence has ONLY numeric project_id and no parseable target_url
+        When handle_request_user_approval(..., category='git_merge') runs
+        Then it rejects parking fail-closed and never calls park_for_approval."""
+        from src.agents.handlers_state import handle_request_user_approval
+        from src.models import EventDocument, EventEvidence, EventInput, EventStatus
+
+        monkeypatch.setenv("GITLAB_HOST", "gitlab.example.com")
+        evt = EventDocument(
+            id=f"evt-h2-num-only-{source}",
+            source=source,
+            service=source,
+            status=EventStatus.ACTIVE,
+            event=EventInput(
+                reason="Merge numeric-only MR",
+                evidence=EventEvidence(
+                    display_text="gl",
+                    source_type=source,
+                    gitlab_context={"project_id": "12345", "mr_iid": 7},
+                ),
+            ),
+        )
+        bb, ctx = self._make_bb_and_ctx(event=evt)
+        await self._seed(bb, evt)
+        bb.park_for_approval = AsyncMock(wraps=bb.park_for_approval)
+
+        with patch("src.utils.vcs_approval.resolve_live_head_sha", AsyncMock(return_value=("7", "deadbeef12345678"))):
+            res = await handle_request_user_approval(
+                ctx,
+                evt.id,
+                {"plan_summary": "Merge MR !7", "category": "git_merge"},
+                None,
+            )
+
+        assert res is True
+        bb.park_for_approval.assert_not_awaited()
+        persisted = await bb.get_event(evt.id)
+        assert persisted.status == EventStatus.ACTIVE
+        assert persisted.pending_approval is None
+        ctx.append_and_broadcast.assert_awaited_once()
+        assert ctx.append_and_broadcast.call_args.args[1].action == "tool_result"

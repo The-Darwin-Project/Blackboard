@@ -25,6 +25,7 @@ from ..slack_gate import SlackAccessGate
 from ..utils import redact_pii
 from ..utils.maintainers import is_slack_recipient_allowed, resolve_maintainer_emails
 from ..utils.prompt_sanitize import sanitize_kargo_id, sanitize_untrusted_line
+from ..utils.vcs_target import parse_vcs_target_url
 
 if TYPE_CHECKING:
     from .tool_router import ToolContext
@@ -536,11 +537,14 @@ async def handle_refresh_gitlab_context(
 
     override_project_id = None
     override_mr_iid = None
+    raw_pid_str = ""
     mr_url = (args.get("mr_url") or "").strip()
+    parsed_mr = parse_vcs_target_url(mr_url) if mr_url else None
     if mr_url:
         parsed = headhunter.parse_mr_url(mr_url)
         if parsed:
             raw_pid, override_mr_iid = parsed
+            raw_pid_str = str(raw_pid).strip()
             override_project_id = await headhunter.resolve_project_id(raw_pid)
             if not override_project_id:
                 result_text = f"Could not resolve project from URL: {mr_url}"
@@ -672,10 +676,16 @@ async def handle_refresh_gitlab_context(
         mr_state = state.get("mr_state", "unknown")
 
         if mr_url and override_project_id and override_mr_iid and "error" not in state:
+            canonical_project_path = (
+                parsed_mr.get("project_path")
+                if parsed_mr and parsed_mr.get("platform") == "gitlab"
+                else (raw_pid_str if raw_pid_str and not raw_pid_str.isdigit() and "/" in raw_pid_str else None)
+            )
             await bb.update_event_gitlab_context(event_id, {
                 "project_id": override_project_id,
                 "mr_iid": override_mr_iid,
-                "target_url": mr_url,
+                "project_path": canonical_project_path,
+                "target_url": parsed_mr["target_url"] if parsed_mr else mr_url,
                 "mirrored_from_kargo": False,
             })
         if "error" in state:

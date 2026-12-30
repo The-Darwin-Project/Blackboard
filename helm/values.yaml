@@ -582,6 +582,12 @@ obsAdmin:
   groups: "" # CSV of OCP group names (Dex "groups" claim) -- set in GitOps overlay.
   # require_obs_admin fails closed (403) while this is empty.
 # =============================================================================
+# Plan Approver Gate (OCP Group-based -- gates non-IAM approval fallback)
+# =============================================================================
+approver:
+  groups: "" # CSV of OCP group names (Dex "groups" claim) -- set in GitOps overlay.
+  # Fails closed (403) for unowned and interactive git_merge approvals while empty in non-IAM mode.
+# =============================================================================
 # Trusted Proxy (Generic WS Clients / External BFF → Darwin Brain WS auth)
 # =============================================================================
 trustedProxy:

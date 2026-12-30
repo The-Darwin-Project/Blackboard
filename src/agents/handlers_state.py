@@ -244,12 +244,28 @@ async def handle_request_user_approval(
         t_plat, t_repo, t_mr = ev_plat, ev_repo, (live_mr_id or ev_mr)
         ev_parsed = parse_vcs_target_url(ev_url) if isinstance(ev_url, str) and ev_url.strip() else None
         if ev_parsed is not None:
+            t_plat = ev_parsed["platform"]
+            t_repo = (
+                f"{ev_parsed['owner']}/{ev_parsed['repo']}"
+                if t_plat == "github"
+                else ev_parsed["project_path"]
+            )
             t_url = ev_parsed["target_url"]
         elif ev_plat == "github" and ev_repo and t_mr:
             gh_canon = parse_vcs_target_url(f"https://github.com/{ev_repo}/pull/{t_mr}")
             t_url = gh_canon["target_url"] if gh_canon else None
+            if gh_canon is not None:
+                t_repo = f"{gh_canon['owner']}/{gh_canon['repo']}"
         else:
             t_url = None
+        if isinstance(t_repo, str) and t_repo.strip().isdigit():
+            t_repo = None
+        if getattr(lookup_event, "source", None) in ("chat", "slack") and not t_repo:
+            return await _reject_approval_request(
+                ctx,
+                event_id,
+                "Cannot park chat/Slack git_merge approval without a canonical repository path; supply target_url.",
+            )
 
     approval_id = str(uuid.uuid4())
     pending = PendingApproval(

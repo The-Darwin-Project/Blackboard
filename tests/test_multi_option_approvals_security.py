@@ -1161,3 +1161,346 @@ class TestChatMergeApprovalRbac:
         assert can_approve_event(degraded_break_glass, evt, auth_enabled=True) is True
         assert can_approve_event(degraded_approver, evt, auth_enabled=True) is True
         assert can_approve_event(non_degraded_stranger, evt, auth_enabled=True) is False
+
+    def test_iam_gitlab_numeric_target_repo_with_target_url_resolves_bound_team(self, monkeypatch):
+        """H2: Pending approval with target_platform='gitlab', target_repo='12345', and canonical target_url
+        resolves bound team for ('gitlab_repo', 'group/repo'): bound team maintainer is ALLOWED,
+        unrelated team maintainer on own private/team chat is DENIED."""
+        monkeypatch.setenv("GITLAB_HOST", "gitlab.example.com")
+        self._configure_iam(monkeypatch, {("gitlab_repo", "group/repo"): "team-alpha"})
+        gl_url = "https://gitlab.example.com/group/repo/-/merge_requests/7"
+        evt_priv_alpha = _make_chat_approval_event(
+            "evt-h2-gl-bound-priv-alpha",
+            category="git_merge",
+            target_platform="gitlab",
+            target_repo="12345",
+            target_url=gl_url,
+            created_by_email="alice@redhat.com",
+            workspace_scope="private",
+            workspace_id="private:alice@redhat.com",
+        )
+        evt_priv_beta = _make_chat_approval_event(
+            "evt-h2-gl-bound-priv-beta",
+            category="git_merge",
+            target_platform="gitlab",
+            target_repo="12345",
+            target_url=gl_url,
+            created_by_email="beta@redhat.com",
+            workspace_scope="private",
+            workspace_id="private:beta@redhat.com",
+        )
+        evt_team_beta = _make_chat_approval_event(
+            "evt-h2-gl-bound-team-beta",
+            category="git_merge",
+            target_platform="gitlab",
+            target_repo="12345",
+            target_url=gl_url,
+            created_by_email="beta@redhat.com",
+            workspace_scope="team",
+            team_id="team-beta",
+            workspace_id="team:team-beta",
+        )
+        alpha_maintainer = PrincipalContext(
+            user_id="u-alpha",
+            email="lead@redhat.com",
+            display_name="Alpha Maintainer",
+            team_memberships=(TeamMembershipClaim("team-alpha", "maintainer"),),
+        )
+        beta_maintainer = PrincipalContext(
+            user_id="u-beta",
+            email="beta@redhat.com",
+            display_name="Beta Maintainer",
+            team_memberships=(TeamMembershipClaim("team-beta", "maintainer"),),
+        )
+
+        assert can_approve_event(alpha_maintainer, evt_priv_alpha, auth_enabled=True) is True
+        assert can_approve_event(beta_maintainer, evt_priv_beta, auth_enabled=True) is False
+        assert can_approve_event(beta_maintainer, evt_team_beta, auth_enabled=True) is False
+
+    def test_iam_gitlab_numeric_only_target_repo_without_url_fails_closed(self, monkeypatch):
+        """H2: Pending approval with numeric-only target_repo='12345' and target_url=None fails closed
+        in IAM mode: unrelated team maintainer on own private/team chat is DENIED, while is_platform_admin=True
+        remains ALLOWED."""
+        self._configure_iam(monkeypatch, {("gitlab_repo", "group/repo"): "team-alpha"})
+        evt_priv_beta = _make_chat_approval_event(
+            "evt-h2-gl-num-priv-beta",
+            category="git_merge",
+            target_platform="gitlab",
+            target_repo="12345",
+            target_url=None,
+            created_by_email="beta@redhat.com",
+            workspace_scope="private",
+            workspace_id="private:beta@redhat.com",
+        )
+        evt_team_beta = _make_chat_approval_event(
+            "evt-h2-gl-num-team-beta",
+            category="git_merge",
+            target_platform="gitlab",
+            target_repo="12345",
+            target_url=None,
+            created_by_email="beta@redhat.com",
+            workspace_scope="team",
+            team_id="team-beta",
+            workspace_id="team:team-beta",
+        )
+        beta_maintainer = PrincipalContext(
+            user_id="u-beta",
+            email="beta@redhat.com",
+            display_name="Beta Maintainer",
+            team_memberships=(TeamMembershipClaim("team-beta", "maintainer"),),
+        )
+        platform_admin = PrincipalContext(
+            user_id="u-pa",
+            email="pa@redhat.com",
+            display_name="Platform Admin",
+            is_platform_admin=True,
+        )
+
+        assert can_approve_event(beta_maintainer, evt_priv_beta, auth_enabled=True) is False
+        assert can_approve_event(beta_maintainer, evt_team_beta, auth_enabled=True) is False
+        assert can_approve_event(platform_admin, evt_priv_beta, auth_enabled=True) is True
+        assert can_approve_event(platform_admin, evt_team_beta, auth_enabled=True) is True
+
+
+# =============================================================================
+# H3 & M-a / M-b Security Hardening Tests
+# =============================================================================
+
+
+class TestApprovalHardeningH3MaMb:
+    """Layer 1-4 ATDD specs for H3 (denial guidance & startup warning), M-a (cold IAM 503), and M-b (stamp_event CAS)."""
+
+    def test_h3_approval_denial_detail_names_required_role_for_git_merge(self, monkeypatch):
+        """H3: approval_denial_detail(event) names required roles for git_merge in IAM and non-IAM modes."""
+        from src.auth import approval_denial_detail
+
+        git_merge_evt = _make_chat_approval_event(
+            "evt-h3-detail-merge",
+            category="git_merge",
+            target_platform="github",
+            target_repo="org/repo",
+            target_url="https://github.com/org/repo/pull/7",
+        )
+        general_evt = _make_chat_approval_event(
+            "evt-h3-detail-general",
+            category="general",
+            target_platform=None,
+            target_repo=None,
+            target_mr_id=None,
+            target_url=None,
+            requested_sha=None,
+        )
+
+        monkeypatch.setenv("IAM_ENABLED", "true")
+        iam_detail = approval_denial_detail(git_merge_evt)
+        iam_lower = iam_detail.lower()
+        assert "maintainer" in iam_lower
+        assert "team_admin" in iam_lower or "team admin" in iam_lower
+        assert "platform_admin" in iam_lower or "platform admin" in iam_lower
+
+        monkeypatch.setenv("IAM_ENABLED", "false")
+        non_iam_detail = approval_denial_detail(git_merge_evt)
+        assert "APPROVER_GROUPS" in non_iam_detail
+        assert "OBS_ADMIN_GROUPS" in non_iam_detail
+
+        general_detail = approval_denial_detail(general_evt)
+        assert isinstance(general_detail, str) and general_detail.strip()
+
+    def test_h3_warn_if_non_iam_approver_groups_empty(self, monkeypatch, caplog):
+        """H3: warn_if_non_iam_approver_groups_empty logs WARNING only when auth enabled, IAM disabled,
+        and both APPROVER_GROUPS and OBS_ADMIN_GROUPS are empty."""
+        from src.auth import warn_if_non_iam_approver_groups_empty
+
+        # 1. Auth enabled, IAM disabled, both groups empty -> WARNING logged
+        monkeypatch.setattr(auth, "DEX_ENABLED", True)
+        monkeypatch.setattr(auth, "TRUSTED_PROXY_ENABLED", False)
+        monkeypatch.setenv("IAM_ENABLED", "false")
+        monkeypatch.setattr(auth, "APPROVER_GROUPS", frozenset())
+        monkeypatch.setattr(auth, "OBS_ADMIN_GROUPS", frozenset())
+        caplog.clear()
+        with caplog.at_level(logging.WARNING):
+            warn_if_non_iam_approver_groups_empty()
+        assert any(
+            r.levelno == logging.WARNING and ("APPROVER_GROUPS" in r.message or "OBS_ADMIN_GROUPS" in r.message)
+            for r in caplog.records
+        )
+
+        # 2. IAM enabled -> NO warning
+        monkeypatch.setenv("IAM_ENABLED", "true")
+        caplog.clear()
+        with caplog.at_level(logging.WARNING):
+            warn_if_non_iam_approver_groups_empty()
+        assert not [r for r in caplog.records if r.levelno >= logging.WARNING]
+
+        # 3. Non-IAM with APPROVER_GROUPS non-empty -> NO warning
+        monkeypatch.setenv("IAM_ENABLED", "false")
+        monkeypatch.setattr(auth, "APPROVER_GROUPS", frozenset({"maintainers"}))
+        caplog.clear()
+        with caplog.at_level(logging.WARNING):
+            warn_if_non_iam_approver_groups_empty()
+        assert not [r for r in caplog.records if r.levelno >= logging.WARNING]
+
+        # 4. Auth disabled -> NO warning
+        monkeypatch.setattr(auth, "DEX_ENABLED", False)
+        monkeypatch.setattr(auth, "APPROVER_GROUPS", frozenset())
+        caplog.clear()
+        with caplog.at_level(logging.WARNING):
+            warn_if_non_iam_approver_groups_empty()
+        assert not [r for r in caplog.records if r.levelno >= logging.WARNING]
+
+    @pytest.mark.asyncio
+    async def test_ma_warm_approval_target_binding_returns_false_on_cold_iam_outage(self, monkeypatch):
+        """M-a: When is_tenancy_enforced() is True, get_iam_repo() is non-None, and resolve_bound_team
+        fails leaving binding_resolver._CACHE is None, warm_approval_target_binding returns False."""
+        monkeypatch.setenv("IAM_ENABLED", "true")
+        monkeypatch.setattr(auth, "DEX_ENABLED", True)
+        monkeypatch.setattr(binding_resolver, "_CACHE", None)
+        monkeypatch.setattr(binding_resolver, "_FAIL_UNTIL", 0.0)
+        monkeypatch.setattr(binding_resolver, "_FAIL_REPO_ID", 0)
+
+        failing_repo = MagicMock()
+        failing_repo.list_bindings = AsyncMock(side_effect=RuntimeError("pg down"))
+        failing_repo.list_teams = AsyncMock(side_effect=RuntimeError("pg down"))
+        monkeypatch.setattr(binding_resolver, "get_iam_repo", lambda: failing_repo)
+        monkeypatch.setattr("src.iam.runtime.get_iam_repo", lambda: failing_repo)
+
+        evt = _make_chat_approval_event(
+            "evt-ma-cold-outage",
+            category="git_merge",
+            target_platform="github",
+            target_repo="org/team-repo",
+            target_url="https://github.com/org/team-repo/pull/7",
+        )
+
+        warmed = await auth.warm_approval_target_binding(evt)
+
+        assert warmed is False
+        assert binding_resolver._CACHE is None
+
+    @pytest.mark.asyncio
+    async def test_mb_stamp_event_require_no_pending_atomic_cas_guards(self, blackboard):
+        """M-b: stamp_event(..., _require_no_pending=True) succeeds on clean active event and atomically
+        returns False inside WATCH/MULTI when pending_approval is not None, event.approved_by is set,
+        or a conversation turn already has approved_by or approval_resolution."""
+        from src.models import ApprovalResolution
+
+        # 1. Clean active event -> succeeds (True)
+        clean_evt = EventDocument(
+            id="evt-mb-clean",
+            source="chat",
+            status=EventStatus.ACTIVE,
+            service="test-svc",
+            event=EventInput(
+                reason="clean",
+                evidence=EventEvidence(display_text="t", source_type="chat", domain="complicated", severity="info"),
+            ),
+        )
+        await _seed_event(blackboard, clean_evt)
+        ok_clean = await blackboard.stamp_event(
+            clean_evt.id,
+            approved_by="alice@redhat.com",
+            _require_no_pending=True,
+        )
+        assert ok_clean is True
+        persisted_clean = await blackboard.get_event(clean_evt.id)
+        assert persisted_clean.approved_by == "alice@redhat.com"
+
+        # 2. event.pending_approval is not None -> False
+        pending_evt = _make_waiting_event("evt-mb-pending", created_by_email="alice@redhat.com")
+        pending_evt.status = EventStatus.ACTIVE
+        await _seed_event(blackboard, pending_evt)
+        ok_pending = await blackboard.stamp_event(
+            pending_evt.id,
+            approved_by="bob@redhat.com",
+            _require_no_pending=True,
+        )
+        assert ok_pending is False
+        assert (await blackboard.get_event(pending_evt.id)).approved_by is None
+
+        # 3. event.approved_by already set -> False
+        already_evt = EventDocument(
+            id="evt-mb-already",
+            source="chat",
+            status=EventStatus.ACTIVE,
+            service="test-svc",
+            approved_by="alice@redhat.com",
+            event=EventInput(
+                reason="already",
+                evidence=EventEvidence(display_text="t", source_type="chat", domain="complicated", severity="info"),
+            ),
+        )
+        await _seed_event(blackboard, already_evt)
+        ok_already = await blackboard.stamp_event(
+            already_evt.id,
+            approved_by="bob@redhat.com",
+            _require_no_pending=True,
+        )
+        assert ok_already is False
+        assert (await blackboard.get_event(already_evt.id)).approved_by == "alice@redhat.com"
+
+        # 4. conversation turn already has approved_by -> False
+        turn_apv_evt = EventDocument(
+            id="evt-mb-turn-apv",
+            source="chat",
+            status=EventStatus.ACTIVE,
+            service="test-svc",
+            event=EventInput(
+                reason="turn apv",
+                evidence=EventEvidence(display_text="t", source_type="chat", domain="complicated", severity="info"),
+            ),
+            conversation=[
+                ConversationTurn(
+                    turn=1,
+                    actor="user",
+                    action="approve",
+                    approved_by="alice@redhat.com",
+                )
+            ],
+        )
+        await _seed_event(blackboard, turn_apv_evt)
+        ok_turn_apv = await blackboard.stamp_event(
+            turn_apv_evt.id,
+            approved_by="bob@redhat.com",
+            _require_no_pending=True,
+        )
+        assert ok_turn_apv is False
+        assert (await blackboard.get_event(turn_apv_evt.id)).approved_by is None
+
+        # 5. conversation turn already has approval_resolution -> False
+        turn_res_evt = EventDocument(
+            id="evt-mb-turn-res",
+            source="chat",
+            status=EventStatus.ACTIVE,
+            service="test-svc",
+            event=EventInput(
+                reason="turn res",
+                evidence=EventEvidence(display_text="t", source_type="chat", domain="complicated", severity="info"),
+            ),
+            conversation=[
+                ConversationTurn(
+                    turn=1,
+                    actor="brain",
+                    action="request_approval",
+                    pendingApproval=False,
+                    approval_id="apv-prev",
+                    approval_resolution=ApprovalResolution(
+                        approval_id="apv-prev",
+                        outcome="option",
+                        option_id="o1",
+                        option_label="Approve",
+                        effect="approve",
+                        resolved_by="alice@redhat.com",
+                        resolved_at=1700000000.0,
+                        category="operational",
+                    ),
+                )
+            ],
+        )
+        await _seed_event(blackboard, turn_res_evt)
+        ok_turn_res = await blackboard.stamp_event(
+            turn_res_evt.id,
+            approved_by="bob@redhat.com",
+            _require_no_pending=True,
+        )
+        assert ok_turn_res is False
+        assert (await blackboard.get_event(turn_res_evt.id)).approved_by is None
