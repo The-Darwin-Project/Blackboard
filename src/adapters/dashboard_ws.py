@@ -745,7 +745,9 @@ class DashboardWSAdapter:
                 head_sha_resolver=resolve_live_head_sha,
             )
             if outcome.kind != "ok":
-                if outcome.kind in ("unauthenticated", "forbidden"):
+                if outcome.kind == "iam_unavailable":
+                    kind = "iam_unavailable"
+                elif outcome.kind in ("unauthenticated", "forbidden"):
                     kind = "iam_unavailable" if getattr(live_user, "iam_degraded", False) is True else "auth_rejected"
                 elif outcome.kind == "auth_rejected" and getattr(live_user, "iam_degraded", False) is True:
                     kind = "iam_unavailable"
@@ -772,7 +774,15 @@ class DashboardWSAdapter:
             return
 
         if self._auth_enabled:
-            await warm_approval_target_binding(event)
+            warm_ok = await warm_approval_target_binding(event)
+            if not warm_ok and not (getattr(live_user, "is_platform_admin", False) or getattr(live_user, "break_glass_eligible", False)):
+                await ws.send_json({
+                    "type": "error",
+                    "kind": "iam_unavailable",
+                    "event_id": event_id,
+                    "message": "IAM binding lookup unavailable",
+                })
+                return
         if not can_approve_event(live_user, event, auth_enabled=self._auth_enabled):
             err_kind = "iam_unavailable" if getattr(live_user, "iam_degraded", False) is True else "auth_rejected"
             logger.warning(

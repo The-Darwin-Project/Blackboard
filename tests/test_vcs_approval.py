@@ -2024,10 +2024,11 @@ class TestGitlabNumericProjectIdVsCanonicalPathH2:
 
     @pytest.mark.asyncio
     async def test_refresh_gitlab_context_cross_project_numeric_only_clears_stale_project_path(self, monkeypatch):
-        """Given an event with stale gitlab_context.project_path and a cross-project refresh URL
-        that headhunter.parse_mr_url parses as numeric id while parse_vcs_target_url returns None
-        When handle_refresh_gitlab_context updates gitlab_context
-        Then stale project_path is cleared to None."""
+        """S1: Given an event with stale gitlab_context.project_path and a numeric API URL
+        that loose headhunter.parse_mr_url parses as (999, 12) while strict parse_vcs_target_url returns None
+        When handle_refresh_gitlab_context runs
+        Then it rejects fail-closed (update_event_gitlab_context not awaited, stale project_path untouched,
+        and tool_result turn evidence contains 'Could not parse MR URL')."""
         from src.agents.handlers_integration import handle_refresh_gitlab_context
         from src.models import EventDocument, EventEvidence, EventInput, EventStatus
 
@@ -2071,15 +2072,111 @@ class TestGitlabNumericProjectIdVsCanonicalPathH2:
         result = await handle_refresh_gitlab_context(ctx, evt.id, {"mr_url": numeric_api_url}, None)
 
         assert result is True
-        bb.update_event_gitlab_context.assert_awaited_once()
-        updates = bb.update_event_gitlab_context.await_args.args[1]
-        assert updates["project_id"] == 999
-        assert updates["mr_iid"] == 12
-        assert "project_path" in updates
-        assert updates["project_path"] is None
+        bb.update_event_gitlab_context.assert_not_awaited()
+        headhunter.refresh_mr_state.assert_not_awaited()
+        ctx.append_and_broadcast.assert_awaited_once()
+        turn = ctx.append_and_broadcast.call_args.args[1]
+        assert turn.action == "tool_result"
+        assert "Could not parse MR URL" in (turn.evidence or "")
 
         persisted = await bb.get_event(evt.id)
-        assert persisted.event.evidence.gitlab_context.get("project_path") is None
+        assert persisted.event.evidence.gitlab_context.get("project_path") == "old-group/old-repo"
+
+    @pytest.mark.asyncio
+    async def test_refresh_gitlab_context_single_strict_parse_prevents_ambiguous_url_disagreement(self, monkeypatch):
+        """S1 + Testing-lens (a): Given unstubbed GitLabPlatform.parse_mr_url where loose parse_mr_url
+        returns (999, 12) on an ambiguous path containing '/projects/999/merge_requests/12/-/merge_requests/7'
+        while strict parse_vcs_target_url returns ('team-a/projects/999/merge_requests/12', '7')
+        When handle_refresh_gitlab_context runs
+        Then single strict parse resolves 'team-a/projects/999/merge_requests/12' with override_mr_iid=7
+        and persists canonical project_path and mr_iid=7; cross-project refresh also overwrites stale project_path."""
+        from src.agents.handlers_integration import handle_refresh_gitlab_context
+        from src.agents.headhunter_gitlab import GitLabPlatform
+        from src.models import EventDocument, EventEvidence, EventInput, EventStatus
+
+        monkeypatch.setenv("GITLAB_HOST", "gitlab.example.com")
+        ambiguous_url = "https://gitlab.example.com/team-a/projects/999/merge_requests/12/-/merge_requests/7"
+        evt = EventDocument(
+            id="evt-s1-gl-ambiguous",
+            source="chat",
+            service="chat",
+            status=EventStatus.ACTIVE,
+            event=EventInput(
+                reason="Ambiguous GitLab MR path",
+                evidence=EventEvidence(display_text="chat", source_type="chat"),
+            ),
+        )
+        headhunter = MagicMock()
+        headhunter.parse_mr_url = GitLabPlatform.parse_mr_url
+        headhunter.resolve_project_id = AsyncMock(return_value=777)
+        headhunter.refresh_mr_state = AsyncMock(
+            return_value={
+                "mr_state": "opened",
+                "pipeline_status": "success",
+                "pipeline_id": 30,
+                "merge_status": "can_be_merged",
+                "severity": "info",
+            }
+        )
+        bb, ctx = self._make_bb_and_ctx(event=evt, headhunter=headhunter)
+        await self._seed(bb, evt)
+
+        result = await handle_refresh_gitlab_context(ctx, evt.id, {"mr_url": ambiguous_url}, None)
+
+        assert result is True
+        headhunter.resolve_project_id.assert_awaited_once_with("team-a/projects/999/merge_requests/12")
+        headhunter.refresh_mr_state.assert_awaited_once_with(
+            evt.id,
+            override_project_id=777,
+            override_mr_iid=7,
+        )
+        persisted = await bb.get_event(evt.id)
+        gl_ctx = persisted.event.evidence.gitlab_context
+        assert gl_ctx["project_path"] == "team-a/projects/999/merge_requests/12"
+        assert gl_ctx["mr_iid"] == 7
+        assert gl_ctx["target_url"] == ambiguous_url
+
+        # Cross-project refresh overwrites stale project_path with new-group/new-repo
+        cross_evt = EventDocument(
+            id="evt-s1-gl-cross-overwrite",
+            source="chat",
+            service="chat",
+            status=EventStatus.ACTIVE,
+            event=EventInput(
+                reason="Cross-project overwrite",
+                evidence=EventEvidence(
+                    display_text="chat",
+                    source_type="chat",
+                    gitlab_context={
+                        "project_id": "111",
+                        "project_path": "old-group/old-repo",
+                        "mr_iid": 1,
+                        "target_url": "https://gitlab.example.com/old-group/old-repo/-/merge_requests/1",
+                    },
+                ),
+            ),
+        )
+        headhunter2 = MagicMock()
+        headhunter2.parse_mr_url = GitLabPlatform.parse_mr_url
+        headhunter2.resolve_project_id = AsyncMock(return_value=888)
+        headhunter2.refresh_mr_state = AsyncMock(
+            return_value={
+                "mr_state": "opened",
+                "pipeline_status": "success",
+                "pipeline_id": 31,
+                "merge_status": "can_be_merged",
+                "severity": "info",
+            }
+        )
+        bb2, ctx2 = self._make_bb_and_ctx(event=cross_evt, headhunter=headhunter2)
+        await self._seed(bb2, cross_evt)
+
+        cross_url = "https://gitlab.example.com/new-group/new-repo/-/merge_requests/12"
+        cross_res = await handle_refresh_gitlab_context(ctx2, cross_evt.id, {"mr_url": cross_url}, None)
+        assert cross_res is True
+        persisted_cross = await bb2.get_event(cross_evt.id)
+        assert persisted_cross.event.evidence.gitlab_context["project_path"] == "new-group/new-repo"
+        assert persisted_cross.event.evidence.gitlab_context["mr_iid"] == 12
 
     @pytest.mark.asyncio
     async def test_handle_request_user_approval_gitlab_chat_derives_target_repo_from_target_url(self, monkeypatch):

@@ -530,6 +530,8 @@ def _map_decision_error_response(outcome: ApprovalDecisionOutcome):
                 "live_sha": outcome.actual_sha,
             },
         )
+    if outcome.kind == "iam_unavailable":
+        return JSONResponse(status_code=503, content={"code": "iam_unavailable", "detail": outcome.message})
     if outcome.kind == "auth_rejected":
         return JSONResponse(status_code=403, content={"code": outcome.kind, "detail": outcome.message})
     return JSONResponse(status_code=400, content={"code": outcome.kind, "detail": outcome.message})
@@ -574,7 +576,6 @@ async def approve_event(
         if not warm_ok and not (
             getattr(user, "is_platform_admin", False)
             or getattr(user, "break_glass_eligible", False)
-            or has_stateless_approver(user)
         ):
             raise HTTPException(status_code=503, detail="iam_unavailable")
     if not can_approve_event(user, event, auth_enabled=auth_enabled):
@@ -737,7 +738,6 @@ async def reject_event(
         if not warm_ok and not (
             getattr(user, "is_platform_admin", False)
             or getattr(user, "break_glass_eligible", False)
-            or has_stateless_approver(user)
         ):
             raise HTTPException(status_code=503, detail="iam_unavailable")
     if not can_approve_event(user, event, auth_enabled=auth_enabled):

@@ -1261,6 +1261,63 @@ class TestChatMergeApprovalRbac:
         assert can_approve_event(platform_admin, evt_priv_beta, auth_enabled=True) is True
         assert can_approve_event(platform_admin, evt_team_beta, auth_enabled=True) is True
 
+    @pytest.mark.parametrize("platform", ["github", "gitlab"])
+    def test_pending_approval_evidence_fallback_resolves_iam_binding(self, monkeypatch, platform):
+        """Testing-lens (d): When pending_approval has category='git_merge', target_repo=None,
+        target_url=None, and event.event.evidence holds a GitHub or GitLab VCS repo,
+        _interactive_git_merge_target and can_approve_event resolve IAM repo-binding from evidence."""
+        from src.auth import _interactive_git_merge_target
+
+        if platform == "github":
+            expected_target = ("github_repo", "org/repo")
+            evidence = EventEvidence(
+                display_text="gh pr",
+                source_type="chat",
+                domain="complicated",
+                severity="info",
+                github_context={"owner": "org", "repo": "repo", "pr_number": 7},
+            )
+        else:
+            expected_target = ("gitlab_repo", "group/repo")
+            evidence = EventEvidence(
+                display_text="gl mr",
+                source_type="chat",
+                domain="complicated",
+                severity="info",
+                gitlab_context={"project_path": "group/repo", "mr_iid": 7},
+            )
+
+        self._configure_iam(monkeypatch, {expected_target: "team-alpha"})
+        evt = _make_chat_approval_event(
+            f"evt-d-ev-fb-{platform}",
+            category="git_merge",
+            target_platform=None,
+            target_repo=None,
+            target_url=None,
+            created_by_email="beta@redhat.com",
+            workspace_scope="private",
+            workspace_id="private:beta@redhat.com",
+        )
+        evt.event = EventInput(reason="merge via evidence", evidence=evidence)
+
+        assert _interactive_git_merge_target(evt) == expected_target
+
+        alpha_maintainer = PrincipalContext(
+            user_id="u-alpha",
+            email="lead@redhat.com",
+            display_name="Alpha Maintainer",
+            team_memberships=(TeamMembershipClaim("team-alpha", "maintainer"),),
+        )
+        beta_maintainer = PrincipalContext(
+            user_id="u-beta",
+            email="beta@redhat.com",
+            display_name="Beta Maintainer",
+            team_memberships=(TeamMembershipClaim("team-beta", "maintainer"),),
+        )
+
+        assert can_approve_event(alpha_maintainer, evt, auth_enabled=True) is True
+        assert can_approve_event(beta_maintainer, evt, auth_enabled=True) is False
+
 
 # =============================================================================
 # H3 & M-a / M-b Security Hardening Tests
@@ -1504,3 +1561,124 @@ class TestApprovalHardeningH3MaMb:
         )
         assert ok_turn_res is False
         assert (await blackboard.get_event(turn_res_evt.id)).approved_by is None
+
+    @pytest.mark.asyncio
+    async def test_s3_execute_approval_decision_returns_iam_unavailable_for_approver_groups_cold_outage(
+        self, monkeypatch, blackboard, mock_brain
+    ):
+        """S3: execute_approval_decision returns outcome.kind == 'iam_unavailable' on cold IAM
+        binding cache outage for an APPROVER_GROUPS non-admin/non-break-glass caller."""
+        monkeypatch.setenv("IAM_ENABLED", "true")
+        monkeypatch.setattr(auth, "DEX_ENABLED", True)
+        monkeypatch.setattr(auth, "APPROVER_GROUPS", frozenset({"maintainers"}))
+        monkeypatch.setattr(auth, "OBS_ADMIN_GROUPS", frozenset())
+        monkeypatch.setattr(binding_resolver, "_CACHE", None)
+        monkeypatch.setattr(binding_resolver, "_FAIL_UNTIL", 0.0)
+        monkeypatch.setattr(binding_resolver, "_FAIL_REPO_ID", 0)
+
+        failing_repo = MagicMock()
+        failing_repo.list_bindings = AsyncMock(side_effect=RuntimeError("pg down"))
+        failing_repo.list_teams = AsyncMock(side_effect=RuntimeError("pg down"))
+        monkeypatch.setattr(binding_resolver, "get_iam_repo", lambda: failing_repo)
+        monkeypatch.setattr("src.iam.runtime.get_iam_repo", lambda: failing_repo)
+
+        sha = "deadbeef12345678"
+        evt = _make_chat_approval_event(
+            "evt-s3-exec-cold",
+            category="git_merge",
+            target_platform="github",
+            target_repo="org/team-repo",
+            target_url="https://github.com/org/team-repo/pull/7",
+            requested_sha=sha,
+            created_by_email="alice@redhat.com",
+            workspace_scope="private",
+            workspace_id="private:alice@redhat.com",
+        )
+        await _seed_event(blackboard, evt)
+
+        alice_approver = PrincipalContext(
+            user_id="u-alice",
+            email="alice@redhat.com",
+            display_name="Alice",
+            roles=["maintainers"],
+            team_memberships=(),
+            is_platform_admin=False,
+            iam_degraded=False,
+            break_glass_eligible=False,
+        )
+
+        outcome = await execute_approval_decision(
+            blackboard=blackboard,
+            brain=mock_brain,
+            event_id=evt.id,
+            user=alice_approver,
+            auth_enabled=True,
+            req=DecisionRequest(approval_id="apv-rbac", option_id="o1", expected_sha=sha),
+            head_sha_resolver=AsyncMock(return_value=("7", sha)),
+        )
+
+        assert outcome.kind == "iam_unavailable"
+        mock_brain.complete_approval_resume.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_mb_concurrent_stamp_event_watch_error_only_one_wins(self, blackboard):
+        """Testing-lens (b): Racing two stamp_event(..., _require_no_pending=True) calls via
+        asyncio.gather with deterministic WatchError contention ensures only 1 of 2 succeeds
+        and the loser returns False without overwriting approved_by or approved_mr_sha."""
+        import asyncio
+
+        evt = EventDocument(
+            id="evt-mb-concurrent",
+            source="chat",
+            status=EventStatus.ACTIVE,
+            service="test-svc",
+            event=EventInput(
+                reason="concurrent stamp",
+                evidence=EventEvidence(display_text="t", source_type="chat", domain="complicated", severity="info"),
+            ),
+        )
+        await _seed_event(blackboard, evt)
+
+        orig_write = blackboard._write_event_in_pipe
+        both_watching = asyncio.Event()
+        winner_done = asyncio.Event()
+        calls = 0
+
+        async def _contended_write(pipe, key, event_doc):
+            nonlocal calls
+            calls += 1
+            idx = calls
+            if idx == 1:
+                await asyncio.wait_for(both_watching.wait(), timeout=2.0)
+                return await orig_write(pipe, key, event_doc)
+            if idx == 2:
+                both_watching.set()
+                await asyncio.wait_for(winner_done.wait(), timeout=2.0)
+                return await orig_write(pipe, key, event_doc)
+            return await orig_write(pipe, key, event_doc)
+
+        blackboard._write_event_in_pipe = _contended_write
+
+        async def _winner():
+            res = await blackboard.stamp_event(
+                evt.id,
+                approved_by="alice@redhat.com",
+                approved_mr_sha="sha-alice",
+                _require_no_pending=True,
+            )
+            winner_done.set()
+            return res
+
+        async def _loser():
+            return await blackboard.stamp_event(
+                evt.id,
+                approved_by="bob@redhat.com",
+                approved_mr_sha="sha-bob",
+                _require_no_pending=True,
+            )
+
+        res_a, res_b = await asyncio.gather(_winner(), _loser())
+        assert (res_a, res_b) == (True, False)
+        persisted = await blackboard.get_event(evt.id)
+        assert persisted.approved_by == "alice@redhat.com"
+        assert persisted.approved_mr_sha == "sha-alice"

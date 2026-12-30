@@ -537,28 +537,28 @@ async def handle_refresh_gitlab_context(
 
     override_project_id = None
     override_mr_iid = None
-    raw_pid_str = ""
+    project_path = None
+    canonical_url = None
     mr_url = (args.get("mr_url") or "").strip()
-    parsed_mr = parse_vcs_target_url(mr_url) if mr_url else None
     if mr_url:
-        parsed = headhunter.parse_mr_url(mr_url)
-        if parsed:
-            raw_pid, override_mr_iid = parsed
-            raw_pid_str = str(raw_pid).strip()
-            override_project_id = await headhunter.resolve_project_id(raw_pid)
-            if not override_project_id:
-                result_text = f"Could not resolve project from URL: {mr_url}"
-                turn = ConversationTurn(
-                    turn=(await ctx.next_turn_number(event_id)),
-                    actor="brain", action="tool_result",
-                    waitingFor="refresh_gitlab_context",
-                    evidence=result_text,
-                    response_parts=response_parts,
-                )
-                await ctx.append_and_broadcast(event_id, turn)
-                return True
-        else:
+        parsed_mr = parse_vcs_target_url(mr_url)
+        if parsed_mr is None or parsed_mr.get("platform") != "gitlab":
             result_text = f"Could not parse MR URL: {mr_url}"
+            turn = ConversationTurn(
+                turn=(await ctx.next_turn_number(event_id)),
+                actor="brain", action="tool_result",
+                waitingFor="refresh_gitlab_context",
+                evidence=result_text,
+                response_parts=response_parts,
+            )
+            await ctx.append_and_broadcast(event_id, turn)
+            return True
+        project_path = parsed_mr["project_path"]
+        override_mr_iid = int(parsed_mr["mr_id"])
+        canonical_url = parsed_mr["target_url"]
+        override_project_id = await headhunter.resolve_project_id(project_path)
+        if not override_project_id:
+            result_text = f"Could not resolve project from URL: {mr_url}"
             turn = ConversationTurn(
                 turn=(await ctx.next_turn_number(event_id)),
                 actor="brain", action="tool_result",
@@ -676,16 +676,11 @@ async def handle_refresh_gitlab_context(
         mr_state = state.get("mr_state", "unknown")
 
         if mr_url and override_project_id and override_mr_iid and "error" not in state:
-            canonical_project_path = (
-                parsed_mr.get("project_path")
-                if parsed_mr and parsed_mr.get("platform") == "gitlab"
-                else (raw_pid_str if raw_pid_str and not raw_pid_str.isdigit() and "/" in raw_pid_str else None)
-            )
             await bb.update_event_gitlab_context(event_id, {
                 "project_id": override_project_id,
                 "mr_iid": override_mr_iid,
-                "project_path": canonical_project_path,
-                "target_url": parsed_mr["target_url"] if parsed_mr else mr_url,
+                "project_path": project_path,
+                "target_url": canonical_url,
                 "mirrored_from_kargo": False,
             })
         if "error" in state:

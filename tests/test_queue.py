@@ -3901,3 +3901,98 @@ class TestQueueApprovalHardeningH3MaMb:
         assert resp.status_code == 200
         mock_bb.stamp_event.assert_awaited_once()
         assert mock_bb.stamp_event.call_args.kwargs.get("_require_no_pending") is True
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("endpoint", ["approve", "reject", "decision"])
+    async def test_s3_queue_cold_iam_binding_outage_returns_503_for_approver_groups_caller(
+        self, monkeypatch, endpoint
+    ):
+        """S3: Cold IAM binding cache + APPROVER_GROUPS caller (is_platform_admin=False, break_glass_eligible=False)
+        MUST receive 503 iam_unavailable on POST /queue/{id}/approve, /reject, and /decision."""
+        import fakeredis.aioredis
+        from src.iam import binding_resolver
+        from src.iam.models import PrincipalContext
+        from src.state.blackboard import BlackboardState
+
+        monkeypatch.setenv("IAM_ENABLED", "true")
+        monkeypatch.setattr("src.auth.DEX_ENABLED", True)
+        monkeypatch.setattr("src.auth.APPROVER_GROUPS", frozenset({"maintainers"}))
+        monkeypatch.setattr("src.auth.OBS_ADMIN_GROUPS", frozenset())
+        monkeypatch.setattr(
+            "src.auth._validate_jwt",
+            lambda _t: {"sub": "u-alice", "email": "alice@redhat.com", "name": "Alice", "groups": ["maintainers"]},
+        )
+        monkeypatch.setattr("src.routes.queue.is_onboarding_enforced", lambda: False)
+
+        alice_approver = PrincipalContext(
+            user_id="u-alice",
+            email="alice@redhat.com",
+            display_name="Alice",
+            roles=["maintainers"],
+            team_memberships=(),
+            is_platform_admin=False,
+            iam_degraded=False,
+            break_glass_eligible=False,
+        )
+        monkeypatch.setattr(
+            "src.routes.queue.resolve_principal_from_user",
+            AsyncMock(return_value=alice_approver),
+        )
+
+        monkeypatch.setattr(binding_resolver, "_CACHE", None)
+        monkeypatch.setattr(binding_resolver, "_FAIL_UNTIL", 0.0)
+        monkeypatch.setattr(binding_resolver, "_FAIL_REPO_ID", 0)
+        failing_repo = MagicMock()
+        failing_repo.list_bindings = AsyncMock(side_effect=RuntimeError("pg down"))
+        failing_repo.list_teams = AsyncMock(side_effect=RuntimeError("pg down"))
+        monkeypatch.setattr(binding_resolver, "get_iam_repo", lambda: failing_repo)
+        monkeypatch.setattr("src.iam.runtime.get_iam_repo", lambda: failing_repo)
+
+        event = self._make_git_merge_event(f"evt-s3-q-{endpoint}", workspace_scope="private")
+        bb = BlackboardState(fakeredis.aioredis.FakeRedis(decode_responses=True))
+        await bb.redis.set(f"{bb.EVENT_PREFIX}{event.id}", event.model_dump_json())
+        await bb.redis.sadd(bb.EVENT_ACTIVE, event.id)
+        await bb.redis.sadd(bb.EVENT_WAITING_APPROVAL, event.id)
+        bb.stamp_event = AsyncMock(wraps=bb.stamp_event)
+        bb.resolve_approval_decision = AsyncMock(wraps=bb.resolve_approval_decision)
+
+        mock_brain = MagicMock()
+        mock_brain.complete_approval_resume = AsyncMock()
+        mock_brain.clear_waiting = MagicMock()
+        mock_brain.resume_if_parked = AsyncMock(return_value=True)
+        mock_brain.enqueue_for_processing = MagicMock(return_value=True)
+
+        if endpoint == "reject":
+            payload = {"reason": "no"}
+        elif endpoint == "decision":
+            payload = {"approval_id": f"apv-{event.id}", "option_id": "o1", "expected_sha": "deadbeef12345678"}
+        else:
+            payload = {}
+
+        with patch("src.main.lifespan") as mock_lifespan:
+            mock_lifespan.return_value.__aenter__ = AsyncMock()
+            mock_lifespan.return_value.__aexit__ = AsyncMock()
+            from src import dependencies
+            from src.main import app
+
+            app.dependency_overrides[dependencies.get_blackboard] = lambda: bb
+            app.dependency_overrides[dependencies.get_brain] = lambda: mock_brain
+            try:
+                with (
+                    patch("src.utils.vcs_approval.resolve_live_head_sha", AsyncMock(return_value=("7", "deadbeef12345678"))),
+                    patch("src.routes.queue.resolve_live_head_sha", AsyncMock(return_value=("7", "deadbeef12345678"))),
+                ):
+                    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+                        resp = await client.post(
+                            f"/queue/{event.id}/{endpoint}",
+                            json=payload,
+                            headers={"Authorization": "Bearer valid-jwt"},
+                        )
+            finally:
+                app.dependency_overrides.clear()
+
+        assert resp.status_code == 503
+        body = resp.json()
+        assert body.get("detail") == "iam_unavailable" or body.get("code") == "iam_unavailable"
+        bb.stamp_event.assert_not_awaited()
+        bb.resolve_approval_decision.assert_not_awaited()

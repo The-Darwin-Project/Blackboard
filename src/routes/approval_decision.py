@@ -8,7 +8,6 @@ import logging
 from typing import TYPE_CHECKING
 from redis.exceptions import WatchError
 from ..auth import UserContext, approval_denial_detail, can_approve_event, resolve_approval_identity, warm_approval_target_binding
-from ..iam.authz_identity import has_stateless_approver
 from ..models import EventStatus, WRITE_IN_OPTION_ID
 from ..state.approval_ops import synthesize_default_options
 from ..utils import vcs_approval as _vcs_approval
@@ -33,8 +32,8 @@ async def execute_approval_decision(*, blackboard: "BlackboardState | EventRepos
     if auth_enabled and not user.email: return ApprovalDecisionOutcome(kind="auth_rejected", message="Authentication required")
     if auth_enabled:
         warm_ok = await warm_approval_target_binding(event)
-        if not warm_ok and not (getattr(user, "is_platform_admin", False) or getattr(user, "break_glass_eligible", False) or has_stateless_approver(user)):
-            return ApprovalDecisionOutcome(kind="auth_rejected", message="IAM binding lookup unavailable")
+        if not warm_ok and not (getattr(user, "is_platform_admin", False) or getattr(user, "break_glass_eligible", False)):
+            return ApprovalDecisionOutcome(kind="iam_unavailable", message="IAM binding lookup unavailable")
     if not can_approve_event(user, event, auth_enabled):
         logger.warning("Forbidden approval decision attempt on %s by %s (source=%s)", event_id, user.email or user.user_id, source)
         return ApprovalDecisionOutcome(kind="auth_rejected", message=approval_denial_detail(event, action=("reject" if legacy_mode == "reject" else "approve")))
