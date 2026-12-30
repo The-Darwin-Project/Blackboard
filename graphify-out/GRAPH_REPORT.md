@@ -4,419 +4,442 @@
 - cluster-only mode — file stats not available
 
 ## Summary
-- 7899 nodes · 20479 edges · 237 communities (140 shown, 97 thin omitted)
-- Extraction: 91% EXTRACTED · 9% INFERRED · 0% AMBIGUOUS · INFERRED: 1792 edges (avg confidence: 0.9)
+- 7930 nodes · 20575 edges · 285 communities (145 shown, 140 thin omitted)
+- Extraction: 91% EXTRACTED · 9% INFERRED · 0% AMBIGUOUS · INFERRED: 1795 edges (avg confidence: 0.9)
 - Token cost: 0 input · 0 output
 
 ## Graph Freshness
-- Built from commit: `5c678487`
+- Built from commit: `d0abfcc0`
 - Run `git rev-parse HEAD` and compare to check if the graph is stale.
 - Run `graphify update .` after code changes (no API cost).
 
 ## Community Hubs (Navigation)
-- BlackboardState
-- Brain
+- dependencies.py
 - PrincipalContext
-- queue.py
-- SlackChannel
-- brain.py
-- tool_gates.py
-- is_tenancy_enforced
-- client.ts
-- archive_models.py
-- IAMDatabasePool
-- Archivist
-- IAMRepositoryPort
-- os
 - typing
-- tenant_http_helpers.py
-- Headhunter
-- normalize_email
-- EventRepository
-- gemini_client.py
-- api/types.ts
+- queue.py
+- brain.py
+- ConversationTurn
+- BlackboardState
+- auth.py
+- main.py
+- client.ts
+- Brain
 - blackboard.py
-- dashboard_ws.py
-- iam/models.py
+- infer_tenant_stamp
+- SlackChannel
+- gemini_client.py
+- EventRepository
+- api/types.ts
+- llm/__init__.py
+- IAMNotFoundError
+- tool_gates.py
+- Headhunter
+- ._run_agent_task
 - GitLabPlatform
-- App.tsx
 - archive_item.py
 - credentials.js
-- iam.ts
-- main.py
-- cognitive_graph.py
-- archive_sweeper.py
-- archive_cold_tier.py
-- TaskTokenRedisAdapter
-- useQueue.ts
-- context_parts.py
-- ArchiveUnavailableError
-- cli-executor.js
-- GitHubAppAuth
-- DashboardWSAdapter
-- EventDocument
-- slack_approvals.py
-- .start_event_loop
-- KnowledgeGraphStore
-- Any
-- _BrainToolContext
-- ws-client.js
-- KargoObserver
-- logging
-- get_quota_registry
-- sanitize_untrusted_line
-- storage-recycler.js
-- AgentRegistry
-- ArchiveTenantFilter
 - handlers_integration.py
-- ClaudeAdapter
-- ToolContext
-- observations_mgmt.py
-- agent_ws_handler.py
-- quota_tracker.py
-- TokenMeter
-- reports.py
-- AgentClient
-- ConversationTurn
-- GitHubPlatform
-- ._get
-- _run
-- FlowCollector
-- .get_graph_data
-- LiveAPIAdapter
-- handlers_lookup.py
-- Aligner
-- reconcile.py
-- lifespan
-- cache.py
+- App.tsx
+- IAMDatabasePool
+- useQueue.ts
+- AgentRegistry
+- EventDocument
+- cli-executor.js
+- Archivist
+- ._process_with_llm
+- formatter.py
+- AssistanceRequestRecord
+- iam.ts
 - live_api_adapter.py
-- graphMerge.ts
-- time
-- authz_tenant_deps.py
-- ephemeral_provisioner.py
-- VcsPlatformPort
-- llm/__init__.py
+- ReconcileScheduler
+- slack.py
+- nightwatcher.py
+- ArchiveTenantFilter
+- archive_repo_memory.py
+- archive_models.py
+- _BrainToolContext
+- slack_onboarding.py
+- archive_relief.py
+- ws-client.js
+- Service
+- Any
+- storage-recycler.js
+- .start_event_loop
+- archive_repo_pg.py
+- Any
+- TaskTokenRedisAdapter
+- Any
 - lifespan.py
-- BoolOutcome
-- useCortexData.ts
-- planState.ts
-- knowledge_graph_api.py
-- state/__init__.py
-- FairQueue
-- SlackAccessGate
-- catalog-skills.js
-- graphSync.ts
-- start_headhunter_task
-- VcsContext
-- nightwatcher_tools.py
-- fileAttachments.ts
-- _handle_wake_register
-- PulseBatch
-- TokenUsage
-- ._poll_pr_feedback
-- JenkinsObserver
-- ArgoCDObserver
-- llm_error_classifier.py
-- EphemeralProvisioner
-- ._poll_issues
-- TopologyRepository
-- resolve_d8_caller
-- jira.py
-- JenkinsAdapter
-- KubernetesSpawnHealthAdapter
-- approval_decision.py
+- math
+- ._get
+- IAMRepositoryPort
+- handlers_state.py
+- WorkspaceScopeContext.tsx
+- AgentClient
+- VcsPlatformPort
+- slack_approvals.py
+- build_obs_point_pred
+- Aligner
+- KnowledgeGraphStore
+- slack_iam_blocks.py
 - dispatch.py
-- handlers_dispatch.py
-- cli-setup.js
-- BrainSkillLoader
-- .create_platform_event
-- types.py
+- archive_sweeper.py
+- LiveAPIAdapter
 - NightwatcherObserver
+- useCortexData.ts
+- _run
+- archive_cold_tier.py
+- cache.py
+- ColdLookupStatus
+- IdleTimeoutManager
+- utils/__init__.py
 - OpsStateContext.tsx
-- claude-guard.js
+- BoolOutcome
+- planState.ts
+- knowledge_graph.py
+- jira.py
+- repo_teams.py
+- graphMerge.ts
+- DashboardWSAdapter
+- catalog-skills.js
+- attachments.py
+- fileAttachments.ts
+- VectorStore
+- BrainSkillLoader
+- llm_error_classifier.py
+- reconcile.py
+- graphSync.ts
+- GitHubPlatform
+- ._poll_issues
+- FlowCollector
+- JenkinsAdapter
+- JenkinsObserver
+- types.py
+- TokenMeter
+- ArgoCDObserver
+- SlackAccessGate
+- ._cleanup_stale_events
+- EphemeralProvisioner
+- start_headhunter_task
+- TopologyRepository
+- cli-setup.js
+- ._create_system_review_event
 - ReflexSearcher
-- HeadhunterCircuitBreaker
+- claude-guard.js
+- PulseBatch
+- record_token_usage
+- JarvisPeerPort
+- AsyncGitHubClient
+- GitHubAppAuth
+- handlers_cross_event.py
+- _sanitize_analysis_text
+- HeadhunterJira
+- ActiveStreamsContext.tsx
 - http-handler.js
 - vcs-mcp.js
-- StateWatcher
 - topology_assembler.py
-- utils/__init__.py
-- ActiveStreamsContext.tsx
-- slack_iam_blocks.py
+- HeadhunterCircuitBreaker
+- .__call__
+- observers/kargo.py
 - orbitalPhysics.ts
+- agents/__init__.py
 - JiraIncidentAdapter
-- OIDCKeyAdapter
-- get_task_token_port
-- JarvisPeerPort
-- ._process_candidates
-- nightwatcher.py
-- SlackIamNotifier
+- ws_tenancy.py
+- ._feedback_reject_reason
+- .create_platform_event
+- schema.py
 - ObservationRepository
 - graph/types.ts
 - jenkins-mcp.js
-- ref_react
-- ScheduleRepository
+- slack_signing.py
+- KargoObserver
+- approval_decision.py
+- token_meter.py
+- OIDCKeyAdapter
+- ._poll_pr_feedback
+- MultiInstallationManager
 - subreaper.py
+- archive_schema_guard.py
 - JenkinsPlatformPort
+- KubernetesSpawnHealthAdapter
 - BrainLifecyclePort
 - ._discover
-- handlers_state.py
 - ._fetch_checks_and_legacy_status
-- ScheduleCreateRequest
-- handlers_planning.py
-- HeadhunterJira
-- schema.py
 - ._poll_and_stage
-- ._extract_context_flags
-- IdleTimeoutManager
-- blackboard-mcp.js
+- ScheduleCreateRequest
+- copy
 - ._connect
+- .poll_review_feedback_all_installations
+- ._process_candidates
+- jarvis_ack.py
+- ScheduleRepository
+- generate_map.py
+- agent_session_store.py
+- ._extract_context_flags
+- CacheControlController
+- evaluate_gates
+- IncidentAdapterPort
 - fermatLayout.ts
+- blackboard-mcp.js
+- ._drain_once
+- cache_control_predicate.py
+- token_attribution.py
 - kubearchive-mcp.js
 - team-chat-mcp.js
-- IncidentAdapterPort
-- ._run_analysis_loop
-- ._run_clustering_agent
+- BrainIntrospectionPort
+- RedisClient
 - GitLabTokenAuth
 - communityHulls.ts
 - state.js
 - journal-mcp.js
 - usage-tracker.js
-- format_jira_for_llm
+- SpawnPollResult
+- _defang_adf_sentinels
 - ._triage_and_build_evidence
-- create_adapter
+- _build_active_row
 - parseReport.ts
 - process-group.js
-- sha8_json
+- K8sNonceSecretAdapter
 - .has_reeval_signal
-- BrainIntrospectionPort
-- llm_stats
+- build_gate_context
+- list_shifts
 - ArchiveReportWriter
-- PgReportArchiveRepository
-- MetricsRepository
-- ArchitectureEvent
-- ConversationMessage
+- followup_creation.py
+- ._evaluate_health
+- ._format_merge_evidence
+- generate_event_title
+- onboarding_blocks.py
+- TimeKeeperObserver
 - adf_to_markdown
 - ._detect_repetition_collapse
 - update_notebook_note
 - useWebGLRecovery.ts
 - clipboard.ts
-- io
-- ._extract_bot_instructions
-- _compute_processed_up_to
-- TimeKeeperObserver
-- OIDCKeyPrewarmMiddleware
+- RegNonceSecretPort
+- LLMPort
 - list_schedules
 - stripAnsi.ts
+- dex_proxy
 - lensAnimator.ts
-- _BatchContext
-- extract_jira_context
+- DispatchMetrics
+- ._wait_for_registration
+- ._put_bounded
 - refine_instructions
+- useChat.ts
 - starterChips.ts
 - delete_notebook_note
 - safeOpen.ts
-- _PlanDecision
+- estimate_content_tokens
+- get_intermediate_tools
+- _extract_app_source
+- diagnose_rejection
+- GateDefinition
+- _pred_dispatch_defer
+- _pred_hard_strip_defer
+- _pred_idle_agent_wait
+- _pred_jarvis_wait
+- _pred_obs_plateau
+- _pred_silent_park
+- _pred_unevaluated_close
+- _tools_wait_loop
 
 ## God Nodes (most connected - your core abstractions)
 1. `BlackboardState` - 384 edges
 2. `Brain` - 188 edges
-3. `ConversationTurn` - 166 edges
+3. `ConversationTurn` - 164 edges
 4. `PrincipalContext` - 155 edges
 5. `EventDocument` - 146 edges
 6. `EventRepository` - 109 edges
-7. `ToolContext` - 105 edges
+7. `ToolContext` - 109 edges
 8. `GitHubPlatform` - 103 edges
 9. `GateContext` - 97 edges
 10. `is_tenancy_enforced()` - 94 edges
 
 ## Surprising Connections (you probably didn't know these)
-- `DashboardWSAdapter` --uses--> `BlackboardState`  [INFERRED]
-  src/adapters/dashboard_ws.py → src/state/blackboard.py
-- `LiveAPIAdapter` --uses--> `BlackboardState`  [INFERRED]
-  src/adapters/live_api_adapter.py → src/state/blackboard.py
-- `Brain` --uses--> `BlackboardState`  [INFERRED]
-  src/agents/brain.py → src/state/blackboard.py
-- `_filter_journal_entries_for_caller()` --uses--> `BlackboardState`  [INFERRED]
-  src/agents/handlers_lookup.py → src/state/blackboard.py
-- `handle_list_observations()` --uses--> `BlackboardState`  [INFERRED]
-  src/agents/handlers_observations.py → src/state/blackboard.py
+- `MemoryTeamsMixin` --uses--> `IAMError`  [INFERRED]
+  src/iam/memory_teams_repo.py → src/iam/models.py
+- `DashboardWSAdapter` --uses--> `PrincipalContext`  [INFERRED]
+  src/adapters/dashboard_ws.py → src/iam/models.py
+- `Brain` --uses--> `PrincipalContext`  [INFERRED]
+  src/agents/brain.py → src/iam/models.py
+- `can_approve_event()` --uses--> `PrincipalContext`  [INFERRED]
+  src/auth.py → src/iam/models.py
+- `can_slack_user_mutate_event()` --uses--> `PrincipalContext`  [INFERRED]
+  src/channels/slack_tenancy.py → src/iam/models.py
 
 ## Import Cycles
 - 3-file cycle: `src/auth.py -> src/iam/binding_resolver.py -> src/iam/models.py -> src/auth.py`
 - 3-file cycle: `src/auth.py -> src/iam/binding_resolver.py -> src/iam/runtime.py -> src/auth.py`
 - 4-file cycle: `src/auth.py -> src/iam/binding_resolver.py -> src/iam/authz_tenancy.py -> src/iam/models.py -> src/auth.py`
 
-## Communities (237 total, 97 thin omitted)
+## Communities (285 total, 140 thin omitted)
 
-### Community 1 - "Brain"
+### Community 0 - "dependencies.py"
 Cohesion: 0.02
-Nodes (12): Brain, on_huddle(), on_progress(), _persist_session(), on_huddle(), on_progress(), _is_automated_nudge(), _sanitize_error_text() (+4 more)
+Nodes (77): require_authenticated_if_enabled(), get_aligner(), get_architect(), get_argocd_observer(), get_blackboard(), get_developer(), get_kargo_observer(), get_kg_store() (+69 more)
 
-### Community 2 - "PrincipalContext"
+### Community 1 - "PrincipalContext"
 Cohesion: 0.03
-Nodes (67): resolve_principal(), is_effective_iam_active(), require_any_admin(), require_iam_enabled(), require_onboarded_any_admin(), require_platform_admin(), invalidate_binding_cache(), get_task_token_missing_counts() (+59 more)
+Nodes (74): register_iam_action_handlers(), _handle_action(), _resolve_and_submit(), resolve_principal(), is_effective_iam_active(), require_any_admin(), require_iam_enabled(), require_onboarded_any_admin() (+66 more)
+
+### Community 2 - "typing"
+Cohesion: 0.03
+Nodes (38): JobResult, _event_label_value(), _secret_name(), _sanitize_lesson_text(), _get_static_maintainer_emails(), PlatformBreakerStatus, PlatformSnapshot, build_feedback_comment() (+30 more)
 
 ### Community 3 - "queue.py"
 Cohesion: 0.03
-Nodes (88): resolve_lesson_source_team_id(), _get_header(), get_user_from_request(), is_auth_enabled(), is_valid_bff_token(), require_auth(), require_obs_admin(), warn_if_non_iam_approver_groups_empty() (+80 more)
+Nodes (88): resolve_lesson_source_team_id(), get_token_meter(), warm_approval_target_binding(), get_archivist(), get_brain(), get_event_observations(), _acquire_hh_poll_lock(), _aligner_candidates() (+80 more)
 
-### Community 4 - "SlackChannel"
+### Community 4 - "brain.py"
 Cohesion: 0.03
-Nodes (41): get_user_from_slack(), build_access_denied_home_view(), build_home_tab_view(), build_onboarding_home_tab_view(), _context_line(), create_feedback_block(), extract_tables(), _replace() (+33 more)
+Nodes (65): _batch_is_terminal_for_flush(), _build_event_state_tail_block(), _close_unanswered_fc(), _compute_processed_up_to(), _contents_have_pruned_or_decayed(), _is_close_phase_fc(), _is_external_input_turn(), _is_participant_turn() (+57 more)
 
-### Community 5 - "brain.py"
-Cohesion: 0.03
-Nodes (59): _batch_is_terminal_for_flush(), _buffer_recall_pulses(), _build_active_overlay(), _build_event_state_tail_block(), _build_transient_overlays(), _build_turn0_anchor(), _call_anchor_get(), _call_anchor_set_nx() (+51 more)
-
-### Community 6 - "tool_gates.py"
-Cohesion: 0.03
-Nodes (102): build_gate_context(), conversation_has_decayed_turns(), count_agent_waits_in_dispatch_epoch(), _decay_payload_len(), diagnose_rejection(), evaluate_gates(), GateContext, GateDefinition (+94 more)
-
-### Community 7 - "is_tenancy_enforced"
+### Community 5 - "ConversationTurn"
 Cohesion: 0.04
-Nodes (44): BoundedEventStampCache, _filter_argocd_health(), _filter_kargo_stages(), can_approve_event(), can_override_domain(), can_rename_event(), _interactive_git_merge_target(), _normalize_email() (+36 more)
+Nodes (61): emit_tool_result(), _safe_int(), handle_inspect_event(), handle_post_sticky_note(), handle_read_sticky_notes(), _consecutive_tpm_defers(), _emit_undelivered_tool_result(), _get_event_role_conn() (+53 more)
 
-### Community 8 - "client.ts"
-Cohesion: 0.03
-Nodes (104): applyLessons(), approveEvent(), closeEvent(), correctMemory(), createKnowledge(), createLesson(), createSchedule(), deleteKnowledge() (+96 more)
-
-### Community 9 - "archive_models.py"
+### Community 7 - "auth.py"
 Cohesion: 0.04
-Nodes (33): as_dict(), _atts(), dedup_turn_images(), _dict_turns(), has_binary_payloads(), _is_binary_att(), restore_image_refs(), strip_archived_binary_payloads() (+25 more)
+Nodes (59): _expired_principal(), _strip_expired_roles(), approval_denial_detail(), can_append_message(), can_approve_event(), can_override_domain(), can_rename_event(), _claims_to_user() (+51 more)
 
-### Community 10 - "IAMDatabasePool"
+### Community 8 - "main.py"
+Cohesion: 0.03
+Nodes (47): AgentSessionStore, _abort_pending_registration(), _acquire_reg_locks(), agent_websocket_handler(), _close_quietly(), _complete_registration(), _get_reg_lock(), _heartbeat() (+39 more)
+
+### Community 9 - "client.ts"
+Cohesion: 0.03
+Nodes (100): ApiError, applyLessons(), approveEvent(), closeEvent(), correctMemory(), createKnowledge(), createLesson(), createSchedule() (+92 more)
+
+### Community 11 - "blackboard.py"
+Cohesion: 0.04
+Nodes (36): AppNode, ApprovalCommitResult, ApprovalOption, ApprovalResolution, ArchitectureEvent, ChatRequest, ChatResponse, EventInput (+28 more)
+
+### Community 12 - "infer_tenant_stamp"
+Cohesion: 0.05
+Nodes (38): _degraded_allowed(), resolve_slack_followup_stamp(), can_slack_user_mutate_event(), filter_slack_events_for_user(), resolve_slack_intake_stamp(), resolve_chat_stamp(), resolve_followup_stamp(), _can_access() (+30 more)
+
+### Community 13 - "SlackChannel"
+Cohesion: 0.05
+Nodes (6): spawn_event_namer_task(), get_agent_notification_text(), get_turn_attachment_color(), SlackChannel, resolve_slack_target_channel(), fallback_title()
+
+### Community 14 - "gemini_client.py"
+Cohesion: 0.05
+Nodes (28): get_cache_control_controller(), build_extra_body(), is_unsupported_cache_control_error(), _append_user_turn(), _attach_signature_to_parts(), _clone_part_with_sig(), _clone_part_with_text(), _close_or_pad_pending_fc() (+20 more)
+
+### Community 16 - "api/types.ts"
+Cohesion: 0.03
+Nodes (78): DEFAULT_LOGIN_DISCLAIMER, fetchMyPendingRequests(), patchMyPreferences(), submitOnboarding(), AdminSource, Agent, AppNode, ApprovalBinding (+70 more)
+
+### Community 17 - "llm/__init__.py"
+Cohesion: 0.04
+Nodes (14): ClaudeAdapter, get_cache_control_controller(), _parse_ceiling_ratio(), QuotaPoolRegistry, reset_quota_registry(), _parse_priority_aging_sec(), QuotaExhaustedError, QuotaTracker (+6 more)
+
+### Community 18 - "IAMNotFoundError"
 Cohesion: 0.06
-Nodes (49): IAMNotFoundError, TeamMembershipClaim, IAMDatabasePool, _init_conn(), append_audit_log(), count_pending_inbox(), list_audit_log(), promote_bootstrap_admins() (+41 more)
+Nodes (13): InMemoryIAMRepository, MemoryIAMStore, now_utc(), require_email(), MemoryTeamsMixin, AdminGuardrailError, IAMNotFoundError, ResourceAlreadyBoundError (+5 more)
 
-### Community 11 - "Archivist"
-Cohesion: 0.04
-Nodes (5): Archivist, _defang_call_tags(), _decode_cursor(), _encode_cursor(), VectorStore
-
-### Community 12 - "IAMRepositoryPort"
-Cohesion: 0.04
-Nodes (14): MemoryOnboardingMixin, DecisionOutcome, AuthzCachePort, GroupProviderPort, IAMRepositoryPort, IamNotifierPort, IAMOnboardingPort, AssistanceRequestRecord (+6 more)
-
-### Community 13 - "os"
-Cohesion: 0.04
-Nodes (35): _csv_env(), _review_ignore_logins(), _review_trusted_associations(), _get_static_maintainer_emails(), build_feedback_comment(), _redact_bearer(), _safe_int(), _sanitize_vcs_text() (+27 more)
-
-### Community 14 - "typing"
-Cohesion: 0.04
-Nodes (24): _annotation_replace(), _strip_pipeline_annotations(), _sanitize_lesson_text(), PlatformBreakerStatus, PlatformSnapshot, _clamp_confidence(), _prepare_console_tail(), _redact_match() (+16 more)
-
-### Community 15 - "tenant_http_helpers.py"
+### Community 19 - "tool_gates.py"
 Cohesion: 0.05
-Nodes (30): can_view_tenant_item(), list_events(), FeedbackRequest, submit_feedback(), _incident_candidates(), list_incidents(), _kargo_candidates(), KargoStageSnapshot (+22 more)
+Nodes (76): GateContext, _msg_budget_exhausted(), _msg_defer_wake_iter0(), _msg_domain_casual(), _msg_domain_chaotic(), _msg_domain_clear(), _msg_domain_complex(), _msg_hard_strip_defer() (+68 more)
 
-### Community 16 - "Headhunter"
-Cohesion: 0.04
-Nodes (12): Headhunter, _maybe_refresh_snapshot(), _notify_phase_b(), _prune_from_snapshot(), _skip_phase_b(), _on_gh_phase_b_settled(), _iref(), _process_issue() (+4 more)
-
-### Community 17 - "normalize_email"
+### Community 20 - "Headhunter"
 Cohesion: 0.05
-Nodes (17): InMemoryIAMRepository, MemoryIAMStore, now_utc(), require_email(), MemoryTeamsMixin, AdminGuardrailError, IdpManagedError, normalize_email() (+9 more)
+Nodes (7): Headhunter, _on_gh_phase_b_settled(), _iref(), _try_queue_issue(), _on_gl_phase_b_settled(), HeadhunterOperationError, redact_error_text()
 
-### Community 19 - "gemini_client.py"
-Cohesion: 0.05
-Nodes (27): build_extra_body(), is_unsupported_cache_control_error(), _append_user_turn(), _attach_signature_to_parts(), _clone_part_with_sig(), _clone_part_with_text(), _close_or_pad_pending_fc(), _coerce_part() (+19 more)
-
-### Community 20 - "api/types.ts"
-Cohesion: 0.03
-Nodes (80): DEFAULT_LOGIN_DISCLAIMER, fetchMyPendingRequests(), patchMyPreferences(), submitOnboarding(), AdminSource, Agent, AlignerPendingItem, AppNode (+72 more)
-
-### Community 21 - "blackboard.py"
-Cohesion: 0.05
-Nodes (32): AppNode, ApprovalCommitResult, ApprovalOption, ApprovalResolution, ChatRequest, ChatResponse, EventInput, EventMetrics (+24 more)
-
-### Community 22 - "dashboard_ws.py"
+### Community 21 - "._run_agent_task"
 Cohesion: 0.06
-Nodes (34): _parse_ws_attachments(), generate_event_title(), get_adapter(), _get_semaphore(), spawn_event_namer_task(), can_append_message(), resolve_chat_stamp(), TurnAttachment (+26 more)
+Nodes (13): on_huddle(), on_progress(), _persist_session(), on_huddle(), on_progress(), _event_token_tenant(), _is_automated_nudge(), _sanitize_error_text() (+5 more)
 
-### Community 23 - "iam/models.py"
-Cohesion: 0.06
-Nodes (28): build_onboarding_cta_blocks(), build_onboarding_modal(), _inp(), _opt(), parse_onboarding_view_state(), _pt(), register_iam_action_handlers(), _handle_action() (+20 more)
-
-### Community 24 - "GitLabPlatform"
+### Community 22 - "GitLabPlatform"
 Cohesion: 0.05
 Nodes (5): _get_allowed_mention_authors(), GitLabPlatform, _parse_ts_epoch(), _valid_positive_int(), PlatformQueueItem
 
-### Community 25 - "App.tsx"
-Cohesion: 0.05
-Nodes (46): getConfig(), getWSAuthFailureCallback(), ScheduleItem, setOnOnboardingRequired(), setOnUnauthorized(), setScopeHeaderGetter(), setTokenGetter(), setWSAuthFailureCallback() (+38 more)
-
-### Community 26 - "archive_item.py"
+### Community 23 - "archive_item.py"
 Cohesion: 0.05
 Nodes (11): Backoff, claim_batch(), oom_tail(), ArchiveQueueConsumer, FailureLedger, is_oom(), is_transient(), ArchiveItemProcessor (+3 more)
 
-### Community 27 - "credentials.js"
+### Community 24 - "credentials.js"
 Cohesion: 0.07
 Nodes (65): resolveCommand(), writeAgyMcpServer(), writeClaudeMcpServer(), buildArgoCDMcpConfig(), buildRemoteK8sMcpToml(), createAppJWT(), crypto, discoverAndGenerateTokens() (+57 more)
 
-### Community 28 - "iam.ts"
+### Community 25 - "handlers_integration.py"
 Cohesion: 0.05
-Nodes (62): ApiError, getService(), getTopology(), bustUserCache(), createAssistanceRequest(), createIamBinding(), createIamTeam(), createJoinRequest() (+54 more)
+Nodes (37): _check_jira_event_binding(), _extract_raw_attachment_markdown(), _extract_raw_attachment_markdown_with_meta(), _get_jira_reporter(), handle_attach_jira_file(), handle_comment_jira_issue(), handle_fetch_jira_issue(), handle_refresh_github_context() (+29 more)
 
-### Community 29 - "main.py"
-Cohesion: 0.04
-Nodes (34): archive_read_enabled(), archivist_worker_external(), _env_flag(), get_aligner(), get_architect(), get_archive_pool(), get_argocd_observer(), get_developer() (+26 more)
+### Community 26 - "App.tsx"
+Cohesion: 0.03
+Nodes (17): setOnOnboardingRequired(), setOnUnauthorized(), setTokenGetter(), setWSAuthFailureCallback(), AuthConfig, App(), AuthCallbackHandler(), CortexDevPage (+9 more)
 
-### Community 30 - "cognitive_graph.py"
-Cohesion: 0.05
-Nodes (35): get_archivist(), get_blackboard(), get_pulse_tracker(), dismiss_proposals(), DismissRequest, _filter_cortex_records(), _filter_pulse_batches(), get_all_shadow_interventions() (+27 more)
-
-### Community 31 - "archive_sweeper.py"
-Cohesion: 0.05
-Nodes (18): stored_copy_matches(), _accepts_param(), raw_sha1(), stale_copy_matches(), stored_raw_sha1s(), upsert_with_raw_sha1(), warm_copy_confirmed(), memory_ratio() (+10 more)
-
-### Community 32 - "archive_cold_tier.py"
+### Community 27 - "IAMDatabasePool"
 Cohesion: 0.06
-Nodes (21): bulk_read_scope(), NegativeMissCache, cold_lookup(), ColdReadTier, _found(), is_valid_event_id(), clear_deep(), reschedule_or_dead() (+13 more)
+Nodes (24): IAMDatabaseUnavailableError, TeamMembershipClaim, IAMDatabasePool, _init_conn(), GroupSyncSnapshot, UserRecord, validate_admin_demotion(), count_pending_inbox() (+16 more)
 
-### Community 33 - "TaskTokenRedisAdapter"
+### Community 28 - "useQueue.ts"
 Cohesion: 0.06
-Nodes (18): _event_label_value(), K8sNonceSecretAdapter, _secret_name(), _decode(), loads_dict(), parse_rec_member(), _rec_mem(), sadd_ttl() (+10 more)
+Nodes (61): bulkDeleteObservations(), deleteObservation(), getActiveEvents(), getAlignerPending(), getClosedEvents(), getEventDocument(), getEventObservations(), getEvents() (+53 more)
 
-### Community 34 - "useQueue.ts"
-Cohesion: 0.07
-Nodes (54): bulkDeleteObservations(), deleteObservation(), getActiveEvents(), getAlignerPending(), getClosedEvents(), getEventDocument(), getEventObservations(), getEvents() (+46 more)
+### Community 29 - "AgentRegistry"
+Cohesion: 0.06
+Nodes (10): AgentConnection, AgentRegistry, _get_by_id_internal(), _handle_wake_register(), _build_prompt(), consume_wake_task(), _dispatch_timeout_s(), dispatch_to_agent() (+2 more)
 
-### Community 35 - "context_parts.py"
-Cohesion: 0.05
-Nodes (28): _apply_sibling_signature(), build_function_response(), build_single_function_response(), compress_contents(), _compress_single_msg_parts(), estimate_msg_tokens(), estimate_tokens(), extract_model_parts() (+20 more)
-
-### Community 36 - "ArchiveUnavailableError"
-Cohesion: 0.05
-Nodes (14): ArchiveBreaker, in_bulk_read(), is_soft_failure(), ArchiveUnavailableError, cold_tier_ready(), is_archive_unavailable(), is_missing_schema(), is_saturated() (+6 more)
-
-### Community 37 - "cli-executor.js"
+### Community 31 - "cli-executor.js"
 Cohesion: 0.07
 Nodes (53): { AGENT_CLI, AGY_CLI, AGENT_MODEL, AGENT_ROLE, AGENT_EFFORT_LEVEL, resolveTimeoutMs, MAX_TASK_WALL_MS, MAX_TIMER_MS, DEFAULT_WORK_DIR, FINDINGS_FRESHNESS_MS, STORAGE_PRETASK_TIMEOUT_MS, resolveStorageRoot }, buildCLICommand(), { buildFailedResult, isPoisonedProcessFailure, settlePoison }, buildTimeoutResult(), { checkAndRecycleStorage, pinTaskCwd, unpinTaskCwd }, CLAUDE_JSON_PATH, cp, createInactivityWatchdog() (+45 more)
 
-### Community 38 - "GitHubAppAuth"
-Cohesion: 0.05
-Nodes (9): AsyncGitHubClient, _find_pem_file(), get_github_auth(), GitHubAppAuth, _handle_rate_limit(), MultiInstallationManager, _paginate_github_get(), parse_github_next_link() (+1 more)
+### Community 33 - "._process_with_llm"
+Cohesion: 0.04
+Nodes (10): _BatchContext, _drain_recall_pulses(), _ensure_recall_tool_if_needed(), _QuotaShedState, _retry_backoff_delay(), build_global_core_si(), canonical_wire_tools(), compute_prefix_hashes() (+2 more)
 
-### Community 39 - "DashboardWSAdapter"
-Cohesion: 0.09
-Nodes (12): _cache_gen(), DashboardWSAdapter, _expired_principal(), _is_jwt_expired(), _split_bindings(), _strip_expired_roles(), extract_event_id_from_frame(), filter_ws_frame_for_client() (+4 more)
-
-### Community 41 - "slack_approvals.py"
-Cohesion: 0.08
+### Community 34 - "formatter.py"
+Cohesion: 0.06
 Nodes (31): _bound_context(), build_binding_context_blocks(), build_frozen_binding_context_blocks(), _esc(), _safe_url(), _target_link(), build_approval_blocks(), build_writein_modal() (+23 more)
 
-### Community 42 - ".start_event_loop"
-Cohesion: 0.04
-Nodes (10): _has_non_user_turns(), _is_seed_turn(), get_token_meter(), find_unreturned_routed_agents(), make_token_flusher(), _flush_tokens(), set_flow_collector(), QueueTrigger (+2 more)
+### Community 35 - "AssistanceRequestRecord"
+Cohesion: 0.07
+Nodes (21): MemoryOnboardingMixin, DecisionOutcome, IamNotifierPort, AssistanceRequestRecord, JoinRequestRecord, get_assistance_request(), get_join_request(), list_platform_admin_emails() (+13 more)
 
-### Community 43 - "KnowledgeGraphStore"
-Cohesion: 0.08
-Nodes (14): _clean_neuron_id(), _format_graph_context(), _append_entity_lines(), get_graph_context(), _parse_props(), _sanitize(), translate_to_lookups(), _acquire() (+6 more)
+### Community 36 - "iam.ts"
+Cohesion: 0.06
+Nodes (52): bustUserCache(), createAssistanceRequest(), createIamBinding(), createIamTeam(), createJoinRequest(), decideJoinRequest(), deleteIamBinding(), deleteIamTeam() (+44 more)
 
-### Community 44 - "Any"
+### Community 37 - "live_api_adapter.py"
+Cohesion: 0.07
+Nodes (23): _canonicalize_fix_id(), Entity, extract_entities(), _get_client(), KnowledgeGraphEntities, Relationship, handle_google_web_search(), get_quota_tracker() (+15 more)
+
+### Community 38 - "ReconcileScheduler"
 Cohesion: 0.05
-Nodes (6): _filter_journal_entries_for_caller(), get_event_report(), _match(), _is_valid_token_delta(), persist_hourly_token_usage_to_redis(), _sanitize_hourly_field_part()
+Nodes (6): FairQueue, ReconcileScheduler, Trigger, QueueTrigger, ResyncTrigger, StalenessGuard
 
-### Community 46 - "ws-client.js"
+### Community 39 - "slack.py"
+Cohesion: 0.06
+Nodes (22): build_onboarding_home_tab_view(), table_block_to_code_block(), build_onboarding_cta_blocks(), admit_slack_user(), _safe_stash(), _PlanDecision, handle_app_home_opened(), handle_app_mention() (+14 more)
+
+### Community 40 - "nightwatcher.py"
+Cohesion: 0.07
+Nodes (24): PulseContext, ShiftIncident, ShiftInvestigation, _describe_stream_timeout_failure(), build_extend_tool(), build_report_tool(), build_summary_tool(), _env_float() (+16 more)
+
+### Community 41 - "ArchiveTenantFilter"
+Cohesion: 0.04
+Nodes (6): PgReportArchiveRepository, ArchiveTenantFilter, CortexRepository, EscalationRepository, EventArchiveRepository, ReportArchiveRepository
+
+### Community 42 - "archive_repo_memory.py"
+Cohesion: 0.08
+Nodes (13): keyset_rows(), OutageSwitch, InMemoryEventArchiveRepository, InMemoryReportArchiveRepository, _score(), _indexed_at(), report_key(), sanitize_archive_payload() (+5 more)
+
+### Community 43 - "archive_models.py"
+Cohesion: 0.07
+Nodes (11): ArchiveBreaker, bulk_read_scope(), in_bulk_read(), is_soft_failure(), ArchiveUnavailableError, cold_tier_ready(), is_archive_unavailable(), is_saturated() (+3 more)
+
+### Community 45 - "slack_onboarding.py"
+Cohesion: 0.10
+Nodes (14): parse_onboarding_view_state(), register_onboarding_handlers(), _handle_view(), DuplicatePendingRequestError, IAMValidationError, normalize_vcs_username(), OnboardingInput, OnboardingResult (+6 more)
+
+### Community 46 - "archive_relief.py"
+Cohesion: 0.07
+Nodes (8): ArchiveAlertEvaluator, IntervalGate, memory_ratio(), MemoryRelief, relief_attempts(), ZsetKeysetCursor, _missing(), trim_index()
+
+### Community 47 - "ws-client.js"
 Cohesion: 0.07
 Nodes (39): is429Error(), abortPendingWake(), buildRegisterPayload(), clearIdleTimer(), computeBackstopMs(), crypto, {
   DEFAULT_WORK_DIR, AGENT_CLI, AGENT_MODEL, AGENT_ROLE,
@@ -425,227 +448,223 @@ Nodes (39): is429Error(), abortPendingWake(), buildRegisterPayload(), clearIdleT
   resolveTimeoutMs, parsePositiveInt, MAX_TASK_WALL_MS, MAX_TIMER_MS,
 }, { ensureEventDocument } (+31 more)
 
-### Community 47 - "KargoObserver"
+### Community 48 - "Service"
+Cohesion: 0.06
+Nodes (3): Service, get_topology(), calculate_health_from_argocd()
+
+### Community 49 - "Any"
 Cohesion: 0.09
-Nodes (9): build_verification_dedup_key(), extract_latest_verification(), is_verification_stale(), _parse_ts(), project_stage_status(), resolve_stage_freight(), _s(), KargoObserver (+1 more)
+Nodes (22): _build_active_overlay(), _build_transient_overlays(), _build_turn0_anchor(), _call_anchor_get(), _call_anchor_set_nx(), _collect_turn_overlay_part(), _extract_accepted_domain(), _extract_accepted_phase() (+14 more)
 
-### Community 48 - "logging"
-Cohesion: 0.07
-Nodes (9): run_loop(), touch_health(), build(), _loop(), main(), touch_health(), ReconcileScheduler, redis_selftest() (+1 more)
-
-### Community 49 - "get_quota_registry"
-Cohesion: 0.09
-Nodes (22): _canonicalize_fix_id(), Entity, extract_entities(), _get_client(), KnowledgeGraphEntities, Relationship, get_quota_registry(), acquire_raw_genai() (+14 more)
-
-### Community 50 - "sanitize_untrusted_line"
-Cohesion: 0.08
-Nodes (22): _clean_lines(), format_event_state_tail(), _build_closed_block(), build_event_header(), _build_identity_block(), build_immutable_event_anchor(), _build_journal_block(), _build_mermaid_block() (+14 more)
-
-### Community 51 - "storage-recycler.js"
+### Community 50 - "storage-recycler.js"
 Cohesion: 0.07
 Nodes (38): withTaskStorage(), MAX_TASK_WALL_MS, parsePositiveInt(), parseTimerMs(), resolveStorageRoot(), resolveTimeoutMs(), ROLE_TIMEOUTS, STORAGE_ACTIVITY_HEARTBEAT_MS (+30 more)
 
-### Community 52 - "AgentRegistry"
-Cohesion: 0.10
-Nodes (4): AgentConnection, AgentRegistry, dispatch_to_agent(), send_cancel()
-
-### Community 53 - "ArchiveTenantFilter"
-Cohesion: 0.05
-Nodes (5): ArchiveTenantFilter, CortexRepository, EscalationRepository, EventArchiveRepository, ReportArchiveRepository
-
-### Community 54 - "handlers_integration.py"
-Cohesion: 0.08
-Nodes (21): _alert_wrapper_retrigger(), _do_retrigger(), _get_jira_reporter(), handle_refresh_github_context(), _emit(), handle_refresh_gitlab_context(), handle_refresh_kargo_context(), _is_darwin_reentrant_caller() (+13 more)
-
-### Community 55 - "ClaudeAdapter"
-Cohesion: 0.08
-Nodes (7): estimate_content_tokens(), _walk(), ClaudeAdapter, Reservation, FunctionCall, LLMChunk, LLMResponse
-
-### Community 56 - "ToolContext"
-Cohesion: 0.08
-Nodes (9): get_registry_and_bridge(), handle_message_agent(), handle_select_agent(), _sticky_work_style(), handle_defer_event(), handle_hold_watch(), handle_wait_for_agent(), handle_wait_for_jarvis() (+1 more)
-
-### Community 57 - "observations_mgmt.py"
-Cohesion: 0.07
-Nodes (12): render_pdf(), build_obs_point_pred(), get_event_observations(), get_global_observations(), bulk_delete_observations(), BulkDeleteRequest, delete_observation(), export_observations() (+4 more)
-
-### Community 58 - "agent_ws_handler.py"
-Cohesion: 0.11
-Nodes (13): _abort_pending_registration(), _acquire_reg_locks(), agent_websocket_handler(), _close_quietly(), _complete_registration(), _get_by_id_internal(), _get_reg_lock(), _heartbeat() (+5 more)
-
-### Community 59 - "quota_tracker.py"
-Cohesion: 0.07
-Nodes (10): is_enmaas_enabled(), _parse_ceiling_ratio(), parse_tpm_limit(), QuotaPoolRegistry, reset_quota_registry(), _parse_priority_aging_sec(), QuotaExhaustedError, QuotaTracker (+2 more)
-
-### Community 60 - "TokenMeter"
+### Community 51 - ".start_event_loop"
 Cohesion: 0.06
-Nodes (6): BoundedTeamCounter, normalize_team_id(), _zero_bucket(), BoundedModelCounter, TokenMeter, TokenUsageDict
+Nodes (6): get_infra_notify(), set_flow_collector(), PollFn, _QueueEntry, StateWatcher, _Subscription
 
-### Community 61 - "reports.py"
+### Community 52 - "archive_repo_pg.py"
+Cohesion: 0.06
+Nodes (10): ArchiveCorruptError, build_summary_json(), _evidence(), build_upsert_args(), decode_event_doc(), PgEventArchiveRepository, sanitize_col(), ensure_schema() (+2 more)
+
+### Community 53 - "Any"
+Cohesion: 0.06
+Nodes (4): _match(), _is_valid_token_delta(), persist_hourly_token_usage_to_redis(), _sanitize_hourly_field_part()
+
+### Community 54 - "TaskTokenRedisAdapter"
+Cohesion: 0.10
+Nodes (9): _decode(), loads_dict(), parse_rec_member(), _rec_mem(), sadd_ttl(), sha256_hex(), TaskTokenReconnectMixin, TaskTokenRedisAdapter (+1 more)
+
+### Community 55 - "Any"
 Cohesion: 0.08
-Nodes (17): matches_active_scope_filter(), extract_requested_scope(), is_verified_global_task_token_for_event(), task_token_allows_private_event(), get_report(), list_reports(), _report_filters(), _report_predicate() (+9 more)
+Nodes (8): _maybe_refresh_snapshot(), _notify_phase_b(), _prune_from_snapshot(), _skip_phase_b(), _process_issue(), VcsContext, _NoAliasSafeLoader, _validate_plan_yaml()
+
+### Community 56 - "lifespan.py"
+Cohesion: 0.09
+Nodes (17): invalidate_binding_cache(), collect_extra_lookup_groups(), on_iam_healthy(), parse_bootstrap_admins(), parse_bootstrap_teams(), _parse_json_list(), run_iam_bootstrap(), _health_supervisor_loop() (+9 more)
+
+### Community 57 - "math"
+Cohesion: 0.08
+Nodes (18): _safe_seconds(), make_token_flusher(), _flush_tokens(), run_loop(), touch_health(), build(), _loop(), main() (+10 more)
+
+### Community 59 - "IAMRepositoryPort"
+Cohesion: 0.06
+Nodes (3): AuthzCachePort, GroupProviderPort, IAMRepositoryPort
+
+### Community 60 - "handlers_state.py"
+Cohesion: 0.08
+Nodes (16): find_unreturned_routed_agents(), normalize_gitlab_host(), _effective_gitlab_context(), _effective_kargo_context(), extract_context_head_sha(), is_stale_verification_gitlab_mirror(), _is_vcs_backed_event(), resolve_live_head_sha() (+8 more)
+
+### Community 61 - "WorkspaceScopeContext.tsx"
+Cohesion: 0.10
+Nodes (30): getWSAuthFailureCallback(), ScheduleItem, setScopeHeaderGetter(), WorkspaceScope, AuthGate(), UseWorkspaceShortcutsOptions, useAuth(), MessageHandler (+22 more)
 
 ### Community 62 - "AgentClient"
 Cohesion: 0.07
 Nodes (4): Architect, AgentClient, Developer, SysAdmin
 
-### Community 63 - "ConversationTurn"
-Cohesion: 0.15
-Nodes (27): emit_tool_result(), handle_inspect_event(), handle_post_sticky_note(), handle_read_sticky_notes(), _emit_undelivered_tool_result(), handle_reply_to_agent(), handle_report_incident(), handle_ask_release_ai() (+19 more)
-
-### Community 66 - "_run"
-Cohesion: 0.12
-Nodes (4): PostgresIAMRepository, _ddl(), _run(), ensure_iam_schema()
-
-### Community 67 - "FlowCollector"
+### Community 63 - "VcsPlatformPort"
 Cohesion: 0.07
-Nodes (8): default_redis_health(), FlowCollector, get_event_flow(), delta(), get_flow_history(), get_flow_redis(), ArchiveAlertEvaluator, IntervalGate
+Nodes (3): _get_canonical_or_alias(), VcsWorkItem, VcsPlatformPort
 
-### Community 70 - "handlers_lookup.py"
-Cohesion: 0.09
-Nodes (16): _safe_int(), _coerce_turn_int(), handle_recall_pruned_turns(), _parse_turn_int(), _sanitize_recalled(), _format_bounded_journal(), handle_consult_deep_memory(), handle_lookup_journal() (+8 more)
+### Community 64 - "slack_approvals.py"
+Cohesion: 0.11
+Nodes (17): get_user_from_slack(), _md_to_mrkdwn(), extract_action_context(), extract_action_fields(), extract_selected_option(), extract_view_fields(), get_slack_user_context(), post_slack_ephemeral_error() (+9 more)
 
-### Community 72 - "reconcile.py"
-Cohesion: 0.10
-Nodes (15): _enumerate_gates(), _GateInfo, generate_phase_tool_map(), _load_gate_registry(), _render_markdown(), _render_ooda_overlay(), _build_redis_client(), _fetch_commit_sha() (+7 more)
-
-### Community 73 - "lifespan"
+### Community 65 - "build_obs_point_pred"
 Cohesion: 0.06
-Nodes (5): _patch_enum_fields(), set_incident_options(), set_argocd_observer(), lifespan(), close_installation_manager()
+Nodes (11): render_pdf(), build_obs_point_pred(), get_global_observations(), bulk_delete_observations(), BulkDeleteRequest, delete_observation(), export_observations(), generate_observations_report() (+3 more)
 
-### Community 74 - "cache.py"
+### Community 67 - "KnowledgeGraphStore"
+Cohesion: 0.11
+Nodes (8): get_graph_context(), translate_to_lookups(), _acquire(), _acquire_public_slot(), _close_pool(), KnowledgeGraphStore, _resolve_kg_connect_args(), _with_timeout()
+
+### Community 68 - "slack_iam_blocks.py"
+Cohesion: 0.12
+Nodes (10): _btn(), build_assistance_card_blocks(), build_join_request_card_blocks(), _escape_mrkdwn(), format_frozen_assistance_card_blocks(), format_frozen_join_card_blocks(), _identity_line(), _safe_note() (+2 more)
+
+### Community 69 - "dispatch.py"
+Cohesion: 0.10
+Nodes (15): _commit_with_task_cap(), _consume(), _consume_queue(), _reconcile_terminal_token_usage(), _record_live_token_usage(), _sanitize_stdout(), is_enmaas_enabled(), parse_tpm_limit() (+7 more)
+
+### Community 70 - "archive_sweeper.py"
+Cohesion: 0.10
+Nodes (12): stored_copy_matches(), _accepts_param(), raw_sha1(), stale_copy_matches(), stored_raw_sha1s(), upsert_with_raw_sha1(), warm_copy_confirmed(), cheap_candidates() (+4 more)
+
+### Community 71 - "LiveAPIAdapter"
+Cohesion: 0.08
+Nodes (4): _build_skill_refs(), _is_private_event(), LiveAPIAdapter, strip_stabilization_wake_prefix()
+
+### Community 72 - "NightwatcherObserver"
+Cohesion: 0.09
+Nodes (7): ShiftReport, _append_user_turn(), _count_failed_clusters(), _env_int(), NightwatcherObserver, _finalize_analysis_handover(), _sanitize_single_line()
+
+### Community 73 - "useCortexData.ts"
+Cohesion: 0.09
+Nodes (32): getCognitiveGraph(), getCognitiveTopology(), getCortexActivity(), getRecentPulses(), ActiveEvent, CognitiveTopologyResponse, EventSource, MergeGraphInput (+24 more)
+
+### Community 75 - "archive_cold_tier.py"
+Cohesion: 0.10
+Nodes (8): NegativeMissCache, cold_lookup(), ColdReadTier, _found(), is_valid_event_id(), journal_event_ids(), prefetch_journal_stamps(), ColdLookupResult
+
+### Community 76 - "cache.py"
 Cohesion: 0.13
 Nodes (8): _needs_idp_upgrade(), AuthzCacheSubscriber, deserialize_principal(), is_break_glass(), publish_invalidation(), rebind_principal(), serialize_principal(), RedisAuthzCache
 
-### Community 75 - "live_api_adapter.py"
+### Community 77 - "ColdLookupStatus"
+Cohesion: 0.13
+Nodes (13): clear_deep(), reschedule_or_dead(), safe_cold_get(), ColdLookupStatus, ArchiveRebuilder, checkpoint_cursor(), cooperative_sleep(), next_outage_backoff() (+5 more)
+
+### Community 79 - "utils/__init__.py"
 Cohesion: 0.09
-Nodes (10): _build_skill_refs(), _find_wait_turn(), _format_event_summary_prefix(), _is_event_closed_or_missing(), _is_jarvis_visible(), _is_numeric_timestamp(), _normalize_status(), _resolve_user_wait_state() (+2 more)
+Nodes (13): _resolve_maintainer_enum(), CIAnalysis, _esc(), _esc_join(), event_to_markdown(), get_github_auth(), _dedupe(), _extract_evidence_maintainer_emails() (+5 more)
 
-### Community 76 - "graphMerge.ts"
+### Community 80 - "OpsStateContext.tsx"
 Cohesion: 0.09
-Nodes (23): ActiveEvent, CognitiveTopologyResponse, TopologyCommunity, buildMergedGraphData(), computeActiveEventRadius(), CortexView, EXEC_TYPES, formatCommunityLabel() (+15 more)
+Nodes (26): dispatchOpsError(), generateObservationsReport(), getAgents(), getKargoStages(), notifyOnboardingRequired(), AgentRegistryEntry, ApprovalErrorKind, KargoStageStatus (+18 more)
 
-### Community 77 - "time"
-Cohesion: 0.10
-Nodes (9): _parse_job_metadata(), _load_name_mapping(), collect_redis_health(), build_worker_status_payload(), _is_finite_num(), parse_worker_status(), sanitize_error_name(), publish_worker_status() (+1 more)
-
-### Community 78 - "authz_tenant_deps.py"
-Cohesion: 0.09
-Nodes (14): _claims_to_user(), get_user_from_websocket(), UserContext, _validate_jwt(), _validate_raw_email(), _is_external_d8_request(), _renew_if_valid_path(), resolve_d8_optional_caller() (+6 more)
-
-### Community 79 - "ephemeral_provisioner.py"
-Cohesion: 0.08
-Nodes (7): RegNonceSecretPort, DispatchMetrics, SpawnFailed, SpawnHealthPort, get_task_token_mode(), SpawnPollResult, SpawnStatus
-
-### Community 81 - "llm/__init__.py"
-Cohesion: 0.12
-Nodes (9): CacheControlController, get_cache_control_controller(), _LatchEntry, _parse_ttl(), resolve_mode(), resolve_policy(), resolve_ttl_bounds(), get_cache_control_controller() (+1 more)
-
-### Community 82 - "lifespan.py"
-Cohesion: 0.10
-Nodes (12): collect_extra_lookup_groups(), on_iam_healthy(), _health_supervisor_loop(), init_iam_lifespan(), shutdown_iam_lifespan(), _stop_step(), JITIdentityReconciler, _lower_set() (+4 more)
-
-### Community 84 - "useCortexData.ts"
-Cohesion: 0.11
-Nodes (27): getCognitiveGraph(), getCognitiveTopology(), getCortexActivity(), getRecentPulses(), EventSource, CognitiveGraphResponse, CortexHeartbeatMessage, CortexShadowMessage (+19 more)
-
-### Community 85 - "planState.ts"
+### Community 82 - "planState.ts"
 Cohesion: 0.11
 Nodes (25): ConversationTurn, DiffFile, DiffHunk, DiffLine, isFileHeaderAt(), parseUnifiedDiff(), DeferCountdownState, useDeferCountdown() (+17 more)
 
-### Community 86 - "knowledge_graph_api.py"
-Cohesion: 0.09
-Nodes (11): require_authenticated_if_enabled(), get_kg_store(), scrub_kg_graph_for_tenant(), _load(), get_knowledge_graph(), get_service_detail(), get_stats(), list_services() (+3 more)
-
-### Community 87 - "state/__init__.py"
+### Community 83 - "knowledge_graph.py"
 Cohesion: 0.10
-Nodes (3): sanitize_redis_port(), get_redis(), RedisClient
+Nodes (12): _buffer_recall_pulses(), _init_tool_names(), _recall_hits_to_pulses(), _safe_bb_call(), _strip_tool_names(), _clean_neuron_id(), _format_graph_context(), _append_entity_lines() (+4 more)
 
-### Community 90 - "catalog-skills.js"
+### Community 84 - "jira.py"
+Cohesion: 0.13
+Nodes (11): approve_mission(), dismiss_mission(), _infer_phase(), _jira_candidates(), _jira_config(), list_missions(), reanalyze_mission(), retry_mission() (+3 more)
+
+### Community 85 - "repo_teams.py"
+Cohesion: 0.13
+Nodes (14): TeamRecord, append_audit_log(), ensure_team(), get_team(), list_teams(), reconcile_idp_memberships(), create_team(), delete_team() (+6 more)
+
+### Community 86 - "graphMerge.ts"
+Cohesion: 0.09
+Nodes (19): TopologyCommunity, buildMergedGraphData(), computeActiveEventRadius(), CortexView, EXEC_TYPES, formatCommunityLabel(), getNeuronColor(), getNeuronSize() (+11 more)
+
+### Community 87 - "DashboardWSAdapter"
+Cohesion: 0.18
+Nodes (3): DashboardWSAdapter, _split_bindings(), prompt_display_name()
+
+### Community 88 - "catalog-skills.js"
 Cohesion: 0.10
 Nodes (19): AdmZip, AGY_SKILLS_DIR, CLAUDE_SKILLS_DIR, downloadAndExtract(), fs, http, httpGet(), https (+11 more)
 
-### Community 91 - "graphSync.ts"
-Cohesion: 0.12
-Nodes (22): DEFAULT_TYPE_BUDGET, evictLru(), KNOWLEDGE_RING, KNOWLEDGE_RING_TYPES, KnowledgeNodeAttributes, knowledgeRingColor(), knowledgeRingLabel(), materializeNeuron() (+14 more)
+### Community 89 - "attachments.py"
+Cohesion: 0.16
+Nodes (17): _parse_ws_attachments(), TurnAttachment, AttachmentValidationError, _data_url(), enforce_event_attachment_budget(), is_credential_file(), _kind(), sanitize_attachment_filename() (+9 more)
 
-### Community 92 - "start_headhunter_task"
-Cohesion: 0.08
-Nodes (4): redact_error_text(), on_headhunter_done(), start_headhunter_task(), _redact_hh_error()
-
-### Community 93 - "VcsContext"
-Cohesion: 0.11
-Nodes (3): _get_canonical_or_alias(), VcsContext, _validate_plan_yaml()
-
-### Community 94 - "nightwatcher_tools.py"
-Cohesion: 0.13
-Nodes (15): PulseContext, ShiftIncident, ShiftInvestigation, execute_tool(), _handle_consult_deep_memory(), _handle_declare_clusters(), _handle_dispatch_investigation(), _handle_extend_incident() (+7 more)
-
-### Community 95 - "fileAttachments.ts"
+### Community 90 - "fileAttachments.ts"
 Cohesion: 0.11
 Nodes (25): useComposerAttachments(), ALLOWED_IMAGE_MIMES, BLOCKED_EXTS, BLOCKED_MIMES, buildPastedSnippetAttachment(), CRED_EXACT, CRED_EXTS, encoder (+17 more)
 
-### Community 96 - "_handle_wake_register"
-Cohesion: 0.11
-Nodes (5): _handle_wake_register(), consume_wake_task(), _dispatch_timeout_s(), TaskBridge, TaskTokenClaims
+### Community 91 - "VectorStore"
+Cohesion: 0.10
+Nodes (3): _decode_cursor(), _encode_cursor(), VectorStore
 
-### Community 97 - "PulseBatch"
-Cohesion: 0.09
-Nodes (4): PulseBatch, PulsePort, PulseObserver, PulseTracker
-
-### Community 98 - "TokenUsage"
-Cohesion: 0.13
-Nodes (13): _commit_with_task_cap(), _consume(), _consume_queue(), _reconcile_terminal_token_usage(), _record_live_token_usage(), _sanitize_stdout(), get_default_role_cli_map(), TokenUsage (+5 more)
-
-### Community 99 - "._poll_pr_feedback"
-Cohesion: 0.09
-Nodes (6): _bot_login(), _consider(), _is_slash_command_only(), _iso(), _mention_pattern(), _parse_ts()
-
-### Community 102 - "llm_error_classifier.py"
+### Community 93 - "llm_error_classifier.py"
 Cohesion: 0.13
 Nodes (9): _extract_status_code(), _has_non_retryable_cause(), _is_google_auth_transport_error(), is_rate_limit(), is_transient(), is_transient_llm_error_turn(), _iter_exception_chain(), _matches_mro() (+1 more)
 
-### Community 106 - "resolve_d8_caller"
-Cohesion: 0.10
-Nodes (7): get_event_document(), report_tampering(), _filter_journal_entries(), get_all_journal(), get_service_journal(), list_active_events_sidecar(), resolve_d8_caller()
-
-### Community 107 - "jira.py"
+### Community 94 - "reconcile.py"
 Cohesion: 0.14
-Nodes (10): approve_mission(), dismiss_mission(), _infer_phase(), _jira_candidates(), _jira_config(), list_missions(), reanalyze_mission(), retry_mission() (+2 more)
+Nodes (11): sanitize_redis_port(), generate_phase_tool_map(), _build_redis_client(), _fetch_commit_sha(), _fetch_file_content(), _fetch_tree(), _get_github_headers(), _get_gitlab_headers() (+3 more)
 
-### Community 111 - "approval_decision.py"
+### Community 95 - "graphSync.ts"
 Cohesion: 0.13
-Nodes (11): approval_denial_detail(), resolve_approval_identity(), execute_approval_decision(), ApprovalDecisionOutcome, build_approval_resolution_and_turn(), resolve_selected_option(), should_check_vcs_drift(), sanitize_user_input_text() (+3 more)
+Nodes (20): DEFAULT_TYPE_BUDGET, evictLru(), KNOWLEDGE_RING, KNOWLEDGE_RING_TYPES, KnowledgeNodeAttributes, knowledgeRingColor(), knowledgeRingLabel(), materializeNeuron() (+12 more)
 
-### Community 112 - "dispatch.py"
-Cohesion: 0.12
-Nodes (6): _build_prompt(), _check_security(), __getattr__(), safe_execution(), wrapper(), SecurityError
+### Community 98 - "FlowCollector"
+Cohesion: 0.10
+Nodes (4): FlowSnapshot, default_redis_health(), FlowCollector, HourlyTokenRetryBuffer
 
-### Community 113 - "handlers_dispatch.py"
-Cohesion: 0.11
-Nodes (9): _consecutive_tpm_defers(), _get_event_role_conn(), _max_tpm_reserve_defers(), _resolve_escalation_scope(), _resolve_event_agent_conn(), derive_llm_priority(), _esc(), _esc_join() (+1 more)
+### Community 101 - "types.py"
+Cohesion: 0.10
+Nodes (12): _get_timeout_env_warned(), _get_timeout_order_warned(), is_partial_control_token(), is_positive_finite_timeout(), parse_timeout_env(), _patch_enum_fields(), process_stream_call_syntax_buffer(), resolve_stream_timeouts() (+4 more)
 
-### Community 114 - "cli-setup.js"
+### Community 105 - "._cleanup_stale_events"
+Cohesion: 0.08
+Nodes (9): _clear_recall_emitted(), _clear_recall_pulses(), _count_trailing_brain_turns(), _find_unanswered_user_park(), _has_non_user_turns(), _parse_positive_int_env(), _resume_config(), _with_recall_cleanup() (+1 more)
+
+### Community 109 - "cli-setup.js"
 Cohesion: 0.11
 Nodes (21): { AGENT_CLI }, AGY_HOOKS_PATH, AGY_MCP_PATH, AGY_SKILLS_DIR, CLAUDE_JSON_PATH, CLAUDE_SKILLS_DIR, { execFileSync }, filterSkillsByMode() (+13 more)
 
-### Community 117 - "types.py"
-Cohesion: 0.11
-Nodes (11): _get_timeout_env_warned(), _get_timeout_order_warned(), is_partial_control_token(), LLMStreamTimeoutError, LLMStreamTTFBTimeoutError, parse_timeout_env(), process_stream_call_syntax_buffer(), resolve_stream_timeouts() (+3 more)
+### Community 110 - "._create_system_review_event"
+Cohesion: 0.14
+Nodes (8): _find_wait_turn(), _format_event_summary_prefix(), _is_event_closed_or_missing(), _is_jarvis_visible(), _is_numeric_timestamp(), _normalize_status(), _resolve_user_wait_state(), _sanitize_inline_text()
 
-### Community 118 - "NightwatcherObserver"
-Cohesion: 0.13
-Nodes (3): ShiftReport, _env_int(), NightwatcherObserver
+### Community 111 - "ReflexSearcher"
+Cohesion: 0.09
+Nodes (3): _cancel_reflex_searcher(), ReflexSearcher, SentenceChunker
 
-### Community 119 - "OpsStateContext.tsx"
-Cohesion: 0.10
-Nodes (18): getAgents(), AgentRegistryEntry, ApprovalErrorKind, EventEvidence, KargoStageStatus, OpsErrorState, SubjectType, AGENTS (+10 more)
-
-### Community 120 - "claude-guard.js"
+### Community 112 - "claude-guard.js"
 Cohesion: 0.14
 Nodes (18): classifyInChild(), claudeMergeGuard(), cp, gitHead(), GUARD_SCRIPT, inHookExtraAllowed(), { isMutatingRoleName, normalizeRole }, mergeGuard (+10 more)
 
-### Community 123 - "http-handler.js"
+### Community 113 - "PulseBatch"
+Cohesion: 0.11
+Nodes (4): PulseBatch, PulsePort, PulseObserver, PulseTracker
+
+### Community 116 - "AsyncGitHubClient"
+Cohesion: 0.17
+Nodes (5): AsyncGitHubClient, _handle_rate_limit(), _paginate_github_get(), parse_github_next_link(), _safe_parse_int()
+
+### Community 118 - "handlers_cross_event.py"
+Cohesion: 0.15
+Nodes (10): _coerce_turn_int(), handle_recall_pruned_turns(), _parse_turn_int(), _sanitize_recalled(), can_cross_event_mutate(), _check_cross_event(), _clean_part(), _event_source() (+2 more)
+
+### Community 119 - "_sanitize_analysis_text"
+Cohesion: 0.11
+Nodes (11): _annotation_replace(), _strip_pipeline_annotations(), _clamp_confidence(), _prepare_console_tail(), _redact_match(), _redact_secrets_in_text(), _sanitize_analysis_text(), _sanitize_console_tail() (+3 more)
+
+### Community 121 - "ActiveStreamsContext.tsx"
+Cohesion: 0.19
+Nodes (15): ActiveStreamsProvider(), ActiveStreamsContext, ActiveStreamsState, DEFAULT_ACTIVE_STREAMS, useWSReconnect(), useActiveEvents(), useQueueInvalidation(), ActiveStream (+7 more)
+
+### Community 122 - "http-handler.js"
 Cohesion: 0.13
 Nodes (17): { AGENT_CLI, AGENT_MODEL, DEFAULT_WORK_DIR, PORT, BRAIN_HTTP_URL, EVENT_ID }, { claudeMergeGuard }, { executeCLI }, fs, {
   hasGitHubCredentials,
@@ -664,187 +683,215 @@ Nodes (17): { AGENT_CLI, AGENT_MODEL, DEFAULT_WORK_DIR, PORT, BRAIN_HTTP_URL, EV
   GITLAB_HOST,
 }, http, isBrainTarget(), isLoopbackAddress() (+9 more)
 
-### Community 124 - "vcs-mcp.js"
+### Community 123 - "vcs-mcp.js"
 Cohesion: 0.10
 Nodes (8): gh, GH_PR, gl, GL_MR, HANDLERS, { isPlainObj, hasOwn, redactTokens }, readline, TOOLS
 
-### Community 125 - "StateWatcher"
-Cohesion: 0.13
-Nodes (4): PollFn, _QueueEntry, StateWatcher, _Subscription
-
-### Community 126 - "topology_assembler.py"
+### Community 124 - "topology_assembler.py"
 Cohesion: 0.26
 Nodes (13): _bridge_co_occurrence(), build_topology(), _cluster_communities(), _community_label(), _get_payload(), _ingest_kg(), _ingest_knowledge(), _ingest_lessons() (+5 more)
 
-### Community 127 - "utils/__init__.py"
-Cohesion: 0.16
-Nodes (8): _resolve_maintainer_enum(), _dedupe(), _extract_evidence_maintainer_emails(), is_slack_recipient_allowed(), maintainer_env_key(), _resolve_evidence_env_maintainer_emails(), resolve_maintainer_emails(), _resolve_static_env_emails()
-
-### Community 128 - "ActiveStreamsContext.tsx"
+### Community 127 - "observers/kargo.py"
 Cohesion: 0.19
-Nodes (14): ActiveStreamsProvider(), ActiveStreamsContext, ActiveStreamsState, DEFAULT_ACTIVE_STREAMS, useWSReconnect(), useQueueInvalidation(), ActiveStream, applyProgress() (+6 more)
+Nodes (7): build_verification_dedup_key(), extract_latest_verification(), is_verification_stale(), _parse_ts(), project_stage_status(), resolve_stage_freight(), _s()
 
-### Community 129 - "slack_iam_blocks.py"
-Cohesion: 0.23
-Nodes (8): _btn(), build_assistance_card_blocks(), build_join_request_card_blocks(), _escape_mrkdwn(), format_frozen_assistance_card_blocks(), format_frozen_join_card_blocks(), _identity_line(), _safe_note()
-
-### Community 130 - "orbitalPhysics.ts"
+### Community 128 - "orbitalPhysics.ts"
 Cohesion: 0.18
 Nodes (17): CommunitySeed, computeCommunityMotion(), computeNodeHome(), finiteOr(), getWorldRestPositions(), hashPhase(), isBeltCommunity(), isSimulatedNode() (+9 more)
 
-### Community 131 - "JiraIncidentAdapter"
+### Community 129 - "agents/__init__.py"
+Cohesion: 0.13
+Nodes (5): _check_security(), __getattr__(), safe_execution(), wrapper(), SecurityError
+
+### Community 130 - "JiraIncidentAdapter"
 Cohesion: 0.15
 Nodes (3): _adf_to_text(), _escape_jql_string(), JiraIncidentAdapter
 
-### Community 133 - "get_task_token_port"
-Cohesion: 0.19
-Nodes (7): AgentSession, AgentSessionStore, _maybe_await(), _norm_opt(), _norm_scope(), get_task_token_port(), agent_ws_endpoint()
+### Community 131 - "ws_tenancy.py"
+Cohesion: 0.18
+Nodes (6): BoundedEventStampCache, extract_event_id_from_frame(), _filter_argocd_health(), _filter_kargo_stages(), filter_ws_frame_for_client(), WSClientSession
 
-### Community 136 - "._process_candidates"
-Cohesion: 0.12
-Nodes (3): _flood_service_key(), _outage_service_key(), _service_key()
+### Community 132 - "._feedback_reject_reason"
+Cohesion: 0.13
+Nodes (7): _bot_login(), _csv_env(), _consider(), _is_slash_command_only(), _mention_pattern(), _review_ignore_logins(), _review_trusted_associations()
 
-### Community 137 - "nightwatcher.py"
+### Community 135 - "schema.py"
 Cohesion: 0.14
-Nodes (6): record_token_usage(), _count_failed_clusters(), _describe_stream_timeout_failure(), build_extend_tool(), build_report_tool(), build_summary_tool()
+Nodes (4): _ddl(), ensure_iam_schema(), apply_schema_v2(), apply_schema_v3()
 
-### Community 140 - "graph/types.ts"
+### Community 137 - "graph/types.ts"
 Cohesion: 0.21
 Nodes (13): buildCausalDagLevels(), bfsCollect(), selectColdStartDagNodes(), DEFAULT_BASE_CURVATURE, MAX_EDGE_CURVATURE, tarjanSCC(), CurvedEdgeAssignment, CurvedEdgeDirection (+5 more)
 
-### Community 141 - "jenkins-mcp.js"
+### Community 138 - "jenkins-mcp.js"
 Cohesion: 0.24
 Nodes (16): fetchBuildParameters(), handleLine(), handleToolCall(), https, httpsGetJson(), JENKINS_URL, jenkinsGetBuildStatus(), jenkinsGetRecentBuilds() (+8 more)
 
-### Community 143 - "ref_react"
-Cohesion: 0.14
-Nodes (5): createChatEvent(), TurnAttachment, UseWorkspaceShortcutsOptions, ChatParams, useChat()
+### Community 139 - "slack_signing.py"
+Cohesion: 0.24
+Nodes (8): _handle_open(), derive_slack_hmac_key(), sign_card_token(), sign_onboarding_token(), _sign_token(), verify_card_token(), verify_onboarding_token(), _verify_token()
 
-### Community 145 - "subreaper.py"
+### Community 142 - "approval_decision.py"
+Cohesion: 0.20
+Nodes (7): execute_approval_decision(), ApprovalDecisionOutcome, build_approval_resolution_and_turn(), resolve_selected_option(), should_check_vcs_drift(), ApprovalDriftResult, check_approval_sha_drift()
+
+### Community 143 - "token_meter.py"
+Cohesion: 0.16
+Nodes (4): normalize_model_id(), BoundedModelCounter, record_and_log_token_usage(), _sanitize_log_field()
+
+### Community 148 - "subreaper.py"
 Cohesion: 0.18
 Nodes (6): handler(), main(), setup_subreaper(), install(), _make_hook(), restore()
 
-### Community 146 - "JenkinsPlatformPort"
+### Community 149 - "archive_schema_guard.py"
+Cohesion: 0.16
+Nodes (3): is_missing_schema(), missing_schema_sqlstate(), SchemaGuard
+
+### Community 150 - "JenkinsPlatformPort"
 Cohesion: 0.13
 Nodes (4): BuildDetails, JenkinsPlatformPort, JobRunState, ViewScanResult
 
-### Community 149 - "handlers_state.py"
-Cohesion: 0.18
-Nodes (6): handle_classify_event(), handle_request_user_approval(), handle_wait_for_user(), _reject_approval_request(), IdleTimeoutPort, strip_xml_fences()
+### Community 158 - "copy"
+Cohesion: 0.37
+Nodes (9): as_dict(), _atts(), dedup_turn_images(), _dict_turns(), has_binary_payloads(), _is_binary_att(), restore_image_refs(), strip_archived_binary_payloads() (+1 more)
 
-### Community 153 - "handlers_planning.py"
+### Community 163 - "jarvis_ack.py"
+Cohesion: 0.20
+Nodes (6): _pred_jarvis_response(), is_jarvis_acknowledgment(), is_stabilization_wake(), is_turn_jarvis_ack_or_wake(), is_turn_stabilization_wake(), _turn_field()
+
+### Community 165 - "generate_map.py"
+Cohesion: 0.19
+Nodes (5): _enumerate_gates(), _GateInfo, _load_gate_registry(), _render_markdown(), _render_ooda_overlay()
+
+### Community 166 - "agent_session_store.py"
 Cohesion: 0.23
-Nodes (7): _auto_complete_step(), _canonical_role(), handle_create_plan(), handle_get_plan_progress(), _is_failed_turn(), _is_orchestrator_turn(), _normalize_step_id()
+Nodes (4): AgentSession, _maybe_await(), _norm_opt(), _norm_scope()
 
-### Community 157 - "._extract_context_flags"
+### Community 167 - "._extract_context_flags"
 Cohesion: 0.15
 Nodes (3): compute_dispatch_backpressure(), ContextFlags, _safe_int_env()
 
-### Community 160 - "blackboard-mcp.js"
+### Community 169 - "evaluate_gates"
+Cohesion: 0.15
+Nodes (7): count_agent_waits_in_dispatch_epoch(), evaluate_gates(), is_defer_event_available(), is_wait_for_user_admissible_after_response(), _msg_wait_loop(), _pred_wait_loop(), _single_tool_survives_gates()
+
+### Community 170 - "IncidentAdapterPort"
+Cohesion: 0.15
+Nodes (3): IdleTimeoutPort, IncidentAdapterPort, StateWatcherPort
+
+### Community 171 - "fermatLayout.ts"
+Cohesion: 0.24
+Nodes (12): computeFermatLayout(), DUST_BELT_INNER_R, DUST_BELT_OUTER_R, hashUnitSigned(), layoutNebulae(), layoutOrbit(), MAX_ORBIT_DISCS, ORBIT_EVEN_TIER_R (+4 more)
+
+### Community 172 - "blackboard-mcp.js"
 Cohesion: 0.23
 Nodes (8): handleToolCall(), http, httpGet(), httpPost(), readline, rl, syncHighwater(), TOOLS
 
-### Community 164 - "fermatLayout.ts"
-Cohesion: 0.27
-Nodes (11): computeFermatLayout(), DUST_BELT_OUTER_R, hashUnitSigned(), layoutNebulae(), layoutOrbit(), MAX_ORBIT_DISCS, ORBIT_EVEN_TIER_R, ORBIT_ODD_TIER_R (+3 more)
+### Community 175 - "cache_control_predicate.py"
+Cohesion: 0.21
+Nodes (5): _parse_ttl(), resolve_mode(), resolve_policy(), resolve_ttl_bounds(), normalize_location()
 
-### Community 165 - "kubearchive-mcp.js"
+### Community 176 - "token_attribution.py"
+Cohesion: 0.21
+Nodes (3): BoundedTeamCounter, normalize_team_id(), _zero_bucket()
+
+### Community 177 - "kubearchive-mcp.js"
 Cohesion: 0.22
 Nodes (7): enc(), handleToolCall(), https, httpsGet(), readline, rl, TOOLS
 
-### Community 166 - "team-chat-mcp.js"
+### Community 178 - "team-chat-mcp.js"
 Cohesion: 0.27
 Nodes (9): ALL_TOOLS, getTools(), handleToolCall(), http, httpGet(), httpPost(), readline, rl (+1 more)
 
-### Community 169 - "._run_analysis_loop"
-Cohesion: 0.20
-Nodes (4): _append_user_turn(), _finalize_analysis_handover(), _env_float(), get_phase_tools()
-
-### Community 170 - "._run_clustering_agent"
-Cohesion: 0.20
-Nodes (4): _sanitize_single_line(), _fallback_platform(), reconcile_cluster_plan(), salvage_cluster_plan()
-
-### Community 172 - "communityHulls.ts"
+### Community 183 - "communityHulls.ts"
 Cohesion: 0.22
 Nodes (8): createCachedBucketHullComputer(), computeCommunityHulls(), convexHullAndrew(), expandPolygonFromCentroid(), NebulaParticle, nebulaParticleCache, CommunityHull, Point2D
 
-### Community 173 - "state.js"
+### Community 184 - "state.js"
 Cohesion: 0.22
 Nodes (8): redactDiagnosticText(), { AGENT_ROLE }, _blackboardTurns, _inboundMessages, { redactDiagnosticText }, sanitizePoisonReason(), _taskTokens, _teammateMessages
 
-### Community 174 - "journal-mcp.js"
+### Community 185 - "journal-mcp.js"
 Cohesion: 0.22
 Nodes (6): handleToolCall(), http, httpGet(), readline, rl, TOOLS
 
-### Community 175 - "usage-tracker.js"
+### Community 186 - "usage-tracker.js"
 Cohesion: 0.31
 Nodes (8): ALL_KEYS, createTaskUsageAccumulator(), startSpawn(), diffAndAdd(), emptyUsage(), extractStreamUsage(), normalizeUsage(), USAGE_FIELDS
 
-### Community 180 - "create_adapter"
+### Community 191 - "_build_active_row"
 Cohesion: 0.20
-Nodes (3): create_adapter(), get_quota_tracker(), LLMPort
+Nodes (5): _build_active_row(), _defer_timeline_fields(), _has_active_subscription(), _serialize_evidence(), _serialize_summary_row()
 
-### Community 181 - "parseReport.ts"
+### Community 192 - "parseReport.ts"
 Cohesion: 0.24
 Nodes (9): JournalEntry, KNOWN_SECTIONS, ParsedReport, ParsedSection, ParsedTurn, parseJournal(), parseReportMarkdown(), parseTurns() (+1 more)
 
-### Community 182 - "process-group.js"
+### Community 193 - "process-group.js"
 Cohesion: 0.44
 Nodes (8): attachExitPipeDrain(), forceKill(), findPidsByRunToken(), fs, hasValidPgid(), signalChildTree(), sweepOrphanProcessGroup(), trackedSpawn()
 
-### Community 183 - "sha8_json"
-Cohesion: 0.31
-Nodes (4): build_global_core_si(), compute_prefix_hashes(), sha8_json(), sha8_text()
+### Community 197 - "build_gate_context"
+Cohesion: 0.22
+Nodes (4): build_gate_context(), conversation_has_decayed_turns(), _decay_payload_len(), decay_cutoff_index()
 
-### Community 186 - "llm_stats"
-Cohesion: 0.25
-Nodes (3): llm_stats(), receive_telemetry(), token_rollup()
+### Community 200 - "followup_creation.py"
+Cohesion: 0.36
+Nodes (3): _age_str(), build_followup_context(), build_followup_turns()
 
-### Community 194 - "adf_to_markdown"
+### Community 203 - "._format_merge_evidence"
+Cohesion: 0.36
+Nodes (4): _is_container_terminated(), _is_fence_close(), _match_fence_open(), _prefix_tokens()
+
+### Community 204 - "generate_event_title"
+Cohesion: 0.29
+Nodes (3): generate_event_title(), get_adapter(), _get_semaphore()
+
+### Community 206 - "onboarding_blocks.py"
+Cohesion: 0.54
+Nodes (4): build_onboarding_modal(), _inp(), _opt(), _pt()
+
+### Community 209 - "adf_to_markdown"
 Cohesion: 0.57
 Nodes (7): adf_to_markdown(), _apply_marks(), _children(), _render(), _render_list(), _render_list_item(), _render_table_like()
 
-### Community 199 - "useWebGLRecovery.ts"
+### Community 214 - "useWebGLRecovery.ts"
 Cohesion: 0.38
 Nodes (6): probeWebGLAvailability(), isHidden(), MAX_REMOUNTS, RECOVERY_BACKOFF_MS, STABLE_RESET_MS, useWebGLRecovery()
 
-### Community 200 - "clipboard.ts"
+### Community 215 - "clipboard.ts"
 Cohesion: 0.43
 Nodes (6): ANSI_SEQUENCES, CLIPBOARD_UNSAFE_CHARS, copyLogLines(), sanitizeClipboardLog(), sanitizeClipboardText(), stripAnsiSequences()
 
-### Community 202 - "._extract_bot_instructions"
-Cohesion: 0.53
-Nodes (4): _is_container_terminated(), _is_fence_close(), _match_fence_open(), _prefix_tokens()
-
-### Community 203 - "_compute_processed_up_to"
-Cohesion: 0.33
-Nodes (3): _compute_processed_up_to(), _is_participant_turn(), _is_steering_turn()
-
-### Community 212 - "stripAnsi.ts"
+### Community 225 - "stripAnsi.ts"
 Cohesion: 0.40
 Nodes (4): annotationReplacer(), PIPELINE_ANNOTATION_RE, REDACTION_TRIGGER_KEYWORDS, stripJenkinsNoise()
 
-### Community 226 - "safeOpen.ts"
+### Community 234 - "useChat.ts"
+Cohesion: 0.60
+Nodes (4): createChatEvent(), TurnAttachment, ChatParams, useChat()
+
+### Community 242 - "safeOpen.ts"
 Cohesion: 0.83
 Nodes (3): parseHttpUrl(), safeHttpUrl(), safeOpen()
 
 ## Knowledge Gaps
-- **97 thin communities (<3 nodes) omitted from report** — run `graphify query` to explore isolated nodes.
+- **140 thin communities (<3 nodes) omitted from report** — run `graphify query` to explore isolated nodes.
 
 ## Suggested Questions
 _Questions this graph is uniquely positioned to answer:_
 
-- **Why does `BlackboardState` connect `BlackboardState` to `Brain`, `queue.py`, `SlackChannel`, `brain.py`, `is_tenancy_enforced`, `nightwatcher.py`, `archive_models.py`, `os`, `typing`, `tenant_http_helpers.py`, `ScheduleRepository`, `blackboard.py`, `dashboard_ws.py`, `archive_item.py`, `HeadhunterJira`, `main.py`, `cognitive_graph.py`, `archive_sweeper.py`, `archive_cold_tier.py`, `DashboardWSAdapter`, `EventDocument`, `.start_event_loop`, `Any`, `KargoObserver`, `logging`, `get_quota_registry`, `observations_mgmt.py`, `agent_ws_handler.py`, `ArchiveReportWriter`, `reports.py`, `ConversationTurn`, `ArchitectureEvent`, `ConversationMessage`, `._update_event_vcs_context`, `.get_graph_data`, `LiveAPIAdapter`, `handlers_lookup.py`, `update_notebook_note`, `lifespan`, `live_api_adapter.py`, `time`, `list_schedules`, `._restage_pending_signal`, `._stage_pending_signal`, `knowledge_graph_api.py`, `state/__init__.py`, `._count_pending`, `._downsample_snapshots`, `nightwatcher_tools.py`, `delete_notebook_note`, `TopologyRepository`, `resolve_d8_caller`, `jira.py`, `BrainSkillLoader`, `NightwatcherObserver`?**
-  _High betweenness centrality (0.143) - this node is a cross-community bridge._
+- **Why does `BlackboardState` connect `BlackboardState` to `dependencies.py`, `typing`, `queue.py`, `brain.py`, `ConversationTurn`, `auth.py`, `main.py`, `.clear_github_pr_feedback_cap_notified`, `Brain`, `blackboard.py`, `infer_tenant_stamp`, `.count_user_schedules`, `.get_all_gitlab_mr_shas`, `EventRepository`, `.get_handoff_reports`, `.get_or_set_github_review_response_watermark`, `.get_proposals`, `.get_shadow_interventions`, `.get_waiting_approval_events`, `.get_wakeup_sha`, `.mark_feedback_note_sent`, `archive_item.py`, `.mark_github_pr_feedback_cap_notified`, `.persist_flow_snapshot`, `.request_deep_memory_rebuild`, `.requeue_inflight`, `.set_jenkins_last_alerted_build`, `._validate_gitlab_ids`, `EventDocument`, `.stage_escalation`, `.toggle_schedule`, `.update_service_argocd_status`, `.update_service_discovery`, `ScheduleRepository`, `live_api_adapter.py`, `slack.py`, `nightwatcher.py`, `archive_relief.py`, `Service`, `Any`, `math`, `_build_active_row`, `build_obs_point_pred`, `list_shifts`, `LiveAPIAdapter`, `ArchiveReportWriter`, `archive_sweeper.py`, `NightwatcherObserver`, `archive_cold_tier.py`, `ColdLookupStatus`, `._update_event_vcs_context`, `jira.py`, `update_notebook_note`, `DashboardWSAdapter`, `attachments.py`, `BrainSkillLoader`, `list_schedules`, `._restage_pending_signal`, `._stage_pending_signal`, `FlowCollector`, `._count_pending`, `.is_github_pr_feedback_seen`, `delete_notebook_note`, `.cleanup_stale_services`, `._commit_pending_signal`, `.drain_notes`, `PulseBatch`, `.get_edge_metadata`, `HeadhunterJira`, `observers/kargo.py`?**
+  _High betweenness centrality (0.091) - this node is a cross-community bridge._
 - **Are the 104 inferred relationships involving `BlackboardState` (e.g. with `DashboardWSAdapter` and `LiveAPIAdapter`) actually correct?**
   _`BlackboardState` has 104 INFERRED edges - model-reasoned connections that need verification._
-- **Should `BlackboardState` be split into smaller, more focused modules?**
-  _Cohesion score 0.010223333772103023 - nodes in this community are weakly interconnected._
-- **Why does `ConversationTurn` connect `ConversationTurn` to `BlackboardState`, `Brain`, `queue.py`, `SlackChannel`, `brain.py`, `is_tenancy_enforced`, `os`, `typing`, `EventRepository`, `BrainLifecyclePort`, `handlers_state.py`, `dashboard_ws.py`, `blackboard.py`, `GitLabPlatform`, `handlers_planning.py`, `context_parts.py`, `DashboardWSAdapter`, `EventDocument`, `slack_approvals.py`, `.start_event_loop`, `handlers_integration.py`, `ToolContext`, `GitHubPlatform`, `LiveAPIAdapter`, `handlers_lookup.py`, `Aligner`, `live_api_adapter.py`, `_compute_processed_up_to`, `._poll_pr_feedback`, `approval_decision.py`, `handlers_dispatch.py`?**
-  _High betweenness centrality (0.067) - this node is a cross-community bridge._
+- **Should `dependencies.py` be split into smaller, more focused modules?**
+  _Cohesion score 0.021303924173974666 - nodes in this community are weakly interconnected._
+- **Why does `Brain` connect `Brain` to `dependencies.py`, `PrincipalContext`, `typing`, `agents/__init__.py`, `brain.py`, `ConversationTurn`, `BlackboardState`, `auth.py`, `main.py`, `blackboard.py`, `infer_tenant_stamp`, `._run_agent_task`, `BrainLifecyclePort`, `EventDocument`, `._process_with_llm`, `ReconcileScheduler`, `._extract_context_flags`, `slack.py`, `Any`, `.start_event_loop`, `Any`, `._resolve_llm_params`, `._format_merge_evidence`, `IdleTimeoutManager`, `utils/__init__.py`, `._detect_repetition_collapse`, `knowledge_graph.py`, `DashboardWSAdapter`, `attachments.py`, `BrainSkillLoader`, `FlowCollector`, `._cleanup_stale_events`, `ReflexSearcher`, `PulseBatch`, `JarvisPeerPort`?**
+  _High betweenness centrality (0.055) - this node is a cross-community bridge._
 - **Are the 26 inferred relationships involving `Brain` (e.g. with `DashboardWSAdapter` and `AgentSessionStore`) actually correct?**
   _`Brain` has 26 INFERRED edges - model-reasoned connections that need verification._
-- **Should `Brain` be split into smaller, more focused modules?**
-  _Cohesion score 0.021679733903540034 - nodes in this community are weakly interconnected._
-- **Why does `Brain` connect `Brain` to `BlackboardState`, `PrincipalContext`, `queue.py`, `SlackChannel`, `get_task_token_port`, `brain.py`, `is_tenancy_enforced`, `JarvisPeerPort`, `BrainLifecyclePort`, `blackboard.py`, `dashboard_ws.py`, `._extract_context_flags`, `main.py`, `IdleTimeoutManager`, `DashboardWSAdapter`, `EventDocument`, `.start_event_loop`, `KnowledgeGraphStore`, `Any`, `._resolve_llm_params`, `sanitize_untrusted_line`, `sha8_json`, `ConversationTurn`, `._detect_repetition_collapse`, `._is_rate_limit`, `FlowCollector`, `lifespan`, `._extract_bot_instructions`, `state/__init__.py`, `._enrich_graph_from_agent`, `._has_active_agent_task`, `PulseBatch`, `.get_active_subscription_count`, `.has_subscription`, `._resolve_runaway_max_chars`, `dispatch.py`, `BrainSkillLoader`, `ReflexSearcher`, `utils/__init__.py`?**
-  _High betweenness centrality (0.060) - this node is a cross-community bridge._
+- **Should `PrincipalContext` be split into smaller, more focused modules?**
+  _Cohesion score 0.03174083769633508 - nodes in this community are weakly interconnected._
+- **Why does `EventDocument` connect `EventDocument` to `typing`, `queue.py`, `brain.py`, `ConversationTurn`, `BlackboardState`, `Brain`, `blackboard.py`, `EventRepository`, `tool_gates.py`, `._run_agent_task`, `archive_item.py`, `ScheduleCreateRequest`, `copy`, `Archivist`, `._process_with_llm`, `formatter.py`, `live_api_adapter.py`, `._extract_context_flags`, `ArchiveTenantFilter`, `archive_repo_memory.py`, `Service`, `Any`, `archive_repo_pg.py`, `VcsPlatformPort`, `_build_active_row`, `archive_sweeper.py`, `._format_merge_evidence`, `archive_cold_tier.py`, `utils/__init__.py`, `._update_event_vcs_context`, `knowledge_graph.py`, `._cleanup_stale_events`, `._create_system_review_event`, `record_token_usage`?**
+  _High betweenness centrality (0.043) - this node is a cross-community bridge._
