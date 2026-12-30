@@ -101,6 +101,8 @@ offline tracking artifact.
 Bot-authored MRs with non-recoverable failures: close the MR/PR (the bot
 will recreate). Human-authored MRs: leave the MR/PR open.
 
+For formal review events on GitLab MRs and GitHub PRs (non-stale, non-duplicate closes), Headhunter's automatic close comment (`**Darwin** ({turns} turns)`) is only a concise turn-count and trace receipt kept symmetrically alongside the agent-posted formatted review comment (D-2). Brain dispatches one designated sidecar publisher (`code_reviewer` or `architect`) and never invokes `DarwinVCS` directly or dispatches a second retry. Before closing a formal review event, verify that the posted review comment includes a confirmed comment identifier (GitLab `post_mr_note` confirms note `id`, URL optional / constructible as `${mr_url}#note_${id}`; GitHub `post_pr_comment` returns `id` + `html_url`). If the publisher's single `DarwinVCS` retry -- for payload size (`>65536` chars), quick-action, or secret-pattern guard rejection (truncate `<64KB`, inline-backtick slash commands, redact/generalize example token literals -- never emit real tokens) or transient `429`/`5xx`/timeout (check existing comments first to avoid double-posting on timeout/`5xx`) -- fails or hits a hard VCS/API error (`403`, `404`, or TLS failure, with no automatic shell heredoc fallback), record the sanitized failure in closing thoughts (never claim the review was posted) and send a maintainer Slack escalation framed as a `VMER-2383` mandatory synchronous human-action/visibility block (D-4); if Slack escalation also fails, record both failures in closing thoughts.
+
 ## Temporal Reasoning
 
 Time is information. A pipeline that failed 2 minutes ago is a live incident;

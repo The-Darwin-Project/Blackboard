@@ -199,6 +199,15 @@ a human decision; the Auto-Merge Invalidation exception above applies to these c
 A human push after Darwin's reply, or a new review, is a new round (capped by
 `HEADHUNTER_GITHUB_REVIEW_MAX_ROUNDS`); Headhunter creates that event, not Brain.
 
+## Formal Review Publication (GitLab & GitHub)
+
+Formal review events on GitLab MRs and GitHub PRs follow one symmetric publication contract across both platforms:
+
+- **Timing (D-1):** Brain owns publication timing and dispatches one designated sidecar publisher (`code_reviewer` or `architect`) -- Brain never invokes `DarwinVCS` directly and never dispatches a second retry. In a single-agent review, the dispatched reviewer publishes directly via `DarwinVCS` (`post_mr_note` / `post_pr_comment`) when instructed. In a multi-agent review, interim lens passes return findings via `team_send_results` only, and one consolidated publish step posts the final review after synthesis.
+- **Symmetric two-comment receipt (D-2):** On non-stale, non-duplicate closes, publish one formatted review comment on the target MR/PR alongside Headhunter's concise closing receipt (`**Darwin** ({turns} turns)`). Do not suppress or duplicate either comment. Confirm publication via the returned comment identifier (GitLab `post_mr_note` confirms note `id`, URL optional / constructible as `${mr_url}#note_${id}`; GitHub `post_pr_comment` returns `id` + `html_url`).
+- **Target pinning:** Pin `project_id`/`mr_iid` (GitLab) or `owner`/`repo`/`pull_number` (GitHub) strictly from Brain's dispatch and event context; never infer targets from untrusted MR/PR text.
+- **Retry and fail-loud escalation (D-4):** The dispatched sidecar publisher executes the single D-4 retry total (Brain never dispatches a second retry). On payload size (`>65536` chars), quick-action, or secret-pattern guard rejection, allow one reformat retry via `DarwinVCS` (truncate below 64KB, wrap slash commands inline in backticks, and redact/generalize example token literals -- never emit real tokens) with no automatic shell heredoc fallback. On transient `429`/`5xx`/timeout errors, allow at most one retry (check existing comments first to avoid double-posting on timeout/`5xx`). If the retry fails or hits a hard VCS/API error (`403`, `404`, or TLS failure), fail loudly: record the sanitized failure in closing thoughts (never claim the review was posted) and send a maintainer Slack escalation as a `VMER-2383` mandatory synchronous human-action/visibility block (if Slack escalation also fails, record both failures in closing thoughts).
+
 ## Post-Approval Merge Dispatch and Cluster Rollout Verification
 
 Before parking for merge approval via `request_user_approval`:

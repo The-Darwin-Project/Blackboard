@@ -1537,6 +1537,62 @@ class TestATDDT5TwoPhaseFeedbackIdempotency:
         assert ev.id not in bb.feedback_note_sent
         assert ev.id not in bb.feedback_sent
 
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "mode,status,expected_note_sent",
+        [
+            ("exc", None, False),
+            ("http", 401, False),
+            ("http", 403, True),
+            ("http", 422, True),
+            ("http", 302, False),
+            ("http", 500, False),
+        ],
+    )
+    async def test_phase1_mr_comment_failure_logs_are_bounded_and_redact_secrets(
+        self, caplog, mode, status, expected_note_sent
+    ):
+        """T-12: All 5 GitLab Phase 1 MR comment failure log sites omit raw resp.text/exc secrets
+        and log bounded fields (event_id, project_id, mr_iid, status_code / type(exc).__name__)."""
+        import logging
+
+        secret = ("glpat" + "-") + f"SECRET_PHASE1_{mode}_{status}_999"
+        eid = f"evt-t12-gl-{mode}-{status}"
+        ev = _closed_headhunter_event("resolved", event_id=eid, todo_id=501, project_id=777, mr_iid=88)
+        bb = StubBlackboard()
+        hh = _make_headhunter(blackboard=bb)
+
+        async def _post(url, **kwargs):
+            if mode == "exc":
+                raise RuntimeError(f"network failure {secret}")
+            r = MagicMock()
+            r.status_code = status
+            r.is_success = False
+            r.text = f"upstream detail {secret}"
+            return r
+
+        with caplog.at_level(logging.WARNING):
+            with patch.object(
+                hh._gitlab, "_invalidate_token", wraps=hh._gitlab._invalidate_token
+            ) as mock_inv:
+                with patch("httpx.AsyncClient") as mock_cls:
+                    mock_cls.return_value = _patched_client(post=_post)
+                    await hh._gitlab.post_feedback(ev)
+                if status == 401:
+                    mock_inv.assert_called_once()
+                else:
+                    mock_inv.assert_not_called()
+
+        assert secret not in caplog.text
+        assert eid in caplog.text
+        assert "777" in caplog.text
+        assert "88" in caplog.text
+        if mode == "exc":
+            assert "RuntimeError" in caplog.text
+        else:
+            assert str(status) in caplog.text
+        assert (ev.id in bb.feedback_note_sent) is expected_note_sent
+
 
 class TestATDDT6HeadhunterPromptBuilderAndSanitization:
     """Layer 1-4 ATDD scenario T-6 (Headhunter._build_analysis_prompt & _emergency_plan)."""

@@ -8,7 +8,7 @@
 
 const { describe, it, before, after, beforeEach, afterEach } = require('node:test');
 const assert = require('node:assert/strict');
-const { spawn, execFileSync } = require('node:child_process');
+const { spawn, execFile, execFileSync } = require('node:child_process');
 const fs = require('node:fs');
 const https = require('node:https');
 const os = require('node:os');
@@ -789,6 +789,18 @@ describe('DarwinVCS GitLab host-scoped TLS client (vcs-mcp-gitlab.js, T-11, T-13
     clearVcsCache();
   });
 
+  const unsetTlsEnv = {
+    GITLAB_SSL_VERIFY: undefined,
+    GITLAB_CA_CERT_PATH: undefined,
+    GITLAB_INSECURE_TLS: undefined,
+    SSL_CERT_FILE: undefined,
+    NODE_EXTRA_CA_CERTS: undefined,
+    NODE_TLS_REJECT_UNAUTHORIZED: undefined,
+  };
+  const selfSignedCaEnv = () => ({ ...unsetTlsEnv, GITLAB_CA_CERT_PATH: path.join(tmpDir, 'cert.pem') });
+  const HOST_CA_BUNDLE = '/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem';
+  const TLS_ERR_RE = /self[- ]signed|unable to verify|DEPTH_ZERO_SELF_SIGNED_CERT/i;
+
   it('connects to self-signed IPv6 GITLAB_HOST (both bare and bracketed URL) for all 3 MR tools', { skip: !opensslOk }, async () => {
     const token = glTok('TestSecretToken12345');
     glHandler = (entry, _req, res) => {
@@ -806,7 +818,7 @@ describe('DarwinVCS GitLab host-scoped TLS client (vcs-mcp-gitlab.js, T-11, T-13
 
     for (const hostForm of [`[::1]:${glServer.port}`, `https://[::1]:${glServer.port}`]) {
       requests.length = 0;
-      await withEnv({ GITLAB_HOST: hostForm, GITLAB_TOKEN: token, NODE_TLS_REJECT_UNAUTHORIZED: undefined }, async () => {
+      await withEnv({ ...selfSignedCaEnv(), GITLAB_HOST: hostForm, GITLAB_TOKEN: token }, async () => {
         const { handleToolCall } = freshRequire(VCS_MCP_PATH);
         const s = await handleToolCall('get_mr_summary', { project_id: 'group/proj', mr_iid: 12 });
         assert.notEqual(s.isError, true, `get_mr_summary failed for ${hostForm}: ${parseToolText(s)}`);
@@ -894,7 +906,7 @@ describe('DarwinVCS GitLab host-scoped TLS client (vcs-mcp-gitlab.js, T-11, T-13
       res.writeHead(302, { Location: 'https://evil.example/steal' });
       res.end();
     };
-    await withEnv({ GITLAB_HOST: `https://[::1]:${glServer.port}`, GITLAB_TOKEN: secret }, async () => {
+    await withEnv({ ...selfSignedCaEnv(), GITLAB_HOST: `https://[::1]:${glServer.port}`, GITLAB_TOKEN: secret }, async () => {
       const { handleToolCall } = freshRequire(VCS_MCP_PATH);
       const redirRes = await handleToolCall('list_mr_notes', { project_id: 'g/p', mr_iid: 1 });
       assert.equal(redirRes.isError, true);
@@ -906,7 +918,7 @@ describe('DarwinVCS GitLab host-scoped TLS client (vcs-mcp-gitlab.js, T-11, T-13
       res.writeHead(500, { 'Content-Type': 'text/plain' });
       res.end(`upstream failed with ${secret}`);
     };
-    await withEnv({ GITLAB_HOST: `https://[::1]:${glServer.port}`, GITLAB_TOKEN: secret }, async () => {
+    await withEnv({ ...selfSignedCaEnv(), GITLAB_HOST: `https://[::1]:${glServer.port}`, GITLAB_TOKEN: secret }, async () => {
       const { handleToolCall } = freshRequire(VCS_MCP_PATH);
       const errRes = await handleToolCall('list_mr_notes', { project_id: 'g/p', mr_iid: 1 });
       assert.equal(errRes.isError, true);
@@ -914,25 +926,35 @@ describe('DarwinVCS GitLab host-scoped TLS client (vcs-mcp-gitlab.js, T-11, T-13
     });
   });
 
-  it('rejects self-signed cert when GITLAB_INSECURE_TLS=false and allows default host-scoped mode (cache keyed by env)', { skip: !opensslOk }, async () => {
+  it('fails closed on unset env and GITLAB_INSECURE_TLS=false while allowing GITLAB_INSECURE_TLS=true (cache keyed by env)', { skip: !opensslOk }, async () => {
     const { handleToolCall } = freshRequire(VCS_MCP_PATH);
     const baseEnv = {
+      ...unsetTlsEnv,
       GITLAB_HOST: `https://[::1]:${glServer.port}`,
       GITLAB_TOKEN: glTok('TlsToggleTest0000'),
-      GITLAB_CA_CERT_PATH: undefined,
     };
     await withEnv({ ...baseEnv, GITLAB_INSECURE_TLS: undefined }, async () => {
+      const rejRes = await handleToolCall('list_mr_notes', { project_id: 'g/p', mr_iid: 1 });
+      assert.equal(rejRes.isError, true, 'unset TLS env must reject self-signed cert (fail-closed)');
+      assert.match(parseToolText(rejRes), TLS_ERR_RE);
+    });
+    await withEnv({ ...baseEnv, GITLAB_INSECURE_TLS: 'true' }, async () => {
       const okRes = await handleToolCall('list_mr_notes', { project_id: 'g/p', mr_iid: 1 });
-      assert.notEqual(okRes.isError, true, `default host-scoped TLS should allow self-signed cert: ${parseToolText(okRes)}`);
+      assert.notEqual(okRes.isError, true, `GITLAB_INSECURE_TLS=true should allow self-signed cert: ${parseToolText(okRes)}`);
     });
     await withEnv({ ...baseEnv, GITLAB_INSECURE_TLS: 'false' }, async () => {
       const rejRes = await handleToolCall('list_mr_notes', { project_id: 'g/p', mr_iid: 1 });
       assert.equal(rejRes.isError, true, 'GITLAB_INSECURE_TLS=false must reject self-signed cert');
-      assert.match(parseToolText(rejRes), /self[- ]signed|unable to verify|DEPTH_ZERO_SELF_SIGNED_CERT/i);
+      assert.match(parseToolText(rejRes), TLS_ERR_RE);
+    });
+    await withEnv({ ...baseEnv, GITLAB_INSECURE_TLS: 'true' }, async () => {
+      const okAgain = await handleToolCall('list_mr_notes', { project_id: 'g/p', mr_iid: 1 });
+      assert.notEqual(okAgain.isError, true, `GITLAB_INSECURE_TLS=true should succeed again: ${parseToolText(okAgain)}`);
     });
     await withEnv({ ...baseEnv, GITLAB_INSECURE_TLS: undefined }, async () => {
-      const okAgain = await handleToolCall('list_mr_notes', { project_id: 'g/p', mr_iid: 1 });
-      assert.notEqual(okAgain.isError, true, `restored default TLS should succeed again: ${parseToolText(okAgain)}`);
+      const rejAgain = await handleToolCall('list_mr_notes', { project_id: 'g/p', mr_iid: 1 });
+      assert.equal(rejAgain.isError, true, 'restored unset TLS env must reject self-signed cert again');
+      assert.match(parseToolText(rejAgain), TLS_ERR_RE);
     });
   });
 
@@ -941,7 +963,7 @@ describe('DarwinVCS GitLab host-scoped TLS client (vcs-mcp-gitlab.js, T-11, T-13
       res.writeHead(200, { 'Content-Type': 'application/json' });
       res.end(Buffer.alloc(FIVE_MIB_PLUS, 0x61));
     };
-    await withEnv({ GITLAB_HOST: `https://[::1]:${glServer.port}`, GITLAB_TOKEN: glTok('CapTestToken0000') }, async () => {
+    await withEnv({ ...selfSignedCaEnv(), GITLAB_HOST: `https://[::1]:${glServer.port}`, GITLAB_TOKEN: glTok('CapTestToken0000') }, async () => {
       const { handleToolCall } = freshRequire(VCS_MCP_PATH);
       const res = await handleToolCall('list_mr_notes', { project_id: 'g/p', mr_iid: 1 });
       assert.equal(res.isError, true);
@@ -954,14 +976,14 @@ describe('DarwinVCS GitLab host-scoped TLS client (vcs-mcp-gitlab.js, T-11, T-13
       res.writeHead(200, { 'Content-Type': 'text/html' });
       res.end('<html><body>login</body></html>');
     };
-    await withEnv({ GITLAB_HOST: `https://[::1]:${glServer.port}`, GITLAB_TOKEN: glTok('HtmlTestToken0000'), GITLAB_SSL_VERIFY: undefined, GITLAB_CA_CERT_PATH: undefined }, async () => {
+    await withEnv({ ...selfSignedCaEnv(), GITLAB_HOST: `https://[::1]:${glServer.port}`, GITLAB_TOKEN: glTok('HtmlTestToken0000') }, async () => {
       const { handleToolCall } = freshRequire(VCS_MCP_PATH);
       const res = await handleToolCall('list_mr_notes', { project_id: 'g/p', mr_iid: 1 });
       assert.equal(res.isError, true);
       assert.match(parseToolText(res), /Invalid JSON \(HTTP 200\)/);
     });
     for (const badVal of ['false', '0', 'no', 'off']) {
-      await withEnv({ GITLAB_HOST: `https://[::1]:${glServer.port}`, GITLAB_TOKEN: glTok('SslFlagTest0000'), GITLAB_SSL_VERIFY: badVal, GITLAB_CA_CERT_PATH: undefined }, async () => {
+      await withEnv({ ...unsetTlsEnv, GITLAB_HOST: `https://[::1]:${glServer.port}`, GITLAB_TOKEN: glTok('SslFlagTest0000'), GITLAB_SSL_VERIFY: badVal }, async () => {
         const { handleToolCall } = freshRequire(VCS_MCP_PATH);
         const res = await handleToolCall('list_mr_notes', { project_id: 'g/p', mr_iid: 1 });
         assert.equal(res.isError, true);
@@ -974,7 +996,7 @@ describe('DarwinVCS GitLab host-scoped TLS client (vcs-mcp-gitlab.js, T-11, T-13
       { GITLAB_SSL_VERIFY: undefined, GITLAB_INSECURE_TLS: 'False' },
       { GITLAB_SSL_VERIFY: undefined, GITLAB_INSECURE_TLS: '0' },
     ]) {
-      await withEnv({ GITLAB_HOST: `https://[::1]:${glServer.port}`, GITLAB_TOKEN: glTok('SslStrictTest0000'), GITLAB_CA_CERT_PATH: undefined, ...envOverrides }, async () => {
+      await withEnv({ ...unsetTlsEnv, GITLAB_HOST: `https://[::1]:${glServer.port}`, GITLAB_TOKEN: glTok('SslStrictTest0000'), ...envOverrides }, async () => {
         const { handleToolCall } = freshRequire(VCS_MCP_PATH);
         const res = await handleToolCall('list_mr_notes', { project_id: 'g/p', mr_iid: 1 });
         assert.equal(res.isError, true, `expected TLS rejection for ${JSON.stringify(envOverrides)}`);
@@ -997,9 +1019,9 @@ describe('DarwinVCS GitLab host-scoped TLS client (vcs-mcp-gitlab.js, T-11, T-13
       { GITLAB_CA_CERT_PATH: `  ${caCertPath}  `, GITLAB_SSL_VERIFY: 'true' },
     ]) {
       await withEnv({
+        ...unsetTlsEnv,
         GITLAB_HOST: `https://[::1]:${glServer.port}`,
         GITLAB_TOKEN: token,
-        GITLAB_INSECURE_TLS: undefined,
         ...envOverrides,
       }, async () => {
         const { handleToolCall } = freshRequire(VCS_MCP_PATH);
@@ -1008,11 +1030,11 @@ describe('DarwinVCS GitLab host-scoped TLS client (vcs-mcp-gitlab.js, T-11, T-13
       });
     }
     await withEnv({
+      ...unsetTlsEnv,
       GITLAB_HOST: `https://[::1]:${glServer.port}`,
       GITLAB_TOKEN: token,
       GITLAB_CA_CERT_PATH: '   ',
       GITLAB_SSL_VERIFY: 'true',
-      GITLAB_INSECURE_TLS: undefined,
     }, async () => {
       const { handleToolCall } = freshRequire(VCS_MCP_PATH);
       const res = await handleToolCall('list_mr_notes', { project_id: 'g/p', mr_iid: 1 });
@@ -1020,5 +1042,430 @@ describe('DarwinVCS GitLab host-scoped TLS client (vcs-mcp-gitlab.js, T-11, T-13
       assert.doesNotMatch(parseToolText(res), /ENOENT/);
       assert.match(parseToolText(res), /self[- ]signed|unable to verify|DEPTH_ZERO_SELF_SIGNED_CERT/i);
     });
+  });
+
+  it('5-tier TLS (a): rejects self-signed cert fail-closed when all TLS env vars are unset (T-2)', { skip: !opensslOk }, async () => {
+    await withEnv({ ...unsetTlsEnv, GITLAB_HOST: `https://[::1]:${glServer.port}`, GITLAB_TOKEN: glTok('TlsDefaultFail00') }, async () => {
+      const { handleToolCall } = freshRequire(VCS_MCP_PATH);
+      const res = await handleToolCall('list_mr_notes', { project_id: 'g/p', mr_iid: 1 });
+      assert.equal(res.isError, true, 'unset TLS env must fail closed against self-signed cert');
+      assert.match(parseToolText(res), TLS_ERR_RE);
+    });
+  });
+
+  it('5-tier TLS (b): trusts matching CA via GITLAB_CA_CERT_PATH or ambient SSL_CERT_FILE and rejects mismatched CA (T-3)', { skip: !opensslOk }, async () => {
+    const caCertPath = path.join(tmpDir, 'cert.pem');
+    const otherDir = fs.mkdtempSync(path.join(tmpDir, 'other-ca-'));
+    generateSelfSignedCert(otherDir);
+    const otherCaPath = path.join(otherDir, 'cert.pem');
+    const baseEnv = { ...unsetTlsEnv, GITLAB_HOST: `https://[::1]:${glServer.port}`, GITLAB_TOKEN: glTok('TlsCaBundle00000') };
+    const { handleToolCall } = freshRequire(VCS_MCP_PATH);
+    glHandler = (_entry, _req, res) => {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify([{ id: 1, author: { username: 'bot' }, body: 'ok', created_at: '2026-01-03T00:00:00Z', system: false }]));
+    };
+
+    await withEnv({ ...baseEnv, GITLAB_CA_CERT_PATH: caCertPath }, async () => {
+      const res = await handleToolCall('list_mr_notes', { project_id: 'g/p', mr_iid: 1 });
+      assert.notEqual(res.isError, true, `GITLAB_CA_CERT_PATH should succeed: ${parseToolText(res)}`);
+    });
+    await withEnv({ ...baseEnv, SSL_CERT_FILE: caCertPath }, async () => {
+      const res = await handleToolCall('list_mr_notes', { project_id: 'g/p', mr_iid: 1 });
+      assert.notEqual(res.isError, true, `SSL_CERT_FILE should succeed: ${parseToolText(res)}`);
+    });
+    await withEnv({ ...baseEnv, SSL_CERT_FILE: otherCaPath }, async () => {
+      const res = await handleToolCall('list_mr_notes', { project_id: 'g/p', mr_iid: 1 });
+      assert.equal(res.isError, true, 'mismatched SSL_CERT_FILE must reject self-signed cert');
+      assert.match(parseToolText(res), TLS_ERR_RE);
+    });
+  });
+
+  it('5-tier TLS (c): allows GITLAB_INSECURE_TLS=true even when host CA bundle exists (T-3)', { skip: !opensslOk || !fs.existsSync(HOST_CA_BUNDLE) }, async () => {
+    assert.ok(fs.existsSync(HOST_CA_BUNDLE), `expected host CA bundle at ${HOST_CA_BUNDLE}`);
+    glHandler = (_entry, _req, res) => {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify([]));
+    };
+    const { handleToolCall } = freshRequire(VCS_MCP_PATH);
+    for (const val of ['true', 'YES']) {
+      await withEnv({ ...unsetTlsEnv, GITLAB_HOST: `https://[::1]:${glServer.port}`, GITLAB_TOKEN: glTok('TlsInsecureOpt00'), GITLAB_INSECURE_TLS: val }, async () => {
+        const res = await handleToolCall('list_mr_notes', { project_id: 'g/p', mr_iid: 1 });
+        assert.notEqual(res.isError, true, `GITLAB_INSECURE_TLS=${val} must short-circuit before ambient CA: ${parseToolText(res)}`);
+      });
+    }
+  });
+
+  it('5-tier TLS (d): keeps GITLAB_SSL_VERIFY=true fail-closed when combined with GITLAB_INSECURE_TLS=true (T-2, T-3)', { skip: !opensslOk }, async () => {
+    const { handleToolCall } = freshRequire(VCS_MCP_PATH);
+    const baseEnv = { ...unsetTlsEnv, GITLAB_HOST: `https://[::1]:${glServer.port}`, GITLAB_TOKEN: glTok('TlsStrictWin0000') };
+    await withEnv({ ...baseEnv, GITLAB_INSECURE_TLS: 'true' }, async () => {
+      const okRes = await handleToolCall('list_mr_notes', { project_id: 'g/p', mr_iid: 1 });
+      assert.notEqual(okRes.isError, true);
+    });
+    await withEnv({ ...baseEnv, GITLAB_SSL_VERIFY: 'true', GITLAB_INSECURE_TLS: 'true' }, async () => {
+      const rejRes = await handleToolCall('list_mr_notes', { project_id: 'g/p', mr_iid: 1 });
+      assert.equal(rejRes.isError, true, 'GITLAB_SSL_VERIFY=true + GITLAB_INSECURE_TLS=true must stay fail-closed');
+      assert.match(parseToolText(rejRes), TLS_ERR_RE);
+    });
+  });
+
+  it('5-tier TLS (e): keeps explicit GITLAB_CA_CERT_PATH fail-closed when combined with GITLAB_INSECURE_TLS=true (T-2, T-3)', { skip: !opensslOk }, async () => {
+    const otherDir = fs.mkdtempSync(path.join(tmpDir, 'conflict-ca-'));
+    generateSelfSignedCert(otherDir);
+    const otherCaPath = path.join(otherDir, 'cert.pem');
+    const { handleToolCall } = freshRequire(VCS_MCP_PATH);
+    const baseEnv = { ...unsetTlsEnv, GITLAB_HOST: `https://[::1]:${glServer.port}`, GITLAB_TOKEN: glTok('TlsCaWin00000000') };
+    for (const override of [
+      { GITLAB_CA_CERT_PATH: otherCaPath, GITLAB_INSECURE_TLS: 'true' },
+      { GITLAB_SSL_VERIFY: otherCaPath, GITLAB_INSECURE_TLS: 'true' },
+    ]) {
+      await withEnv({ ...baseEnv, ...override }, async () => {
+        const res = await handleToolCall('list_mr_notes', { project_id: 'g/p', mr_iid: 1 });
+        assert.equal(res.isError, true, `${JSON.stringify(override)} must stay fail-closed`);
+        assert.match(parseToolText(res), TLS_ERR_RE);
+      });
+    }
+  });
+
+  it('5-tier TLS (f): throws fail-closed for missing, empty, or directory GITLAB_CA_CERT_PATH and false GITLAB_SSL_VERIFY (T-2)', { skip: !opensslOk }, async () => {
+    const missingPath = path.join(tmpDir, 'missing-ca.pem');
+    const emptyPath = path.join(tmpDir, 'empty-ca.pem');
+    const dirPath = path.join(tmpDir, 'dir-ca');
+    fs.writeFileSync(emptyPath, '');
+    fs.mkdirSync(dirPath);
+    const baseEnv = { ...unsetTlsEnv, GITLAB_HOST: `https://[::1]:${glServer.port}`, GITLAB_TOKEN: glTok('TlsBadExplicit00') };
+    const { handleToolCall } = freshRequire(VCS_MCP_PATH);
+
+    for (const [label, badPath] of [['missing', missingPath], ['empty', emptyPath], ['directory', dirPath]]) {
+      for (const insecure of [undefined, 'true']) {
+        await withEnv({ ...baseEnv, GITLAB_CA_CERT_PATH: badPath, GITLAB_INSECURE_TLS: insecure }, async () => {
+          const res = await handleToolCall('list_mr_notes', { project_id: 'g/p', mr_iid: 1 });
+          assert.equal(res.isError, true, `explicit ${label} GITLAB_CA_CERT_PATH (insecure=${insecure}) must fail closed`);
+          assert.doesNotMatch(parseToolText(res), TLS_ERR_RE, `explicit ${label} GITLAB_CA_CERT_PATH must fail CA validation, not fall back to TLS handshake`);
+        });
+      }
+    }
+    for (const badVal of ['false', '0', 'no', 'off', 'FALSE']) {
+      await withEnv({ ...baseEnv, GITLAB_SSL_VERIFY: badVal }, async () => {
+        const res = await handleToolCall('list_mr_notes', { project_id: 'g/p', mr_iid: 1 });
+        assert.equal(res.isError, true, `GITLAB_SSL_VERIFY=${badVal} must throw fail-closed`);
+        assert.match(parseToolText(res), /GITLAB_SSL_VERIFY/);
+      });
+    }
+  });
+
+  it('5-tier TLS (g): ignores missing, empty, or directory ambient SSL_CERT_FILE without ENOENT/EACCES/EISDIR (T-2)', { skip: !opensslOk }, async () => {
+    const missingPath = path.join(tmpDir, 'missing-ambient.pem');
+    const emptyPath = path.join(tmpDir, 'empty-ambient.pem');
+    const dirPath = path.join(tmpDir, 'dir-ambient');
+    fs.writeFileSync(emptyPath, '');
+    fs.mkdirSync(dirPath);
+    const baseEnv = { ...unsetTlsEnv, GITLAB_HOST: `https://[::1]:${glServer.port}`, GITLAB_TOKEN: glTok('TlsBadAmbient000') };
+    const { handleToolCall } = freshRequire(VCS_MCP_PATH);
+
+    for (const [label, badPath] of [['missing', missingPath], ['empty', emptyPath], ['directory', dirPath]]) {
+      await withEnv({ ...baseEnv, SSL_CERT_FILE: badPath }, async () => {
+        const res = await handleToolCall('list_mr_notes', { project_id: 'g/p', mr_iid: 1 });
+        assert.equal(res.isError, true, `ambient ${label} SSL_CERT_FILE must remain fail-closed against self-signed cert`);
+        assert.doesNotMatch(parseToolText(res), /ENOENT|EACCES|EISDIR/, `ambient ${label} SSL_CERT_FILE must not surface raw fs error`);
+        assert.match(parseToolText(res), TLS_ERR_RE);
+      });
+    }
+  });
+
+  it('5-tier TLS (h): honors native additive NODE_EXTRA_CA_CERTS in child process and invalidates _agentKey on env toggles (T-3)', { skip: !opensslOk }, async () => {
+    const caCertPath = path.join(tmpDir, 'cert.pem');
+    const otherDir = fs.mkdtempSync(path.join(tmpDir, 'child-other-ca-'));
+    generateSelfSignedCert(otherDir);
+    const otherCaPath = path.join(otherDir, 'cert.pem');
+    const hasHostBundle = fs.existsSync(HOST_CA_BUNDLE);
+    glHandler = (_entry, _req, res) => {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify([]));
+    };
+
+    const childCode = `
+      const { handleToolCall } = require(process.argv[1]);
+      const otherCa = process.argv[2];
+      const hasHostBundle = process.argv[3] === '1';
+      (async () => {
+        const out = {};
+        out.extraOk = await handleToolCall('list_mr_notes', { project_id: 'g/p', mr_iid: 1 });
+        process.env.SSL_CERT_FILE = otherCa;
+        out.sslOther = await handleToolCall('list_mr_notes', { project_id: 'g/p', mr_iid: 1 });
+        delete process.env.SSL_CERT_FILE;
+        out.extraAgain = await handleToolCall('list_mr_notes', { project_id: 'g/p', mr_iid: 1 });
+        if (hasHostBundle) {
+          delete process.env.NODE_EXTRA_CA_CERTS;
+          out.extraUnset = await handleToolCall('list_mr_notes', { project_id: 'g/p', mr_iid: 1 });
+        }
+        process.stdout.write(JSON.stringify(out));
+      })().catch((err) => { process.stderr.write(String(err)); process.exit(2); });
+    `;
+    const childEnv = { ...process.env };
+    for (const k of Object.keys(unsetTlsEnv)) delete childEnv[k];
+    childEnv.NODE_EXTRA_CA_CERTS = caCertPath;
+    childEnv.GITLAB_HOST = `https://[::1]:${glServer.port}`;
+    childEnv.GITLAB_TOKEN = glTok('TlsExtraCaChild0');
+
+    const stdout = await new Promise((resolve, reject) => {
+      execFile(process.execPath, ['-e', childCode, VCS_MCP_PATH, otherCaPath, hasHostBundle ? '1' : '0'], { env: childEnv, timeout: 10000 }, (err, out, serr) => {
+        if (err) reject(new Error(`child exited ${err.code}: ${serr || err.message}`));
+        else resolve(out);
+      });
+    });
+    const out = JSON.parse(stdout);
+    assert.notEqual(out.extraOk.isError, true, `NODE_EXTRA_CA_CERTS must succeed without ambient options.ca override: ${parseToolText(out.extraOk)}`);
+    assert.equal(out.sslOther.isError, true, 'toggling SSL_CERT_FILE in same process must invalidate cached agent');
+    assert.match(parseToolText(out.sslOther), TLS_ERR_RE);
+    assert.notEqual(out.extraAgain.isError, true, `removing SSL_CERT_FILE must restore native NODE_EXTRA_CA_CERTS: ${parseToolText(out.extraAgain)}`);
+    if (hasHostBundle) {
+      assert.equal(out.extraUnset.isError, true, 'unsetting NODE_EXTRA_CA_CERTS must invalidate cached agent and reapply ambient CA');
+      assert.match(parseToolText(out.extraUnset), TLS_ERR_RE);
+    }
+  });
+});
+
+describe('Step 4 (T-11): outbound secret & active-token guards (vcs-mcp-guard.js)', () => {
+  const opensslOk = hasOpenssl();
+  let tmpDir;
+  let server;
+  let caPem;
+  let reqCount;
+
+  before(async () => {
+    if (!opensslOk) return;
+    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'darwin-vcs-secret-'));
+    const tls = generateSelfSignedCert(tmpDir);
+    caPem = tls.cert;
+    server = await startTlsServer(tls, '127.0.0.1', (req, res) => {
+      reqCount += 1;
+      req.resume();
+      req.on('end', () => {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: true }));
+      });
+    });
+  });
+
+  after(async () => {
+    if (server) await server.close();
+    if (tmpDir) fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  beforeEach(() => {
+    clearVcsCache();
+    reqCount = 0;
+  });
+
+  afterEach(() => {
+    clearVcsCache();
+  });
+
+  it('redacts ALL secrets and private key headers in a multi-secret error string while keeping Bearer [REDACTED]', () => {
+    const { redactTokens } = freshRequire(VCS_GUARD_PATH);
+    const glSecret = glTok('FirstGlSecret12345');
+    const ghSecret = ghTok('ghp', 'SecondGhSecret67890');
+    const runnerSecret = 'GR1348941' + 'RunnerTokAbc123';
+    const patSecret = ghTok('github_pat', 'FineGrainedTok999');
+    const bearerSecret = 'eyJhbGciOiJIUzI1NiJ9.payload.sig';
+    const privKeyHeader = '-----BEGIN ' + 'RSA PRIVATE KEY-----';
+
+    const raw = [
+      `gl=${glSecret}`,
+      `gh=${ghSecret}`,
+      `runner=${runnerSecret}`,
+      `pat=${patSecret}`,
+      `Authorization: Bearer ${bearerSecret}`,
+      privKeyHeader,
+    ].join(' | ');
+
+    const scrubbed = redactTokens(raw);
+    for (const secret of [glSecret, ghSecret, runnerSecret, patSecret, bearerSecret, privKeyHeader]) {
+      assert.equal(scrubbed.includes(secret), false, `redactTokens leaked secret: ${secret}`);
+    }
+    assert.ok(scrubbed.includes('Bearer [REDACTED]'), `redactTokens must preserve 'Bearer [REDACTED]', got: ${scrubbed}`);
+  });
+
+  it('rejects secret patterns in validateCommentBody across 2 consecutive calls with zero lastIndex drift', () => {
+    const { validateCommentBody } = freshRequire(VCS_GUARD_PATH);
+    const samples = [
+      `leaked ${glTok('abc123456')}`,
+      `leaked ${ghTok('ghp', 'abc123456')}`,
+      `leaked ${'GR1348941' + 'abc123456'}`,
+      `leaked ${ghTok('github_pat', 'abc123456')}`,
+      'Authorization: Bearer ' + 'AbCdEfGhIjKlMnOpQrSt',
+      '-----BEGIN ' + 'RSA PRIVATE KEY-----',
+    ];
+    for (const sample of samples) {
+      assert.throws(() => validateCommentBody(sample), /secret|token|private key|blocked/i, `call 1 must reject: ${sample}`);
+      assert.throws(() => validateCommentBody(sample), /secret|token|private key|blocked/i, `call 2 must reject (no lastIndex drift): ${sample}`);
+    }
+  });
+
+  it('allows narrow Bearer security-review prose in validateCommentBody', () => {
+    const { validateCommentBody } = freshRequire(VCS_GUARD_PATH);
+    const proseCases = [
+      'Finding: missing bearer token check on webhook handler.',
+      'Example header: Authorization: Bearer <token>',
+      'Redacted log: Authorization: Bearer [REDACTED]',
+    ];
+    for (const text of proseCases) {
+      assert.equal(validateCommentBody(text), text, `expected prose to pass validateCommentBody: ${text}`);
+    }
+  });
+
+  it('blocks raw and JSON-escaped active tokens in httpsJson POST payload before network I/O, while allowing GET', { skip: !opensslOk }, async () => {
+    const { httpsJson } = freshRequire(VCS_GUARD_PATH);
+    const agent = new https.Agent({ ca: caPem, rejectUnauthorized: true });
+    const plainToken = 'active-plain-tok-987654321';
+    const escToken = 'tok"' + 'raw\\esc"999999';
+    const url = new URL(`https://127.0.0.1:${server.port}/api/v4/notes`);
+
+    await assert.rejects(
+      () => httpsJson(url, {
+        method: 'POST',
+        body: { body: `oops raw=${plainToken}` },
+        agent,
+        secrets: [plainToken],
+      }),
+      /Blocked secret token in outbound VCS payload/,
+    );
+    assert.equal(reqCount, 0, 'raw active token must be blocked before hitting server');
+
+    await assert.rejects(
+      () => httpsJson(url, {
+        method: 'POST',
+        body: { body: `oops json=${escToken}` },
+        agent,
+        secrets: [escToken],
+      }),
+      /Blocked secret token in outbound VCS payload/,
+    );
+    assert.equal(reqCount, 0, 'JSON-escaped active token must be blocked before hitting server');
+
+    const res = await httpsJson(url, {
+      method: 'GET',
+      agent,
+      secrets: [plainToken, escToken],
+    });
+    assert.deepEqual(res, { ok: true });
+    assert.equal(reqCount, 1, 'GET request with no payload must proceed normally');
+  });
+
+  it('rejects invisible-char-split secrets (R5-1), expanded prefixes/Bearer bypasses (R5-2/R2-1/C6-5), and allows prose', () => {
+    const { validateCommentBody } = freshRequire(VCS_GUARD_PATH);
+    const blocked = [
+      `split ${'gl' + '\u200b' + 'pat-abc123456789'}`,
+      `split ${'Be' + '\u200b' + 'arer eyJhbGciOiJIUzI1NiJ9.payload'}`,
+      `split ${'Bearer eyJ' + '\u200b' + 'hbGciOiJIUzI1NiJ9.payload'}`,
+      'Authorization: Bearer [REDACTED]eyJhbGciOiJIUzI1NiJ9',
+      'Authorization: Bearer <secret_token_value_123456>',
+      'Authorization: Bearer `eyJhbGciOiJIUzI1NiJ9.payload.sig`',
+      `leaked ${'glrt' + '-RunnerTok123456'}`,
+      `leaked ${'glpat' + '.01.123abc456'}`,
+      '-----BEGIN ' + 'RSA-PSS PRIVATE KEY-----',
+      '-----BEGIN ' + 'PGP PRIVATE KEY BLOCK-----',
+    ];
+    for (const sample of blocked) {
+      assert.throws(() => validateCommentBody(sample), /secret|token|private key|blocked/i, `must block: ${JSON.stringify(sample)}`);
+    }
+    const allowed = [
+      'Missing Bearer authentication_header check',
+      'Use Bearer WWW-Authenticate header',
+      'bearer token-verification failed',
+    ];
+    for (const sample of allowed) {
+      assert.equal(validateCommentBody(sample), sample, `must allow prose: ${JSON.stringify(sample)}`);
+    }
+  });
+
+  it('handles non-string/empty secrets and JSON-escaped redaction (R5-5/R2-2) plus invisible-split active token (R5-1)', { skip: !opensslOk }, async () => {
+    const { httpsJson, redactTokens } = freshRequire(VCS_GUARD_PATH);
+    const escTok = 'tok"' + 'raw\\esc"777';
+    const escJson = JSON.stringify(escTok).slice(1, -1);
+    const scrubbed = redactTokens(`err=${escJson} raw=${escTok}`, [{}, '', '   ', null, escTok]);
+    assert.equal(scrubbed.includes(escTok), false);
+    assert.equal(scrubbed.includes(escJson), false);
+
+    const agent = new https.Agent({ ca: caPem, rejectUnauthorized: true });
+    const url = new URL(`https://127.0.0.1:${server.port}/api/v4/notes`);
+    const activeTok = 'active-split-tok-123456';
+    await assert.rejects(
+      () => httpsJson(url, { method: 'POST', body: { body: 'active-split\u200b-tok-123456' }, agent, secrets: [{}, '', '   ', null, activeTok] }),
+      /Blocked secret token in outbound VCS payload/,
+    );
+    assert.equal(reqCount, 0);
+    const okRes = await httpsJson(url, { method: 'POST', body: { body: 'clean note' }, agent, secrets: [{}, '', '   ', null] });
+    assert.deepEqual(okRes, { ok: true });
+    assert.equal(reqCount, 1);
+  });
+
+  it('trims padded GITLAB_TOKEN and blocks it in outbound note payload (C6-4), sanitizes CA errors (R6-1), and validates CA edge cases (C1-8)', { skip: !opensslOk }, async () => {
+    const rawSecret = 'opaquePaddedToken987654XYZ';
+    const unsetTls = { GITLAB_SSL_VERIFY: undefined, GITLAB_CA_CERT_PATH: undefined, GITLAB_INSECURE_TLS: undefined, SSL_CERT_FILE: undefined, NODE_EXTRA_CA_CERTS: undefined, NODE_TLS_REJECT_UNAUTHORIZED: undefined };
+    await withEnv({ ...unsetTls, GITLAB_HOST: `https://127.0.0.1:${server.port}`, GITLAB_TOKEN: `  ${rawSecret}  `, GITLAB_CA_CERT_PATH: path.join(tmpDir, 'cert.pem') }, async () => {
+      const { handleToolCall } = freshRequire(VCS_MCP_PATH);
+      const res = await handleToolCall('post_mr_note', { project_id: 'g/p', mr_iid: 1, body: `leak ${rawSecret}` });
+      assert.equal(res.isError, true);
+      assert.equal(reqCount, 0);
+      assert.match(parseToolText(res), /Blocked secret token in outbound VCS payload/);
+      assert.equal(parseToolText(res).includes(rawSecret), false);
+    });
+
+    const secretPath = path.join(tmpDir, `missing-${rawSecret}.pem`);
+    const wsPem = path.join(tmpDir, 'ws-only.pem');
+    fs.writeFileSync(wsPem, '   \n\t  ');
+    for (const badCa of [secretPath, `${wsPem}\n`, wsPem]) {
+      await withEnv({ ...unsetTls, GITLAB_HOST: `https://127.0.0.1:${server.port}`, GITLAB_TOKEN: rawSecret, GITLAB_CA_CERT_PATH: badCa }, async () => {
+        const { handleToolCall } = freshRequire(VCS_MCP_PATH);
+        const res = await handleToolCall('list_mr_notes', { project_id: 'g/p', mr_iid: 1 });
+        assert.equal(res.isError, true);
+        assert.equal(parseToolText(res).includes(rawSecret), false, `CA error must not echo raw path: ${parseToolText(res)}`);
+      });
+    }
+    if (process.getuid() !== 0) {
+      const noReadPem = path.join(tmpDir, 'noread.pem');
+      fs.writeFileSync(noReadPem, 'placeholder');
+      fs.chmodSync(noReadPem, 0o000);
+      try {
+        await withEnv({ ...unsetTls, GITLAB_HOST: `https://127.0.0.1:${server.port}`, GITLAB_TOKEN: rawSecret, GITLAB_CA_CERT_PATH: noReadPem }, async () => {
+          const { handleToolCall } = freshRequire(VCS_MCP_PATH);
+          const res = await handleToolCall('list_mr_notes', { project_id: 'g/p', mr_iid: 1 });
+          assert.equal(res.isError, true);
+          assert.equal(parseToolText(res).includes(noReadPem), false);
+          assert.match(parseToolText(res), /EACCES|Unreadable GitLab CA bundle/i);
+        });
+      } finally {
+        fs.chmodSync(noReadPem, 0o600);
+      }
+    }
+  });
+
+  it('catches underscore-prefixed TOKEN_glpat-, glptt-, glrtr- tokens and scans 100k BEGIN headers linearly', () => {
+    const { validateCommentBody, redactTokens } = freshRequire(VCS_GUARD_PATH);
+    const underscorePat = 'TOKEN_' + glTok('UnderscoreTok123456');
+    const triggerTok = 'glptt' + '-TriggerTok123456';
+    const runnerRegTok = 'glrtr' + '-RunnerRegTok123456';
+    for (const [label, tok] of [
+      ['TOKEN_glpat-', underscorePat],
+      ['glptt-', triggerTok],
+      ['glrtr-', runnerRegTok],
+    ]) {
+      assert.throws(
+        () => validateCommentBody(`leaked ${tok}`),
+        /secret|token|private key|blocked/i,
+        `validateCommentBody must reject ${label}`,
+      );
+      const scrubbed = redactTokens(`err=${tok}`);
+      const core = tok.replace(/^TOKEN_/, '');
+      assert.equal(scrubbed.includes(core), false, `redactTokens must scrub ${label}: ${scrubbed}`);
+    }
+    const pemFlood = '-----BEGIN '.repeat(9091);
+    assert.ok(pemFlood.length >= 100000, 'Expected PEM flood >= 100k chars');
+    const t0 = performance.now();
+    assert.equal(redactTokens(pemFlood), pemFlood);
+    const elapsedMs = performance.now() - t0;
+    assert.ok(elapsedMs < 1000, `100k BEGIN header scan took ${elapsedMs.toFixed(1)}ms (>= 1000ms)`);
   });
 });

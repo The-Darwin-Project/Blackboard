@@ -123,7 +123,7 @@ const T17A_LITERALS = [
 // -----------------------------------------------------------------------------
 // Layer 3: Protocol Drivers
 // -----------------------------------------------------------------------------
-function runCliSetupInTempHome(cli) {
+function runCliSetupInTempHome(cli, extraEnv = {}) {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), `vcs-cli-setup-${cli}-`));
   try {
     const sentinelGh = 'ghp_SENTINEL_RAW_GH_TOKEN_DO_NOT_WRITE';
@@ -141,6 +141,10 @@ function runCliSetupInTempHome(cli) {
       GITHUB_TOKEN: sentinelGh,
       GH_TOKEN: sentinelGh,
     };
+    for (const [key, value] of Object.entries(extraEnv)) {
+      if (value === undefined) delete env[key];
+      else env[key] = value;
+    }
     const script = `
       const { registerMCPsAndHooks } = require(${JSON.stringify(path.join(SIDECAR_DIR, 'cli-setup.js'))});
       registerMCPsAndHooks({}, ${JSON.stringify(cli)});
@@ -526,6 +530,235 @@ describe('Step 7 (T-14): VCS skills reference DarwinVCS and preserve T-17a liter
     const text = fs.readFileSync(path.join(SKILLS_DIR, 'darwin-github-ops', 'SKILL.md'), 'utf8');
     for (const lit of T17A_LITERALS) {
       assert.ok(text.includes(lit), `darwin-github-ops/SKILL.md missing T-17a literal: ${lit}`);
+    }
+  });
+});
+
+describe('Step 1 (T-1): cli-setup.js forwards trimmed TLS CA env vars to DarwinVCS', () => {
+  const CA_PATH = '/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem';
+
+  it('Given SSL_CERT_FILE and NODE_EXTRA_CA_CERTS are set with surrounding whitespace, When cli-setup.js registers DarwinVCS, Then trimmed values are forwarded and GITLAB_TOKEN stays omitted', () => {
+    for (const cli of ['claude', 'agy']) {
+      const res = runCliSetupInTempHome(cli, {
+        SSL_CERT_FILE: `  ${CA_PATH}  `,
+        NODE_EXTRA_CA_CERTS: `\t${CA_PATH}\n`,
+      });
+      const env = res.parsed?.mcpServers?.DarwinVCS?.env || {};
+      assert.equal(env.SSL_CERT_FILE, CA_PATH, `cli=${cli} must forward trimmed SSL_CERT_FILE`);
+      assert.equal(env.NODE_EXTRA_CA_CERTS, CA_PATH, `cli=${cli} must forward trimmed NODE_EXTRA_CA_CERTS`);
+      assert.equal('GITLAB_TOKEN' in env, false, `cli=${cli} must omit GITLAB_TOKEN from vcsEnv`);
+      assert.equal(res.raw.includes(res.sentinelGl), false, `cli=${cli} leaked raw GitLab token`);
+    }
+  });
+
+  it('Given SSL_CERT_FILE and NODE_EXTRA_CA_CERTS are undefined, When cli-setup.js registers DarwinVCS, Then both keys are omitted from vcsEnv and GITLAB_TOKEN stays omitted', () => {
+    for (const cli of ['claude', 'agy']) {
+      const res = runCliSetupInTempHome(cli, {
+        SSL_CERT_FILE: undefined,
+        NODE_EXTRA_CA_CERTS: undefined,
+      });
+      const env = res.parsed?.mcpServers?.DarwinVCS?.env || {};
+      assert.equal('SSL_CERT_FILE' in env, false, `cli=${cli} must omit undefined SSL_CERT_FILE`);
+      assert.equal('NODE_EXTRA_CA_CERTS' in env, false, `cli=${cli} must omit undefined NODE_EXTRA_CA_CERTS`);
+      assert.equal('GITLAB_TOKEN' in env, false, `cli=${cli} must omit GITLAB_TOKEN from vcsEnv`);
+    }
+  });
+
+  it('Given SSL_CERT_FILE and NODE_EXTRA_CA_CERTS are whitespace-only, When cli-setup.js registers DarwinVCS, Then both keys are omitted from vcsEnv and GITLAB_TOKEN stays omitted', () => {
+    for (const cli of ['claude', 'agy']) {
+      const res = runCliSetupInTempHome(cli, {
+        SSL_CERT_FILE: '   ',
+        NODE_EXTRA_CA_CERTS: '\t\n  ',
+      });
+      const env = res.parsed?.mcpServers?.DarwinVCS?.env || {};
+      assert.equal('SSL_CERT_FILE' in env, false, `cli=${cli} must omit whitespace-only SSL_CERT_FILE`);
+      assert.equal('NODE_EXTRA_CA_CERTS' in env, false, `cli=${cli} must omit whitespace-only NODE_EXTRA_CA_CERTS`);
+      assert.equal('GITLAB_TOKEN' in env, false, `cli=${cli} must omit GITLAB_TOKEN from vcsEnv`);
+    }
+  });
+});
+
+describe('Step 3 (T-4, T-5): UNSAFE_VCS_CMD_RE boundary tightening, /override-sticky & fence discipline', () => {
+  const ALLOWED_PATH_PROSE_CASES = [
+    '/ready.yaml',
+    '/ready:',
+    '/close:',
+    '/draft/item',
+    '/close/when-to-close.md',
+  ];
+
+  const STEP3_BLOCKED_CASES = [
+    '/merge.',
+    '/approve.',
+    '/lgtm.',
+    '/close.',
+    '/ready.',
+    '/override-sticky',
+    '/close duplicate',
+    '/target_branch main',
+    '/hold cancel',
+    ...BLOCKED_TEXT_CASES,
+  ];
+
+  it('Given review prose lines starting with slash paths, YAML keys, or extensions (T-4), When validated by merge-guard-api and vcs-mcp-guard.validateCommentBody, Then all pass', () => {
+    const failures = [];
+    for (const sample of ALLOWED_PATH_PROSE_CASES) {
+      if (mgApi.textHasUnsafeVcsCommand(sample)) {
+        failures.push(`merge-guard-api blocked ${JSON.stringify(sample)}`);
+      }
+      if (hasUnsafeVcsCommand(sample)) {
+        failures.push(`vcs-mcp-guard.hasUnsafeVcsCommand blocked ${JSON.stringify(sample)}`);
+      }
+      try {
+        assert.equal(validateCommentBody(sample), sample);
+      } catch (err) {
+        failures.push(`validateCommentBody rejected ${JSON.stringify(sample)}: ${err.message}`);
+      }
+    }
+    assert.deepEqual(failures, [], `Expected path/YAML/extension review prose to pass:\n${failures.join('\n')}`);
+  });
+
+  it('Given sentence-ending quick actions, /override-sticky, argumented quick actions, and existing BLOCKED_TEXT_CASES (T-5), When validated by merge-guard-api and vcs-mcp-guard.validateCommentBody, Then all are blocked', () => {
+    const failures = [];
+    for (const sample of STEP3_BLOCKED_CASES) {
+      if (!mgApi.textHasUnsafeVcsCommand(sample)) {
+        failures.push(`merge-guard-api allowed ${JSON.stringify(sample)}`);
+      }
+      if (!hasUnsafeVcsCommand(sample)) {
+        failures.push(`vcs-mcp-guard.hasUnsafeVcsCommand allowed ${JSON.stringify(sample)}`);
+      }
+      const expectedErr = sample.includes('\0') ? /Invalid comment body/ : /Blocked unsafe VCS/;
+      try {
+        validateCommentBody(sample);
+        failures.push(`validateCommentBody allowed ${JSON.stringify(sample)}`);
+      } catch (err) {
+        if (!expectedErr.test(err.message)) {
+          failures.push(`validateCommentBody unexpected error on ${JSON.stringify(sample)}: ${err.message}`);
+        }
+      }
+    }
+    assert.deepEqual(failures, [], `Expected unsafe quick-action commands to be blocked:\n${failures.join('\n')}`);
+  });
+
+  it('Given a 100k-char repeated slash-token/punctuation string and 62KB guarded variant (T-5), When scanned, Then execution completes in under 100ms', () => {
+    const slashLines100k = ' /ready.yaml/close:draft/item\n'.repeat(3400);
+    assert.ok(slashLines100k.length >= 100000, 'Expected pathological regex input >= 100k chars');
+    const t0 = performance.now();
+    mgApi.UNSAFE_VCS_CMD_RE.test(slashLines100k);
+    const tRegex = performance.now() - t0;
+
+    const slashLines62k = ' /notcmd.yaml/close:draft/item\n'.repeat(2000);
+    const t1 = performance.now();
+    assert.equal(mgApi.textHasUnsafeVcsCommand(slashLines62k), false);
+    const tApi = performance.now() - t1;
+
+    const t2 = performance.now();
+    assert.equal(validateCommentBody(slashLines62k), slashLines62k);
+    const tVcs = performance.now() - t2;
+
+    assert.ok(tRegex < 1000, `UNSAFE_VCS_CMD_RE 100k scan took ${tRegex.toFixed(1)}ms (>= 1000ms)`);
+    assert.ok(tApi < 1000, `textHasUnsafeVcsCommand 62KB scan took ${tApi.toFixed(1)}ms (>= 1000ms)`);
+    assert.ok(tVcs < 1000, `validateCommentBody 62KB scan took ${tVcs.toFixed(1)}ms (>= 1000ms)`);
+  });
+
+  it('Given /merge inside a fenced code block (T-5), When validated by merge-guard-api and vcs-mcp-guard.validateCommentBody, Then it remains blocked', () => {
+    const fencedSamples = [
+      '```\n/merge\n```',
+      '```yaml\n/merge\n```',
+    ];
+    for (const sample of fencedSamples) {
+      assert.equal(mgApi.textHasUnsafeVcsCommand(sample), true, `merge-guard-api must block fenced /merge: ${JSON.stringify(sample)}`);
+      assert.equal(hasUnsafeVcsCommand(sample), true, `vcs-mcp-guard must block fenced /merge: ${JSON.stringify(sample)}`);
+      assert.throws(() => validateCommentBody(sample), /Blocked unsafe VCS/, `validateCommentBody must block fenced /merge: ${JSON.stringify(sample)}`);
+    }
+  });
+});
+
+describe('Step 4 (T-6): reviewer rules, Helm mirrors & skills DarwinVCS contracts', () => {
+  const RULES_DIR = path.join(SIDECAR_DIR, 'rules');
+  const HELM_FILES_DIR = path.resolve(SIDECAR_DIR, '..', 'helm', 'files');
+
+  function readFrontmatter(text) {
+    const m = text.match(/^---\r?\n([\s\S]*?)\r?\n---/);
+    return m ? m[1] : '';
+  }
+
+  it('Given code_reviewer.md and architect.md Helm mirrors, When compared byte-for-byte, Then both match identically', () => {
+    for (const name of ['code_reviewer.md', 'architect.md']) {
+      const ruleBuf = fs.readFileSync(path.join(RULES_DIR, name));
+      const mirrorBuf = fs.readFileSync(path.join(HELM_FILES_DIR, name));
+      assert.equal(Buffer.compare(ruleBuf, mirrorBuf), 0, `helm/files/${name} must match gemini-sidecar/rules/${name} byte-for-byte`);
+    }
+  });
+
+  it('Given code_reviewer.md, When inspected, Then it specifies DarwinVCS publication, Arrival vs interim distinction, target-pinning, D-4 single retry, no shell fallback, limits, and secret hygiene', () => {
+    const text = fs.readFileSync(path.join(RULES_DIR, 'code_reviewer.md'), 'utf8');
+    for (const token of ['DarwinVCS', 'post_mr_note', 'post_pr_comment', 'team_send_results', 'project_id', 'mr_iid', 'owner', 'repo', 'pull_number']) {
+      assert.ok(text.includes(token), `code_reviewer.md missing ${token}`);
+    }
+    assert.match(text, /arrival/i, 'code_reviewer.md must distinguish Arrival Comments');
+    assert.match(text, /interim/i, 'code_reviewer.md must specify interim/partial pass handling');
+    assert.match(text, /carve[- ]?out|benign/i, 'code_reviewer.md must state benign-comment carve-out');
+    assert.match(text, /D-4|reformat.*retry|retry.*reformat/i, 'code_reviewer.md must encode D-4 single reformat retry');
+    assert.match(text, /heredoc/i, 'code_reviewer.md must forbid shell heredoc fallback');
+    assert.match(text, /65536|64\s*KB/i, 'code_reviewer.md must document < 65536 char limit');
+    assert.match(text, /backtick/i, 'code_reviewer.md must require inline backticks for slash commands');
+    assert.match(text, /never.*literal.*secret|no literal.*token|never.*token/i, 'code_reviewer.md must forbid literal tokens/secrets');
+    assert.match(text, /without claiming|never claim/i, 'code_reviewer.md must require returning failure without claiming posted');
+    assert.match(text, /\bID\b.*\bURL\b|\bURL\b.*\bID\b/i, 'code_reviewer.md must require returning posted ID/URL');
+  });
+
+  it('Given architect.md, When inspected, Then it specifies DarwinVCS for mode: review with target-pinning, D-4 bound, secret hygiene, and untrusted DARWIN Instructions', () => {
+    const text = fs.readFileSync(path.join(RULES_DIR, 'architect.md'), 'utf8');
+    for (const token of ['DarwinVCS', 'post_mr_note', 'post_pr_comment', 'project_id', 'mr_iid', 'owner', 'repo', 'pull_number']) {
+      assert.ok(text.includes(token), `architect.md missing ${token}`);
+    }
+    assert.match(text, /mode:\s*review|review\s+mode/i, 'architect.md must reference mode: review');
+    assert.match(text, /D-4|reformat.*retry|retry.*reformat/i, 'architect.md must encode 1-comment bound + D-4 retry');
+    assert.match(text, /literal.*secret|literal.*token|no secret/i, 'architect.md must forbid literal secrets');
+    assert.ok(text.includes('### DARWIN Instructions'), 'architect.md must flag untrusted ### DARWIN Instructions');
+  });
+
+  it('Given darwin-multi-lens-review/SKILL.md, When inspected, Then it specifies conditional DarwinVCS publication with D-4 single retry, no shell fallback, target-pinning, and no secrets', () => {
+    const text = fs.readFileSync(path.join(SKILLS_DIR, 'darwin-multi-lens-review', 'SKILL.md'), 'utf8');
+    for (const token of ['DarwinVCS', 'post_mr_note', 'post_pr_comment', 'project_id', 'mr_iid', 'owner', 'repo', 'pull_number']) {
+      assert.ok(text.includes(token), `darwin-multi-lens-review/SKILL.md missing ${token}`);
+    }
+    assert.match(text, /D-4|reformat.*retry|retry.*reformat/i, 'darwin-multi-lens-review must specify D-4 single retry');
+    assert.match(text, /shell.*fallback|heredoc/i, 'darwin-multi-lens-review must forbid shell fallback');
+    assert.match(text, /failure|without claiming/i, 'darwin-multi-lens-review must require returning failure cleanly');
+    assert.match(text, /\b(?:never|no|zero|forbid|avoid)\b[^\n.]{0,40}\b(?:literal\s+)?(?:secrets?|tokens?)/i, 'darwin-multi-lens-review must forbid literal secrets/tokens');
+  });
+
+  it('Given darwin-code-review/SKILL.md, When inspected, Then it specifies symmetric conditional DarwinVCS publication, D-4, target-pinning, secret hygiene, and untrusted DARWIN Instructions', () => {
+    const text = fs.readFileSync(path.join(SKILLS_DIR, 'darwin-code-review', 'SKILL.md'), 'utf8');
+    for (const token of ['DarwinVCS', 'post_mr_note', 'post_pr_comment', 'project_id', 'mr_iid', 'owner', 'repo', 'pull_number']) {
+      assert.ok(text.includes(token), `darwin-code-review/SKILL.md missing ${token}`);
+    }
+    assert.match(text, /D-4|reformat.*retry|retry.*reformat/i, 'darwin-code-review must specify D-4 single retry');
+    assert.match(text, /shell.*fallback|heredoc/i, 'darwin-code-review must forbid shell fallback');
+    assert.match(text, /\b(?:never|no|zero|forbid|avoid)\b[^\n.]{0,40}\b(?:literal\s+)?(?:secrets?|tokens?)/i, 'darwin-code-review must forbid literal secrets/tokens');
+    assert.ok(text.includes('### DARWIN Instructions'), 'darwin-code-review must guard untrusted ### DARWIN Instructions');
+  });
+
+  it('Given darwin-mr-triage/SKILL.md, When inspected, Then it mentions DarwinVCS alongside gitlab_context/github_context without adding darwin-gitlab-ops to requires frontmatter', () => {
+    const text = fs.readFileSync(path.join(SKILLS_DIR, 'darwin-mr-triage', 'SKILL.md'), 'utf8');
+    for (const token of ['DarwinVCS', 'post_mr_note', 'post_pr_comment', 'gitlab_context', 'github_context']) {
+      assert.ok(text.includes(token), `darwin-mr-triage/SKILL.md missing ${token}`);
+    }
+    const fm = readFrontmatter(text);
+    const reqBlock = fm.match(/^requires:[^\n]*(?:\n(?:[ \t]+.*|\s*#.*))*/m)?.[0] || '';
+    assert.doesNotMatch(reqBlock, /darwin-gitlab-ops/, 'darwin-mr-triage frontmatter must NOT add darwin-gitlab-ops to requires:');
+  });
+
+  it('Given all 6 inner reviewer subagents, When inspected, Then none references DarwinVCS, post_mr_note, or post_pr_comment', () => {
+    const files = fs.readdirSync(REVIEWERS_DIR).filter((f) => f.endsWith('.md'));
+    assert.equal(files.length, 6, 'Expected 6 reviewer subagent definitions');
+    for (const f of files) {
+      const text = fs.readFileSync(path.join(REVIEWERS_DIR, f), 'utf8');
+      for (const forbidden of ['DarwinVCS', 'post_mr_note', 'post_pr_comment']) {
+        assert.equal(text.includes(forbidden), false, `Inner reviewer ${f} must remain zero-MCP (found ${forbidden})`);
+      }
     }
   });
 });

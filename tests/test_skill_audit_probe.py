@@ -1594,3 +1594,231 @@ class TestVmer3180Batch2SystemicWaveAndToolPriors:
                 assert heading.count("`") % 2 == 0, (
                     f"{rel}:{n + 1} unbalanced backticks in heading: {heading!r}"
                 )
+
+
+class TestATDDVmer3297BrainReviewPublicationContract:
+    """VMER-3297 (step-5, T-7): Section-scoped ATDD probes for symmetric MR/PR
+    review publication (D-1/D-2/D-4) across Brain Global-Core, close, dispatch,
+    and GitLab/GitHub environment skills.
+
+    Banned-tool enforcement reuses the repo's canonical `_TOOL_NAMES` set
+    (imported at module top from `tests.test_skill_ci_gating_probes`) plus the
+    4 `BRAIN_TOOL_SCHEMAS` names omitted from `_TOOL_NAMES`.
+    """
+
+    _BANNED_TOOLS = frozenset(_TOOL_NAMES) | frozenset({
+        "ask_agent_for_state",
+        "google_web_search",
+        "re_trigger_aligner",
+        "recall_pruned_turns",
+    })
+    _BANNED_TOOL_RE = re.compile(
+        r"\b(" + "|".join(sorted(map(re.escape, _BANNED_TOOLS), key=len, reverse=True)) + r")\b"
+    )
+    _RECEIPT_LITERAL = "**Darwin** ({turns} turns)"
+
+    @classmethod
+    def _assert_no_banned_tools(cls, label: str, text: str) -> None:
+        hits = cls._BANNED_TOOL_RE.findall(text)
+        assert hits == [], f"{label} contains banned FRIDAY tool name(s): {sorted(set(hits))}"
+
+    @staticmethod
+    def _find_section_by_heading_regex(body: str, pattern: str) -> str:
+        """Return section text for the first markdown heading (## or ###) matching `pattern`."""
+        regex = re.compile(pattern, re.IGNORECASE)
+        for _, line in _headings_outside_fences(body):
+            if re.match(r"^#{2,3}\s+", line) and regex.search(line):
+                return _section(body, line.strip())
+        raise AssertionError(f"No ##/### heading matching {pattern!r} found")
+
+    @staticmethod
+    def _collect_when_to_close_review_text(body: str) -> str:
+        """Scope close/when-to-close.md checks to `## Closure Reason Turn` plus any review heading."""
+        parts = [_section(body, "## Closure Reason Turn")]
+        for _, line in _headings_outside_fences(body):
+            if re.match(r"^#{2,3}\s+", line) and re.search(r"\breview\b", line, re.IGNORECASE):
+                parts.append(_section(body, line.strip()))
+        return "\n".join(parts)
+
+    def test_t7_quality_gate_symmetric_review_publication_d1_d2_d4(self, loader):
+        """Given Global-Core coordination/quality-gate.md
+        When its MR/PR review-publication section is audited
+        Then it enforces D-1 timing, D-2 symmetric receipt, D-4 single retry + fail-loud
+        human-visibility Slack escalation (VMER-2383), and zero banned FRIDAY tool names."""
+        body = _skill(loader, "coordination/quality-gate.md")
+        sec = self._find_section_by_heading_regex(
+            body, r"(review.{0,24}publicat|publicat.{0,24}review)"
+        )
+        low = sec.lower()
+
+        # Symmetric platform scope
+        assert "gitlab" in low and "github" in low
+        assert re.search(r"\bmr\b", low) and re.search(r"\bpr\b", low)
+
+        # D-1: Brain owns publication timing (single-agent direct vs multi-agent post-synthesis)
+        assert "brain" in low and "timing" in low
+        assert re.search(r"single[- ]agent", low)
+        assert re.search(r"multi[- ]agent", low)
+        assert "consolidat" in low and "synth" in low
+
+        # D-2: Preserve both formatted review comment and Headhunter closing receipt
+        assert "formatted review" in low
+        assert "receipt" in low
+        assert "alongside" in low or "both" in low
+
+        # D-4: 1 reformat retry, no automatic shell heredoc fallback, sanitized failure + Slack
+        assert "reformat" in low and "retry" in low
+        assert re.search(r"\b(one|single|1)\b.{0,24}\bretry\b|\bretry\b.{0,24}\b(one|single|1)\b|\b(one|single|1)\b\s+reformat\s+retry", low)
+        assert "heredoc" in low
+        assert "sanitiz" in low
+        assert "closing thoughts" in low or "closing narrative" in low
+        assert re.search(r"(never|do not|without)\s+claim", low)
+        assert "slack" in low
+        assert "mandatory" in low and "human" in low and ("visibility" in low or "action" in low)
+
+        self._assert_no_banned_tools("coordination/quality-gate.md review publication", sec)
+
+    def test_t7_headhunter_close_protocol_receipt_verification_and_d4_guards(self, loader):
+        """Given Global-Core source/headhunter.md
+        When Close Protocol and frontmatter invariants are audited
+        Then Close Protocol distinguishes the concise closing receipt (D-2), requires verified
+        MR/PR comment ID/URL before close, encodes D-4 failure recording + Slack escalation,
+        contains zero banned FRIDAY tool names, and preserves tag/requires invariants."""
+        result = loader.get_with_meta("source/headhunter.md")
+        assert result is not None
+        body, meta = result
+        sec = _section(body, "## Close Protocol")
+        low = sec.lower()
+
+        # D-2: Automatic close comment is only a concise turn-count/trace receipt
+        assert self._RECEIPT_LITERAL in sec
+        assert "receipt" in low and "trace" in low
+        assert "formatted review" in low or "review comment" in low
+
+        # Pre-close verification of comment ID/URL
+        assert "verif" in low
+        assert re.search(r"\bid\b", low) and re.search(r"\burl\b", low)
+        assert "formal" in low and "review" in low
+
+        # D-4: Failure recording + mandatory human-visibility Slack escalation
+        assert "sanitiz" in low
+        assert "closing" in low and ("thoughts" in low or "narrative" in low)
+        assert "slack" in low
+        assert "human" in low and ("visibility" in low or "action" in low)
+        assert re.search(r"(never|do not|without)\s+claim", low)
+
+        self._assert_no_banned_tools("source/headhunter.md Close Protocol", sec)
+
+        # Preserved invariants
+        assert "structured GitLab or GitHub context" in body
+        tags = set(meta.get("tags") or [])
+        assert "github" not in tags and "gitlab" not in tags
+        assert "context/gitlab-environment.md" not in (meta.get("requires") or [])
+
+    def test_t7_when_to_close_distinguishes_receipt_and_enforces_d2_d4(self, loader):
+        """Given close/when-to-close.md
+        When review-closure guidance and pinned invariants are audited
+        Then it distinguishes closing receipt from review comment (D-2), requires verification
+        or single-retry failure recording + maintainer Slack escalation (D-4) without parking
+        indefinitely, introduces zero banned tool names, and preserves pinned guards."""
+        result = loader.get_with_meta("close/when-to-close.md")
+        assert result is not None
+        body, meta = result
+        raw = _skill_text("close", "when-to-close.md")
+        scoped = self._collect_when_to_close_review_text(body)
+        low = scoped.lower()
+
+        # D-2: Closing receipt vs agent-posted review comment
+        assert "receipt" in low
+        assert "review comment" in low or "formatted review" in low
+
+        # Publication verification before closing review events
+        assert "verif" in low
+        assert "review" in low
+
+        # D-4: Single retry failure on hard VCS/API error -> closing thoughts + maintainer Slack
+        assert "retry" in low and re.search(r"\b(one|single|1)\b", low)
+        assert "closing thoughts" in low or "closing narrative" in low
+        assert "slack" in low and "maintainer" in low
+        assert "indefinitely" in low or "deadlock" in low
+
+        self._assert_no_banned_tools("close/when-to-close.md review publication", scoped)
+
+        # Preserved invariants
+        for req in (meta.get("requires") or []):
+            assert not str(req).startswith("source/"), f"unexpected source/ requires: {req}"
+        for n, heading in _headings_outside_fences(raw):
+            assert len(heading) <= 80, f"when-to-close.md:{n + 1} heading > 80 chars: {heading!r}"
+        assert any(
+            ln.startswith("5. `notify_user_slack`") for ln in raw.splitlines()
+        ), "pinned line `5. \\`notify_user_slack\\`` missing from close/when-to-close.md"
+
+    def test_t7_mr_lifecycle_formal_review_publication_section_d1_d2_d4(self, loader):
+        """Given dispatch/mr-lifecycle.md
+        When ## Formal Review Publication (GitLab & GitHub) is audited
+        Then it covers D-1 single vs multi-agent timing, D-2 symmetric 2-comment receipt,
+        target pinning, D-4 single retry / fail-loud escalation, zero banned tool names,
+        and preserves the pinned Post-Approval Merge Dispatch anchor."""
+        raw = _skill_text("dispatch", "mr-lifecycle.md")
+        body = _skill(loader, "dispatch/mr-lifecycle.md")
+        sec = _section(body, "## Formal Review Publication (GitLab & GitHub)")
+        low = sec.lower()
+
+        # D-1
+        assert re.search(r"single[- ]agent", low)
+        assert re.search(r"multi[- ]agent", low)
+        assert "consolidat" in low and "synth" in low
+
+        # D-2
+        assert "receipt" in low
+        assert "formatted review" in low or "review comment" in low
+        assert re.search(
+            r"(?:formatted review|review comment).{0,100}(?:alongside|both|two|2).{0,80}receipt"
+            r"|(?:two|2|both)[- ]comment.{0,40}receipt",
+            low,
+            re.DOTALL,
+        )
+
+        # Target pinning
+        assert "pin" in low and any(
+            tok in low for tok in ("target", "mr/pr", "project_id", "pull_number")
+        )
+
+        # D-4
+        assert "reformat" in low and "retry" in low
+        assert "heredoc" in low
+        assert "slack" in low
+        assert "sanitiz" in low
+        assert "human" in low and ("visibility" in low or "action" in low)
+
+        self._assert_no_banned_tools("dispatch/mr-lifecycle.md Formal Review Publication", sec)
+
+        # Preserved anchor & heading spacing
+        assert "\n\n## Post-Approval Merge Dispatch" in raw
+        lines = raw.splitlines()
+        for n, heading in _headings_outside_fences(raw):
+            assert n == 0 or lines[n - 1].strip() in ("", "---"), (
+                f"mr-lifecycle.md:{n + 1} heading lacks leading blank line: {heading!r}"
+            )
+
+    @pytest.mark.parametrize("skill_path", [
+        "context/gitlab-environment.md",
+        "gated/github-environment.md",
+    ])
+    def test_t7_environment_feedback_sections_are_symmetric_and_tool_free(self, loader, skill_path):
+        """Given context/gitlab-environment.md and gated/github-environment.md
+        When their ## Feedback sections are audited
+        Then both symmetrically distinguish the agent-posted formatted review comment from
+        Headhunter's concise closing receipt (`**Darwin** ({turns} turns)`) with zero banned tools."""
+        body = _skill(loader, skill_path)
+        sec = _section(body, "## Feedback")
+        low = sec.lower()
+
+        assert self._RECEIPT_LITERAL in sec
+        assert "receipt" in low
+        assert "formatted review" in low or "review comment" in low
+        assert "headhunter" in low
+        if skill_path == "gated/github-environment.md":
+            assert "non-stale" in low and "non-duplicate" in low
+
+        self._assert_no_banned_tools(f"{skill_path} Feedback", sec)
