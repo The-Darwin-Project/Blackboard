@@ -444,12 +444,18 @@ def _sanitize_attachment_filename(filename: object) -> tuple[str, str]:
     return name, mime_type
 
 
-def _extract_raw_attachment_markdown_with_meta(event: object, source: str) -> tuple[str, str]:
+def _extract_raw_attachment_markdown_with_meta(
+    event: object,
+    source: str,
+    *,
+    redact: bool = False,
+) -> tuple[str, str]:
     """Extract raw unescaped, untruncated markdown from deliverable ConversationTurn objects."""
     if event is None or source != "latest_agent_report":
         return "", ""
     conversation = getattr(event, "conversation", None) or []
     deliverables: list[tuple[int, str, str]] = []
+    last_raw: tuple[str, str] | None = None
     for idx, turn in enumerate(conversation, start=1):
         actor = getattr(turn, "actor", None)
         action = getattr(turn, "action", None)
@@ -458,10 +464,22 @@ def _extract_raw_attachment_markdown_with_meta(event: object, source: str) -> tu
         for field_name in ("plan", "result", "evidence", "thoughts"):
             val = getattr(turn, field_name, None)
             if isinstance(val, str) and val.strip():
-                if deliverables and deliverables[-1][1] == actor and deliverables[-1][2] == val:
+                if last_raw == (actor, val):
                     break
+                last_raw = (actor, val)
+                if redact:
+                    raw_bytes = len(val.encode("utf-8"))
+                    if raw_bytes > 2 * _MAX_ATTACHMENT_BYTES:
+                        raise ValueError(
+                            f"Attachment pre-redaction size ({raw_bytes} bytes) exceeds limit ({2 * _MAX_ATTACHMENT_BYTES} bytes)."
+                        )
+                    body = redact_secrets_only(val)
+                    if not body.strip():
+                        break
+                else:
+                    body = val
                 turn_num = getattr(turn, "turn", 0) or idx
-                deliverables.append((turn_num, actor, val))
+                deliverables.append((turn_num, actor, body))
                 break
     if not deliverables:
         return "", ""
@@ -727,23 +745,24 @@ async def _prepare_jira_attachment(
         if resolved_source == "content":
             if not isinstance(content, str) or not content.strip():
                 raise ValueError("Attachment content is empty for source='content'.")
-            raw_text = content
+            pre_bytes = len(content.encode("utf-8"))
+            if pre_bytes > 2 * _MAX_ATTACHMENT_BYTES:
+                raise ValueError(
+                    f"Attachment pre-redaction size ({pre_bytes} bytes) exceeds limit ({2 * _MAX_ATTACHMENT_BYTES} bytes)."
+                )
+            redacted_text = redact_secrets_only(content)
+            if not redacted_text.strip():
+                raise ValueError("Attachment content is empty after redaction.")
             trimming_notice = ""
         else:
-            raw_text, trimming_notice = _extract_raw_attachment_markdown_with_meta(event, resolved_source)
-            if not raw_text.strip():
+            redacted_text, trimming_notice = _extract_raw_attachment_markdown_with_meta(
+                event, resolved_source, redact=True,
+            )
+            if not redacted_text.strip():
                 raise ValueError(
                     f"No content found for source='{resolved_source}'. "
                     "Proceed with closing comment and note the missing attachment."
                 )
-        pre_bytes = len(raw_text.encode("utf-8"))
-        if pre_bytes > 2 * _MAX_ATTACHMENT_BYTES:
-            raise ValueError(
-                f"Attachment pre-redaction size ({pre_bytes} bytes) exceeds limit ({2 * _MAX_ATTACHMENT_BYTES} bytes)."
-            )
-        redacted_text = redact_secrets_only(raw_text)
-        if not redacted_text.strip():
-            raise ValueError("Attachment content is empty after redaction.")
         raw_bytes = redacted_text.encode("utf-8")
         if len(raw_bytes) > _MAX_ATTACHMENT_BYTES:
             raise ValueError(

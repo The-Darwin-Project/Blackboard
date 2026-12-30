@@ -53,11 +53,11 @@ _ANTHROPIC_KEY_RE = re.compile(r"(?<![A-Za-z0-9_-])sk-ant-[A-Za-z0-9_-]{16,}+(?!
 _STRIPE_KEY_RE = re.compile(r"(?<![A-Za-z0-9_-])sk_(?:live|test)_[A-Za-z0-9]{16,}+(?![A-Za-z0-9_-])")
 _OPENAI_KEY_RE = re.compile(r"(?<![A-Za-z0-9_-])sk-(?:(?:proj|svcacct|admin|None)-[A-Za-z0-9_-]{16,}+|[A-Za-z0-9]{20,}+)(?![A-Za-z0-9_-])")
 _BEARER_TOKEN_RE = re.compile(
-    r"\bBearer\s++(?:\"[A-Za-z0-9\-._~+/!@#$%^&*=]{8,}+\"|'[A-Za-z0-9\-._~+/!@#$%^&*=]{8,}+'|`[A-Za-z0-9\-._~+/!@#$%^&*=]{8,}+`|[A-Za-z0-9\-._~+/!@#$%^&*]{8,}+=*+)",
+    r"\bBearer\s++(?:\"[A-Za-z0-9\-._~+/!@#$%^&*=]{8,}+\"(?![ \t]*[:=])|'[A-Za-z0-9\-._~+/!@#$%^&*=]{8,}+'(?![ \t]*[:=])|`[A-Za-z0-9\-._~+/!@#$%^&*=]{8,}+`(?![ \t]*[:=])|[A-Za-z0-9\-._~+/!@#$%^&*]{8,}+=*+)",
     re.IGNORECASE,
 )
 _BASIC_AUTH_RE = re.compile(
-    r"\bBasic[ \t]++(?:\"([A-Za-z0-9+/]{8,}={0,2})\"|'([A-Za-z0-9+/]{8,}={0,2})'|`([A-Za-z0-9+/]{8,}={0,2})`|([A-Za-z0-9+/]{8,}={0,2}))(?![A-Za-z0-9+/=])",
+    r"\bBasic[ \t]++(?:\"([A-Za-z0-9+/]{8,}={0,2})\"(?![ \t]*[:=])|'([A-Za-z0-9+/]{8,}={0,2})'(?![ \t]*[:=])|`([A-Za-z0-9+/]{8,}={0,2})`(?![ \t]*[:=])|([A-Za-z0-9+/]{8,}={0,2})(?![A-Za-z0-9+/=]))",
     re.IGNORECASE,
 )
 _BASIC_PROSE_RE = re.compile(r"[A-Za-z][a-z]{7,}")
@@ -70,6 +70,8 @@ _BASIC_PROSE_RE = re.compile(r"[A-Za-z][a-z]{7,}")
 # like "MYPASSWORD" (still requires a non-alnum/underscore boundary immediately before).
 # Value charset widened (space excluded -- unbounded on the right with no terminator --
 # but common password punctuation included) per codereview finding on charset coverage.
+# Narrow `main`-parity pass runs before the widened `_KEYED_SECRET_RE` pass so
+# widened punctuation (e.g. parens/brackets) cannot swallow nested `key=` assignments.
 _KEYED_SECRET_MAIN_RE = re.compile(
     r"(?<![A-Za-z0-9])(api[_-]?key|access[_-]?key|secret[_-]?key|private[_-]?key|secret|password|passwd|token|authorization)"
     r"([\"']?)([ \t]*+[:=][ \t]*+)"

@@ -2513,5 +2513,103 @@ class TestRound2JiraRegressionChecks:
         assert "exceeds maximum" in thoughts_ov
         assert "Proceed with closing comment and note the missing attachment." in thoughts_ov
 
+    @pytest.mark.asyncio
+    async def test_f2a_unclosed_pem_in_turn1_does_not_eat_turn2(self, monkeypatch):
+        """F2a: Per-section redaction isolates an unclosed PEM header to its own turn."""
+        from src.agents.handlers_integration import handle_attach_jira_file
+        from src.models import ConversationTurn
+
+        _set_jira_env(monkeypatch)
+        evt = _make_jira_event(
+            "PROJ-3256",
+            conversation=[
+                ConversationTurn(
+                    turn=1,
+                    actor="sysadmin",
+                    action="execute",
+                    result="-----BEGIN PRIVATE KEY-----\nSECRET_PAYLOAD",
+                ),
+                ConversationTurn(
+                    turn=2,
+                    actor="qe",
+                    action="execute",
+                    result="## Clean Verification\nAll green.",
+                ),
+            ],
+        )
+        ctx = _make_jira_ctx(event=evt)
+        with patch("src.agents.handlers_integration.httpx.AsyncClient") as mock_client_cls:
+            mock_client = AsyncMock()
+            mock_client.post = AsyncMock(return_value=_attachment_ok_resp("3001", "r.md"))
+            mock_client_cls.return_value.__aenter__.return_value = mock_client
+            assert await handle_attach_jira_file(
+                ctx, "evt-f2a", {"issue_key": "PROJ-3256", "filename": "r.md"}, None,
+            ) is True
+        uploaded = mock_client.post.call_args.kwargs["files"]["file"][1].decode("utf-8")
+        assert "SECRET_PAYLOAD" not in uploaded
+        assert "[REDACTED_PRIVATE_KEY]" in uploaded
+        assert "## Clean Verification\nAll green." in uploaded
+
+    @pytest.mark.asyncio
+    async def test_f2b_redaction_expansion_trims_oldest_turn_post_redaction(self, monkeypatch):
+        """F2b: Packing happens post-redaction so redaction expansion stays within 512 KiB."""
+        from src.agents.handlers_integration import _MAX_ATTACHMENT_BYTES, handle_attach_jira_file
+        from src.models import ConversationTurn
+
+        _set_jira_env(monkeypatch)
+        chunk = "token:12345678\n"
+        # ~315 KiB raw across two turns fits <=512 KiB pre-redaction,
+        # but expands to ~525 KiB (>512 KiB) once redacted to "token:[redacted-secret]\n".
+        turn1_body = chunk * 12_000
+        turn2_body = chunk * 10_000
+        assert len((turn1_body + turn2_body).encode("utf-8")) < _MAX_ATTACHMENT_BYTES
+        evt = _make_jira_event(
+            "PROJ-3256",
+            conversation=[
+                ConversationTurn(turn=1, actor="sysadmin", action="execute", result=turn1_body),
+                ConversationTurn(turn=2, actor="architect", action="execute", plan=turn2_body),
+            ],
+        )
+        ctx = _make_jira_ctx(event=evt)
+        with patch("src.agents.handlers_integration.httpx.AsyncClient") as mock_client_cls:
+            mock_client = AsyncMock()
+            mock_client.post = AsyncMock(return_value=_attachment_ok_resp("3002", "r.md"))
+            mock_client_cls.return_value.__aenter__.return_value = mock_client
+            assert await handle_attach_jira_file(
+                ctx, "evt-f2b", {"issue_key": "PROJ-3256", "filename": "r.md"}, None,
+            ) is True
+        raw_uploaded = mock_client.post.call_args.kwargs["files"]["file"][1]
+        assert len(raw_uploaded) <= _MAX_ATTACHMENT_BYTES
+        uploaded = raw_uploaded.decode("utf-8")
+        assert "12345678" not in uploaded
+        assert "<!-- architect (turn 2) -->" in uploaded
+        assert "<!-- sysadmin (turn 1) -->" not in uploaded
+        thoughts = ctx.append_and_broadcast.call_args[0][1].thoughts
+        assert "omitted 1 earlier deliverable turn(s) (sysadmin)" in thoughts
+
+    @pytest.mark.asyncio
+    async def test_f9_oversized_newest_turn_rejects_with_closing_comment_hint(self, monkeypatch):
+        """F9: Single newest turn >512 KiB rejects cleanly with hint and zero HTTP calls."""
+        from src.agents.handlers_integration import _MAX_ATTACHMENT_BYTES, handle_attach_jira_file
+        from src.models import ConversationTurn
+
+        _set_jira_env(monkeypatch)
+        evt = _make_jira_event(
+            "PROJ-3256",
+            conversation=[
+                ConversationTurn(turn=1, actor="architect", action="execute", plan="small report"),
+                ConversationTurn(turn=2, actor="sysadmin", action="execute", result="X" * (_MAX_ATTACHMENT_BYTES + 100)),
+            ],
+        )
+        ctx = _make_jira_ctx(event=evt)
+        with patch("src.agents.handlers_integration.httpx.AsyncClient") as mock_client_cls:
+            assert await handle_attach_jira_file(
+                ctx, "evt-f9", {"issue_key": "PROJ-3256", "filename": "r.md"}, None,
+            ) is True
+            mock_client_cls.assert_not_called()
+        thoughts = ctx.append_and_broadcast.call_args[0][1].thoughts
+        assert "exceeds maximum" in thoughts
+        assert "Proceed with closing comment and note the missing attachment." in thoughts
+
 
 

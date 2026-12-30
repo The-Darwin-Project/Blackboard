@@ -545,3 +545,13 @@ class TestRedactAdditionalSecretFormats:
     def test_f2_password_with_inner_parens_still_redacted(self):
         assert redact_secrets_only("password: abc(def)123") == "password:[redacted-secret]"
         assert redact_pii("password: abc(def)123") == "password:[redacted-secret]"
+
+    def test_f1_quoted_key_after_bearer_or_basic_not_consumed_as_token(self):
+        assert redact_secrets_only('Bearer\n"password": "myrealsecret123"') == 'Bearer\n"password": "[redacted-secret]"'
+        assert redact_secrets_only('Basic "password": "myrealsecret123"') == 'Basic "password": "[redacted-secret]"'
+        assert redact_secrets_only('Bearer "secret_key"="myrealsecret123"') == 'Bearer "secret_key"="[redacted-secret]"'
+        assert redact_secrets_only('Authorization: Bearer "supersecretquotedtoken99"') == "Authorization: Bearer [redacted-token]"
+
+    def test_f10_container_delimited_unquoted_values_not_consumed(self):
+        assert redact_secrets_only("clientSecret: {abcdefghij}") == "clientSecret: {abcdefghij}"
+        assert redact_secrets_only("clientSecret: (abcdefghij)") == "clientSecret: (abcdefghij)"
