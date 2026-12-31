@@ -17,6 +17,7 @@ describe('SafeMarkdownPreview', () => {
       '[baddata](data:text/html,<script>alert(1)</script>)',
       '[badproto](//evil.example/payload)',
       '[badbs](/\\evil.com)',
+      '<a href="\\evil.com">badbsonly</a>',
       '<a href="/\\evil.com">badbshtml</a>',
       '<a href="\\/evil.com">badbs2</a>',
       '[badvb](vbscript:msgbox(1))',
@@ -29,7 +30,7 @@ describe('SafeMarkdownPreview', () => {
     const img = container.querySelector('img');
     expect(img?.getAttribute('onerror')).toBeNull();
 
-    for (const label of ['badjs', 'badctrl', 'baddata', 'badproto', 'badbs', 'badbshtml', 'badbs2', 'badvb']) {
+    for (const label of ['badjs', 'badctrl', 'baddata', 'badproto', 'badbs', 'badbsonly', 'badbshtml', 'badbs2', 'badvb']) {
       const link = screen.queryByText(label)?.closest('a');
       expect(link?.getAttribute('href') ?? '').toBe('');
     }
@@ -86,5 +87,82 @@ describe('SafeMarkdownPreview', () => {
     expect(container.querySelector('pre .copied')).not.toBeNull();
     expect(container.querySelector('code.language-ts .token.keyword')).not.toBeNull();
     expect(callerFilter).toHaveBeenCalledWith('rehype', expect.any(Array));
+  });
+
+  it('renders GitHub alerts with alert classes and static octicon SVGs while stripping arbitrary and orphan SVGs', () => {
+    const md = [
+      '> [!NOTE]\n> Helpful note text',
+      '> [!WARNING]\n> Watch out',
+      '<svg viewBox="0 0 16 16"><path d="M0 0L10 10" /><script>alert(1)</script></svg>',
+      '<path d="M0 8a8 8 0 1 1 16 0" />',
+    ].join('\n\n');
+
+    const { container } = render(<SafeMarkdownPreview source={md} />);
+    const note = container.querySelector('.markdown-alert.markdown-alert-note');
+    const warn = container.querySelector('.markdown-alert.markdown-alert-warning');
+    expect(note).not.toBeNull();
+    expect(warn).not.toBeNull();
+    expect(note?.querySelector('.markdown-alert-title svg.octicon path')?.getAttribute('d')).toBeTruthy();
+    expect(warn?.querySelector('.markdown-alert-title svg.octicon path')?.getAttribute('d')).toBeTruthy();
+    expect(container.querySelectorAll('svg')).toHaveLength(2);
+    expect(container.querySelector('path[d="M0 0L10 10"]')).toBeNull();
+    expect(container.querySelector('path[d="M0 8a8 8 0 1 1 16 0"]')).toBeNull();
+    expect(container.querySelector('script')).toBeNull();
+  });
+
+  it('strips picture/source tags and preserves valid spaces in http(s) URLs', () => {
+    const md = [
+      '<picture><source srcset="//evil.example/a.png" /><img src="https://example.com/ok.png" alt="ok" /></picture>',
+      '<a href="http://example.com/a b">spaced</a>',
+    ].join('\n\n');
+    const { container } = render(<SafeMarkdownPreview source={md} />);
+    expect(container.querySelector('picture')).toBeNull();
+    expect(container.querySelector('source')).toBeNull();
+    expect(screen.getByText('spaced').closest('a')?.getAttribute('href')).toBe('http://example.com/a%20b');
+  });
+
+  it('caps oversized and nested code-fence highlight ranges while keeping valid {1-2} highlighting', () => {
+    const md = [
+      '```ts {1-999999}\nconst a = 1;\nconst b = 2;\n```',
+      '```ts {1-{2-999}1000000}\nconst c = 3;\n```',
+      '```ts {1-2}\nconst d = 4;\nconst e = 5;\nconst f = 6;\n```',
+    ].join('\n\n');
+    const { container } = render(<SafeMarkdownPreview source={md} />);
+    const blocks = container.querySelectorAll('code.language-ts');
+    expect(blocks).toHaveLength(3);
+    expect(blocks[0].querySelectorAll('.code-line')).toHaveLength(2);
+    expect(blocks[0].querySelector('.highlight-line')).toBeNull();
+    expect(blocks[1].querySelectorAll('.code-line')).toHaveLength(1);
+    expect(blocks[1].querySelector('.highlight-line')).toBeNull();
+    expect(blocks[2].querySelectorAll('.code-line')).toHaveLength(3);
+    expect(blocks[2].querySelectorAll('.highlight-line')).toHaveLength(2);
+  });
+
+  it('keeps footnote href matching rendered id, dedups clobber prefixes, and prefixes unsafe slugs/id/name', () => {
+    const md = [
+      '# document',
+      '# location',
+      '# `__proto__`',
+      'Fact[^1] and <a id="fetch" name="cookie" href="https://example.com">safe</a>',
+      '[^1]: Footnote body.',
+    ].join('\n\n');
+
+    const { container } = render(<SafeMarkdownPreview source={md} />);
+    const fnLink = container.querySelector('a[data-footnote-ref]');
+    const fnHref = fnLink?.getAttribute('href') ?? '';
+    expect(fnHref).toMatch(/^#user-content-fn-/);
+    expect(container.querySelector(`[id="${fnHref.slice(1)}"]`)).not.toBeNull();
+    expect(container.querySelector('[id^="user-content-user-content-"]')).toBeNull();
+
+    for (const bad of ['document', 'location', '__proto__']) {
+      expect(container.querySelector(`[id="${bad}"]`)).toBeNull();
+      const h = container.querySelector(`[id="user-content-${bad}"]`);
+      expect(h).not.toBeNull();
+      expect(h?.querySelector('a.anchor')?.getAttribute('href')).toBe(`#user-content-${bad}`);
+    }
+
+    const safeLink = screen.getByText('safe').closest('a');
+    expect(safeLink?.getAttribute('id')).toBe('user-content-fetch');
+    expect(safeLink?.getAttribute('name')).toBe('user-content-cookie');
   });
 });

@@ -1,24 +1,24 @@
 // BlackBoard/ui/src/components/workspace/WorkspaceHeader.tsx
 // @ai-rules:
-// 1. [Constraint]: Hooks only; selection comes from the selectedEventId prop with opsControl as fallback, and the header never mutates selection.
-// 2. [Pattern]: The Ops Center link is a router <Link> to '/', leaving the isolated workspace perspective.
-// 3. [Gotcha]: activeAgentCount dedups by agent_id || role across registered + ephemeral agents; keyless agents get a unique fallback key so they still count.
-// 4. [Gotcha]: CopyButton is keyed by the effective event id so the transient "Copied" state never leaks across selection changes.
+// 1. [Constraint]: Single slim top bar (h-10); uses shared InlineTitleEditor keyed by effectiveEventId so state never leaks across sessions.
+// 2. [Pattern]: Utility account/admin controls delegate to shared HeaderAccountControls (QueryClientContext-safe).
+// 3. [Gotcha]: activeAgentCount dedups by agent_id || role across registered + ephemeral agents; keyless agents get a unique fallback key.
+// 4. [Gotcha]: CopyButton and WorkspaceSessionActionsMenu are keyed by effectiveEventId so transient state never leaks across selection changes.
 /**
- * Header for the Agent Workspace perspective.
- * Features PWA brand icon, active session title, swarm count, panel toggles, and Ops Center link.
+ * Slim Antigravity-style top bar for Agent Workspace.
  */
-import { useState } from 'react';
 import { Link } from 'react-router-dom';
-import { PanelLeft, PanelRight, Radio, Pencil, User } from 'lucide-react';
-import { useAuth } from '../../contexts/AuthContext';
+import { PanelLeft, PanelRight, Radio, Search } from 'lucide-react';
 import { useOpsControl } from '../../contexts/OpsStateContext';
 import { useWorkspaceScope } from '../../contexts/WorkspaceScopeContext';
 import { useEventDocument } from '../../hooks/useQueue';
 import { updateEventTitle } from '../../api/client';
-import ProfilePreferencesModal from '../onboarding/ProfilePreferencesModal';
+import { OPEN_COMMAND_PALETTE_EVENT } from '../ui/CommandPalette';
+import HeaderAccountControls from '../ui/HeaderAccountControls';
+import InlineTitleEditor from '../ui/InlineTitleEditor';
 import ScopeSwitcher from '../ScopeSwitcher';
 import CopyButton from './CopyButton';
+import WorkspaceSessionActionsMenu from './WorkspaceSessionActionsMenu';
 import type { AgentRegistryEntry } from '../../api/types';
 
 interface WorkspaceHeaderProps {
@@ -27,139 +27,114 @@ interface WorkspaceHeaderProps {
   onToggleSessions: () => void;
   isInspectorOpen: boolean;
   onToggleInspector: () => void;
+  onDeselectEvent?: () => void;
 }
 
 export default function WorkspaceHeader({
-  selectedEventId, isSessionsOpen, onToggleSessions, isInspectorOpen, onToggleInspector,
+  selectedEventId, isSessionsOpen, onToggleSessions, isInspectorOpen, onToggleInspector, onDeselectEvent,
 }: WorkspaceHeaderProps) {
-  const auth = useAuth();
-  const { iamEnabled: scopeIamEnabled, isReadOnlyGlobal } = useWorkspaceScope();
-  const iamEnabled = Boolean(auth?.iamEnabled || scopeIamEnabled);
+  const { isReadOnlyGlobal, scope, teamSlug } = useWorkspaceScope();
   const opsControl = useOpsControl();
   const effectiveEventId = selectedEventId !== undefined ? selectedEventId : opsControl.selectedEventId;
   const { data: eventDoc } = useEventDocument(effectiveEventId || '');
-  const [isEditing, setIsEditing] = useState(false);
-  const [draftTitle, setDraftTitle] = useState('');
-  const [isSubmitting, setIsSubmitting] = useState(false);
-  const [errorMessage, setErrorMessage] = useState<string | null>(null);
-  const [showProfile, setShowProfile] = useState(false);
-  const agents: AgentRegistryEntry[] = [...(opsControl.agents || opsControl.registeredAgents || []), ...(opsControl.ephemeralAgents || [])];
-  // Dedup by agent_id || role; keyless agents are kept (unique per-index fallback key) rather than dropped.
+
+  const agents: AgentRegistryEntry[] = [
+    ...(opsControl.agents || opsControl.registeredAgents || []),
+    ...(opsControl.ephemeralAgents || []),
+  ];
   const activeAgentCount = effectiveEventId
     ? new Set(
         agents
-          .filter(a => a.bound_event_id === effectiveEventId || a.current_event_id === effectiveEventId)
+          .filter((a) => a.bound_event_id === effectiveEventId || a.current_event_id === effectiveEventId)
           .map((a, i) => a.agent_id || a.role || `__keyless:${i}`),
       ).size
     : 0;
+  const scopeLabel = scope === 'team' && teamSlug ? teamSlug : scope === 'global' ? 'Global' : null;
+  const contextCrumb = eventDoc?.title ? (eventDoc.service || scopeLabel) : scopeLabel;
   const sessionLabel = eventDoc?.service || effectiveEventId || 'New Task';
 
-  const startEditing = () => {
-    if (isReadOnlyGlobal) return;
-    setErrorMessage(null);
-    setDraftTitle(eventDoc?.title || '');
-    setIsEditing(true);
-  };
-
-  const handleKeyDown = async (e: React.KeyboardEvent<HTMLInputElement>) => {
-    if (e.key === 'Enter') {
-      e.preventDefault();
-      if (isSubmitting) return;
-      const clean = draftTitle.trim().replace(/\s+/g, ' ');
-      if (clean && clean !== eventDoc?.title && effectiveEventId) {
-        setIsSubmitting(true);
-        setErrorMessage(null);
-        try {
-          await updateEventTitle(effectiveEventId, clean);
-          setIsEditing(false);
-        } catch (err) {
-          console.error('Failed to update event title:', err);
-          setErrorMessage('Failed to rename event');
-        } finally {
-          setIsSubmitting(false);
-        }
-      } else {
-        setIsEditing(false);
-      }
-    } else if (e.key === 'Escape') {
-      e.preventDefault();
-      if (isSubmitting) return;
-      setErrorMessage(null);
-      setIsEditing(false);
+  const handleRename = async (clean: string) => {
+    if (!effectiveEventId || isReadOnlyGlobal) return;
+    try {
+      await updateEventTitle(effectiveEventId, clean);
+    } catch (err) {
+      console.error('Failed to update event title:', err);
+      throw new Error('Failed to rename event');
     }
   };
 
+  const navBtnCls = 'flex items-center gap-1.5 px-2.5 py-1 rounded bg-bg-tertiary border border-border hover:border-accent/40 text-text-secondary hover:text-text-primary text-xs font-medium transition-colors whitespace-nowrap';
+
   return (
-    <header className="flex-shrink-0 bg-bg-secondary border-b border-border px-4 py-2 flex items-center justify-between gap-4">
-      <div className="flex items-center gap-3 min-w-0">
+    <header className="flex-shrink-0 h-10 bg-bg-secondary border-b border-border px-3 py-1.5 flex items-center justify-between gap-3">
+      <div className="flex items-center gap-2 min-w-0">
         <button
+          type="button"
           onClick={onToggleSessions}
+          aria-label="Toggle Tasks Panel"
+          aria-expanded={isSessionsOpen}
           className={`p-1.5 rounded transition-colors ${
-            isSessionsOpen ? 'text-accent bg-accent/15' : 'text-text-muted hover:text-text-secondary hover:bg-bg-tertiary'
+            isSessionsOpen ? 'text-accent-text bg-accent/15' : 'text-text-muted hover:text-text-secondary hover:bg-bg-tertiary'
           }`}
           title="Toggle Tasks Panel (Cmd+B)"
         >
           <PanelLeft size={16} />
         </button>
 
-        <Link to="/workspace" className="flex items-center gap-2">
+        <button
+          type="button"
+          onClick={() => window.dispatchEvent(new CustomEvent(OPEN_COMMAND_PALETTE_EVENT))}
+          aria-label="Quick jump (Cmd+K)"
+          title="Quick jump (Cmd+K)"
+          className="p-1.5 rounded text-text-muted hover:text-text-primary hover:bg-bg-tertiary transition-colors"
+        >
+          <Search size={15} />
+        </button>
+
+        <Link to="/workspace" className="flex items-center gap-2 flex-shrink-0">
           <img src="/darwin.svg" alt="Darwin" className="w-6 h-6 rounded shadow-sm" />
-          <span className="text-sm font-semibold text-text-primary tracking-tight">Darwin Workspace</span>
+          <span className="text-sm font-semibold text-text-primary tracking-tight hidden lg:inline">Darwin Workspace</span>
         </Link>
 
-        <span className="text-text-muted text-xs">/</span>
-
-        {isEditing ? (
-          <div className="flex items-center gap-1.5">
-            <input
-              type="text"
-              aria-label="Event Title"
-              autoFocus
-              disabled={isSubmitting}
-              value={draftTitle}
-              onChange={(e) => setDraftTitle(e.target.value)}
-              onKeyDown={handleKeyDown}
-              onBlur={() => {
-                if (!isSubmitting) {
-                  setErrorMessage(null);
-                  setIsEditing(false);
-                }
-              }}
-              className="text-xs font-mono bg-bg-tertiary border border-accent rounded px-1.5 py-0.5 text-text-primary outline-none max-w-[220px] disabled:opacity-50"
-            />
-            {errorMessage && (
-              <span className="text-[10px] text-red-400 font-sans" role="alert">{errorMessage}</span>
-            )}
-          </div>
-        ) : (
-          <div className="flex items-center gap-1.5 min-w-0">
-            <span
-              onClick={startEditing}
-              className="text-xs font-mono text-text-secondary truncate max-w-[200px] cursor-pointer hover:text-text-primary"
-              title={eventDoc?.title ? `${eventDoc.title} (Click to rename)` : undefined}
-            >
-              {eventDoc?.title || sessionLabel}
+        {contextCrumb && (
+          <>
+            <span className="text-text-muted text-xs flex-shrink-0 hidden md:inline">/</span>
+            <span className="text-xs text-text-muted truncate max-w-[120px] hidden md:inline" title={contextCrumb}>
+              {contextCrumb}
             </span>
-            {effectiveEventId && (
-              <button
-                onClick={startEditing}
-                disabled={isReadOnlyGlobal}
-                className="p-1 text-text-muted hover:text-text-secondary rounded hover:bg-bg-tertiary transition-colors disabled:opacity-40 disabled:cursor-not-allowed"
-                aria-label="Rename Event"
-                title={isReadOnlyGlobal ? 'Read-Only Global Fleet view' : 'Rename Event'}
-              >
-                <Pencil size={11} />
-              </button>
-            )}
-          </div>
+          </>
         )}
 
+        <span className="text-text-muted text-xs flex-shrink-0">/</span>
+
+        <InlineTitleEditor
+          key={effectiveEventId ?? 'new'}
+          value={eventDoc?.title ?? ''}
+          fallbackLabel={sessionLabel}
+          onSave={handleRename}
+          disabled={isReadOnlyGlobal || !effectiveEventId}
+          disabledTitle={isReadOnlyGlobal ? 'Read-Only Global Fleet view' : undefined}
+          ariaLabel="Event Title"
+          editButtonLabel="Rename Event"
+          showEditButton={Boolean(effectiveEventId)}
+        />
+
         {effectiveEventId && (
-          <CopyButton key={effectiveEventId} text={effectiveEventId} label="Copy Event ID" iconSize={12} className="flex-shrink-0" />
+          <>
+            <CopyButton key={`copy:${effectiveEventId}`} text={effectiveEventId} label="Copy Event ID" iconSize={12} className="flex-shrink-0" />
+            <WorkspaceSessionActionsMenu
+              key={`actions:${effectiveEventId}`}
+              eventId={effectiveEventId}
+              status={eventDoc?.status}
+              source={eventDoc?.source}
+              readOnly={isReadOnlyGlobal}
+              onDeselectEvent={onDeselectEvent}
+            />
+          </>
         )}
 
         {activeAgentCount > 0 && (
-          <span className="hidden sm:inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-medium bg-emerald-950/40 border border-emerald-800/40 text-emerald-400">
+          <span className="hidden sm:inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-medium bg-emerald-950/40 border border-emerald-800/40 text-emerald-400 whitespace-nowrap flex-shrink-0">
             <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse" />
             {activeAgentCount} {activeAgentCount === 1 ? 'agent' : 'agents'}
           </span>
@@ -168,38 +143,25 @@ export default function WorkspaceHeader({
 
       <div className="flex items-center gap-2 flex-shrink-0">
         <ScopeSwitcher />
-        {iamEnabled && (
-          <button
-            type="button"
-            onClick={() => setShowProfile(true)}
-            className="flex items-center gap-1.5 px-2.5 py-1 rounded bg-bg-tertiary border border-border hover:bg-bg-primary text-text-secondary text-xs font-medium transition-colors"
-            title="Profile & Preferences"
-          >
-            <User size={13} className="text-accent" />
-            <span>Profile</span>
-          </button>
-        )}
-        <Link
-          to="/"
-          className="flex items-center gap-1.5 px-2.5 py-1 rounded bg-bg-tertiary border border-border hover:bg-bg-primary text-text-secondary text-xs font-medium transition-colors"
-          title="Switch to Operations Center (Streams & Dashboards)"
-        >
+        <HeaderAccountControls />
+        <Link to="/" className={navBtnCls} title="Switch to Operations Center (Streams & Dashboards)">
           <Radio size={13} className="text-blue-400" />
           <span className="hidden md:inline">Operations Center</span>
           <span className="md:hidden">Ops Center</span>
         </Link>
-
         <button
+          type="button"
           onClick={onToggleInspector}
+          aria-label="Toggle Inspector"
+          aria-expanded={isInspectorOpen}
           className={`p-1.5 rounded transition-colors ${
-            isInspectorOpen ? 'text-accent bg-accent/15' : 'text-text-muted hover:text-text-secondary hover:bg-bg-tertiary'
+            isInspectorOpen ? 'text-accent-text bg-accent/15' : 'text-text-muted hover:text-text-secondary hover:bg-bg-tertiary'
           }`}
           title="Toggle Inspector (Cmd+J)"
         >
           <PanelRight size={16} />
         </button>
       </div>
-      {showProfile && <ProfilePreferencesModal onClose={() => setShowProfile(false)} />}
     </header>
   );
 }

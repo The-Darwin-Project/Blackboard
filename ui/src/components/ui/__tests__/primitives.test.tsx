@@ -2,13 +2,15 @@
 // @ai-rules:
 // 1. [Constraint]: < 400L; verifies Modal, ConfirmDialog, Tabs, EmptyErrorState, TimeRangePicker, SparkCard, TokenUsageMini, and InlineTitleEditor.
 // 2. [Hygiene]: Clears localStorage in both beforeEach and afterEach.
-import { useState } from 'react';
+import { useRef, useState } from 'react';
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { render, screen, fireEvent, waitFor } from '@testing-library/react';
 import {
   Modal, ConfirmDialog, Tabs, TabPanel, LoadingSkeleton, EmptyState, ErrorState,
   TimeRangePicker, SparkCard, TokenUsageMini, InlineTitleEditor,
 } from '../index';
+import { useDismissOnOutsideOrEscape } from '../../../hooks/useDismissOnOutsideOrEscape';
+import { pushOverlayEscape } from '../../../utils/overlayStack';
 
 describe('Shared UI Primitives', () => {
   beforeEach(() => { localStorage.clear(); });
@@ -286,5 +288,113 @@ describe('Shared UI Primitives', () => {
     fireEvent.keyDown(screen.getByRole('textbox', { name: 'Title' }), { key: 'Escape' });
     expect(screen.queryByRole('textbox')).toBeNull();
     expect(document.activeElement).toBe(screen.getByRole('button', { name: 'Rename Event' }));
+  });
+
+  it('InlineTitleEditor Escape cancels rename without closing an enclosing Modal', () => {
+    function Harness() {
+      const [open, setOpen] = useState(true);
+      return (
+        <Modal open={open} onClose={() => setOpen(false)} title="Details">
+          <InlineTitleEditor value="Event Title" onSave={vi.fn()} editButtonLabel="Rename Event" />
+        </Modal>
+      );
+    }
+    render(<Harness />);
+    fireEvent.click(screen.getByRole('button', { name: 'Rename Event' }));
+    expect(screen.getByRole('textbox', { name: 'Title' })).toBeInTheDocument();
+
+    fireEvent.keyDown(window, { key: 'Escape' });
+    expect(screen.queryByRole('textbox')).toBeNull();
+    expect(screen.getByRole('dialog', { name: 'Details' })).toBeInTheDocument();
+
+    fireEvent.keyDown(window, { key: 'Escape' });
+    expect(screen.queryByRole('dialog', { name: 'Details' })).toBeNull();
+  });
+
+  it('ConfirmDialog inside an ancestor form stops submit bubbling, and Tabs supports underline variant', () => {
+    const outerSubmit = vi.fn((e: React.FormEvent) => e.preventDefault());
+    const onConfirm = vi.fn();
+    render(
+      <form onSubmit={outerSubmit}>
+        <Tabs ariaLabel="Underline" activeId="one" onChange={vi.fn()} variant="underline" tabs={[{ id: 'one', label: 'One' }, { id: 'two', label: 'Two' }]} />
+        <ConfirmDialog open title="Nested confirm" confirmLabel="Confirm Nested" onConfirm={onConfirm} onCancel={vi.fn()} />
+      </form>,
+    );
+    expect(screen.getByRole('tab', { name: 'One' }).className).toContain('border-accent');
+    expect(screen.getByRole('tab', { name: 'One' }).className).toContain('text-accent-text');
+    fireEvent.click(screen.getByRole('button', { name: 'Confirm Nested' }));
+    expect(onConfirm).toHaveBeenCalledTimes(1);
+    expect(outerSubmit).not.toHaveBeenCalled();
+  });
+
+  it('root popover yields to root Modal Escape/Tab, and yielding overlay passes Escape to lower Modal', () => {
+    function Harness() {
+      const [popOpen, setPopOpen] = useState(true);
+      const [modalOpen, setModalOpen] = useState(true);
+      const popRef = useRef<HTMLDivElement>(null);
+      useDismissOnOutsideOrEscape(popOpen, popRef, () => setPopOpen(false));
+      return (
+        <div>
+          <div ref={popRef}>{popOpen && <button type="button">Popover item</button>}</div>
+          <Modal open={modalOpen} onClose={() => setModalOpen(false)} title="Root Modal">
+            <button type="button">Modal action</button>
+          </Modal>
+        </div>
+      );
+    }
+    render(<Harness />);
+    // Root popover yields Escape/Tab precedence to root Modal
+    const modalClose = screen.getByRole('button', { name: 'Close dialog' });
+    const modalAction = screen.getByRole('button', { name: 'Modal action' });
+    modalAction.focus();
+    fireEvent.keyDown(window, { key: 'Tab' });
+    expect(document.activeElement).toBe(modalClose);
+
+    // Higher-depth yielding overlay passes Escape through to lower Modal instead of deadlocking
+    const popYield = pushOverlayEscape(() => { throw new Error('should not run'); }, 1, () => false);
+    try {
+      fireEvent.keyDown(window, { key: 'Escape' });
+      expect(screen.queryByRole('dialog', { name: 'Root Modal' })).toBeNull();
+      expect(screen.getByRole('button', { name: 'Popover item' })).toBeInTheDocument();
+    } finally {
+      popYield();
+    }
+  });
+
+  it('InlineTitleEditor guards double-Enter and passes Escape through when error is unfocused', async () => {
+    let resolveSave!: () => void;
+    const onSave = vi.fn(() => new Promise<void>((res) => { resolveSave = res; }));
+    const onModalClose = vi.fn();
+    render(
+      <Modal open onClose={onModalClose} title="Card">
+        <InlineTitleEditor value="Old" onSave={onSave} editButtonLabel="Rename Card" />
+        <button type="button">Other</button>
+      </Modal>,
+    );
+    fireEvent.click(screen.getByRole('button', { name: 'Rename Card' }));
+    const input = screen.getByRole('textbox', { name: 'Title' });
+    fireEvent.change(input, { target: { value: 'New' } });
+    fireEvent.keyDown(input, { key: 'Enter' });
+    fireEvent.keyDown(input, { key: 'Enter' });
+    expect(onSave).toHaveBeenCalledTimes(1);
+    resolveSave();
+    await waitFor(() => expect(screen.queryByRole('textbox')).toBeNull());
+
+    // Unfocused error editor lets Escape fall through to enclosing Modal
+    const failSave = vi.fn().mockRejectedValueOnce(new Error('Denied'));
+    render(
+      <Modal open onClose={onModalClose} title="Card 2">
+        <InlineTitleEditor value="Old" onSave={failSave} editButtonLabel="Rename 2" />
+        <button type="button">Outside btn</button>
+      </Modal>,
+    );
+    fireEvent.click(screen.getByRole('button', { name: 'Rename 2' }));
+    const inp2 = screen.getByRole('textbox', { name: 'Title' });
+    fireEvent.change(inp2, { target: { value: 'Bad' } });
+    fireEvent.keyDown(inp2, { key: 'Enter' });
+    await waitFor(() => expect(screen.getByRole('alert')).toBeInTheDocument());
+    screen.getByRole('button', { name: 'Outside btn' }).focus();
+    fireEvent.keyDown(window, { key: 'Escape' });
+    expect(onModalClose).toHaveBeenCalledTimes(1);
   });
 });

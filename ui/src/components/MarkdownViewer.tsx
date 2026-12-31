@@ -3,11 +3,11 @@
 // 1. [Pattern]: Floating resizable modal viewer with drag, resize, maximize, viewport clamping, and capture-phase Escape containment.
 // 2. [Pattern]: Uses SafeMarkdownPreview with custom MermaidBlock for fenced mermaid blocks.
 // 3. [Constraint]: Shared by ConversationFeed (report viewer) and TurnBubble (AttachmentIcon).
-import { useState, useRef, useEffect, useLayoutEffect } from 'react';
+import { useContext, useState, useRef, useEffect, useLayoutEffect } from 'react';
 import { Maximize2, Minimize2, X } from 'lucide-react';
 import { getCodeString } from 'rehype-rewrite';
 import SafeMarkdownPreview from './ui/SafeMarkdownPreview';
-import { getFocusableElements, pushOverlayEscape } from './ui/overlayStack';
+import { OverlayDepthContext, getFocusableElements, isTopOverlay, pushOverlayEscape } from '../utils/overlayStack';
 import MermaidBlock from './MermaidBlock';
 
 const MIN_WIDTH = 300;
@@ -28,6 +28,7 @@ export default function MarkdownViewer({
 }: {
   filename: string; content: string; onClose: () => void;
 }) {
+  const depth = useContext(OverlayDepthContext);
   const [maximized, setMaximized] = useState(false);
   const [initial] = useState(initialGeometry);
   const [size, setSize] = useState(initial.size);
@@ -66,9 +67,9 @@ export default function MarkdownViewer({
   }, []);
 
   useEffect(() => {
-    const popEscape = pushOverlayEscape(() => onCloseRef.current());
+    const popEscape = pushOverlayEscape(() => onCloseRef.current(), depth + 0.5);
     const onTab = (e: KeyboardEvent) => {
-      if (e.key !== 'Tab' || !dialogRef.current) return;
+      if (e.key !== 'Tab' || !dialogRef.current || !isTopOverlay(popEscape.token)) return;
       const nodes = getFocusableElements(dialogRef.current);
       if (nodes.length === 0) {
         e.preventDefault();
@@ -89,7 +90,7 @@ export default function MarkdownViewer({
       popEscape();
       window.removeEventListener('keydown', onTab, true);
     };
-  }, []);
+  }, [depth]);
 
   useEffect(() => {
     const onViewportResize = () => {
@@ -167,7 +168,7 @@ export default function MarkdownViewer({
     : { top: pos.y, left: pos.x, width: size.width, height: size.height };
 
   return (
-    <>
+    <OverlayDepthContext.Provider value={depth + 1}>
       <div className="fixed inset-0 bg-black/40 z-[999]" onClick={onClose} aria-hidden="true" />
       <div
         ref={dialogRef}
@@ -227,6 +228,6 @@ export default function MarkdownViewer({
           </div>
         )}
       </div>
-    </>
+    </OverlayDepthContext.Provider>
   );
 }

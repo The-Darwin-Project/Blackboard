@@ -159,11 +159,11 @@ describe('WorkspaceSessionsHub (Left Sidebar)', () => {
     expect(mockSelectEvent).toHaveBeenCalledWith('evt-2');
   });
 
-  it('provides a New Task trigger button', () => {
+  it('provides a New Conversation trigger button', () => {
     const onNewTask = vi.fn();
     render(<WorkspaceSessionsHub isOpen={true} onNewTask={onNewTask} />);
 
-    const newTaskBtn = screen.getByRole('button', { name: /^New Task$/ });
+    const newTaskBtn = screen.getByRole('button', { name: /^New Conversation$/ });
     expect(newTaskBtn).toBeInTheDocument();
 
     fireEvent.click(newTaskBtn);

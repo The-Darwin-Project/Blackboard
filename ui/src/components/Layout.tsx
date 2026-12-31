@@ -1,16 +1,16 @@
 // BlackBoard/ui/src/components/Layout.tsx
 // @ai-rules:
-// 1. [Pattern]: Operations Center shell -- header (logo + tabs only), persistent sidebar, main content (Outlet), bottom bar.
+// 1. [Pattern]: Operations Center shell -- 5-pillar header + account/utility controls, persistent sidebar, Outlet, bottom bar, Cmd/Ctrl+K palette.
 // 2. [Pattern]: Conditional EventChatPanel between sidebar and Outlet when selectedEventId is set.
 // 3. [Pattern]: Auto-collapse sidebar coordination via darwin:collapseSidebar/expandSidebar custom events.
-// 4. [Pattern]: Escape handler placed BEFORE altKey guard; includes isContentEditable check. Alt+] closes chat panel. ContextMenu has its own keydown Escape handler (both fire = "escape everything" UX).
+// 4. [Pattern]: Escape deselect yields when any LIFO overlay is open (getTopOverlayDepth() >= 0). Navigation uses 5-pillar Header + Cmd/Ctrl+K CommandPalette (Alt+[, Alt+], Alt+` remain active).
 // 5. [Pattern]: min-width: 400px guard on main content prevents crush when sidebar + chat panel open.
 // 6. [Gotcha]: darwin:selectEvent custom event listener bridges WaitingBell -> OpsStateContext.selectEvent.
 // 7. [Pattern]: EventChatPanel wrapped in ErrorBoundary -- it renders evidence-driven cards (e.g. CiContextCard) whose shape isn't runtime-validated, so a render throw must not take down the whole shell.
 // 8. [Gotcha]: ErrorBoundary is keyed on selectedEventId. React error boundaries never clear `hasError` on their own -- without the key, one bad event's crash would permanently brick the panel for every event selected afterward.
 /**
  * Darwin Operations Center layout.
- * Header: logo + tabs only (clean, minimal).
+ * Header: 5-pillar Ops navigation, Guide, ScopeSwitcher, account controls, and Workspace switcher.
  * Bottom bar: activity feed + bell + status + controls (XProtect-style status strip).
  */
 import { useEffect, useMemo } from 'react';
@@ -23,21 +23,10 @@ import EventChatPanel from './ops/EventChatPanel';
 import ActivityPanel from './ops/ActivityPanel';
 import Header from './Header';
 import ErrorBoundary from './ErrorBoundary';
-
-const BASE_TABS = [
-  { id: '/', label: 'Streams' },
-  { id: '/topology', label: 'Topology' },
-  { id: '/cortex', label: 'Cortex' },
-  { id: '/reports', label: 'Event History' },
-  { id: '/incidents', label: 'Incidents' },
-  { id: '/insights', label: 'Insights' },
-  { id: '/wip', label: 'WIP' },
-  { id: '/flow/tokens', label: 'Tokens' },
-  { id: '/timekeeper', label: 'TimeKeeper' },
-  { id: '/memory', label: 'Memory' },
-  { id: '/jarvis-memory', label: 'JARVIS Memory' },
-  { id: '/guide', label: 'Guide' },
-];
+import CommandPalette from './ui/CommandPalette';
+import ConnectionDegradedBanner from './ui/ConnectionDegradedBanner';
+import { OPS_BASE_TABS } from '../constants/navigation';
+import { getTopOverlayDepth } from '../utils/overlayStack';
 
 export default function Layout() {
   const location = useLocation();
@@ -47,7 +36,7 @@ export default function Layout() {
   const { connectionDegraded, reconnect: wsReconnect } = useWSConnection();
 
   const TABS = useMemo(() => {
-    const tabs = [...BASE_TABS];
+    const tabs = [...OPS_BASE_TABS];
     if (config?.nightwatcher?.enabled) {
       const incIdx = tabs.findIndex(t => t.id === '/incidents');
       tabs.splice(incIdx + 1, 0, { id: '/shifts', label: 'Shifts' });
@@ -55,8 +44,13 @@ export default function Layout() {
     return tabs;
   }, [config]);
 
-  const activeTab = TABS.find(t => t.id === location.pathname)?.id
-    || (location.pathname.startsWith('/reports') ? '/reports' : '/');
+  const activeTab = location.pathname.startsWith('/admin')
+    ? '/admin'
+    : location.pathname.startsWith('/reports')
+      ? '/reports'
+      : location.pathname.startsWith('/guide')
+        ? '/guide'
+        : TABS.find(t => t.id === location.pathname)?.id || '/';
 
   useEffect(() => {
     const handler = (e: Event) => {
@@ -77,6 +71,7 @@ export default function Layout() {
       );
 
       if (e.key === 'Escape' && !e.altKey && !inTextControl && selectedEventId) {
+        if (getTopOverlayDepth() >= 0) return;
         e.preventDefault();
         deselectEvent();
         return;
@@ -85,18 +80,13 @@ export default function Layout() {
       if (inTextControl) return;
       if (!e.altKey) return;
 
-      const tabIndex = parseInt(e.key);
-      if (tabIndex >= 1 && tabIndex <= TABS.length) {
-        e.preventDefault();
-        navigate(TABS[tabIndex - 1].id);
-      }
       if (e.key === '[') { e.preventDefault(); window.dispatchEvent(new CustomEvent('darwin:toggleSidebar')); }
       if (e.key === ']') { e.preventDefault(); if (selectedEventId) deselectEvent(); }
       if (e.key === '`') { e.preventDefault(); window.dispatchEvent(new CustomEvent('darwin:toggleActivity')); }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [navigate, selectedEventId, deselectEvent, TABS]);
+  }, [selectedEventId, deselectEvent]);
 
   useEffect(() => {
     if (selectedEventId) {
@@ -108,22 +98,11 @@ export default function Layout() {
 
   return (
     <div className="h-screen bg-bg-primary flex flex-col overflow-hidden">
-      {/* Header -- clean: logo + tabs only */}
+      {/* 5-pillar Ops header + utility/account controls */}
       <Header tabs={TABS} activeTab={activeTab} onSelectTab={navigate} />
 
       {/* Degraded connection banner (non-blocking) */}
-      {connectionDegraded && (
-        <div className="flex-shrink-0 bg-yellow-900/40 border-b border-yellow-700/50 px-4 py-1.5 flex items-center gap-3 text-xs text-yellow-200">
-          <span className="w-2 h-2 rounded-full bg-yellow-400 animate-pulse flex-shrink-0" />
-          <span>Connection lost. Reconnecting…</span>
-          <button
-            onClick={wsReconnect}
-            className="ml-auto px-2 py-0.5 rounded bg-yellow-700/60 hover:bg-yellow-600/60 text-yellow-100 font-medium transition-colors"
-          >
-            Retry Now
-          </button>
-        </div>
-      )}
+      {connectionDegraded && <ConnectionDegradedBanner onRetry={wsReconnect} />}
 
       {/* Body: Sidebar + Chat Panel + Main Content */}
       <div className="flex flex-1 overflow-hidden min-h-0">
@@ -146,6 +125,7 @@ export default function Layout() {
 
       {/* Bottom bar: Activity feed + Status strip + Controls */}
       <ActivityPanel />
+      <CommandPalette />
     </div>
   );
 }

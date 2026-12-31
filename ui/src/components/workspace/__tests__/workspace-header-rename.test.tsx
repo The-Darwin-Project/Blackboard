@@ -143,4 +143,21 @@ describe('WorkspaceHeader Inline Rename (T-6)', () => {
       expect(screen.getByRole('alert').textContent).toContain('Failed to rename event');
     });
   });
+
+  it('keeps error alert visible on blur after rename failure', async () => {
+    vi.spyOn(api, 'updateEventTitle').mockRejectedValue(new Error('Network error'));
+
+    renderHeader();
+    fireEvent.click(screen.getByRole('button', { name: /rename event|edit title/i }));
+    const input = screen.getByRole('textbox', { name: /event title/i });
+    fireEvent.change(input, { target: { value: 'Faulty Title' } });
+    fireEvent.keyDown(input, { key: 'Enter', code: 'Enter' });
+
+    await waitFor(() => {
+      expect(screen.getByRole('alert').textContent).toContain('Failed to rename event');
+    });
+    fireEvent.blur(input);
+    expect(screen.getByRole('textbox', { name: /event title/i })).toBeInTheDocument();
+    expect(screen.getByRole('alert').textContent).toContain('Failed to rename event');
+  });
 });

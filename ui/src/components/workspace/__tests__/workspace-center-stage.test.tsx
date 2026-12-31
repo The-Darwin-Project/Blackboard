@@ -1,8 +1,11 @@
+// BlackBoard/ui/src/components/workspace/__tests__/workspace-center-stage.test.tsx
+// @ai-rules:
+// 1. [Pattern]: Verifies WorkspaceCenterStage empty state, embedded ConversationFeed, and floating composer with zero stacked sub-header.
+// 2. [Constraint]: Do not assert jest-dom-only matchers not registered in testSetup.ts (use getAttribute checks).
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { render, screen, fireEvent, waitFor } from '@testing-library/react';
 import WorkspaceCenterStage from '../WorkspaceCenterStage';
 import * as client from '../../../api/client';
-import * as OpsStateContext from '../../../contexts/OpsStateContext';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 
 const navigateMock = vi.hoisted(() => vi.fn());
@@ -20,13 +23,13 @@ vi.mock('../../../api/client', () => ({
 }));
 
 vi.mock('../../ConversationFeed', () => ({
-  ConversationFeed: ({ eventId }: { eventId: string }) => (
-    <div data-testid="conversation-feed" data-event-id={eventId}>
+  ConversationFeed: ({ eventId, embedded }: { eventId: string; embedded?: boolean }) => (
+    <div data-testid="conversation-feed" data-event-id={eventId} data-embedded={String(Boolean(embedded))}>
       Feed for {eventId}
     </div>
   ),
-  default: ({ eventId }: { eventId: string }) => (
-    <div data-testid="conversation-feed" data-event-id={eventId}>
+  default: ({ eventId, embedded }: { eventId: string; embedded?: boolean }) => (
+    <div data-testid="conversation-feed" data-event-id={eventId} data-embedded={String(Boolean(embedded))}>
       Feed for {eventId}
     </div>
   ),
@@ -78,14 +81,17 @@ describe('WorkspaceCenterStage (T-5, T-6)', () => {
     expect(screen.queryByText(/Loading event\.\.\./i)).not.toBeInTheDocument();
   });
 
-  it('T-6: renders ConversationFeed with eventId when selectedEventId is valid', () => {
+  it('T-6: renders embedded ConversationFeed and floating composer with zero stacked sub-header bar', () => {
     renderComponent({ selectedEventId: 'evt-123' });
 
     const feed = screen.getByTestId('conversation-feed');
     expect(feed).toBeInTheDocument();
     expect(feed.getAttribute('data-event-id')).toBe('evt-123');
+    expect(feed.getAttribute('data-embedded')).toBe('true');
     expect(screen.getByText(/Feed for evt-123/i)).toBeInTheDocument();
-    expect(screen.getByRole('button', { name: 'Copy Event ID' })).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Copy Event ID' })).not.toBeInTheDocument();
+    expect(screen.queryByTitle('Close Session')).not.toBeInTheDocument();
+    expect(screen.getByText('FRIDAY • Active')).toBeInTheDocument();
   });
 
   it('T-5 cold-boot submission: triggers createChatEvent REST endpoint and calls onSelectEvent', async () => {
@@ -113,46 +119,12 @@ describe('WorkspaceCenterStage (T-5, T-6)', () => {
     });
   });
 
-  describe('Close Session', () => {
-    it('calls onDeselectEvent and never onSelectEvent(\'\') (which navigated to /workspace/)', () => {
-      const onSelectEvent = vi.fn();
-      const onDeselectEvent = vi.fn();
-      render(
-        <QueryClientProvider client={queryClient}>
-          <WorkspaceCenterStage selectedEventId="evt-123" onSelectEvent={onSelectEvent} onDeselectEvent={onDeselectEvent} />
-        </QueryClientProvider>
-      );
-
-      fireEvent.click(screen.getByTitle('Close Session'));
-
-      expect(onDeselectEvent).toHaveBeenCalledTimes(1);
-      expect(onSelectEvent).not.toHaveBeenCalled();
-      expect(navigateMock).not.toHaveBeenCalled();
-    });
-
-    it('without onDeselectEvent: deselects via opsControl and replaces history with /workspace (not /workspace/)', () => {
-      const deselectEvent = vi.fn();
-      vi.spyOn(OpsStateContext, 'useOpsControlSafe').mockReturnValue({ deselectEvent, connected: false } as never);
-      const onSelectEvent = vi.fn();
-      render(
-        <QueryClientProvider client={queryClient}>
-          <WorkspaceCenterStage selectedEventId="evt-123" onSelectEvent={onSelectEvent} />
-        </QueryClientProvider>
-      );
-
-      fireEvent.click(screen.getByTitle('Close Session'));
-
-      expect(deselectEvent).toHaveBeenCalledTimes(1);
-      expect(onSelectEvent).not.toHaveBeenCalled();
-      expect(navigateMock).toHaveBeenCalledTimes(1);
-      expect(navigateMock).toHaveBeenCalledWith('/workspace', { replace: true });
-    });
-  });
-
-  it('D-1 / T-3: suppresses ChatInput redundant "Replying to" badge while keeping selectedEventId in session header', () => {
+  it('D-1 / T-3: suppresses ChatInput redundant "Replying to" badge and omits duplicated session bar', () => {
     renderComponent({ selectedEventId: 'evt-selected-1' });
 
-    expect(screen.getByText('evt-selected-1')).toBeInTheDocument();
     expect(screen.queryByText('Replying to')).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Copy Event ID' })).toBeNull();
+    expect(screen.queryByTitle('Close Session')).toBeNull();
+    expect(screen.getByTestId('conversation-feed').getAttribute('data-embedded')).toBe('true');
   });
 });

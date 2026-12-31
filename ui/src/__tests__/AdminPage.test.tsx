@@ -40,7 +40,7 @@ vi.mock('../contexts/AuthContext', () => ({
   useAuth: () => mockUseAuth(),
 }));
 
-function makeQcWrapper() {
+function makeQcWrapper(initialEntries?: string[]) {
   const qc = new QueryClient({
     defaultOptions: { queries: { retry: false } },
   });
@@ -48,7 +48,7 @@ function makeQcWrapper() {
     createElement(
       QueryClientProvider,
       { client: qc },
-      createElement(MemoryRouter, null, children),
+      createElement(MemoryRouter, initialEntries ? { initialEntries } : null, children),
     );
 }
 
@@ -145,11 +145,11 @@ describe('AdminPage 5-tab console and IdP >=member guard (T-16)', () => {
 
     await waitFor(() => {
       for (const tab of ['Inbox', 'Teams', 'Bindings', 'Users', 'Health']) {
-        expect(screen.getByRole('button', { name: new RegExp(tab, 'i') })).toBeTruthy();
+        expect(screen.getByRole('tab', { name: new RegExp(tab, 'i') })).toBeTruthy();
       }
     });
 
-    fireEvent.click(screen.getByRole('button', { name: /Teams/i }));
+    fireEvent.click(screen.getByRole('tab', { name: /Teams/i }));
     await waitFor(() => {
       expect(screen.getByText(/ci-release/i)).toBeTruthy();
     });
@@ -233,6 +233,7 @@ describe('AdminPage 5-tab console and IdP >=member guard (T-16)', () => {
     expect(removeBtn.disabled).toBe(false);
     expect((screen.getByRole('option', { name: /viewer/i }) as HTMLOptionElement).disabled).toBe(false);
     fireEvent.click(removeBtn);
+    fireEvent.click(await screen.findByRole('button', { name: 'Confirm Remove' }));
     await waitFor(() => {
       expect(fetchMock).toHaveBeenCalledWith(
         '/api/iam/teams/ci-release/members/idp%40redhat.com',
@@ -451,9 +452,43 @@ describe('AdminPage CR-19 coverage', () => {
     });
   });
 
-  it('AdminTeamsTab DELETE', async () => {
-    vi.stubGlobal('confirm', vi.fn(() => true));
-    vi.stubGlobal('fetch', vi.fn(async (url: string, opts: RequestInit) => {
+  it('AdminPage syncs active tab from ?tab=teams search param', async () => {
+    vi.stubGlobal('fetch', vi.fn(async (url: string) => {
+      if (url.startsWith('/api/iam/me')) {
+        return jsonResp({
+          email: 'admin@redhat.com', iam_enabled: true, resolution: 'l1', iam_degraded: false,
+          break_glass_eligible: false, is_platform_admin: true, enforce_onboarding: false,
+          team_memberships: [], managed_team_slugs: [],
+        });
+      }
+      if (url.startsWith('/api/iam/inbox/count')) return jsonResp({ count: 0 });
+      if (url.startsWith('/api/iam/teams')) {
+        return jsonResp([{ slug: 'ci-release', name: 'CI Release', description: '', idp_groups: [] }]);
+      }
+      return jsonResp({});
+    }));
+    const { default: AdminPage } = await import('../components/admin/AdminPage');
+    render(createElement(AdminPage), { wrapper: makeQcWrapper(['/admin?tab=teams']) });
+    await waitFor(() => {
+      expect(screen.getByRole('tab', { name: /Teams/i }).getAttribute('aria-selected')).toBe('true');
+      expect(screen.getByText('ci-release')).toBeTruthy();
+    });
+    // Clicking Users tab switches selection cleanly
+    fireEvent.click(screen.getByRole('tab', { name: /Users/i }));
+    await waitFor(() => {
+      expect(screen.getByRole('tab', { name: /Users/i }).getAttribute('aria-selected')).toBe('true');
+    });
+    // Invalid ?tab=bogus falls back to Inbox
+    cleanup();
+    render(createElement(AdminPage), { wrapper: makeQcWrapper(['/admin?tab=bogus']) });
+    await waitFor(() => {
+      expect(screen.getByRole('tab', { name: /Inbox/i }).getAttribute('aria-selected')).toBe('true');
+    });
+  });
+
+  it('AdminTeamsTab DELETE cancels cleanly and confirms via ConfirmDialog', async () => {
+    const confirmSpy = vi.spyOn(window, 'confirm').mockImplementation(() => { throw new Error('window.confirm forbidden'); });
+    const fetchMock = vi.fn(async (url: string, opts?: RequestInit) => {
       if (opts?.method === 'DELETE' && url.includes('/api/iam/teams/ci-test')) {
         return new Response('{}', { status: 200 });
       }
@@ -464,17 +499,55 @@ describe('AdminPage CR-19 coverage', () => {
         });
       }
       return new Response('{}', { status: 200 });
-    }));
-    const { default: AdminTeamsTab } = await import('../components/admin/AdminTeamsTab');
-    render(createElement(AdminTeamsTab, { isPlatformAdmin: true, enabled: true }), { wrapper: makeQcWrapper() });
-    await waitFor(() => screen.getByText('ci-test'));
-    const deleteBtn = screen.getByRole('button', { name: /delete|remove/i });
-    fireEvent.click(deleteBtn);
-    const confirmBtn = screen.queryByRole('button', { name: /confirm|yes/i });
-    if (confirmBtn) fireEvent.click(confirmBtn);
-    await waitFor(() => {
-      expect(fetch).toHaveBeenCalledWith(expect.stringContaining('/api/iam/teams/ci-test'), expect.objectContaining({ method: 'DELETE' }));
     });
+    vi.stubGlobal('fetch', fetchMock);
+    try {
+      const { default: AdminTeamsTab } = await import('../components/admin/AdminTeamsTab');
+      render(createElement(AdminTeamsTab, { isPlatformAdmin: true, enabled: true }), { wrapper: makeQcWrapper() });
+      await waitFor(() => screen.getByText('ci-test'));
+      fireEvent.click(screen.getByRole('button', { name: /^Delete$/i }));
+      fireEvent.click(await screen.findByRole('button', { name: 'Cancel' }));
+      expect(fetchMock.mock.calls.some(([, o]) => o?.method === 'DELETE')).toBe(false);
+
+      fireEvent.click(screen.getByRole('button', { name: /^Delete$/i }));
+      fireEvent.click(await screen.findByRole('button', { name: 'Confirm Delete' }));
+      await waitFor(() => {
+        expect(fetchMock).toHaveBeenCalledWith(expect.stringContaining('/api/iam/teams/ci-test'), expect.objectContaining({ method: 'DELETE' }));
+      });
+      expect(confirmSpy).not.toHaveBeenCalled();
+    } finally {
+      confirmSpy.mockRestore();
+    }
+  });
+
+  it('AdminBindingsTab DELETE cancels cleanly and confirms via ConfirmDialog', async () => {
+    const confirmSpy = vi.spyOn(window, 'confirm').mockImplementation(() => { throw new Error('window.confirm forbidden'); });
+    const fetchMock = vi.fn(async (url: string, opts?: RequestInit) => {
+      if (opts?.method === 'DELETE' && url.includes('/api/iam/bindings/b-1')) return jsonResp({ deleted: 'b-1' });
+      if (url.startsWith('/api/iam/bindings')) {
+        return jsonResp([{ id: 'b-1', team_slug: 'ci-test', resource_type: 'gitlab_repo', resource_key: 'org/repo' }]);
+      }
+      if (url.startsWith('/api/iam/teams')) return jsonResp([{ slug: 'ci-test', name: 'CI Test', description: '', idp_groups: [] }]);
+      return jsonResp({});
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    try {
+      const { default: AdminBindingsTab } = await import('../components/admin/AdminBindingsTab');
+      render(createElement(AdminBindingsTab, { isPlatformAdmin: true, enabled: true }), { wrapper: makeQcWrapper() });
+      await waitFor(() => screen.getByText('org/repo'));
+      fireEvent.click(screen.getByRole('button', { name: /^Delete$/i }));
+      fireEvent.click(await screen.findByRole('button', { name: 'Cancel' }));
+      expect(fetchMock.mock.calls.some(([, o]) => o?.method === 'DELETE')).toBe(false);
+
+      fireEvent.click(screen.getByRole('button', { name: /^Delete$/i }));
+      fireEvent.click(await screen.findByRole('button', { name: 'Confirm Delete' }));
+      await waitFor(() => {
+        expect(fetchMock).toHaveBeenCalledWith(expect.stringContaining('/api/iam/bindings/b-1'), expect.objectContaining({ method: 'DELETE' }));
+      });
+      expect(confirmSpy).not.toHaveBeenCalled();
+    } finally {
+      confirmSpy.mockRestore();
+    }
   });
 
   it('AdminInboxTab null team assignment', async () => {

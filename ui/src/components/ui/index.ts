@@ -18,3 +18,7 @@ export type { TokenUsageMiniProps } from './TokenUsageMini';
 export { default as InlineTitleEditor } from './InlineTitleEditor';
 export type { InlineTitleEditorProps } from './InlineTitleEditor';
 export { default as SafeMarkdownPreview } from './SafeMarkdownPreview';
+export { default as CommandPalette, OPEN_COMMAND_PALETTE_EVENT } from './CommandPalette';
+export type { CommandPaletteItem } from './CommandPalette';
+export { default as ConnectionDegradedBanner } from './ConnectionDegradedBanner';
+export { default as HeaderAccountControls } from './HeaderAccountControls';

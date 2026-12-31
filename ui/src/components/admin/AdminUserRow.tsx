@@ -1,8 +1,10 @@
 // BlackBoard/ui/src/components/admin/AdminUserRow.tsx
 // @ai-rules:
-// 1. [Constraint]: <= 100L; single user row with platform-admin toggle (IdP/self guards) and L1 cache bust.
+// 1. [Constraint]: <= 100L; single user row with platform-admin toggle (ConfirmDialog on revoke) and L1 cache bust.
 // 2. [Pattern]: Reflects backend guardrails: is_platform_admin_source === 'idp' and self-demotion stay disabled.
+import { useState } from 'react';
 import type { IamUser } from '../../api/types';
+import ConfirmDialog from '../ui/ConfirmDialog';
 import { AdminBtn, Badge } from './AdminPrimitives';
 
 interface AdminUserRowProps {
@@ -17,6 +19,7 @@ interface AdminUserRowProps {
 export default function AdminUserRow({
   user, isPlatformAdmin, isSelf, busy, onToggleAdmin, onBustCache,
 }: AdminUserRowProps) {
+  const [confirmRevoke, setConfirmRevoke] = useState(false);
   const isIdpAdmin = user.is_platform_admin_source === 'idp';
   const cannotToggle = !isPlatformAdmin || busy || isIdpAdmin || (isSelf && user.is_platform_admin);
   const toggleTitle = !isPlatformAdmin
@@ -44,13 +47,20 @@ export default function AdminUserRow({
       </div>
       {isPlatformAdmin && (
         <div className="flex items-center gap-2">
-          <AdminBtn variant={user.is_platform_admin ? 'default' : 'primary'} disabled={cannotToggle}
-            title={toggleTitle} onClick={() => onToggleAdmin(user.email, !user.is_platform_admin)}>
+          <AdminBtn variant={user.is_platform_admin ? 'default' : 'primary'} disabled={cannotToggle} title={toggleTitle}
+            onClick={() => (user.is_platform_admin ? setConfirmRevoke(true) : onToggleAdmin(user.email, true))}>
             {user.is_platform_admin ? 'Revoke Admin' : 'Grant Admin'}
           </AdminBtn>
           <AdminBtn disabled={busy} onClick={() => onBustCache(user.email)}>Bust Cache</AdminBtn>
         </div>
       )}
+      <ConfirmDialog
+        open={confirmRevoke} title="Revoke platform admin"
+        description={`Revoke platform admin privileges from "${user.email}"?`}
+        confirmLabel="Revoke Admin" tone="warning" busy={busy}
+        onConfirm={() => { setConfirmRevoke(false); onToggleAdmin(user.email, false); }}
+        onCancel={() => setConfirmRevoke(false)}
+      />
     </div>
   );
 }
