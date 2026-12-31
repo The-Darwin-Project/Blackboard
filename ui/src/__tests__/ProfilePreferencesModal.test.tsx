@@ -2,7 +2,7 @@
 // @ai-rules:
 // 1. [Constraint]: Typed React Testing Library + Vitest specs for T-16 (Header & WorkspaceHeader Profile button, ProfilePreferencesModal voluntary ack & "" clear, capture Escape, AdminInboxTab 400 finally refresh, ActivityPanel display_name & proxy pill).
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { render, screen, fireEvent, waitFor, cleanup } from '@testing-library/react';
+import { render, screen, fireEvent, waitFor, cleanup, within } from '@testing-library/react';
 import { createElement, type ComponentType } from 'react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { MemoryRouter } from 'react-router-dom';
@@ -396,5 +396,100 @@ describe('ProfilePreferencesModal, Headers, AdminInboxTab & ActivityPanel T-16',
     );
     expect(screen.getByText('Ada Custom')).toBeInTheDocument();
     expect(screen.queryByTitle(/logout|sign out/i)).not.toBeInTheDocument();
+  });
+
+  it('ProfilePreferencesModal Sign Out does not submit preferences, handles useIamMe error retry, and yields Escape before FloatingWindow even when mounted first', async () => {
+    const logout = vi.fn();
+    let patchCalls = 0;
+    let meShouldFail = true;
+    vi.doMock('../contexts/AuthContext', () => ({
+      useAuth: () => ({
+        user: { profile: { email: 'ada@example.com', name: 'Ada' } },
+        isAuthenticated: true, isLoading: false, isRenewing: false,
+        authConfig: { enabled: true }, iamEnabled: true, trustedProxyEnabled: false,
+        loginDisclaimer: '', postLoginRedirect: '/', login: vi.fn(), logout, getAccessToken: () => 'tok', renewToken: vi.fn(),
+      }),
+    }));
+    vi.stubGlobal('fetch', vi.fn(async (url: string, init?: RequestInit) => {
+      if (url.startsWith('/api/iam/me/requests')) return jsonResp({ join_requests: [], assistance_requests: [] });
+      if (url.startsWith('/api/iam/me/preferences') && init?.method === 'PATCH') { patchCalls += 1; return jsonResp({ user: makeMe() }); }
+      if (url.startsWith('/api/iam/me')) return meShouldFail ? jsonResp({ detail: 'boom' }, 500) : jsonResp(makeMe());
+      return jsonResp({});
+    }));
+
+    const { default: ProfilePreferencesModal } = await import('../components/onboarding/ProfilePreferencesModal');
+    const { FloatingWindow } = await import('../components/workspace/FloatingWindow');
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const onCloseModal = vi.fn();
+    const onCloseWindow = vi.fn();
+
+    // 1. Mount modal BEFORE FloatingWindow: first Escape closes ONLY modal (FloatingWindow yields to focused modal input)
+    const { unmount } = render(
+      createElement(
+        QueryClientProvider,
+        { client: qc },
+        createElement(
+          'div',
+          null,
+          createElement(ProfilePreferencesModal, { iamMe: makeMe(), onClose: onCloseModal }),
+          createElement(FloatingWindow, { agentName: 'architect', eventId: 'evt-1', onClose: onCloseWindow }),
+        ),
+      ),
+    );
+    fireEvent.keyDown(window, { key: 'Escape' });
+    expect(onCloseModal).toHaveBeenCalledTimes(1);
+    expect(onCloseWindow).not.toHaveBeenCalled();
+
+    // 2. Sign Out Cancel + Confirm inside ConfirmDialog never fires PATCH preferences
+    fireEvent.click(screen.getByRole('button', { name: 'Sign Out' }));
+    const confirmDialog = await screen.findByRole('dialog', { name: 'Sign out' });
+    fireEvent.click(within(confirmDialog).getByRole('button', { name: 'Cancel' }));
+    expect(logout).not.toHaveBeenCalled();
+    expect(patchCalls).toBe(0);
+
+    fireEvent.click(screen.getByRole('button', { name: 'Sign Out' }));
+    const confirmDialog2 = await screen.findByRole('dialog', { name: 'Sign out' });
+    fireEvent.click(within(confirmDialog2).getByRole('button', { name: 'Sign Out' }));
+    expect(logout).toHaveBeenCalledTimes(1);
+    expect(patchCalls).toBe(0);
+    unmount();
+
+    // 3. useIamMe error state shows Retry/Close instead of hanging on Loading profile...
+    render(createElement(QueryClientProvider, { client: qc }, createElement(ProfilePreferencesModal, { onClose: onCloseModal })));
+    await waitFor(() => expect(screen.getByText(/Failed to load profile preferences/i)).toBeInTheDocument());
+    expect(screen.getByRole('button', { name: 'Close' })).toBeInTheDocument();
+    meShouldFail = false;
+    fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
+    await waitFor(() => expect(screen.getByLabelText(/Display Name/i)).toBeInTheDocument());
+  });
+
+  it('ProfilePreferencesModal disables Save, hides ack, and skips requests/mutations when iam_enabled=false (F14)', async () => {
+    vi.doMock('../contexts/AuthContext', () => ({
+      useAuth: () => ({
+        user: { profile: { email: 'ada@example.com', name: 'Ada' } },
+        isAuthenticated: true, isLoading: false, isRenewing: false,
+        authConfig: { enabled: true }, iamEnabled: false, trustedProxyEnabled: false,
+        loginDisclaimer: '', postLoginRedirect: '/', login: vi.fn(), logout: vi.fn(), getAccessToken: () => 'tok', renewToken: vi.fn(),
+      }),
+    }));
+    const fetchMock = vi.fn(async () => jsonResp({}));
+    vi.stubGlobal('fetch', fetchMock);
+    const { default: ProfilePreferencesModal } = await import('../components/onboarding/ProfilePreferencesModal');
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    render(
+      createElement(
+        QueryClientProvider,
+        { client: qc },
+        createElement(ProfilePreferencesModal, {
+          iamMe: makeMe({ email: 'ada@example.com', iam_enabled: false, onboarding_completed_at: null, ai_governance_ack_at: null }),
+          onClose: vi.fn(),
+        }),
+      ),
+    );
+    expect(screen.queryByRole('checkbox', { name: /governance|acknowledge/i })).not.toBeInTheDocument();
+    const saveBtn = screen.getByRole('button', { name: 'Save' });
+    expect(saveBtn).toBeDisabled();
+    fireEvent.submit(saveBtn.closest('form')!);
+    expect(fetchMock).not.toHaveBeenCalled();
   });
 });

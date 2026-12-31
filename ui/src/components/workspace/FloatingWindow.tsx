@@ -11,7 +11,7 @@ import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react
 import { Check, Copy, X } from 'lucide-react';
 import { ACTOR_COLORS } from '../../constants/colors';
 import { copyLogLines } from '../../utils/clipboard';
-import { pushOverlayEscape } from '../ui/overlayStack';
+import { pushOverlayEscape } from '../../utils/overlayStack';
 
 export interface FloatingWindowProps {
   agentName: string;

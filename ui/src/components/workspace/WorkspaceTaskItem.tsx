@@ -1,15 +1,11 @@
 // BlackBoard/ui/src/components/workspace/WorkspaceTaskItem.tsx
 // @ai-rules:
-// 1. [Pattern]: Presentational; selection is reported through onSelect(id) and the parent owns navigation.
-// 2. [Pattern]: Matches EventNode visual density: status dot, SourceIcon, domain pill, agent badge, relative age, and DeferCountdownBar.
-// 3. [Constraint]: Uses div role="button" with keyboard accessibility (Enter/Space, repeat ignored) for the row.
-//    The row keydown handler ignores events from interactive children (e.target !== e.currentTarget) so Enter/Space on the nested CopyButton never selects the row.
-// 4. [Pattern]: The CopyButton (copy event ID) is hidden until the row is hovered or focus is within it (group-hover / group-focus-within);
-//    it must stay keyboard-reachable, so do not remove the focus-within reveal.
-// 5. [Gotcha]: Domain/actor/status colour maps are indexed via Object.hasOwn so prototype keys
-//    ('constructor', 'toString', '__proto__') fall back to casual / neutral instead of resolving to Object.prototype members.
+// 1. [Pattern]: Presentational compact borderless row; selection is reported through onSelect(id) and parent owns navigation.
+// 2. [Constraint]: Uses div role="button" with keyboard accessibility (Enter/Space, repeat ignored); ignores events from interactive children.
+// 3. [Pattern]: CopyButton stays hidden until hover/focus-within (group-hover / group-focus-within) so it remains keyboard-reachable.
+// 4. [Gotcha]: Domain/actor/status colour maps are indexed via Object.hasOwn so prototype keys fall back safely.
 /**
- * Single task session item with operational visibility parity.
+ * Compact Antigravity-style task session row with operational visibility parity.
  */
 import type { KeyboardEvent, MouseEvent } from 'react';
 import type { ActiveEvent } from '../../api/types';
@@ -65,17 +61,13 @@ export default function WorkspaceTaskItem({
       }}
       onKeyDown={handleKeyDown}
       title={evt.id}
-      className={`group w-full text-left p-2.5 rounded-lg border transition-all flex flex-col gap-1.5 cursor-pointer select-none ${
+      className={`group w-full text-left px-2.5 py-1.5 rounded-md transition-colors flex flex-col gap-1 cursor-pointer select-none ${
         isSelected
-          ? 'bg-accent/10 border-accent/40 shadow-sm'
-          : isWaiting
-            ? 'border-amber-500/25 hover:border-amber-500/40 bg-amber-500/5 text-text-secondary'
-            : isDeferred
-              ? 'border-violet-500/20 hover:border-violet-500/35 bg-violet-500/5 text-text-secondary'
-              : 'bg-bg-primary/50 border-transparent hover:bg-bg-tertiary/70 text-text-secondary'
+          ? 'bg-bg-tertiary/70 text-text-primary'
+          : 'hover:bg-bg-tertiary/40 text-text-secondary'
       }`}
     >
-      {/* Row 1: Status dot + SourceIcon + Service Name + Domain Pill + Current Agent Badge */}
+      {/* Row 1: Status dot + SourceIcon + Title + CopyButton + Domain/Agent pills */}
       <div className="flex items-center gap-1.5 w-full min-w-0">
         <span
           className={`w-2 h-2 rounded-full flex-shrink-0 ${isWaiting ? 'animate-pulse' : ''}`}
@@ -97,14 +89,14 @@ export default function WorkspaceTaskItem({
           className="opacity-0 pointer-events-none group-hover:opacity-100 group-hover:pointer-events-auto group-focus-within:opacity-100 group-focus-within:pointer-events-auto transition-opacity flex-shrink-0"
         />
         <span
-          className="text-[10px] px-1.5 py-0.5 rounded border font-mono uppercase flex-shrink-0 font-medium leading-[14px]"
+          className="text-[10px] px-1 py-0.5 rounded border font-mono uppercase flex-shrink-0 font-medium leading-[12px]"
           style={{ background: dc.bg, color: dc.text, borderColor: `${dc.border}40` }}
         >
           {domain}
         </span>
         {agent && (
           <span
-            className="text-[10px] px-1.5 py-0.5 rounded flex-shrink-0 font-mono"
+            className="text-[10px] px-1 py-0.5 rounded flex-shrink-0 font-mono leading-[12px]"
             style={{ color: agentColor, background: `${agentColor}18` }}
           >
             {agent}
@@ -113,16 +105,16 @@ export default function WorkspaceTaskItem({
       </div>
 
       {/* Row 2: Summary text + Relative age */}
-      <div className="flex items-center justify-between gap-2 w-full min-w-0">
+      <div className="flex items-center justify-between gap-2 w-full min-w-0 pl-3.5">
         <span className="text-[11px] text-text-muted truncate flex-1 min-w-0">
           {summary}
         </span>
-        {age && <span className="text-[10px] text-text-muted/60 flex-shrink-0">{age}</span>}
+        {age && <span className="text-[10px] text-text-muted/60 flex-shrink-0 tabular-nums">{age}</span>}
       </div>
 
       {/* Row 3: Deferred countdown bar if task is deferred */}
       {isDeferred && (
-        <div className="w-full pt-0.5" onClick={(e: MouseEvent) => e.stopPropagation()}>
+        <div className="w-full pt-0.5 pl-3.5" onClick={(e: MouseEvent) => e.stopPropagation()}>
           <DeferCountdownBar
             deferUntil={evt.defer_until}
             deferStartedAt={evt.defer_started_at}

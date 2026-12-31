@@ -3,7 +3,7 @@
 // 1. [Pattern]: Chips only populate the prompt via onSelectPrompt; they never submit a session on their own.
 // 2. [Constraint]: Honor the disabled prop while a session is being created.
 /**
- * Starter prompt action chips for cold-boot Workspace perspective.
+ * Subtle pill starter chips for cold-boot Workspace perspective.
  */
 import { STARTER_CHIPS } from './starterChips';
 
@@ -14,20 +14,19 @@ interface WorkspaceStarterChipsProps {
 
 export default function WorkspaceStarterChips({ onSelectPrompt, disabled }: WorkspaceStarterChipsProps) {
   return (
-    <div className="grid grid-cols-2 gap-2.5 w-full max-w-2xl mb-6">
+    <div className="flex flex-wrap justify-center gap-2 w-full max-w-3xl mb-6">
       {STARTER_CHIPS.map((chip) => {
         const Icon = chip.icon;
         return (
           <button
             key={chip.label}
+            type="button"
             onClick={() => onSelectPrompt(chip.prompt)}
             disabled={disabled}
-            className="flex items-center gap-2.5 p-3 rounded-lg bg-bg-secondary border border-border hover:border-accent/40 hover:bg-bg-tertiary text-left transition-all disabled:opacity-50"
+            className="inline-flex items-center gap-2 px-3.5 py-1.5 rounded-full border border-border/70 bg-bg-secondary/60 hover:bg-bg-tertiary hover:border-border text-text-secondary hover:text-text-primary text-xs font-medium transition-colors disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer"
           >
-            <Icon size={16} className="text-accent flex-shrink-0" />
-            <div className="min-w-0">
-              <div className="text-xs font-semibold text-text-primary">{chip.label}</div>
-            </div>
+            <Icon size={14} className="text-accent flex-shrink-0" />
+            <span>{chip.label}</span>
           </button>
         );
       })}

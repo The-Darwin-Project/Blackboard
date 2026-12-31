@@ -1,7 +1,13 @@
-// BlackBoard/ui/src/components/ui/overlayStack.ts
+// BlackBoard/ui/src/utils/overlayStack.ts
 // @ai-rules:
-// 1. [Constraint]: <= 100L; module-level LIFO Escape stack shared by modals, viewers, menus, and popovers.
-// 2. [Pattern]: Higher depth entries always sit above lower depth entries (handles nested React bottom-up effects).
+// 1. [Constraint]: <= 100L; module-level LIFO Escape stack shared by modals, viewers, menus, popovers, and inline editors.
+// 2. [Pattern]: Higher depth entries sit above lower depth; Escape walks top-down so yielding overlays never deadlock lower ones.
+// 3. [Pattern]: Lives under utils/ so hooks never import from components/ui/.
+import { createContext } from 'react';
+
+export const OverlayDepthContext = createContext(0);
+
+export type OverlayPop = (() => void) & { token: symbol };
 type OverlayEntry = { token: symbol; depth: number; onEscape: () => void; shouldHandle?: (e: KeyboardEvent) => boolean };
 const stack: OverlayEntry[] = [];
 let attached = false;
@@ -9,22 +15,29 @@ let attached = false;
 function handleKeyDown(e: KeyboardEvent) {
   if (e.key !== 'Escape' || stack.length === 0) return;
   if (e.isComposing || (e.target as HTMLElement | null)?.tagName === 'SELECT') return;
-  const top = stack[stack.length - 1];
-  if (top.shouldHandle && !top.shouldHandle(e)) return;
-  e.preventDefault();
-  e.stopImmediatePropagation();
-  top.onEscape();
+  for (let i = stack.length - 1; i >= 0; i -= 1) {
+    const entry = stack[i];
+    if (entry.shouldHandle && !entry.shouldHandle(e)) continue;
+    e.preventDefault();
+    e.stopImmediatePropagation();
+    entry.onEscape();
+    return;
+  }
 }
 
-export function getTopOverlayDepth(): number {
-  return stack.length > 0 ? stack[stack.length - 1].depth : -1;
+export function hasActiveOverlayFor(e?: KeyboardEvent): boolean {
+  return stack.some((entry) => !e || !entry.shouldHandle || entry.shouldHandle(e));
+}
+
+export function isTopOverlay(token: symbol): boolean {
+  return stack.length > 0 && stack[stack.length - 1].token === token;
 }
 
 export function pushOverlayEscape(
   onEscape: () => void,
   depth = 0,
   shouldHandle?: (e: KeyboardEvent) => boolean,
-): () => void {
+): OverlayPop {
   const token = Symbol('overlay');
   const entry: OverlayEntry = { token, depth, onEscape, shouldHandle };
   let insertAt = stack.length;
@@ -34,14 +47,16 @@ export function pushOverlayEscape(
     window.addEventListener('keydown', handleKeyDown, true);
     attached = true;
   }
-  return () => {
+  const pop = (() => {
     const idx = stack.findIndex((item) => item.token === token);
     if (idx !== -1) stack.splice(idx, 1);
     if (stack.length === 0 && attached && typeof window !== 'undefined') {
       window.removeEventListener('keydown', handleKeyDown, true);
       attached = false;
     }
-  };
+  }) as OverlayPop;
+  pop.token = token;
+  return pop;
 }
 
 const FOCUSABLE = 'a[href],button:not(:disabled),input:not(:disabled),select:not(:disabled),textarea:not(:disabled),[tabindex]:not([tabindex="-1"])';

@@ -128,7 +128,7 @@ function argoCalls(fetchMock: ReturnType<typeof vi.fn>) {
 async function openArgoCDTab() {
   const { default: AdminPage } = await import('../components/admin/AdminPage');
   render(createElement(AdminPage), { wrapper: makeQcWrapper() });
-  const argoTab = await screen.findByRole('button', { name: /^ArgoCD$/i });
+  const argoTab = await screen.findByRole('tab', { name: /^ArgoCD$/i });
   fireEvent.click(argoTab);
 }
 
