@@ -7,17 +7,20 @@
 # 4. [Pattern]: HeadhunterJira secondary head mounted in main loop (own error boundary).
 # 5. [Pattern]: Flow gate uses global WIP cap (MAX_ACTIVE_EVENTS). Queries injected
 #    Brain.count_global_wip(include_new=True) (subtracts _waiting_for_user), fallback to local.
-# 6. [Pattern]: Per-head self-recovering half-open circuit breaker (HeadhunterCircuitBreaker):
-#    3 consecutive non-401/403 failures -> open with exponential cooldown (300s/900s/1800s) ->
-#    half_open probe -> closed on success. HTTP 401/403 auth/permission errors are exempt on both
-#    GitLab and GitHub.
+# 6. [Pattern]: Per-head self-recovering half-open circuit breaker (HeadhunterCircuitBreaker)
+#    across GitLab, GitHub, and Jira: 3 consecutive non-401/403 failures -> open with exponential
+#    cooldown (300s/900s/1800s) -> half_open probe -> closed on success. HTTP 401/403
+#    auth/permission errors are exempt on GitLab and GitHub.
 # 7. [Pattern]: Feedback loop uses poll-interval safety net for cross-pod catch-up.
 # 8. [Gotcha]: For open MRs, mark_as_done is called in feedback (on close), NOT during poll;
 #    terminal (merged/closed) MRs and unauthorized-only @mention todos have no event lifecycle so
 #    best-effort dismissal during poll/fetch is allowed.
 # 9. [Pattern]: process_event_feedback / _dispatch_feedback route by evidence context
-#    (github_issue_context vs github_context vs gitlab_context; jira_context is quietly marked sent).
-#    _process_closed_events isolates per-event exceptions so one failure cannot starve remaining events.
+#    (github_issue_context vs github_context vs gitlab_context vs jira_context via
+#    extract_jira_context). _dispatch_jira_feedback posts a single Tier-1 AI-attributed
+#    interruption note via post_interruption_feedback() on abnormal closes lacking anchored
+#    Brain close activity (otherwise marks sent). _process_closed_events isolates per-event
+#    exceptions so one failure cannot starve remaining events.
 # 10. [Pattern]: issue_title and issue metadata sanitized via prompt_sanitize.sanitize_untrusted_line in
 #     _build_issue_analysis_prompt; issue body via sanitize_untrusted_block.
 # 11. [Pattern]: Phase B uses gate_closed flag — no per-item Redis gate re-check after first closure.
@@ -92,10 +95,13 @@ from .headhunter_gitlab import (
     V1_ACTIONABLE,
     _valid_positive_int,
 )
-from .headhunter_jira import HeadhunterJira
+from .headhunter_jira import HeadhunterJira, is_jira_configured
 from .headhunter_models import (
+    ABNORMAL_CLOSE_REASONS,
     HeadhunterCircuitBreaker,
     HeadhunterOperationError,
+    JiraMissionSnapshotItem,
+    JiraPlatformSnapshot,
     PlatformBreakerStatus,
     PlatformQueueItem,
     PlatformSnapshot,
@@ -105,6 +111,7 @@ from .headhunter_models import (
 )
 from .headhunter_port import VcsPlatformPort
 from ..state.wip_meta import fetch_active_events_meta, is_automated_wip_event
+from ..utils.jira_context import extract_jira_context
 from ..utils.pii_redaction import redact_pii
 from ..utils.prompt_sanitize import sanitize_untrusted_block, sanitize_untrusted_line
 
@@ -116,6 +123,7 @@ from .headhunter_utils import _COMMENT_LIMIT, _DESC_SAFETY_CAP, _safe_int  # noq
 _SYSTEMIC_FAILURE_MIN_BATCH = 2
 _PLAN_MAX_CHARS = 65_536
 _DISMISSED_KEY_TTL_S = 300.0
+_JIRA_DISMISSED_KEY_TTL_S = 1800.0
 _PROMOTED_KEY_MAX_ENTRIES = 100
 _OPEN_FENCE_RE = re.compile(r"^```[A-Za-z0-9_-]*\s*$")
 _RECOGNIZED_PLAN_KEYS = frozenset({"plan", "steps", "action", "summary", "verdict", "reply"})
@@ -270,6 +278,62 @@ def on_headhunter_done(task: asyncio.Task) -> None:
         logger.warning("Headhunter background task exited cleanly without cancellation")
 
 
+_NON_TERMINAL_JIRA_STATUSES = frozenset({"planning", "to do", "in progress"})
+_PROGRESS_INVALIDATING_ACTIONS = frozenset({
+    "route",
+    "execute",
+    "request_approval",
+    "defer",
+    "wait_for_user",
+})
+
+
+def _has_brain_jira_close_activity(conversation: Any, issue_key: str) -> bool:
+    """True when conversation contains a terminal Jira transition or uninvalidated final comment."""
+    transition_re = re.compile(rf"^{re.escape(issue_key)} transitioned to '([^']+)'\.")
+    comment_prefix = f"Comment posted to {issue_key}."
+    last_comment_idx: int | None = None
+    turns = list(conversation or [])
+    for idx, turn in enumerate(turns):
+        if getattr(turn, "action", None) != "tool_result":
+            continue
+        tool_name = getattr(turn, "waitingFor", None)
+        text = str(getattr(turn, "thoughts", "") or "")
+        if tool_name == "transition_jira_issue":
+            match = transition_re.match(text)
+            if match and match.group(1).strip().lower() not in _NON_TERMINAL_JIRA_STATUSES:
+                return True
+        elif tool_name == "comment_jira_issue" and text.startswith(comment_prefix):
+            last_comment_idx = idx
+    if last_comment_idx is not None:
+        subsequent_actions = {
+            str(getattr(t, "action", "") or "") for t in turns[last_comment_idx + 1 :]
+        }
+        if not (subsequent_actions & _PROGRESS_INVALIDATING_ACTIONS):
+            return True
+    return False
+
+
+def should_start_headhunter() -> tuple[bool, bool, list[str]]:
+    """Return (should_start, gitlab_enabled, active_platforms) from runtime environment."""
+    gitlab_enabled = os.getenv("HEADHUNTER_ENABLED", "false").lower() == "true"
+    gitlab_host = os.getenv("GITLAB_HOST", "")
+    github_configured = (
+        os.getenv("HEADHUNTER_GITHUB_ENABLED", "false").lower() == "true"
+        and bool(os.getenv("GITHUB_APP_ID"))
+    )
+    jira_configured = is_jira_configured()
+
+    active_platforms: list[str] = []
+    if gitlab_enabled and gitlab_host:
+        active_platforms.append("GitLab")
+    if github_configured:
+        active_platforms.append("GitHub")
+    if jira_configured:
+        active_platforms.append("Jira")
+    return bool(active_platforms), gitlab_enabled, active_platforms
+
+
 def start_headhunter_task(
     blackboard: "BlackboardState",
     brain: Any,
@@ -326,6 +390,9 @@ class Headhunter:
         self._github_queued: int = 0
         self._github_issue_queued: int = 0
         self._github_feedback_pending: int = 0
+        self._jira_poll_completed: bool = False
+        self._jira_last_poll_at: float | None = None
+        self._jira_last_partial_error: str | None = None
 
         # Platform adapters
         self._gitlab = GitLabPlatform(blackboard, enabled=gitlab_enabled)
@@ -336,6 +403,7 @@ class Headhunter:
         self._breakers: dict[str, HeadhunterCircuitBreaker] = {
             "gitlab": HeadhunterCircuitBreaker("gitlab"),
             "github": HeadhunterCircuitBreaker("github"),
+            "jira": HeadhunterCircuitBreaker("jira"),
         }
 
     @asynccontextmanager
@@ -700,13 +768,29 @@ class Headhunter:
         return cb.state if cb is not None else "closed"
 
     @property
+    def jira_pending_count(self) -> int:
+        """Pending Jira missions from last poll cycle."""
+        jira = getattr(self, "_jira", None)
+        cnt = getattr(jira, "_last_snapshot_pending_count", 0) if jira is not None else 0
+        return cnt if isinstance(cnt, int) and not isinstance(cnt, bool) else 0
+
+    @property
+    def jira_breaker_state(self) -> str:
+        """Current circuit breaker state ('closed'|'open'|'half_open') for Jira."""
+        cb = self._breakers.get("jira")
+        return cb.state if cb is not None else "closed"
+
+    @property
     def pending_count(self) -> int:
         """Pending items from last poll cycle (not yet converted to events)."""
-        return self.gitlab_pending_count + self.github_pending_count
+        return self.gitlab_pending_count + self.github_pending_count + self.jira_pending_count
 
     @staticmethod
     def _item_key(platform: str, item: Any) -> tuple | None:
-        """Normalize VcsWorkItem, PlatformQueueItem, or dict to canonical dedup/promote/dismiss tuple."""
+        """Normalize VcsWorkItem, PlatformQueueItem, JiraMissionSnapshotItem, or dict to dedup tuple."""
+        if isinstance(item, JiraMissionSnapshotItem):
+            norm = str(item.key or "").strip().upper()
+            return ("jira", norm) if norm else None
         if isinstance(item, VcsWorkItem):
             if platform == "gitlab" or item.platform == "gitlab":
                 pid, iid = GitLabPlatform._extract_work_item_key(item)
@@ -729,6 +813,9 @@ class Headhunter:
             kind = str(item.item_kind or "pr")
             return ("github", kind, ref, int(item.item_id)) if ref and item.item_id else None
         if isinstance(item, dict):
+            if platform == "jira":
+                norm = str(item.get("key") or item.get("issue_key") or "").strip().upper()
+                return ("jira", norm) if norm else None
             if platform == "gitlab":
                 pid, iid = GitLabPlatform._extract_work_item_key(item)
                 return ("gitlab", "mr", int(pid), int(iid)) if pid and iid else None
@@ -762,6 +849,39 @@ class Headhunter:
         now = time.monotonic()
         dismissed = self._prune_dismissed_keys(now)
         dismissed[key] = now + ttl_s
+
+    def record_dismissed(self, platform: str, key: str, ttl_s: float | None = None) -> None:
+        """Public facade to record a dismissed item key in the in-memory tombstone cache."""
+        if platform == "jira":
+            norm = str(key or "").strip().upper()
+            if norm:
+                effective_ttl = _JIRA_DISMISSED_KEY_TTL_S if ttl_s is None else ttl_s
+                self._record_dismissed_key(("jira", norm), ttl_s=effective_ttl)
+
+    def clear_dismissed(self, platform: str, key: str) -> None:
+        """Public facade to clear a dismissed item key from the in-memory tombstone cache."""
+        if platform == "jira":
+            norm = str(key or "").strip().upper()
+            if norm:
+                dismissed = self._prune_dismissed_keys()
+                dismissed.pop(("jira", norm), None)
+
+    async def patch_jira_mission_in_snapshot(self, key: str, **fields: Any) -> bool:
+        """Patch a cached Jira mission snapshot item and persist the updated snapshot to Redis."""
+        async with self._with_poll_lock():
+            patched = self._jira.patch_snapshot_item(key, **fields)
+        if patched:
+            await self._persist_snapshot_nonfatal("jira", refresh_poll_meta=False)
+        return patched
+
+    async def dismiss_jira_mission_in_snapshot(self, key: str) -> bool:
+        """Tombstone and evict a Jira mission from cache and persist the updated snapshot to Redis."""
+        async with self._with_poll_lock():
+            self.record_dismissed("jira", key)
+            removed = self._jira.remove_snapshot_item(key)
+        if removed or getattr(self, "_jira_poll_completed", False):
+            await self._persist_snapshot_nonfatal("jira", refresh_poll_meta=False)
+        return removed
 
     def _is_dismissed(self, platform: str, item: Any) -> bool:
         dismissed = self._prune_dismissed_keys()
@@ -832,9 +952,71 @@ class Headhunter:
         platform: str,
         *,
         partial_error: str | None = None,
+        refresh_poll_meta: bool = True,
     ) -> None:
         """Persist redacted per-platform pending/queued snapshot & breaker telemetry to Redis."""
         if not hasattr(self.blackboard, "save_headhunter_snapshot"):
+            return
+        if platform == "jira":
+            async with self._with_poll_lock():
+                raw_snap = self._jira.get_platform_snapshot()
+                raw_items = raw_snap.get("items", []) if isinstance(raw_snap, dict) else []
+                raw_pending = raw_snap.get("pending_count", 0) if isinstance(raw_snap, dict) else 0
+                if not isinstance(raw_pending, int) or isinstance(raw_pending, bool):
+                    raw_pending = 0
+                breaker_obj = self._breakers.get("jira")
+                breaker_status = (
+                    breaker_obj.to_status()
+                    if breaker_obj is not None
+                    else PlatformBreakerStatus(platform="jira")
+                )
+                redacted_breaker = PlatformBreakerStatus(
+                    platform="jira",
+                    state=breaker_status.state,
+                    consecutive_failures=breaker_status.consecutive_failures,
+                    next_retry_at=breaker_status.next_retry_at,
+                    last_error=self._redact_snapshot_err(breaker_status.last_error),
+                )
+                filtered_items = [
+                    JiraMissionSnapshotItem(
+                        key=str(it.get("key") or ""),
+                        project_key=str(it.get("project_key") or ""),
+                        summary=str(it.get("summary") or ""),
+                        status=str(it.get("status") or ""),
+                        priority=str(it.get("priority") or ""),
+                        labels=list(it.get("labels") or []),
+                        mission_label=str(it.get("mission_label") or ""),
+                        issue_url=str(it.get("issue_url") or ""),
+                        wip_blocked=bool(it.get("wip_blocked", False)),
+                    )
+                    for it in raw_items
+                    if isinstance(it, dict) and not self._is_dismissed("jira", it)
+                ]
+                if refresh_poll_meta:
+                    last_poll_at = time.time()
+                    resolved_partial_error = self._redact_snapshot_err(partial_error)
+                    self._jira_last_poll_at = last_poll_at
+                    self._jira_last_partial_error = resolved_partial_error
+                else:
+                    cached_ts = getattr(self, "_jira_last_poll_at", None)
+                    last_poll_at = cached_ts if isinstance(cached_ts, (int, float)) else 0.0
+                    cached_err = getattr(self, "_jira_last_partial_error", None)
+                    resolved_partial_error = cached_err if isinstance(cached_err, str) else None
+                jira_snapshot = JiraPlatformSnapshot(
+                    platform="jira",
+                    enabled=bool(self._jira.enabled()),
+                    pending_count=raw_pending,
+                    last_poll_at=last_poll_at,
+                    partial_error=resolved_partial_error,
+                    breaker=redacted_breaker,
+                    items=filtered_items,
+                )
+                ttl_seconds = max(60, 3 * int(self._poll_interval))
+            await self.blackboard.save_headhunter_snapshot(
+                "jira",
+                dataclasses.asdict(jira_snapshot),
+                ttl_seconds=ttl_seconds,
+            )
             return
         async with self._with_poll_lock():
             adapter = self._gitlab if platform == "gitlab" else self._github
@@ -880,10 +1062,15 @@ class Headhunter:
         platform: str,
         *,
         partial_error: str | None = None,
+        refresh_poll_meta: bool = True,
     ) -> None:
         """Persist platform snapshot to Redis; log redacted error and swallow failures."""
         try:
-            await self._persist_platform_snapshot(platform, partial_error=partial_error)
+            await self._persist_platform_snapshot(
+                platform,
+                partial_error=partial_error,
+                refresh_poll_meta=refresh_poll_meta,
+            )
         except Exception as snap_err:
             logger.debug(
                 "Headhunter %s snapshot persistence failed (non-fatal) (%s): %s",
@@ -960,6 +1147,8 @@ class Headhunter:
             try:
                 await poll_fn()
                 cb.record_success()
+                if key == "jira":
+                    self._jira_poll_completed = True
             except Exception as e:
                 if cb.is_auth_exempt(e):
                     status_code = self._extract_auth_status(e)
@@ -981,6 +1170,10 @@ class Headhunter:
                             f"Headhunter {label} circuit breaker OPEN "
                             f"(next_retry_at={cb.next_retry_at})"
                         )
+        if key == "jira" and cycle_err is None:
+            partial = getattr(getattr(self, "_jira", None), "last_cycle_partial_error", None)
+            if isinstance(partial, str) and partial:
+                cycle_err = partial
         try:
             await self._persist_platform_snapshot(key, partial_error=cycle_err)
         except Exception as snap_err:
@@ -991,10 +1184,42 @@ class Headhunter:
                 self._redact_snapshot_err(str(snap_err)) or type(snap_err).__name__,
             )
 
+    async def _wait_or_wake(self, delay: float) -> bool:
+        """Sleep up to delay seconds, waking early if _poll_wake_signal is set."""
+        if delay <= 0:
+            await asyncio.sleep(0)
+            return False
+        wake_task = asyncio.create_task(self._poll_wake_signal.wait())
+        sleep_task = asyncio.create_task(asyncio.sleep(delay))
+        try:
+            done, pending = await asyncio.wait(
+                {wake_task, sleep_task}, return_when=asyncio.FIRST_COMPLETED,
+            )
+            for pending_task in pending:
+                pending_task.cancel()
+            if pending:
+                await asyncio.gather(*pending, return_exceptions=True)
+            if sleep_task in done:
+                if sleep_task.cancelled() and wake_task not in done:
+                    raise asyncio.CancelledError()
+                if not sleep_task.cancelled():
+                    sleep_exc = sleep_task.exception()
+                    if sleep_exc is not None:
+                        raise sleep_exc
+            if wake_task in done and not wake_task.cancelled():
+                self._poll_wake_signal.clear()
+                return True
+            return False
+        except asyncio.CancelledError:
+            wake_task.cancel()
+            sleep_task.cancel()
+            await asyncio.gather(wake_task, sleep_task, return_exceptions=True)
+            raise
+
     async def run(self) -> None:
         """Main loop: poll -> analyze -> create events. Per-head circuit breaker."""
-        if not self._gitlab.enabled() and not self._github.enabled():
-            logger.warning("Headhunter disabled: neither GITLAB_HOST nor GITHUB set")
+        if not self._gitlab.enabled() and not self._github.enabled() and not self._jira.enabled():
+            logger.warning("Headhunter disabled: neither GITLAB_HOST, GITHUB, nor JIRA configured")
             return
 
         startup_delay = int(os.getenv("HEADHUNTER_STARTUP_DELAY", "180"))
@@ -1003,6 +1228,8 @@ class Headhunter:
             heads.append("gitlab")
         if self._github.enabled():
             heads.append("github")
+        if self._jira.enabled():
+            heads.append("jira")
         logger.info(
             f"Headhunter waiting {startup_delay}s for sidecars to connect before first poll "
             f"(poll={self._poll_interval}s, cap={self._wip_cap}, model={self._model_name}, "
@@ -1010,7 +1237,7 @@ class Headhunter:
         )
 
         try:
-            await asyncio.sleep(startup_delay)
+            await self._wait_or_wake(startup_delay)
             logger.info("Headhunter started")
 
             if self._close_signal:
@@ -1029,39 +1256,14 @@ class Headhunter:
                     "github", "GitHub", self._github.enabled(), self._github_poll_and_process,
                 )
 
-                # Jira head (independent error boundary)
-                if self._jira.enabled():
-                    try:
-                        await self._jira.poll_and_process()
-                    except Exception as e:
-                        logger.warning(f"Headhunter Jira poll failed (non-fatal): {e}")
+                # Jira head (half-open circuit breaker; 401/403 exempt)
+                await self._run_platform_head(
+                    "jira", "Jira", self._jira.enabled(), self._jira.poll_and_process,
+                )
 
                 # Unconditionally await _poll_wake_signal alongside poll_interval (even when _close_signal is None)
-                wake_task = asyncio.create_task(self._poll_wake_signal.wait())
-                sleep_task = asyncio.create_task(asyncio.sleep(self._poll_interval))
-                try:
-                    done, pending = await asyncio.wait(
-                        {wake_task, sleep_task}, return_when=asyncio.FIRST_COMPLETED,
-                    )
-                    for pending_task in pending:
-                        pending_task.cancel()
-                    if pending:
-                        await asyncio.gather(*pending, return_exceptions=True)
-                    if sleep_task in done:
-                        if sleep_task.cancelled() and wake_task not in done:
-                            raise asyncio.CancelledError()
-                        if not sleep_task.cancelled():
-                            sleep_exc = sleep_task.exception()
-                            if sleep_exc is not None:
-                                raise sleep_exc
-                    if wake_task in done and not wake_task.cancelled():
-                        self._poll_wake_signal.clear()
-                        logger.debug("Headhunter poll woke early: poll wake signal set")
-                except asyncio.CancelledError:
-                    wake_task.cancel()
-                    sleep_task.cancel()
-                    await asyncio.gather(wake_task, sleep_task, return_exceptions=True)
-                    raise
+                if await self._wait_or_wake(self._poll_interval):
+                    logger.debug("Headhunter poll woke early: poll wake signal set")
         finally:
             if self._feedback_task is not None:
                 if not self._feedback_task.done():
@@ -1988,6 +2190,47 @@ class Headhunter:
                 self._close_signal.clear()
                 self._poll_wake_signal.set()
 
+    async def _dispatch_jira_feedback(self, event) -> None:
+        """Post a single interruption note on abnormal Jira closes lacking anchored Brain close activity."""
+        is_jira, issue_key = extract_jira_context(event)
+        if not is_jira or not issue_key:
+            await self.blackboard.mark_feedback_sent(event.id)
+            return
+        close_turn = next(
+            (t for t in reversed(event.conversation or []) if getattr(t, "action", None) == "close"),
+            None,
+        )
+        close_reason = getattr(close_turn, "evidence", None) if close_turn is not None else None
+        if not (isinstance(close_reason, str) and close_reason in ABNORMAL_CLOSE_REASONS):
+            logger.debug("Headhunter Jira close %s reason=%r is normal; marking sent", event.id, close_reason)
+            await self.blackboard.mark_feedback_sent(event.id)
+            return
+        if _has_brain_jira_close_activity(event.conversation, issue_key):
+            logger.debug("Headhunter Jira close %s has anchored Brain close activity; marking sent", event.id)
+            await self.blackboard.mark_feedback_sent(event.id)
+            return
+        if not await self.blackboard.is_feedback_note_sent(event.id):
+            try:
+                await self._jira.post_interruption_feedback(event, close_reason)
+            except Exception as exc:
+                status = getattr(getattr(exc, "response", None), "status_code", None)
+                if isinstance(status, int) and 400 <= status < 500 and status != 429:
+                    logger.warning(
+                        "Headhunter Jira interruption note permanently rejected (%d) for %s; marking sent",
+                        status,
+                        event.id,
+                    )
+                    await self.blackboard.mark_feedback_sent(event.id)
+                else:
+                    logger.warning(
+                        "Headhunter Jira interruption note transient failure (%s) for %s; will retry",
+                        status if status is not None else type(exc).__name__,
+                        event.id,
+                    )
+                return
+            await self.blackboard.mark_feedback_note_sent(event.id)
+        await self.blackboard.mark_feedback_sent(event.id)
+
     async def _dispatch_feedback(self, event) -> None:
         """Serialize and route feedback for a single closed headhunter event by VCS context."""
         if event.id in self._feedback_inflight:
@@ -2003,9 +2246,8 @@ class Headhunter:
                 await self._github.post_feedback(event)
             elif evidence and getattr(evidence, "gitlab_context", None):
                 await self._gitlab.post_feedback(event)
-            elif evidence and getattr(evidence, "jira_context", None):
-                logger.debug(f"Headhunter feedback not applicable for Jira mission {event.id}; marking sent")
-                await self.blackboard.mark_feedback_sent(event.id)
+            elif evidence and extract_jira_context(event)[0]:
+                await self._dispatch_jira_feedback(event)
             else:
                 logger.warning(f"Headhunter feedback skipped for {event.id}: unknown/missing VCS context")
         finally:

@@ -66,17 +66,26 @@ that are:
 - **Assigned to the Darwin bot account**, and
 - **Labeled** with the configured base label (default: `darwin`)
 
-It runs a **two-phase flow** driven entirely by the issue's **Status**:
+It runs a **two-phase flow** driven by the issue's **Status**, surfaced in Operations Center as **7 semantic phases**:
 
-| Status | What happens |
+| Jira Status | What happens |
 |---|---|
-| `Planning` | Bot analyzes the issue and posts a validation/execution plan as a **comment**. No autonomous work starts yet. |
-| `To Do` | Bot treats your move to this status as approval and creates a live Darwin event — FRIDAY (the orchestrator) begins dispatching agents. |
+| `Planning` | Bot analyzes the issue and posts a validation/execution plan as a **comment**. No autonomous work starts yet. Moving a previously `event_created` or `stalled` issue back to `Planning` resets it to `analyzed` so `@mention` re-evaluation resumes. |
+| `To Do` | Bot treats your move to this status as approval and creates a live Darwin event — FRIDAY (the orchestrator) begins dispatching agents once WIP capacity is available. |
 | `In Progress` | Set automatically by FRIDAY once she starts working the approved plan. |
 | `Dev Complete` | Set automatically by FRIDAY when the work finishes (success, or failure/escalation with findings attached). |
 
-You never need to open a dashboard — the Jira issue itself is the entire
-control surface and the entire communication channel.
+| Operations Center Phase | Meaning |
+|---|---|
+| `pending_analysis` | `Planning` issue awaiting initial analysis. |
+| `reanalyze_requested` | Operator requested fresh re-analysis (no bot self-comment posted). |
+| `analyzed` | Analysis comment posted; ready for `approve` or watcher `@mention` feedback. |
+| `queued_wip` | `To Do` issue waiting to spawn an event (shows `WIP` badge when global capacity is full). |
+| `waiting_approval` | Linked Darwin event is paused awaiting human approval. |
+| `executing` | Linked Darwin event is active (`new`, `active`, or `deferred`), or held during temporary archive outages. |
+| `stalled` | Linked event closed/missing while Jira stayed open, `event_id` missing, or orphaned `In Progress` — TTL refreshes each poll so it never ghost-reruns after 7 days. |
+
+You can drive everything from Jira itself, or monitor and operate tracked missions from the Operations Center sidebar (zero outbound Jira HTTP calls on list reads).
 
 ## 3. Creating a Mission
 
@@ -175,6 +184,45 @@ close until that pipeline resolves. FRIDAY will defer and check back rather
 than closing prematurely just because "code was written." You may see a
 comment referencing the PR/MR link.
 
+### If work fails or closes abnormally
+
+If a linked Darwin event closes abnormally (`stale`, `timeout`, `idle_timeout`,
+`error`, `user_closed`, or `force_closed`) and FRIDAY did not already post a
+closing Jira transition/comment, Headhunter posts a single AI-attributed,
+templated, secret-redacted interruption note on the issue without changing
+Jira status. In Operations Center, the mission appears as `stalled` until an
+operator runs `Retry`, moves the issue back to `Planning`, or dismisses it.
+
+### Operations Center controls & progressive navigation
+
+- **Progressive click:** Clicking a mission row opens the linked **Event**
+  (`event_id`) if one exists; otherwise opens the inline **Plan** preview
+  (rendered via `SafeMarkdownPreview`: `rehype-sanitize` sanitizes raw HTML,
+  forbidding `script`/`iframe`/`object`/`embed`/`form`/`style` tags and event
+  handlers, and a strict `http:`/`https:`/`mailto:` URL allowlist blocks
+  `//`, `/\`, `\/`, and `\\` prefixes alongside unsafe schemes); otherwise
+  opens the **Jira** issue directly.
+- **Degraded circuit-breaker banner:** When the Jira circuit breaker is `open`
+  or `half_open`, a banner surfaces **Reset** (resets the breaker via
+  `POST /queue/headhunter/breaker/jira/reset`) and **Poll Now**.
+- **Feedback notices:** Repeated operator clicks within the 10-second window
+  surface a `debounced` notice; active-event or status conflicts display an
+  inline dismissible `409` alert (linking the conflicting `event_id`).
+- **Phase-aware context menu actions** (all verify live Jira ownership/label
+  and status first; disabled while `executing`, `waiting_approval`, or a
+  mutation is in flight):
+  - **Approve (`→ To Do`)** (`analyzed` only): assigns the bot account if
+    needed, then transitions `Planning → To Do` and wakes the poller.
+  - **Re-analyze** (`pending_analysis` / `analyzed` only): queues fresh
+    analysis (`phase="reanalyze_requested"` + `op_nonce`) with **zero** Jira
+    self-comment and wakes the poller.
+  - **Retry** (`stalled` only): aligns bot assignment and transitions to
+    `To Do`, preserves cached analysis, clears Redis and in-memory tombstones,
+    and wakes the poller.
+  - **Dismiss**: removes the mission label in Jira, writes an 1800-second
+    (30-minute) dismissed tombstone before clearing Redis state, and removes
+    the mission from the snapshot.
+
 ### Re-steering mid-execution
 
 The same @mention re-evaluation gate is watched continuously, not just during
@@ -232,12 +280,21 @@ the comment text, not just the status, to know the real outcome.
 
 Check with your Darwin admin (this is deployment configuration, not
 something you can see from Jira):
-- Is the bot account and base label correctly set on your issue?
-- Is the global work-in-progress cap currently full? (The bot backs off
-  creating new events, though not new analysis, when the system is at
-  capacity — it will pick your issue up once capacity frees.)
-- Is the Jira integration itself enabled for this environment?
+- Is the bot account (`HEADHUNTER_JIRA_BOT_ACCOUNT_ID`) configured and assigned
+  on your issue alongside the base label (`HEADHUNTER_JIRA_LABEL`)?
+- Is the global work-in-progress cap (`MAX_ACTIVE_EVENTS`) currently full?
+  (The bot shows a `WIP` indicator on `queued_wip` missions and backs off
+  creating new events—while continuing `Planning` analysis, snapshot updates,
+  and `stalled` retention refreshes—until capacity frees.)
+- Is the Jira circuit breaker `open` or `half_open` in Operations Center? (Use
+  **Reset** / **Poll Now** from the degraded banner after resolving upstream
+  Jira issues.)
+- Did the mission transition to `stalled` after an abnormal or closed event?
+  (Use **Retry** to re-trigger with preserved analysis, or move back to
+  `Planning` to re-evaluate.)
+- Is the Jira integration itself enabled for this environment (valid `JIRA_URL`,
+  credentials, and `HEADHUNTER_JIRA_BOT_ACCOUNT_ID`)?
 
 Analysis-phase (`Planning`) comments are not gated by capacity — if you're
 not even getting a first plan comment, the issue is more likely a
-label/assignee mismatch than a capacity problem.
+label/assignee mismatch, an invalid `JIRA_URL`, or an open circuit breaker.

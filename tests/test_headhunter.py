@@ -2413,3 +2413,523 @@ def _BoolOutcome_perm():
     return BoolOutcome(False, permanent=True)
 
 
+# =========================================================================
+# Step 4 (T-6 / T-11): Headhunter Jira Coordinator, Facade, Breaker & Feedback
+# =========================================================================
+
+
+def _make_step4_jira_event(
+    *,
+    event_id: str = "evt-step4-jira",
+    issue_key: str = "PROJ-123",
+    close_reason: str | None = "timeout",
+    extra_turns: list[ConversationTurn] | None = None,
+) -> EventDocument:
+    turns: list[ConversationTurn] = list(extra_turns or [])
+    next_turn = len(turns) + 1
+    turns.append(
+        ConversationTurn(
+            turn=next_turn,
+            actor="brain",
+            action="close",
+            evidence=close_reason,
+        )
+    )
+    return EventDocument(
+        id=event_id,
+        source="headhunter",
+        service="proj",
+        subject_type="jira",
+        event=EventInput(
+            reason="jira mission",
+            evidence=EventEvidence(
+                display_text=f"Jira mission: {issue_key}",
+                source_type="headhunter",
+                severity="info",
+                jira_context={"issue_key": issue_key, "project_key": "PROJ"},
+            ),
+        ),
+        conversation=turns,
+    )
+
+
+class TestStep4HeadhunterJiraCoordinator:
+    """T-11: stdlib Jira snapshot models, 3-tuple startup, breaker, facade & startup wake."""
+
+    def test_step4_headhunter_models_jira_dataclasses_and_breaker_status(self):
+        """Given headhunter_models.py stdlib-only constraint
+        When JiraMissionSnapshotItem, JiraPlatformSnapshot, and PlatformBreakerStatus(platform='jira') are used
+        Then dataclasses exist, accept string Jira keys, and module keeps exact 6-stdlib import allowlist."""
+        import ast
+        from pathlib import Path
+        from src.agents import headhunter_models as hm
+
+        item_cls = getattr(hm, "JiraMissionSnapshotItem", None)
+        snap_cls = getattr(hm, "JiraPlatformSnapshot", None)
+        assert item_cls is not None, "JiraMissionSnapshotItem missing from headhunter_models"
+        assert snap_cls is not None, "JiraPlatformSnapshot missing from headhunter_models"
+
+        item = item_cls(key="PROJ-123", project_key="PROJ", summary="Fix flake", status="Planning")
+        brk = hm.PlatformBreakerStatus(platform="jira", state="open", consecutive_failures=3, last_error="boom")
+        assert brk.platform == "jira"
+        snap = snap_cls(
+            platform="jira",
+            enabled=True,
+            pending_count=2,
+            last_poll_at=1000.0,
+            partial_error=None,
+            breaker=brk,
+            items=[item],
+        )
+        assert snap.platform == "jira"
+        assert snap.pending_count == 2
+        assert snap.items[0].key == "PROJ-123"
+
+        src_path = Path("src/agents/headhunter_models.py")
+        tree = ast.parse(src_path.read_text(encoding="utf-8"))
+        allowed = {"__future__", "dataclasses", "re", "time", "typing", "collections.abc"}
+        imported = set()
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                imported.update(a.name for a in node.names)
+            elif isinstance(node, ast.ImportFrom):
+                assert node.level == 0, "Relative imports forbidden in headhunter_models.py"
+                if node.module:
+                    imported.add(node.module)
+        assert imported <= allowed, f"Unexpected imports: {imported - allowed}"
+
+    def test_step4_should_start_headhunter_three_tuple(self):
+        """Given various GitLab/GitHub/Jira env combinations
+        When should_start_headhunter() is called
+        Then it returns (should_start, gitlab_enabled, active_platforms) accurately."""
+        from src.agents import headhunter as hh_mod
+
+        fn = getattr(hh_mod, "should_start_headhunter", None)
+        assert callable(fn), "should_start_headhunter() missing from src.agents.headhunter"
+
+        jira_env = {
+            "JIRA_URL": "https://jira.example.com",
+            "JIRA_EMAIL": "bot@example.com",
+            "JIRA_API_TOKEN": "tok-123",
+            "HEADHUNTER_JIRA_BOT_ACCOUNT_ID": "bot-acct-1",
+        }
+        # Jira-only deployment
+        with patch.dict(os.environ, jira_env, clear=True):
+            assert fn() == (True, False, ["Jira"])
+
+        # Invalid JIRA_URL -> disabled
+        with patch.dict(os.environ, {**jira_env, "JIRA_URL": "http://jira.example.com"}, clear=True):
+            assert fn() == (False, False, [])
+
+        # Missing bot account ID -> disabled
+        missing_bot = {k: v for k, v in jira_env.items() if k != "HEADHUNTER_JIRA_BOT_ACCOUNT_ID"}
+        with patch.dict(os.environ, missing_bot, clear=True):
+            assert fn() == (False, False, [])
+
+        # All three platforms configured
+        all_env = {
+            **jira_env,
+            "HEADHUNTER_ENABLED": "true",
+            "GITLAB_HOST": "gitlab.example.com",
+            "HEADHUNTER_GITHUB_ENABLED": "true",
+            "GITHUB_APP_ID": "12345",
+        }
+        with patch.dict(os.environ, all_env, clear=True):
+            assert fn() == (True, True, ["GitLab", "GitHub", "Jira"])
+
+        # GitHub + Jira only
+        gh_jira_env = {
+            **jira_env,
+            "HEADHUNTER_GITHUB_ENABLED": "true",
+            "GITHUB_APP_ID": "12345",
+        }
+        with patch.dict(os.environ, gh_jira_env, clear=True):
+            assert fn() == (True, False, ["GitHub", "Jira"])
+
+    @pytest.mark.asyncio
+    async def test_step4_jira_breaker_pending_count_and_snapshot_persistence(self):
+        """Given Headhunter with Jira snapshot items including a dismissed mission
+        When _persist_platform_snapshot('jira') runs
+        Then Jira breaker exists, pending_count includes Jira, JiraPlatformSnapshot is emitted,
+        dismissed keys are filtered, and Jira's pending_count is preserved (not len(filtered_items))."""
+        from src.agents.headhunter_models import HeadhunterCircuitBreaker
+
+        bb = StubBlackboard()
+        bb.save_headhunter_snapshot = AsyncMock()
+        hh = _make_headhunter(blackboard=bb)
+
+        assert "jira" in hh._breakers
+        assert isinstance(hh._breakers["jira"], HeadhunterCircuitBreaker)
+        hh._breakers["jira"].state = "half_open"
+
+        hh._gitlab_pending = 2
+        hh._github_pending = 1
+        hh._jira._last_snapshot_items = [
+            {"key": "PROJ-1", "project_key": "PROJ", "summary": "First", "status": "Planning"},
+            {"key": "PROJ-2", "project_key": "PROJ", "summary": "Second", "status": "To Do"},
+            {"key": "PROJ-3", "project_key": "PROJ", "summary": "Dismissed", "status": "Planning"},
+        ]
+        hh._jira._last_snapshot_pending_count = 2
+        hh._jira.enabled = MagicMock(return_value=True)
+
+        assert hh.jira_pending_count == 2
+        assert hh.jira_breaker_state == "half_open"
+        assert hh.pending_count == 5
+
+        assert hasattr(hh, "record_dismissed"), "record_dismissed facade missing"
+        hh.record_dismissed("jira", "PROJ-3")
+        await hh._persist_platform_snapshot("jira")
+
+        bb.save_headhunter_snapshot.assert_awaited_once()
+        plat, payload = bb.save_headhunter_snapshot.call_args.args[:2]
+        assert plat == "jira"
+        assert payload["platform"] == "jira"
+        assert payload["pending_count"] == 2
+        assert payload["breaker"]["platform"] == "jira"
+        assert payload["breaker"]["state"] == "half_open"
+        assert [it["key"] for it in payload["items"]] == ["PROJ-1", "PROJ-2"]
+        # VCS fields must not leak into JiraPlatformSnapshot
+        assert "queued_count" not in payload
+
+    @pytest.mark.asyncio
+    async def test_step4_public_jira_facade_methods_mutate_snapshot_and_wake(self):
+        """Given cached Jira snapshot items on Headhunter
+        When record_dismissed, clear_dismissed, patch_jira_mission_in_snapshot,
+        dismiss_jira_mission_in_snapshot, and trigger_poll are invoked
+        Then in-memory cache, dismissed set, Redis snapshot, and poll wake signal update."""
+        bb = StubBlackboard()
+        bb.save_headhunter_snapshot = AsyncMock()
+        hh = _make_headhunter(blackboard=bb)
+        hh._jira.enabled = MagicMock(return_value=True)
+        hh._jira._last_snapshot_items = [
+            {"key": "PROJ-10", "project_key": "PROJ", "summary": "Alpha", "status": "Planning"},
+            {"key": "PROJ-11", "project_key": "PROJ", "summary": "Beta", "status": "To Do"},
+        ]
+        hh._jira._last_snapshot_pending_count = 2
+
+        assert hasattr(hh, "patch_jira_mission_in_snapshot"), "patch_jira_mission_in_snapshot missing"
+        assert hasattr(hh, "dismiss_jira_mission_in_snapshot"), "dismiss_jira_mission_in_snapshot missing"
+        assert hasattr(hh, "record_dismissed"), "record_dismissed missing"
+        assert hasattr(hh, "clear_dismissed"), "clear_dismissed missing"
+
+        hh.record_dismissed("jira", "PROJ-10")
+        assert hh._is_dismissed("jira", {"key": "PROJ-10"}) is True
+        hh.clear_dismissed("jira", "PROJ-10")
+        assert hh._is_dismissed("jira", {"key": "PROJ-10"}) is False
+
+        patched = await hh.patch_jira_mission_in_snapshot("PROJ-10", status="To Do")
+        assert patched is True
+        assert hh._jira._last_snapshot_items[0]["status"] == "To Do"
+        assert bb.save_headhunter_snapshot.await_count >= 1
+
+        dismissed = await hh.dismiss_jira_mission_in_snapshot("PROJ-11")
+        assert dismissed is True
+        assert hh._is_dismissed("jira", {"key": "PROJ-11"}) is True
+        assert [it["key"] for it in hh._jira._last_snapshot_items] == ["PROJ-10"]
+
+        hh._poll_wake_signal.clear()
+        hh.trigger_poll()
+        assert hh._poll_wake_signal.is_set()
+
+    @pytest.mark.asyncio
+    async def test_dismiss_jira_mission_skips_redis_save_when_unpolled_and_empty(self):
+        """dismiss_jira_mission_in_snapshot never overwrites Redis with [] before first poll."""
+        bb = StubBlackboard()
+        bb.save_headhunter_snapshot = AsyncMock()
+        hh = _make_headhunter(blackboard=bb)
+        hh._jira.enabled = MagicMock(return_value=True)
+        hh._jira._last_snapshot_items = []
+        hh._jira._last_snapshot_pending_count = 0
+
+        removed = await hh.dismiss_jira_mission_in_snapshot("PROJ-99")
+
+        assert removed is False
+        assert hh._is_dismissed("jira", {"key": "PROJ-99"}) is True
+        bb.save_headhunter_snapshot.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_patch_jira_mission_preserves_prior_last_poll_at_and_partial_error(self):
+        """patch_jira_mission_in_snapshot preserves prior last_poll_at and partial_error."""
+        bb = StubBlackboard()
+        bb.save_headhunter_snapshot = AsyncMock()
+        hh = _make_headhunter(blackboard=bb)
+        hh._jira.enabled = MagicMock(return_value=True)
+        hh._jira._last_snapshot_items = [
+            {"key": "PROJ-10", "project_key": "PROJ", "summary": "Alpha", "status": "Planning"},
+        ]
+        hh._jira._last_snapshot_pending_count = 1
+
+        clock = {"now": 1700000100.0}
+        with patch("src.agents.headhunter.time.time", side_effect=lambda: clock["now"]):
+            await hh._persist_platform_snapshot("jira", partial_error="prior jira glitch")
+            first_payload = bb.save_headhunter_snapshot.await_args_list[0].args[1]
+            clock["now"] = 1700000999.0
+            patched = await hh.patch_jira_mission_in_snapshot("PROJ-10", status="To Do")
+
+        assert patched is True
+        assert bb.save_headhunter_snapshot.await_count == 2
+        second_payload = bb.save_headhunter_snapshot.await_args_list[1].args[1]
+        assert second_payload["last_poll_at"] == first_payload["last_poll_at"] == 1700000100.0
+        assert second_payload["partial_error"] == first_payload["partial_error"] == "prior jira glitch"
+        assert second_payload["items"][0]["status"] == "To Do"
+
+    @pytest.mark.asyncio
+    async def test_f3_run_platform_head_jira_forwards_last_cycle_partial_error(self):
+        """F3: _run_platform_head('jira', ...) forwards last_cycle_partial_error into snapshot even when poll_fn does not raise."""
+        bb = StubBlackboard()
+        bb.save_headhunter_snapshot = AsyncMock()
+        hh = _make_headhunter(blackboard=bb)
+        hh._jira.enabled = MagicMock(return_value=True)
+        hh._jira._last_snapshot_items = [
+            {"key": "PROJ-50", "project_key": "PROJ", "summary": "Alpha", "status": "Planning"},
+        ]
+        hh._jira._last_snapshot_pending_count = 1
+        hh._jira._last_cycle_errors = []
+        hh._jira._record_cycle_error("PROJ-50", RuntimeError("analysis failed"))
+        expected_partial = hh._jira.last_cycle_partial_error
+        assert isinstance(expected_partial, str) and expected_partial.strip()
+        poll_fn = AsyncMock(return_value=None)
+
+        await hh._run_platform_head("jira", "Jira", True, poll_fn)
+
+        poll_fn.assert_awaited_once()
+        bb.save_headhunter_snapshot.assert_awaited_once()
+        plat, payload = bb.save_headhunter_snapshot.await_args.args[:2]
+        assert plat == "jira"
+        assert payload["partial_error"] == expected_partial
+
+    @pytest.mark.asyncio
+    async def test_step4_startup_delay_wakes_immediately_on_poll_signal_without_warnings(self):
+        """Given a long HEADHUNTER_STARTUP_DELAY
+        When _poll_wake_signal is set before the startup delay expires
+        Then run() wakes immediately, clears _poll_wake_signal, executes poll, and cancels sleep cleanly."""
+        bb = StubBlackboard()
+        with patch.dict(os.environ, {"HEADHUNTER_STARTUP_DELAY": "60", "HEADHUNTER_POLL_INTERVAL": "60"}):
+            hh = Headhunter(bb, close_signal=None, gitlab_enabled=False)
+        hh._gitlab.enabled = MagicMock(return_value=False)
+        hh._github.enabled = MagicMock(return_value=False)
+        hh._jira.enabled = MagicMock(return_value=True)
+
+        poll_called = asyncio.Event()
+
+        async def _poll_then_stop():
+            poll_called.set()
+            raise asyncio.CancelledError()
+
+        hh._jira.poll_and_process = AsyncMock(side_effect=_poll_then_stop)
+
+        task = asyncio.create_task(hh.run())
+        try:
+            await asyncio.sleep(0.05)
+            hh._poll_wake_signal.set()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(task, timeout=0.5)
+        finally:
+            if not task.done():
+                task.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await task
+
+        assert poll_called.is_set(), "run() did not wake early on _poll_wake_signal during startup delay"
+        assert not hh._poll_wake_signal.is_set()
+
+
+class TestStep4JiraCloseFeedback:
+    """T-6: _dispatch_jira_feedback & anchored close-activity detection."""
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("close_reason", ["resolved", None])
+    async def test_step4_normal_close_marks_sent_without_jira_http(self, close_reason):
+        """Given a Jira mission closing normally ('resolved' or None)
+        When _dispatch_feedback runs
+        Then zero Jira feedback calls occur and feedback_sent is marked."""
+        ev = _make_step4_jira_event(event_id=f"evt-norm-{close_reason}", close_reason=close_reason)
+        bb = StubBlackboard()
+        hh = _make_headhunter(blackboard=bb)
+        hh._jira.post_interruption_feedback = AsyncMock(return_value="c-1")
+
+        await hh._dispatch_feedback(ev)
+
+        hh._jira.post_interruption_feedback.assert_not_awaited()
+        assert ev.id in bb.feedback_sent
+        assert ev.id not in bb.feedback_note_sent
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "close_reason",
+        ["stale", "timeout", "idle_timeout", "error", "user_closed", "force_closed"],
+    )
+    async def test_step4_abnormal_close_without_brain_close_posts_interruption_note(self, close_reason):
+        """Given a Jira mission closing abnormally with zero anchored Brain close activity
+        When _dispatch_feedback runs
+        Then post_interruption_feedback is called once and both feedback markers are set."""
+        ev = _make_step4_jira_event(event_id=f"evt-abn-{close_reason}", close_reason=close_reason)
+        bb = StubBlackboard()
+        hh = _make_headhunter(blackboard=bb)
+        hh._jira.post_interruption_feedback = AsyncMock(return_value="c-99")
+
+        await hh._dispatch_feedback(ev)
+
+        hh._jira.post_interruption_feedback.assert_awaited_once_with(ev, close_reason)
+        assert ev.id in bb.feedback_note_sent
+        assert ev.id in bb.feedback_sent
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "follow_action,follow_actor",
+        [
+            ("wait_for_user", "brain"),
+            ("defer", "dispatcher"),
+            ("request_approval", "brain"),
+            ("route", "brain"),
+            ("execute", "agent"),
+        ],
+    )
+    async def test_step4_progress_comment_followed_by_pause_or_work_still_posts_note(
+        self, follow_action, follow_actor
+    ):
+        """Given comment_jira_issue followed by a subsequent wait/defer/approval/route/execution turn
+        When the mission later closes via idle_timeout
+        Then the progress comment is NOT anchored close activity and interruption note is posted."""
+        turns = [
+            ConversationTurn(
+                turn=1,
+                actor="brain",
+                action="tool_result",
+                waitingFor="comment_jira_issue",
+                thoughts="Comment posted to PROJ-123. Jira communication complete -- proceed with next action.",
+            ),
+            ConversationTurn(
+                turn=2,
+                actor=follow_actor,
+                action=follow_action,
+                thoughts="Paused or continued work.",
+            ),
+        ]
+        ev = _make_step4_jira_event(
+            event_id=f"evt-prog-{follow_action}",
+            close_reason="idle_timeout",
+            extra_turns=turns,
+        )
+        bb = StubBlackboard()
+        hh = _make_headhunter(blackboard=bb)
+        hh._jira.post_interruption_feedback = AsyncMock(return_value="c-100")
+
+        await hh._dispatch_feedback(ev)
+
+        hh._jira.post_interruption_feedback.assert_awaited_once_with(ev, "idle_timeout")
+        assert ev.id in bb.feedback_note_sent
+        assert ev.id in bb.feedback_sent
+
+    @pytest.mark.asyncio
+    async def test_step4_anchored_done_transition_suppresses_interruption_note(self):
+        """Given a Brain tool_result transitioning PROJ-123 to 'Done'
+        When the mission later closes abnormally
+        Then interruption note is suppressed and feedback_sent is marked."""
+        turns = [
+            ConversationTurn(
+                turn=1,
+                actor="brain",
+                action="tool_result",
+                waitingFor="transition_jira_issue",
+                thoughts="PROJ-123 transitioned to 'Done'. Jira status updated -- proceed with next action.",
+            ),
+        ]
+        ev = _make_step4_jira_event(event_id="evt-done", close_reason="user_closed", extra_turns=turns)
+        bb = StubBlackboard()
+        hh = _make_headhunter(blackboard=bb)
+        hh._jira.post_interruption_feedback = AsyncMock(return_value="c-1")
+
+        await hh._dispatch_feedback(ev)
+
+        hh._jira.post_interruption_feedback.assert_not_awaited()
+        assert ev.id in bb.feedback_sent
+
+    @pytest.mark.asyncio
+    async def test_step4_anchored_final_comment_suppresses_interruption_note(self):
+        """Given Comment posted to PROJ-123 with NO subsequent route/execution/approval/defer/wait turn
+        When the mission closes abnormally
+        Then interruption note is suppressed and feedback_sent is marked."""
+        turns = [
+            ConversationTurn(
+                turn=1,
+                actor="brain",
+                action="tool_result",
+                waitingFor="comment_jira_issue",
+                thoughts="Comment posted to PROJ-123. Jira communication complete -- proceed with next action.",
+            ),
+        ]
+        ev = _make_step4_jira_event(event_id="evt-final-cmt", close_reason="timeout", extra_turns=turns)
+        bb = StubBlackboard()
+        hh = _make_headhunter(blackboard=bb)
+        hh._jira.post_interruption_feedback = AsyncMock(return_value="c-1")
+
+        await hh._dispatch_feedback(ev)
+
+        hh._jira.post_interruption_feedback.assert_not_awaited()
+        assert ev.id in bb.feedback_sent
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("status_name", ["To Do", "In Progress", "Planning"])
+    async def test_step4_non_terminal_transition_does_not_suppress_interruption_note(self, status_name):
+        """Given transition_jira_issue moving PROJ-123 to Planning / To Do / In Progress
+        When the mission closes abnormally
+        Then it is NOT close activity and interruption note IS posted."""
+        turns = [
+            ConversationTurn(
+                turn=1,
+                actor="brain",
+                action="tool_result",
+                waitingFor="transition_jira_issue",
+                thoughts=f"PROJ-123 transitioned to '{status_name}'. Jira status updated -- proceed with next action.",
+            ),
+        ]
+        ev = _make_step4_jira_event(
+            event_id=f"evt-nonterm-{status_name.replace(' ', '')}",
+            close_reason="error",
+            extra_turns=turns,
+        )
+        bb = StubBlackboard()
+        hh = _make_headhunter(blackboard=bb)
+        hh._jira.post_interruption_feedback = AsyncMock(return_value="c-101")
+
+        await hh._dispatch_feedback(ev)
+
+        hh._jira.post_interruption_feedback.assert_awaited_once_with(ev, "error")
+        assert ev.id in bb.feedback_note_sent
+        assert ev.id in bb.feedback_sent
+
+    @pytest.mark.asyncio
+    async def test_step4_permanent_4xx_marks_terminal_transient_5xx_or_429_retries(self):
+        """Given post_interruption_feedback failing with HTTP 404 vs 429 vs 503
+        When _dispatch_feedback runs
+        Then permanent 4xx marks feedback_sent terminal while transient 429/5xx leave unmarked."""
+        import httpx
+
+        req = httpx.Request("POST", "https://jira.example.com/rest/api/3/issue/PROJ-123/comment")
+
+        # Permanent 404 -> terminal
+        ev_404 = _make_step4_jira_event(event_id="evt-404", close_reason="stale")
+        bb_404 = StubBlackboard()
+        hh_404 = _make_headhunter(blackboard=bb_404)
+        hh_404._jira.post_interruption_feedback = AsyncMock(
+            side_effect=httpx.HTTPStatusError("not found", request=req, response=httpx.Response(404, request=req))
+        )
+        await hh_404._dispatch_feedback(ev_404)
+        assert ev_404.id in bb_404.feedback_sent
+
+        # Transient 429 and 503 -> left unmarked for retry
+        for code in (429, 503):
+            ev_t = _make_step4_jira_event(event_id=f"evt-{code}", close_reason="timeout")
+            bb_t = StubBlackboard()
+            hh_t = _make_headhunter(blackboard=bb_t)
+            hh_t._jira.post_interruption_feedback = AsyncMock(
+                side_effect=httpx.HTTPStatusError(
+                    f"http {code}", request=req, response=httpx.Response(code, request=req)
+                )
+            )
+            await hh_t._dispatch_feedback(ev_t)
+            assert ev_t.id not in bb_t.feedback_sent
+            assert ev_t.id not in bb_t.feedback_note_sent
+
+

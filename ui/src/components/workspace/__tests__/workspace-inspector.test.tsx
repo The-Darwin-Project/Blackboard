@@ -671,6 +671,73 @@ describe('WorkspaceInspector (T-8 & Tabs)', () => {
     });
   });
 
+  describe('Jira issue link and rename source gating (C1-1)', () => {
+    it.each(['chat', 'slack'])('shows Rename Event button for source=%s', (source) => {
+      vi.spyOn(queueHook, 'useEventDocument').mockReturnValue({
+        data: {
+          id: 'evt-rename-1',
+          service: 'auth-service',
+          status: 'active',
+          source,
+          title: 'Editable title',
+          conversation: [],
+        },
+        isLoading: false,
+        isError: false,
+      } as never);
+      renderComponent({ selectedEventId: 'evt-rename-1' });
+      expect(screen.getByRole('button', { name: /rename event/i })).toBeInTheDocument();
+    });
+
+    it.each(['headhunter', 'aligner', 'jenkins', 'gitlab'])(
+      'hides Rename Event button for non-chat/slack source=%s',
+      (source) => {
+        vi.spyOn(queueHook, 'useEventDocument').mockReturnValue({
+          data: {
+            id: 'evt-norename-1',
+            service: 'proj',
+            status: 'active',
+            source,
+            title: 'Automated Event',
+            conversation: [],
+          },
+          isLoading: false,
+          isError: false,
+        } as never);
+        renderComponent({ selectedEventId: 'evt-norename-1' });
+        expect(screen.queryByRole('button', { name: /rename event/i })).not.toBeInTheDocument();
+      },
+    );
+
+    it('renders Jira Issue link button and hides Rename Event button for Jira headhunter events', () => {
+      vi.spyOn(queueHook, 'useEventDocument').mockReturnValue({
+        data: {
+          id: 'evt-jira-1',
+          service: 'proj',
+          status: 'active',
+          source: 'headhunter',
+          subject_type: 'jira',
+          title: 'PROJ-123: Investigate regression',
+          event: {
+            evidence: {
+              jira_context: {
+                issue_key: 'PROJ-123',
+                issue_url: 'https://jira.example.com/browse/PROJ-123',
+              },
+            },
+          },
+          conversation: [],
+        },
+        isLoading: false,
+        isError: false,
+      } as never);
+      renderComponent({ selectedEventId: 'evt-jira-1' });
+      expect(screen.getByText('Jira Issue')).toBeInTheDocument();
+      expect(screen.getByRole('button', { name: 'PROJ-123' })).toBeInTheDocument();
+      expect(screen.queryByRole('button', { name: /rename event/i })).not.toBeInTheDocument();
+    });
+  });
+
   afterEach(() => {
     localStorage.clear();
   });
@@ -687,6 +754,17 @@ describe('WorkspaceInspector (T-8 & Tabs)', () => {
     });
 
     it('blocks title rename when isReadOnlyGlobal is true', () => {
+      vi.spyOn(queueHook, 'useEventDocument').mockReturnValue({
+        data: {
+          id: 'evt-123',
+          service: 'order-service',
+          status: 'active',
+          source: 'chat',
+          conversation: [],
+        },
+        isLoading: false,
+        isError: false,
+      } as never);
       vi.spyOn(WorkspaceScopeContext, 'useWorkspaceScope').mockReturnValue({
         iamEnabled: true,
         isPlatformAdmin: false,
@@ -711,6 +789,17 @@ describe('WorkspaceInspector (T-8 & Tabs)', () => {
     });
 
     it('keeps inline rename open with alert visible on blur after a rename error', async () => {
+      vi.spyOn(queueHook, 'useEventDocument').mockReturnValue({
+        data: {
+          id: 'evt-123',
+          service: 'order-service',
+          status: 'active',
+          source: 'chat',
+          conversation: [],
+        },
+        isLoading: false,
+        isError: false,
+      } as never);
       vi.spyOn(WorkspaceScopeContext, 'useWorkspaceScope').mockReturnValue({
         iamEnabled: false,
         isPlatformAdmin: false,
@@ -792,6 +881,17 @@ describe('WorkspaceInspector (T-8 & Tabs)', () => {
     });
 
     it('closes inline title editor immediately when isReadOnlyGlobal flips true mid-edit', () => {
+      vi.spyOn(queueHook, 'useEventDocument').mockReturnValue({
+        data: {
+          id: 'evt-123',
+          service: 'order-service',
+          status: 'active',
+          source: 'chat',
+          conversation: [],
+        },
+        isLoading: false,
+        isError: false,
+      } as never);
       const scopeSpy = vi.spyOn(WorkspaceScopeContext, 'useWorkspaceScope').mockReturnValue({
         iamEnabled: false,
         isPlatformAdmin: false,
@@ -831,6 +931,17 @@ describe('WorkspaceInspector (T-8 & Tabs)', () => {
     });
 
     it('resets inline rename state, draft, and error when switching selectedEventId', async () => {
+      vi.spyOn(queueHook, 'useEventDocument').mockReturnValue({
+        data: {
+          id: 'evt-123',
+          service: 'order-service',
+          status: 'active',
+          source: 'chat',
+          conversation: [],
+        },
+        isLoading: false,
+        isError: false,
+      } as never);
       vi.spyOn(WorkspaceScopeContext, 'useWorkspaceScope').mockReturnValue({
         iamEnabled: false,
         isPlatformAdmin: false,

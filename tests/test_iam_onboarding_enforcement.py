@@ -250,6 +250,38 @@ class TestT9RouteInventoryAndEnforcementPerimeter:
         for target in (app, test_app): target.dependency_overrides.update(overrides)
         monkeypatch.setattr(chat_routes, "spawn_event_namer_task", lambda *a, **kw: None)
         monkeypatch.setattr(dashboard_ws, "spawn_event_namer_task", lambda *a, **kw: None)
+        for k, v in (
+            ("JIRA_URL", "https://jira.example.com"),
+            ("JIRA_EMAIL", "bot@example.com"),
+            ("JIRA_API_TOKEN", "test-token"),
+            ("HEADHUNTER_JIRA_BOT_ACCOUNT_ID", "bot-acct-123"),
+            ("HEADHUNTER_JIRA_LABEL", "darwin"),
+        ):
+            monkeypatch.setenv(k, v)
+
+        async def _fake_jira_get(url, **_kw):
+            r = MagicMock(is_success=True, status_code=200)
+            if str(url).endswith("/transitions"):
+                r.json.return_value = {"transitions": [{"id": "11", "name": "To Do"}]}
+            else:
+                r.json.return_value = {
+                    "fields": {
+                        "labels": ["darwin"],
+                        "status": {"name": "Planning"},
+                        "assignee": {"accountId": "bot-acct-123"},
+                    }
+                }
+            return r
+
+        fake_jira_ok = MagicMock(is_success=True, status_code=204)
+        fake_jira_ok.json.side_effect = ValueError("No JSON content")
+        fake_jira_client = AsyncMock()
+        fake_jira_client.get = AsyncMock(side_effect=_fake_jira_get)
+        fake_jira_client.post = AsyncMock(return_value=fake_jira_ok)
+        fake_jira_client.put = AsyncMock(return_value=fake_jira_ok)
+        fake_jira_client.__aenter__ = AsyncMock(return_value=fake_jira_client)
+        fake_jira_client.__aexit__ = AsyncMock(return_value=False)
+        monkeypatch.setattr("src.routes.jira.httpx.AsyncClient", lambda **_kw: fake_jira_client)
         _raise_report = lambda: (_ for _ in ()).throw(AssertionError("get_report_client called before auth"))
 
         try:
@@ -328,6 +360,11 @@ class TestT9RouteInventoryAndEnforcementPerimeter:
                 for method, path in (("POST", "/queue/{event_id}/enforce-casual"), ("POST", "/jira/missions/{key}/approve"), ("PUT", "/api/timekeeper/{sched_id}")):
                     r403 = await client.request(method, _concrete_path(path, event_id="evt-missing"), headers=hdr_member, **_request_kwargs(method, path))
                     assert r403.status_code == 403 and r403.json()["detail"] == "onboarding_required"
+                # assert_onboarded runs strictly before invalid-{key} 400 and operator RBAC / breaker reset
+                r_bad_key = await client.post("/jira/missions/invalid-key/approve", headers=hdr_member)
+                assert r_bad_key.status_code == 403 and r_bad_key.json()["detail"] == "onboarding_required"
+                r_jira_brk = await client.post("/queue/headhunter/breaker/jira/reset", headers=hdr_admin)
+                assert r_jira_brk.status_code == 403 and r_jira_brk.json()["detail"] == "onboarding_required"
                 r_nb_admin = await client.patch(_concrete_path("/api/notebook/{note_id}"), headers=hdr_admin, **_request_kwargs("PATCH", "/api/notebook/{note_id}"))
                 assert r_nb_admin.status_code == 403 and r_nb_admin.json()["detail"] == "onboarding_required"
 

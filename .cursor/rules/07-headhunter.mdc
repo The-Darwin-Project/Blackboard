@@ -1,5 +1,5 @@
 ---
-description: Headhunter agent -- unified GitLab & GitHub VCS poller (VcsPlatformPort), Redis FIFO queue, active wake-up, maintainer resolution, and operator controls
+description: Headhunter agent -- unified GitLab, GitHub & Jira poller (VcsPlatformPort + HeadhunterJira), Redis FIFO queue, active wake-up, maintainer resolution, and operator controls
 globs: "**/headhunter*.py,**/headhunter_skills/**"
 alwaysApply: false
 ---
@@ -14,13 +14,15 @@ alwaysApply: false
 
 ## Architecture
 
-* **Core Files:** `src/agents/headhunter.py` (orchestrator), `src/agents/headhunter_port.py` (`VcsPlatformPort` Protocol), `src/agents/headhunter_models.py` (stdlib-only canonical dataclasses), `src/agents/headhunter_utils.py` (zero-import shared sanitizers/helpers), `src/agents/headhunter_gitlab.py`, `src/agents/headhunter_github.py`.
-* **Pattern:** Poll (GitLab + GitHub via `VcsPlatformPort`) -> Flow Gate -> Classify -> Create Event / Active Wake-Up -> Brain handles routing -> Three-Phase Close Feedback.
+* **Core Files:** `src/agents/headhunter.py` (orchestrator), `src/agents/headhunter_port.py` (`VcsPlatformPort` Protocol), `src/agents/headhunter_models.py` (stdlib-only canonical dataclasses incl. `JiraMissionSnapshotItem` & `JiraPlatformSnapshot`), `src/agents/headhunter_utils.py` (zero-import shared sanitizers/helpers), `src/agents/headhunter_gitlab.py`, `src/agents/headhunter_github.py`, `src/agents/headhunter_jira.py` (Jira Cloud v3 head).
+* **Startup:** `should_start_headhunter() -> (should_start, gitlab_enabled, active_platforms)` starts Headhunter if any of GitLab, GitHub, or Jira is validly configured (Jira requires `JIRA_URL`, `JIRA_EMAIL`, `JIRA_API_TOKEN`, `HEADHUNTER_JIRA_BOT_ACCOUNT_ID`, and valid `validate_jira_base_url()`).
+* **Pattern:** Poll (GitLab + GitHub via `VcsPlatformPort`; Jira via `Headhunter._run_platform_head("jira", ...)`) -> Flow Gate -> Classify -> Create Event / Active Wake-Up -> Brain handles routing -> Close Feedback.
 * **LLM:** gemini-4-argon via `_get_adapter()` (env: `LLM_MODEL_HEADHUNTER`, `LLM_TEMPERATURE_HEADHUNTER`, `LLM_MAX_TOKENS_HEADHUNTER`). System instructions loaded from `headhunter_skills/` (`gitlab-mr-triage.md`, `github-pr-triage.md`, `github-pr-review-response.md`, `github-issue-triage.md`).
-* **Flow Gate:** Global WIP cap (`MAX_ACTIVE_EVENTS`) controls event creation. Headhunter's `check_flow_gate()` queries the global WIP count via injected `Brain.count_global_wip(include_new=True)` (or local fallback), which subtracts `_waiting_for_user` events to free capacity for incoming work. When full, `VcsPlatformPort.queue_item()` parks work items (GitLab atomic Redis FIFO `darwin:gitlab:queue`, GitHub `darwin-queued` label) instead of dropping them.
-* **Circuit Breaker:** Per-platform (`gitlab`, `github`) half-open circuit breaker in `headhunter.py`. 3 consecutive failures -> `open` (cooldown -> `half_open` probe -> `closed`). Exposed via `Headhunter.gitlab_breaker_state` / `github_breaker_state` and `GET /queue/headhunter/status`.
-* **Snapshot Persistence:** At end of every poll cycle, Headhunter persists redacted per-platform `PlatformSnapshot` JSON to Redis (`darwin:headhunter:snapshot:{platform}`, TTL `3 * poll_interval` / `900s`, errors redacted + capped `<= 200` chars).
-* **Startup Delay:** 180s default (env: `HEADHUNTER_STARTUP_DELAY`). Waits for sidecars.
+* **Flow Gate:** Global WIP cap (`MAX_ACTIVE_EVENTS`) controls event creation. Headhunter's `check_flow_gate()` queries the global WIP count via injected `Brain.count_global_wip(include_new=True)` (or local fallback), which subtracts `_waiting_for_user` events to free capacity for incoming work. When full, `VcsPlatformPort.queue_item()` parks work items (GitLab atomic Redis FIFO `darwin:gitlab:queue`, GitHub `darwin-queued` label) instead of dropping them; Jira decouples polling/reconciliation/TTL/snapshots from WIP and stamps `wip_blocked=True` on eligible unspawned `To Do` items.
+* **Circuit Breaker:** Per-platform (`gitlab`, `github`, `jira`) half-open circuit breaker in `headhunter.py`. 3 consecutive failures -> `open` (cooldown -> `half_open` probe -> `closed`). Exposed via `Headhunter.{gitlab,github,jira}_breaker_state`, `GET /queue/headhunter/status`, and `GET /flow` (`headhunter_jira_{pending,breaker}`).
+* **Snapshot Persistence:** At end of every poll cycle, Headhunter persists redacted per-platform `PlatformSnapshot` (GitLab/GitHub) or `JiraPlatformSnapshot` (Jira) JSON to Redis (`darwin:headhunter:snapshot:{platform}`, TTL `3 * poll_interval` / `900s`, errors redacted + capped `<= 200` chars).
+* **Jira Head & Reconciliation:** `HeadhunterJira` polls `/rest/api/3/search/jql` with `nextPageToken`/`isLast` pagination (`_MAX_JQL_PAGES = 10`), strict `escape_jql_string()` bot-assignee + label filtering, and capped `Planning` comment-tail hydration (`_MAX_COMMENT_HYDRATIONS_PER_CYCLE = 25`). Events use `source="headhunter"`, `subject_type="jira"`, `service=proj.lower()`, deterministic `title="{KEY}: {summary}"` (`title_source="fallback"`), nullable `JiraContext`, and `ESCALATION_SCOPE_MAP["jira"] = "jira"`. Tri-state reconciler uses `lookup_event()`: `UNAVAILABLE`/exceptions hold state; missing `event_id`/`ABSENT`/orphaned `In Progress`/closed (after 1-shot `duplicate` recovery) transition durably to `stalled` with refreshed 7d TTL; `Planning` auto-resets `event_created`/`stalled` to `analyzed`. Uniform CAS (`_commit_issue_state` delegating to `cas_set_jira_mission_state`, Redis `WATCH`/`MULTI` CAS with a check-then-set fallback for minimal stubs, checking `op_nonce` + dismissed tombstones) guards `post_comment()` and `create_jira_event()`.
+* **Startup Delay:** 180s default (env: `HEADHUNTER_STARTUP_DELAY`). Waits for sidecars (interruptible via `_poll_wake_signal`).
 
 ## LLM Analysis
 
@@ -47,8 +49,9 @@ Chain: `HEADHUNTER_MAINTAINERS` (static CSV) -> GitLab/GitHub email or metadata 
 
 ## Feedback Loop, Three-Phase Close & Active Wake-Up
 
-* Brain signals `_headhunter_close_signal.set()` in `_close_and_broadcast()`.
+* Brain signals `_headhunter_close_signal.set()` in `_close_and_broadcast()` (and asynchronously on `POST /queue/{id}/close` for `source="headhunter"` events).
 * Headhunter feedback loop wakes on signal or every `poll_interval` and relays wake signals to the poll loop via `_poll_wake_signal`.
+* **Anchored Jira Close Feedback (`_dispatch_jira_feedback`):** For `subject_type="jira"` events, posts a single Tier-1 AI-attributed, templated, secret-redacted interruption note via `post_interruption_feedback()` (never transitions Jira) ONLY when `close_reason in ABNORMAL_CLOSE_REASONS` (`stale`, `timeout`, `idle_timeout`, `error`, `user_closed`, `force_closed`) AND `_has_brain_jira_close_activity()` finds zero terminal Jira transitions or uninvalidated closing comments. Normal/anchored closes mark `feedback_sent` with zero HTTP calls.
 * **Three-phase `post_feedback()` (GitLab & GitHub):**
   1. Phase 1: Post summary comment on MR/PR (tracked by `feedback_note_sent`); GitLab fetches live MR state first so stale/closed MRs don't receive redundant feedback.
   2. Phase 2: Dismiss sibling `todo_ids` / swap `darwin-active` -> `darwin-done` and record head SHA (`darwin:gitlab:mr_sha` or `darwin:github:pr_sha`).
@@ -71,11 +74,13 @@ Chain: `HEADHUNTER_MAINTAINERS` (static CSV) -> GitLab/GitHub email or metadata 
 ## Pure-Redis Pending/Status & Authenticated Operator Controls
 
 * `GET /queue/headhunter/pending`: Pure Redis read merging active + `waiting_approval` Blackboard headhunter events and persisted platform snapshots (`darwin:headhunter:snapshot:{platform}`) — zero live VCS HTTP calls on UI poll; preserves `list[dict]` shape.
-* `GET /queue/headhunter/status`: Returns per-platform `{enabled, pending_count, queued_count, last_poll_at, partial_error, breaker}` from Redis/Headhunter with PII-redacted error strings (`<= 200` chars).
-* **Operator controls** (guarded by `_require_headhunter_operator` RBAC normalizing `OBS_ADMIN_GROUPS` + `APPROVER_GROUPS`, non-blocking `hh._poll_lock` timeout `5s` -> `409`, 10s debounce, strict membership check in active snapshot):
+* `GET /jira/missions`: Pure-Redis read of `darwin:headhunter:snapshot:jira` (tenant-filter FIRST, batch `darwin:headhunter:jira:{key}` state reads, `stalled` short-circuit with 0 PG16 calls, live/cold event join under `Semaphore(16)`).
+* `GET /queue/headhunter/status`: Returns per-platform (`gitlab`, `github`, `jira`) `{enabled, pending_count, queued_count, last_poll_at, partial_error, breaker}` from Redis/Headhunter with PII-redacted error strings (`<= 200` chars).
+* **Shared Operator Helper (`src/routes/headhunter_operator_helpers.py`):** Centralizes `_require_headhunter_operator` (`assert_onboarded` runs when onboarding is enforced, before RBAC/`400`; `OBS_ADMIN_GROUPS`-only degraded IAM break-glass — `APPROVER_GROUPS` receives `503 iam_unavailable`; stateless `APPROVER_GROUPS`/`OBS_ADMIN_GROUPS` only when IAM disabled), `_resolve_di`, `_get_headhunter_or_503`, `_acquire_hh_poll_lock` (`5s` -> `409 Retry-After: 5`), `_busy_lock_response`, and bounded LRU debounce (`10s`, max 1024 entries).
   * `POST /queue/headhunter/poll`: Debounced poll wake-up.
-  * `POST /queue/headhunter/breaker/{platform}/reset`: Reset circuit breaker (`gitlab` | `github`) and wake poll.
-  * `POST /queue/headhunter/items/{promote,dismiss,requeue}`: `promote` (`202` async FIFO head bump), `dismiss` (remove from queue / mark todo done / swap labels), `requeue` (clear SHA dedup + re-enqueue).
+  * `POST /queue/headhunter/breaker/{platform}/reset`: Reset circuit breaker (`gitlab` | `github` | `jira`) and wake poll.
+  * `POST /queue/headhunter/items/{promote,dismiss,requeue}`: Strict membership check in active snapshot; `promote` (`202` async FIFO head bump), `dismiss` (remove from queue / mark todo done / swap labels), `requeue` (clear SHA dedup + re-enqueue).
+  * `POST /jira/missions/{key}/{approve,reanalyze,dismiss,retry}`: **B-1 live ownership gate** (`GET /issue/{key}?fields=labels,status,assignee` before any mutation; missing label -> `404`), flat `409` JSONResponse conflicts (`active_event_in_progress`, `invalid_mission_status`, `invalid_mission_assignee`), `202 debounced`, redacted `502` upstream errors, and atomic snapshot/tombstone updates via `Headhunter` Jira facade (`record_dismissed`, `clear_dismissed`, `patch_jira_mission_in_snapshot`, `dismiss_jira_mission_in_snapshot`, `trigger_poll`). `dismiss` sets the `1800s` tombstone before clearing state; `retry` rejects terminal statuses (`Done`/`Closed`/etc.) and uses `cas_set_jira_mission_state`.
 
 ## Brain Tools: `refresh_gitlab_context` & `refresh_github_context`
 
@@ -92,6 +97,7 @@ Closes the observe-and-react loop (mirrors `re_trigger_aligner`):
 * Zero-import `_sanitize_xml_fence()` in `src/agents/headhunter_utils.py` (re-exported by `headhunter.py`) remains for `issue_body` and `review_feedback` blocks.
 * Untrusted scalars (`title`, branches, `failed_checks`, `failed_job_names`, `labels`, `changed_files`, `mention_author`) are sanitized via `sanitize_untrusted_line()` (plus quote stripping for XML attributes and JSON-quoting in `_emergency_plan()`).
 * `_DESC_SAFETY_CAP` (env: `HEADHUNTER_DESCRIPTION_CAP`, default `100000`) bounds MR/PR descriptions while keeping trailing `### DARWIN Instructions` / `### Bot Instructions` intact.
+* **Jira & Renderer Hardening (`S-2`/`S-4`/`S-5`):** `format_jira_for_llm()` sanitizes all nullable Cloud v3 fields with explicit `max_len` caps (`description <= 8000`, comments `<= 2000`, scalars/links/labels/parent/author `<= 256`). `post_comment()` validates keys, runs `redact_secrets_only()`, and defangs planning sentinels pre- and post-ADF. Outbound TLS uses `resolve_ca_bundle()` + `validate_jira_base_url()` + `follow_redirects=False` (zero `verify=False`). `event_markdown.py` escapes `event.event.reason`, fallback `evidence`, and all `JiraContext` fields via `_esc()`; `formatter.py` escapes Slack `mrkdwn` (`&`, `<`, `>`) and validates `http(s)` URLs; `InlineMarkdownViewer.tsx` passes `source={content ?? ''}` to `SafeMarkdownPreview`, which runs `rehype-sanitize` post-`rehypeRaw`/`rehypeAttrs` (forbidding `script`/`iframe`/`object`/`embed`/`form`/`style`, restricting `span`/`code` `className` to highlight/language tokens) and applies `sanitizeUrl` (blocking `//`, `/\`, `\/`, `\\` and non-`http(s)`/`mailto` schemes).
 
 ## Helm Configuration
 

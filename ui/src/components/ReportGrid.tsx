@@ -151,7 +151,7 @@ function ReportTile({ report, onClick }: { report: ReportMeta; onClick: () => vo
       {/* Row 2: service + timestamp */}
       <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 8, gap: 8 }}>
         <strong style={{ color: '#e2e8f0', fontSize: 15, flex: 1, minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-          {report.service}
+          {report.title || report.service}
         </strong>
         <span style={{ fontSize: 12, color: '#64748b', flexShrink: 0 }}>
           {new Date(report.closed_at).toLocaleString([], { dateStyle: 'short', timeStyle: 'short' })}

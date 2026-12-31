@@ -370,3 +370,11 @@ class TestT5UnenforcedOnboardingStillEnforcesTenancy:
                     assert (await client.patch(f"/queue/{ev_id}/title", headers=h_view, json={"title": "No"})).status_code == 403
                     assert (await client.patch(f"/queue/{ev_id}/title", headers=h_mem, json={"title": "Yes"})).status_code == 200
                     assert (await client.get(f"/queue/{ev_id}", headers=h_beta)).status_code == 404
+
+@pytest.mark.asyncio
+async def test_step2_headhunter_jira_new_compat_title_and_context():
+    from src.agents.headhunter_jira import HeadhunterJira
+    hj = HeadhunterJira.__new__(HeadhunterJira); hj.blackboard = MagicMock(create_event=AsyncMock(return_value="evt-1")); hj._jira_url = "https://jira.example.com/"
+    await hj.create_jira_event({"key": "ALPH-42", "fields": {"summary": "Issue", "status": {"name": "Planning"}, "priority": None, "components": [], "labels": []}}, "plan", "")
+    kw = hj.blackboard.create_event.call_args.kwargs
+    assert kw["title"] == "ALPH-42: Issue" and kw["title_source"] == "fallback" and kw["evidence"].jira_context["project_key"] == "ALPH"

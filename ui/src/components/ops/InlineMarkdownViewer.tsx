@@ -3,6 +3,8 @@
 // 1. [Pattern]: Lightweight inline markdown renderer for grid content tiles. No drag/resize/maximize.
 // 2. [Pattern]: Shares the SafeMarkdownPreview + MermaidBlock rendering core with MarkdownViewer.tsx.
 // 3. [Constraint]: Renders inline (no position:fixed). Used inside GridTile content-viewer mode.
+// 4. [Security]: Delegates sanitization to SafeMarkdownPreview (post-rehypeRaw/rehypeAttrs rehype-sanitize +
+//    strict urlTransform blocking //, \\, /\, \/) and defaults nullish content to ''.
 import SafeMarkdownPreview from '../ui/SafeMarkdownPreview';
 import { getCodeString } from 'rehype-rewrite';
 import MermaidBlock from '../MermaidBlock';
@@ -15,7 +17,7 @@ export default function InlineMarkdownViewer({ content }: InlineMarkdownViewerPr
   return (
     <div className="h-full overflow-auto">
       <SafeMarkdownPreview
-        source={content}
+        source={content ?? ''}
         style={{ padding: 12, background: 'transparent', fontSize: 15, lineHeight: 1.6 }}
         wrapperElement={{ 'data-color-mode': 'dark' }}
         components={{

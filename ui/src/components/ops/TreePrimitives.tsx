@@ -58,15 +58,17 @@ function openContextMenuFromKey(e: React.KeyboardEvent<HTMLElement>) {
   }));
 }
 
-export function TreeNode({ icon, label, labelColor, sublabel, sublabelColor, badge, statusDot, onClick, onContextMenu, style }: {
+export function TreeNode({ icon, label, labelColor, sublabel, sublabelColor, description, tooltip, badge, statusDot, onClick, onContextMenu, style }: {
   icon: ReactNode; label: string; labelColor?: string; sublabel?: string; sublabelColor?: string;
+  description?: string; tooltip?: string;
   badge?: ReactNode; statusDot?: { color: string; title: string };
   onClick?: () => void; onContextMenu?: (e: React.MouseEvent) => void; style?: React.CSSProperties;
 }) {
   const isInteractive = Boolean(onClick || onContextMenu);
   return (
-    <div className={`flex items-center gap-2 px-3 py-1 rounded text-[14px] hover:bg-bg-tertiary transition-colors group focus-visible:outline focus-visible:outline-2 focus-visible:outline-accent/50 focus-visible:outline-offset-[-2px]${isInteractive ? ' cursor-pointer' : ''}`}
+    <div className={`flex flex-col px-3 py-1 rounded text-[14px] hover:bg-bg-tertiary transition-colors group focus-visible:outline focus-visible:outline-2 focus-visible:outline-accent/50 focus-visible:outline-offset-[-2px]${isInteractive ? ' cursor-pointer' : ''}`}
       role={isInteractive ? 'button' : undefined} tabIndex={isInteractive ? 0 : undefined}
+      title={tooltip}
       onClick={onClick} onContextMenu={onContextMenu} style={style}
       onKeyDown={isInteractive ? (e) => {
         if (onClick && (e.key === 'Enter' || e.key === ' ')) {
@@ -76,22 +78,27 @@ export function TreeNode({ icon, label, labelColor, sublabel, sublabelColor, bad
           openContextMenuFromKey(e);
         }
       } : undefined}>
-      <span className="flex-shrink-0">{icon}</span>
-      {statusDot && (
-        <span
-          className="w-2 h-2 rounded-full flex-shrink-0"
-          style={{ background: statusDot.color }}
-          title={statusDot.title}
-        />
-      )}
-      <span className="truncate font-medium text-text-secondary" style={labelColor ? { color: labelColor } : undefined}>{label}</span>
-      {badge != null && badge !== '' && (
-        <span className="text-[10px] font-semibold px-1.5 py-0 rounded-full bg-bg-tertiary text-text-muted flex-shrink-0">
-          {badge}
-        </span>
-      )}
-      {sublabel && (
-        <span className="ml-auto text-[12px] truncate flex-shrink-0" style={{ color: sublabelColor || '#475569' }}>{sublabel}</span>
+      <div className="flex items-center gap-2 min-w-0">
+        <span className="flex-shrink-0">{icon}</span>
+        {statusDot && (
+          <span
+            className="w-2 h-2 rounded-full flex-shrink-0"
+            style={{ background: statusDot.color }}
+            title={statusDot.title}
+          />
+        )}
+        <span className="truncate font-medium text-text-secondary" style={labelColor ? { color: labelColor } : undefined}>{label}</span>
+        {badge != null && badge !== '' && (
+          <span className="text-[10px] font-semibold px-1.5 py-0 rounded-full bg-bg-tertiary text-text-muted flex-shrink-0">
+            {badge}
+          </span>
+        )}
+        {sublabel && (
+          <span className="ml-auto text-[12px] truncate flex-shrink-0" style={{ color: sublabelColor || '#475569' }}>{sublabel}</span>
+        )}
+      </div>
+      {description && (
+        <span className="pl-6 text-[11px] text-text-muted truncate min-w-0">{description}</span>
       )}
     </div>
   );
@@ -101,13 +108,16 @@ import { formatTokenCount } from '../../utils/formatTokens';
 
 export function EventNode({ evt, isSelected, onClick, onContextMenu }: {
   evt: {
-    id: string; status: string; source: string; service: string; subject_type?: string;
+    id: string; title?: string | null; status: string; source: string; service: string; subject_type?: string;
     current_agent?: string | null; unread_notes?: number;
     defer_until?: number; defer_started_at?: number;
     subscription_active?: boolean;
     token_total?: number;
     reason?: string;
-    evidence?: { display_text?: string; domain?: string; brain_domain?: string; severity?: string };
+    evidence?: {
+      display_text?: string; domain?: string; brain_domain?: string; severity?: string;
+      jira_context?: { issue_key?: string | null } | null;
+    };
     created?: string;
   };
   isSelected: boolean; onClick: () => void; onContextMenu: (e: React.MouseEvent) => void;
@@ -150,7 +160,7 @@ export function EventNode({ evt, isSelected, onClick, onContextMenu }: {
           style={{ background: sc?.border || '#64748b', boxShadow: isWaiting ? `0 0 6px ${sc?.border}80` : 'none' }} />
         <SourceIcon source={evt.source} subjectType={evt.subject_type} evidence={evt.evidence as Record<string, unknown> | undefined} size={15} />
         <span className={`text-[13px] font-medium truncate min-w-0 flex-1 ${isWaiting ? 'text-amber-300' : isDeferred ? 'text-violet-200' : 'text-text-secondary'}`}>
-          {evt.service || evt.id.slice(4, 12)}
+          {evt.title || evt.evidence?.jira_context?.issue_key || evt.service || evt.id.slice(4, 12)}
         </span>
         {dc && (
           <span className="text-[10px] px-1.5 py-0 rounded-full flex-shrink-0 font-medium leading-[18px]"

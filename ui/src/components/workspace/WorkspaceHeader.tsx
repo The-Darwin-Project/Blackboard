@@ -8,7 +8,7 @@
  * Header for the Agent Workspace perspective.
  * Features PWA brand icon, active session title, swarm count, panel toggles, and Ops Center link.
  */
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { PanelLeft, PanelRight, Radio, Pencil, User } from 'lucide-react';
 import { useAuth } from '../../contexts/AuthContext';
@@ -52,10 +52,18 @@ export default function WorkspaceHeader({
           .map((a, i) => a.agent_id || a.role || `__keyless:${i}`),
       ).size
     : 0;
-  const sessionLabel = eventDoc?.service || effectiveEventId || 'New Task';
+  const jiraKey = eventDoc?.event?.evidence?.jira_context?.issue_key || null;
+  const sessionLabel = jiraKey || eventDoc?.service || effectiveEventId || 'New Task';
+  const canRename = Boolean(effectiveEventId) && (eventDoc?.source === 'chat' || eventDoc?.source === 'slack');
+
+  useEffect(() => {
+    setIsEditing(false);
+    setDraftTitle('');
+    setErrorMessage(null);
+  }, [effectiveEventId]);
 
   const startEditing = () => {
-    if (isReadOnlyGlobal) return;
+    if (isReadOnlyGlobal || !canRename) return;
     setErrorMessage(null);
     setDraftTitle(eventDoc?.title || '');
     setIsEditing(true);
@@ -65,6 +73,11 @@ export default function WorkspaceHeader({
     if (e.key === 'Enter') {
       e.preventDefault();
       if (isSubmitting) return;
+      if (isReadOnlyGlobal || !canRename) {
+        setErrorMessage(null);
+        setIsEditing(false);
+        return;
+      }
       const clean = draftTitle.trim().replace(/\s+/g, ' ');
       if (clean && clean !== eventDoc?.title && effectiveEventId) {
         setIsSubmitting(true);
@@ -134,13 +147,13 @@ export default function WorkspaceHeader({
         ) : (
           <div className="flex items-center gap-1.5 min-w-0">
             <span
-              onClick={startEditing}
-              className="text-xs font-mono text-text-secondary truncate max-w-[200px] cursor-pointer hover:text-text-primary"
-              title={eventDoc?.title ? `${eventDoc.title} (Click to rename)` : undefined}
+              onClick={canRename ? startEditing : undefined}
+              className={`text-xs font-mono text-text-secondary truncate max-w-[200px] ${canRename ? 'cursor-pointer hover:text-text-primary' : ''}`}
+              title={eventDoc?.title ? (canRename ? `${eventDoc.title} (Click to rename)` : eventDoc.title) : undefined}
             >
               {eventDoc?.title || sessionLabel}
             </span>
-            {effectiveEventId && (
+            {canRename && (
               <button
                 onClick={startEditing}
                 disabled={isReadOnlyGlobal}

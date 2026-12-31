@@ -302,15 +302,10 @@ async def lifespan(app: FastAPI):
 
             # Headhunter close signal must exist before Brain startup cleanup runs stale closures
             # (start_event_loop runs below after all channels/observers/IAM/incident adapters start).
-            headhunter_enabled = os.getenv("HEADHUNTER_ENABLED", "false").lower() == "true"
-            gitlab_host = os.getenv("GITLAB_HOST", "")
-            github_configured = (
-                os.getenv("HEADHUNTER_GITHUB_ENABLED", "false").lower() == "true"
-                and bool(os.getenv("GITHUB_APP_ID"))
-            )
-            should_start_headhunter = (headhunter_enabled and bool(gitlab_host)) or github_configured
+            from .agents.headhunter import should_start_headhunter, start_headhunter_task
+            hh_enabled, gitlab_enabled, hh_platforms = should_start_headhunter()
             headhunter_close_signal: asyncio.Event | None = None
-            if should_start_headhunter:
+            if hh_enabled:
                 headhunter_close_signal = asyncio.Event()
                 brain.set_headhunter_close_signal(headhunter_close_signal)
 
@@ -380,28 +375,18 @@ async def lifespan(app: FastAPI):
             else:
                 logger.info("Slack channel disabled (SLACK_BOT_TOKEN/SLACK_APP_TOKEN not set)")
 
-            # === HEADHUNTER (VCS Todo/PR Poller) ===
+            # === HEADHUNTER (VCS/Jira Poller) ===
             headhunter = None
             headhunter_task = None
-            if should_start_headhunter:
-                from .agents.headhunter import start_headhunter_task
+            if hh_enabled:
                 headhunter, headhunter_task = start_headhunter_task(
-                    blackboard,
-                    brain,
-                    headhunter_close_signal,
-                    gitlab_enabled=headhunter_enabled,
+                    blackboard, brain, headhunter_close_signal, gitlab_enabled=gitlab_enabled,
                 )
-                platforms = []
-                if headhunter_enabled and gitlab_host:
-                    platforms.append("GitLab")
-                if github_configured:
-                    platforms.append("GitHub")
-                logger.info(f"Headhunter started ({', '.join(platforms)})")
+                logger.info(f"Headhunter started ({', '.join(hh_platforms)})")
+            elif gitlab_enabled:
+                logger.warning("HEADHUNTER_ENABLED=true but no platform configured -- Headhunter disabled")
             else:
-                if headhunter_enabled and not gitlab_host and not github_configured:
-                    logger.warning("HEADHUNTER_ENABLED=true but no VCS platform configured -- Headhunter disabled")
-                else:
-                    logger.info("Headhunter disabled (HEADHUNTER_ENABLED=false and HEADHUNTER_GITHUB_ENABLED=false)")
+                logger.info("Headhunter disabled (no GitLab/GitHub/Jira Headhunter platform configured)")
 
             # === KARGO OBSERVER ===
             kargo_observer = None
