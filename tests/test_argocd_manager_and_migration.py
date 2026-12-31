@@ -1403,3 +1403,159 @@ async def test_manager_run_instance_task_reconnects_without_relist_and_relists_o
         assert anomaly_cb.await_args.args[1] == "argocd_health_degraded"
     finally:
         await drv.close()
+
+
+# =========================================================================
+# Round-3 ai-review regressions
+# =========================================================================
+
+
+@pytest.mark.asyncio
+async def test_manager_run_instance_task_recovers_connected_via_hook_and_event(monkeypatch):
+    """_run_instance_task wires on_stream_connected and recovers connected on HTTP 200 or event receipt."""
+    from src.observers.argocd_manager import ArgoCDObserverManager
+
+    drv = NoKeysFakeRedisDriver(decode_responses=True)
+    try:
+        cfg = _make_config("p02")
+        app = _make_app("web", resources=[_deployment(name="web", health_status="Healthy")], resource_version="1")
+
+        class _HookClient:
+            def __init__(self) -> None:
+                self.on_stream_connected = None
+                self.stream_calls = 0
+                self.status_on_hook = None
+
+            async def list_applications(self):
+                return [app], "10"
+
+            async def stream_applications(self, rv: str):
+                self.stream_calls += 1
+                if self.stream_calls == 1:
+                    raise RuntimeError("drop 1")
+                if self.stream_calls == 2:
+                    assert self.on_stream_connected is not None
+                    self.on_stream_connected()
+                    self.status_on_hook = obs.get_runtime_status()
+                    raise RuntimeError("drop 2")
+                yield {"type": "MODIFIED", "application": app}
+                assert obs.get_runtime_status().status == "connected"
+                assert obs.get_runtime_status().last_error is None
+                obs._running = False
+
+        client = _HookClient()
+        mgr = ArgoCDObserverManager(
+            blackboard=drv.bb,
+            store=AsyncMock(),
+            secret_resolver=_FakeSecretResolver(),
+        )
+        obs = ArgoCDObserver(drv.bb, instance_config=cfg, client=client)
+        mgr._running = True
+        obs._running = True
+        monkeypatch.setattr("src.observers.argocd_manager.asyncio.sleep", AsyncMock())
+
+        await mgr._run_instance_task(cfg, obs, client)
+
+        assert client.stream_calls == 3
+        assert client.status_on_hook is not None
+        assert client.status_on_hook.status == "connected"
+        assert client.status_on_hook.last_error is None
+        assert client.status_on_hook.last_sync_ts is not None
+    finally:
+        await drv.close()
+
+
+@pytest.mark.asyncio
+async def test_manager_pg_outage_fallback_warns_on_invalid_argocd_server(monkeypatch, caplog):
+    """Invalid ARGOCD_SERVER during PG-outage fallback logs a warning and starts with 0 instances."""
+    from src.observers.argocd_manager import ArgoCDObserverManager
+
+    monkeypatch.setenv("ARGOCD_DEFAULT_SECRET_NAME", "darwin-argocd-creds")
+    monkeypatch.setenv("ARGOCD_SERVER", "http://169.254.169.254/latest/meta-data")
+    drv = NoKeysFakeRedisDriver(decode_responses=True)
+    try:
+        store = AsyncMock()
+        store.list_instances.side_effect = IAMDatabaseUnavailableError("pg down")
+        mgr = ArgoCDObserverManager(
+            blackboard=drv.bb,
+            store=store,
+            secret_resolver=_FakeSecretResolver(),
+        )
+        with caplog.at_level(logging.WARNING, logger="src.observers.argocd_manager"):
+            await asyncio.wait_for(mgr.start(), timeout=1.0)
+        assert mgr.is_fallback_mode is True
+        assert mgr.get_runtime_statuses() == {}
+        assert any("invalid" in r.getMessage().lower() for r in caplog.records if r.levelno >= logging.WARNING)
+        await mgr.stop()
+    finally:
+        await drv.close()
+
+
+@pytest.mark.asyncio
+async def test_manager_locked_migration_leaves_flag_false_and_retries():
+    """migrate_legacy_argocd_keys returning {'locked': 1} leaves _migration_done False so retry runs."""
+    from src.observers.argocd_manager import ArgoCDObserverManager
+
+    drv = NoKeysFakeRedisDriver(decode_responses=True)
+    try:
+        cfg = _make_config(PRIMARY_ARGOCD_SLUG)
+        drv.bb.migrate_legacy_argocd_keys = AsyncMock(
+            side_effect=[{"locked": 1}, {"migrated": 1}]
+        )
+        mgr = ArgoCDObserverManager(
+            blackboard=drv.bb,
+            store=AsyncMock(),
+            secret_resolver=_FakeSecretResolver(),
+        )
+        obs = ArgoCDObserver(drv.bb, instance_config=cfg)
+        obs._application_states[f"{PRIMARY_ARGOCD_SLUG}/app"] = {"resource_health": {}}
+
+        await mgr._maybe_migrate_legacy(cfg, obs)
+        assert mgr._migration_done is False
+
+        await mgr._maybe_migrate_legacy(cfg, obs)
+        assert mgr._migration_done is True
+        assert drv.bb.migrate_legacy_argocd_keys.await_count == 2
+    finally:
+        await drv.close()
+
+
+@pytest.mark.asyncio
+async def test_cleanup_loop_skips_while_any_observer_not_connected(monkeypatch):
+    """_cleanup_loop skips cleanup_stale_services when any observer status != 'connected'."""
+    from src.observers.argocd_manager import ArgoCDObserverManager, _ManagedEntry
+    from src.observers.argocd_models import ArgoCDInstanceRuntimeStatus
+
+    bb = AsyncMock()
+    bb.cleanup_stale_services = AsyncMock(return_value=0)
+    mgr = ArgoCDObserverManager(
+        blackboard=bb,
+        store=AsyncMock(),
+        secret_resolver=_FakeSecretResolver(),
+    )
+    mgr._running = True
+
+    obs_ok = MagicMock()
+    obs_ok.get_runtime_status.return_value = ArgoCDInstanceRuntimeStatus(status="connected")
+    obs_deg = MagicMock()
+    obs_deg.get_runtime_status.return_value = ArgoCDInstanceRuntimeStatus(status="degraded", last_error="timeout")
+
+    dummy_task = asyncio.create_task(asyncio.sleep(0))
+    await dummy_task
+    mgr._entries["a"] = _ManagedEntry(config=_make_config("a"), observer=obs_ok, client=MagicMock(), task=dummy_task)
+    mgr._entries["b"] = _ManagedEntry(config=_make_config("b"), observer=obs_deg, client=MagicMock(), task=dummy_task)
+
+    ticks = 0
+
+    async def _fast_sleep(_delay: float) -> None:
+        nonlocal ticks
+        ticks += 1
+        if ticks == 2:
+            obs_deg.get_runtime_status.return_value = ArgoCDInstanceRuntimeStatus(status="connected")
+        elif ticks >= 3:
+            mgr._running = False
+
+    monkeypatch.setattr("src.observers.argocd_manager.asyncio.sleep", _fast_sleep)
+    await mgr._cleanup_loop()
+
+    assert bb.cleanup_stale_services.await_count == 1

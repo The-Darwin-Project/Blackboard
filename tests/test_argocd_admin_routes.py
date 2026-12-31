@@ -306,6 +306,7 @@ class TestArgocdAdminCrudAndValidation:
                 assert created["slug"] == "alpha"
                 assert created["server_url"] == ""
                 assert created["access_mode"] == "readonly"
+                assert created["insecure_tls"] is False
                 assert mgr.reload.await_count == 1
 
                 # Duplicate slug -> 409

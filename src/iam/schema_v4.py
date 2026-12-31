@@ -31,7 +31,7 @@ CREATE TABLE IF NOT EXISTS argocd_instances (
     display_name TEXT NOT NULL DEFAULT '',
     server_url TEXT NOT NULL DEFAULT '',
     secret_name TEXT NOT NULL CHECK (secret_name ~ '^[a-z0-9]([a-z0-9.-]{0,251}[a-z0-9])?$'),
-    insecure_tls BOOLEAN NOT NULL DEFAULT TRUE,
+    insecure_tls BOOLEAN NOT NULL DEFAULT FALSE,
     access_mode TEXT NOT NULL DEFAULT 'readonly' CHECK (access_mode IN ('readonly', 'readwrite')),
     enabled BOOLEAN NOT NULL DEFAULT TRUE,
     alerting_enabled BOOLEAN NOT NULL DEFAULT TRUE,

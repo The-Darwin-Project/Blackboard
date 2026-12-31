@@ -1244,3 +1244,90 @@ class TestArgoCDRestClientTestConnection:
         assert result["error"] in {r.value for r in ArgoCDErrorReason}
         # Confirm real_wait_for unused warning avoided
         assert callable(real_wait_for)
+
+
+# ===========================================================================
+# Part D: Round-3 ai-review regressions
+# ===========================================================================
+
+
+class TestRound3ClientRegressions:
+    async def test_stream_applications_fires_on_stream_connected_after_200_before_chunks(
+        self,
+    ) -> None:
+        """stream_applications invokes on_stream_connected immediately after HTTP 200 before reading chunks."""
+        order: list[str] = []
+
+        class _TrackingStream(httpx.AsyncByteStream):
+            async def __aiter__(self) -> AsyncIterator[bytes]:
+                order.append("chunk")
+                yield (json.dumps({"result": {"type": "MODIFIED", "application": {"metadata": {"name": "a1"}}}}) + "\n").encode("utf-8")
+
+            async def aclose(self) -> None:
+                return None
+
+        async def _handler(req: httpx.Request) -> httpx.Response:
+            return httpx.Response(200, stream=_TrackingStream())
+
+        creds = ArgoCDCredentials(
+            server_url="https://argocd.example.com",
+            auth_token=_make_jwt(),
+            token_type="bearer",
+        )
+        client = _make_client(_make_config(), _static_creds_fn(creds), _handler)
+        client.on_stream_connected = lambda: order.append("connected")
+        try:
+            events = [ev async for ev in client.stream_applications("1")]
+        finally:
+            await client.aclose()
+
+        assert len(events) == 1
+        assert order == ["connected", "chunk"]
+
+    @pytest.mark.parametrize(
+        "first_exc",
+        [httpcore.ConnectError("v6 unreachable"), httpcore.ConnectTimeout("v6 timeout")],
+    )
+    async def test_pinned_dns_backend_falls_back_on_httpcore_connect_errors(
+        self, first_exc: Exception
+    ) -> None:
+        """Dual-stack fallback retries the next pinned IP on httpcore.ConnectError and ConnectTimeout."""
+        from src.observers.argocd_client import PinnedDnsNetworkBackend
+
+        attempts: list[str] = []
+
+        class _FlakyInner(httpcore.AsyncNetworkBackend):
+            async def connect_tcp(
+                self,
+                host: str,
+                port: int,
+                timeout: float | None = None,
+                local_address: str | None = None,
+                socket_options: Any = None,
+            ) -> httpcore.AsyncNetworkStream:
+                attempts.append(host)
+                if len(attempts) == 1:
+                    raise first_exc
+                return _FakeStream()
+
+            async def connect_unix_socket(self, path: str, timeout: float | None = None, socket_options: Any = None) -> httpcore.AsyncNetworkStream:
+                raise AssertionError("unexpected unix socket call")
+
+            async def sleep(self, seconds: float) -> None:
+                return None
+
+        async def _resolver(host: str, port: int) -> list[tuple[Any, ...]]:
+            return _make_getaddrinfo_tuples(["2001:db8::1", _PUBLIC_IP], port)
+
+        backend = PinnedDnsNetworkBackend(inner=_FlakyInner(), dns_resolver=_resolver)
+        stream = await backend.connect_tcp("argocd.example.com", 443, timeout=5.0)
+        assert isinstance(stream, _FakeStream)
+        assert attempts == ["2001:db8::1", _PUBLIC_IP]
+
+    def test_pinned_transport_defaults_insecure_tls_false(self) -> None:
+        """_PinnedAsyncHTTPTransport defaults insecure_tls to False (TLS verification enabled)."""
+        import inspect
+        from src.observers.argocd_client import _PinnedAsyncHTTPTransport
+
+        sig = inspect.signature(_PinnedAsyncHTTPTransport.__init__)
+        assert sig.parameters["insecure_tls"].default is False

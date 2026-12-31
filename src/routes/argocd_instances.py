@@ -64,7 +64,7 @@ class ArgoCDInstanceCreateRequest(SafeBaseModel):
     display_name: str = ""
     server_url: ValidatedServerUrl = ""
     secret_name: ValidatedSecret
-    insecure_tls: bool = True
+    insecure_tls: bool = False
     access_mode: Literal["readonly", "readwrite"] = "readonly"
     enabled: bool = True
     alerting_enabled: bool = True

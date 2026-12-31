@@ -179,7 +179,7 @@ class ArgoCDInstanceConfig(BaseModel):
     display_name: str = ""
     server_url: str = ""
     secret_name: str
-    insecure_tls: bool = True
+    insecure_tls: bool = False
     access_mode: Literal["readonly", "readwrite"] = "readonly"
     enabled: bool = True
     alerting_enabled: bool = True

@@ -130,6 +130,8 @@ class ArgoCDObserver:
             else frozenset()
         )
         self._client: Any = client
+        if self._client is not None and hasattr(self._client, "on_stream_connected"):
+            self._client.on_stream_connected = self._mark_connected
 
         self._running = False
         self._task: Optional[asyncio.Task] = None
@@ -145,6 +147,19 @@ class ArgoCDObserver:
     def get_runtime_status(self) -> ArgoCDInstanceRuntimeStatus:
         """Return a snapshot copy of this observer's runtime status."""
         return self._runtime_status.model_copy()
+
+    def _mark_connected(self) -> None:
+        """Recover connected status and clear last_error once streaming resumes."""
+        if self._runtime_status.status != "connected" or self._runtime_status.last_error is not None:
+            svc_count = sum(len(s.get("resource_health", {})) for s in self._application_states.values())
+            self._runtime_status = self._runtime_status.model_copy(
+                update={
+                    "status": "connected",
+                    "last_error": None,
+                    "app_count": len(self._application_states),
+                    "service_count": svc_count,
+                }
+            )
 
     def get_degraded_applications(self) -> list[dict]:
         """Return current non-Healthy application snapshots for dashboard broadcast."""
@@ -368,6 +383,7 @@ class ArgoCDObserver:
                         break
                     if not isinstance(event, dict):
                         continue
+                    self._mark_connected()
                     received_event = True
                     retry_delay = 1
                     event_type = event.get("type", "")
@@ -386,6 +402,7 @@ class ArgoCDObserver:
                 if not self._running:
                     break
                 if received_event or (time.monotonic() - stream_started >= 30.0):
+                    self._mark_connected()
                     retry_delay = 1
                     continue
             except ArgoCDResourceVersionExpiredError:

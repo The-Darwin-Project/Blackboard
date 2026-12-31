@@ -224,7 +224,7 @@ class PinnedDnsNetworkBackend(httpcore.AsyncNetworkBackend):
                     local_address=local_address,
                     socket_options=socket_options,
                 )
-            except OSError as exc:
+            except (OSError, httpcore.ConnectError, httpcore.ConnectTimeout) as exc:
                 last_err = exc
         raise ArgoCDClientError(ArgoCDErrorReason.NETWORK_ERROR) from last_err
 
@@ -246,7 +246,7 @@ class _PinnedAsyncHTTPTransport(httpx.AsyncHTTPTransport):
     def __init__(
         self,
         *,
-        insecure_tls: bool = True,
+        insecure_tls: bool = False,
         network_backend: Optional[httpcore.AsyncNetworkBackend] = None,
         limits: httpx.Limits = httpx._config.DEFAULT_LIMITS,
         http1: bool = True,
@@ -345,6 +345,7 @@ class ArgoCDRestClient:
         self._cached_jwt: Optional[str] = None
         self._cached_auth_mode: str = "unknown"
         self._auth_lock = asyncio.Lock()
+        self.on_stream_connected: Optional[Callable[[], None]] = None
 
     async def aclose(self) -> None:
         """Close the underlying httpx AsyncClient and connection pool."""
@@ -499,6 +500,8 @@ class ArgoCDRestClient:
                     _check_status_guards(resp.status_code)
                     if resp.status_code != 200:
                         raise ArgoCDClientError(ArgoCDErrorReason.HTTP_ERROR)
+                    if self.on_stream_connected is not None:
+                        self.on_stream_connected()
 
                     buf = bytearray()
                     async for chunk in resp.aiter_bytes():

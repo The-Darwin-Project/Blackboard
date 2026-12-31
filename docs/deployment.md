@@ -185,6 +185,7 @@ stringData:
 ```
 
 - **Primary-only exemption:** `ARGOCD_DEFAULT_SECRET_NAME` is auto-exempt from the `darwin.io/secret-type: argocd` label requirement **strictly** when `slug == "openshift-gitops"`. The chart's generated `<release>-argocd` placeholder Secret includes the label.
+- **TLS verification default:** Newly registered instances default to `insecure_tls: false` (TLS verified; insecure mode is opt-in in the Admin UI/API). Helm's `argocd.insecure` (`ARGOCD_INSECURE`) defaults to `true` only for the seeded primary `openshift-gitops` instance.
 - **Least-privilege RBAC (`argocd-secret-reader`):** When `observer.enabled=false` and `argocdObserver.enabled=true` or `argocd.enabled=true`, the Helm chart creates the `<release>-brain` `ServiceAccount`, binds it to the Brain pod, and renders a namespace-scoped `Role` and `RoleBinding` ending in `argocd-secret-reader` granting only `secrets: ["get"]` in the release namespace. Cluster-wide `cluster-reader` (`pods: delete`) is not rendered unless `observer.enabled=true`. When `observer.enabled=true`, `metrics-reader` and `cluster-reader` remain active and the standalone `argocd-secret-reader` resources are skipped.
 
 ### Headhunter (GitLab)

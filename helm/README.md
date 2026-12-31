@@ -130,6 +130,8 @@ Every ArgoCD Secret referenced in the release namespace (`POD_NAMESPACE`) must c
 
 Only the Helm-seeded `ARGOCD_DEFAULT_SECRET_NAME` is auto-exempt from the label check, and strictly for the primary `openshift-gitops` instance slug. All other instances must reference a labeled Secret (the chart's generated `<release>-argocd` placeholder includes the label).
 
+Newly registered ArgoCD instances default to `insecure_tls: false` (TLS verified; insecure mode is opt-in via Admin UI/API), while Helm `argocd.insecure` (`ARGOCD_INSECURE`) defaults to `true` only for the seeded primary `openshift-gitops` instance.
+
 When `argocdObserver.enabled` or `argocd.enabled` is `true` and `observer.enabled: false`, the chart creates the release `ServiceAccount` (`<release>-brain`) and renders a dedicated namespace `Role` and `RoleBinding` named `<release>-argocd-secret-reader` granting only `secrets: ["get"]` in the release namespace (without rendering cluster-wide `cluster-reader` / `pods: delete`). When `observer.enabled: true`, `metrics-reader` and `cluster-reader` are retained and the standalone `argocd-secret-reader` resources are omitted. See [deployment.md](../docs/deployment.md#multi-instance-argocd-secret-contract--least-privilege-rbac) for the Secret manifest example.
 
 ## Behavioral Tuning

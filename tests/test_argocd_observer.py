@@ -1184,3 +1184,98 @@ async def test_watch_loop_instant_eof_backs_off_and_long_stream_resets_delay(mon
 
     assert fake_client.list_calls == 1
     assert sleep_calls == [1, 2, 4]
+
+
+# =========================================================================
+# Test 13: Round-3 ai-review regressions (status recovery on reconnect)
+# =========================================================================
+
+
+@pytest.mark.asyncio
+async def test_watch_loop_recovers_connected_on_http_200_reconnect(monkeypatch):
+    """on_stream_connected callback recovers status='connected' and clears last_error without relist."""
+    bb = AsyncMock()
+    bb.redis.smembers = AsyncMock(return_value=set())
+    app = _make_application(resources=[_deployment_resource(health_status="Healthy")], resource_version="1")
+
+    class _FakeClient:
+        def __init__(self) -> None:
+            self.on_stream_connected = None
+            self.list_calls = 0
+            self.stream_calls = 0
+            self.status_when_connected = None
+
+        async def list_applications(self):
+            self.list_calls += 1
+            return [app], "10"
+
+        async def stream_applications(self, rv: str):
+            self.stream_calls += 1
+            if self.stream_calls == 1:
+                raise RuntimeError("transient disconnect")
+            assert self.on_stream_connected is not None
+            self.on_stream_connected()
+            self.status_when_connected = obs.get_runtime_status()
+            obs._running = False
+            if False:
+                yield {}
+
+    client = _FakeClient()
+    obs = ArgoCDObserver(bb, client=client)
+    obs._running = True
+    monkeypatch.setattr("src.observers.argocd.asyncio.sleep", AsyncMock())
+
+    await obs._watch_loop()
+
+    assert client.list_calls == 1
+    assert client.status_when_connected is not None
+    assert client.status_when_connected.status == "connected"
+    assert client.status_when_connected.last_error is None
+    assert client.status_when_connected.last_sync_ts is not None
+    assert client.status_when_connected.app_count == 1
+    assert client.status_when_connected.service_count == 1
+
+
+@pytest.mark.asyncio
+async def test_watch_loop_recovers_connected_on_event_or_long_stream_without_hook(monkeypatch):
+    """Mock clients without on_stream_connected still recover connected on event receipt or >=30s close."""
+    bb = AsyncMock()
+    bb.redis.smembers = AsyncMock(return_value=set())
+    app = _make_application(resources=[_deployment_resource(health_status="Healthy")], resource_version="1")
+    now = [0.0]
+
+    class _NoHookClient:
+        def __init__(self) -> None:
+            self.stream_calls = 0
+
+        async def list_applications(self):
+            return [app], "10"
+
+        async def stream_applications(self, rv: str):
+            self.stream_calls += 1
+            if self.stream_calls == 1:
+                raise RuntimeError("blip1")
+            if self.stream_calls == 2:
+                yield {"type": "MODIFIED", "application": app}
+                assert obs.get_runtime_status().status == "connected"
+                assert obs.get_runtime_status().last_error is None
+                return
+            if self.stream_calls == 3:
+                raise RuntimeError("blip2")
+            if self.stream_calls == 4:
+                now[0] += 31.0
+                return
+            obs._running = False
+            if False:
+                yield {}
+
+    obs = ArgoCDObserver(bb, client=_NoHookClient())
+    obs._running = True
+    monkeypatch.setattr("src.observers.argocd.time.monotonic", lambda: now[0])
+    monkeypatch.setattr("src.observers.argocd.asyncio.sleep", AsyncMock())
+
+    await obs._watch_loop()
+
+    assert obs.get_runtime_status().status == "connected"
+    assert obs.get_runtime_status().last_error is None
+    assert obs.get_runtime_status().last_sync_ts is not None

@@ -21,7 +21,7 @@ export default function AdminArgoCDForm({ initial, busy, onSubmit, onCancel }: P
   const [secretName, setSecretName] = useState(initial?.secret_name ?? '');
   const [nsFilter, setNsFilter] = useState(initial?.app_namespace_filter ?? '');
   const [accessMode, setAccessMode] = useState<'readonly' | 'readwrite'>(initial?.access_mode ?? 'readonly');
-  const [insecureTls, setInsecureTls] = useState(initial?.insecure_tls ?? true);
+  const [insecureTls, setInsecureTls] = useState(initial?.insecure_tls ?? false);
   const [enabled, setEnabled] = useState(initial?.enabled ?? true);
   const [alertingEnabled, setAlertingEnabled] = useState(initial?.alerting_enabled ?? true);
   const submittingRef = useRef(false);

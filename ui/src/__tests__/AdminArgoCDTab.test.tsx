@@ -390,9 +390,44 @@ describe('AdminArgoCDTab platform admin CRUD, test connection & G1 secret pointe
       expect(body.slug).toBe('prod-eu-gitops');
       expect(body.secret_name).toBe('prod-eu-argocd-creds');
       expect(body.server_url).toBe('https://argocd.eu.example.com');
+      expect(body.insecure_tls).toBe(false);
       expect(body.password).toBeUndefined();
       expect(body.auth_token).toBeUndefined();
       expect(body.token).toBeUndefined();
+    });
+  });
+
+  it('Given platform admin edits an existing insecure_tls=true instance, Then checkbox stays checked and PATCH preserves insecure_tls=true', async () => {
+    const fetchMock = stubAdminFetch(platformAdminMe, (url, opts) => {
+      if (url === '/api/admin/argocd-instances/openshift-gitops' && opts?.method === 'PATCH') {
+        const body = JSON.parse(String(opts.body));
+        return jsonResp({ ...SAMPLE_INSTANCES[0], ...body });
+      }
+      return jsonResp(SAMPLE_INSTANCES);
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    await openArgoCDTab();
+    await waitFor(() => expect(screen.getByText('openshift-gitops')).toBeTruthy());
+
+    fireEvent.click(screen.getByRole('button', { name: 'Edit openshift-gitops' }));
+
+    const form = document.querySelector('form') as HTMLFormElement;
+    expect(form).not.toBeNull();
+    const insecureBox = within(form).getByLabelText(/insecure tls/i) as HTMLInputElement;
+    expect(insecureBox.checked).toBe(true);
+
+    fireEvent.click(within(form).getByRole('button', { name: /^save$/i }));
+
+    await waitFor(() => {
+      const patchCall = fetchMock.mock.calls.find(
+        ([u, o]) =>
+          String(u) === '/api/admin/argocd-instances/openshift-gitops' &&
+          (o as RequestInit | undefined)?.method === 'PATCH',
+      );
+      expect(patchCall).toBeTruthy();
+      const body = JSON.parse(String((patchCall![1] as RequestInit).body));
+      expect(body.insecure_tls).toBe(true);
     });
   });
 

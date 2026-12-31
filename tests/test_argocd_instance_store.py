@@ -274,6 +274,7 @@ class TestT1IamModelsAndSchemaV4:
         assert "chk_team_resource_bindings_resource_type" in all_sql
         assert "'argocd_instance'" in all_sql
         assert "CREATE TABLE IF NOT EXISTS argocd_instances" in all_sql
+        assert "insecure_tls BOOLEAN NOT NULL DEFAULT FALSE" in all_sql
         assert "access_mode TEXT NOT NULL DEFAULT 'readonly'" in all_sql
         assert "CHECK (access_mode IN ('readonly', 'readwrite'))" in all_sql
         assert "app_namespace_filter TEXT NOT NULL DEFAULT ''" in all_sql
@@ -333,7 +334,7 @@ class TestT3ArgoCDModelsAndValidation:
             secret_name="argocd-p02-creds",
         )
         assert cfg.access_mode == "readonly"
-        assert cfg.insecure_tls is True
+        assert cfg.insecure_tls is False
         assert cfg.enabled is True
         assert cfg.alerting_enabled is True
         assert cfg.app_namespace_filter == ""
@@ -538,6 +539,7 @@ class TestT2MemoryArgoCDInstanceStoreAndSeeding:
         assert primary.secret_name == "darwin-argocd-creds"
         assert primary.server_url == ""
         assert primary.access_mode == "readwrite"
+        assert primary.insecure_tls is True
         assert primary.enabled is True
 
         # Disable then re-seed -> must NOT re-enable
