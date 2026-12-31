@@ -886,11 +886,17 @@ spec:
             # Jira Integration (Headhunter Jira Head)
             - name: JIRA_URL
               value: {{ .Values.jira.url | quote }}
-            {{- if .Values.jira.allowedHosts }}
-            - name: JIRA_ALLOWED_HOSTS
-              value: {{ .Values.jira.allowedHosts | quote }}
+            {{- $jiraAllowedHosts := "" }}
+            {{- if kindIs "slice" .Values.jira.allowedHosts }}
+            {{- $jiraAllowedHosts = trim (join "," .Values.jira.allowedHosts) }}
+            {{- else if and (hasKey .Values.jira "allowedHosts") (not (kindIs "invalid" .Values.jira.allowedHosts)) }}
+            {{- $jiraAllowedHosts = trim (toString .Values.jira.allowedHosts) }}
             {{- end }}
-            {{- if eq .Values.jira.headhunterEnabled false }}
+            {{- if $jiraAllowedHosts }}
+            - name: JIRA_ALLOWED_HOSTS
+              value: {{ $jiraAllowedHosts | quote }}
+            {{- end }}
+            {{- if eq (toString .Values.jira.headhunterEnabled) "false" }}
             - name: HEADHUNTER_JIRA_ENABLED
               value: "false"
             {{- end }}

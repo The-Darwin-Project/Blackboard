@@ -128,6 +128,9 @@ export default function JiraMissionsGroup({
   const jiraBreakerState = hhStatus?.platforms?.jira?.breaker?.state;
   const isBreakerDegraded = jiraBreakerState === 'open' || jiraBreakerState === 'half_open';
   const jiraPartialError = hhStatus?.platforms?.jira?.partial_error?.trim() || null;
+  if (jiraPartialError === null && dismissedPartialError !== null) {
+    setDismissedPartialError(null);
+  }
 
   const wrapAction = (fn: (key: string) => Promise<JiraActionResponse | void> | void) => (key: string) => {
     setDismissedErrors((prev) => ({ ...prev, jira: null }));
@@ -233,23 +236,24 @@ export default function JiraMissionsGroup({
         </div>
       )}
 
-      {jiraPartialError && jiraPartialError !== dismissedPartialError && (
-        <div
-          data-testid="jira-partial-error"
-          aria-live="polite"
-          className="mx-2 my-1 px-2 py-1 rounded border border-amber-500/30 bg-amber-500/10 text-[11px] text-amber-300 flex items-start justify-between gap-1.5"
-        >
-          <span className="break-words min-w-0">Jira partial error: {jiraPartialError}</span>
-          <button
-            type="button"
-            onClick={() => setDismissedPartialError(jiraPartialError)}
-            aria-label="Dismiss partial error"
-            className="flex-shrink-0 p-0.5 rounded hover:bg-amber-500/20 text-amber-300"
+      <div aria-live="polite">
+        {jiraPartialError && jiraPartialError !== dismissedPartialError && (
+          <div
+            data-testid="jira-partial-error"
+            className="mx-2 my-1 px-2 py-1 rounded border border-amber-500/30 bg-amber-500/10 text-[11px] text-amber-300 flex items-start justify-between gap-1.5"
           >
-            <X size={12} />
-          </button>
-        </div>
-      )}
+            <span className="break-words min-w-0">Jira partial error: {jiraPartialError}</span>
+            <button
+              type="button"
+              onClick={() => setDismissedPartialError(jiraPartialError)}
+              aria-label="Dismiss partial error"
+              className="flex-shrink-0 p-0.5 rounded hover:bg-amber-500/20 text-amber-300"
+            >
+              <X size={12} />
+            </button>
+          </div>
+        )}
+      </div>
 
       {isError && <EmptyLabel>Failed to load Jira missions</EmptyLabel>}
       {!isError && missions.length === 0 && <EmptyLabel>No Jira missions</EmptyLabel>}

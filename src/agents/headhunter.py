@@ -121,6 +121,8 @@ from .headhunter_utils import _COMMENT_LIMIT, _DESC_SAFETY_CAP, _safe_int  # noq
 
 
 _SYSTEMIC_FAILURE_MIN_BATCH = 2
+_MAX_JIRA_FEEDBACK_AUTH_RETRIES = 5
+_MAX_JIRA_FEEDBACK_AUTH_ENTRIES = 500
 _PLAN_MAX_CHARS = 65_536
 _DISMISSED_KEY_TTL_S = 300.0
 _JIRA_DISMISSED_KEY_TTL_S = 1800.0
@@ -393,6 +395,7 @@ class Headhunter:
         self._jira_poll_completed: bool = False
         self._jira_last_poll_at: float | None = None
         self._jira_last_partial_error: str | None = None
+        self._jira_feedback_auth_attempts: dict[str, int] = {}
 
         # Platform adapters
         self._gitlab = GitLabPlatform(blackboard, enabled=gitlab_enabled)
@@ -947,6 +950,24 @@ class Headhunter:
             return None
         return redact_error_text(redact_pii(str(raw_err)), max_len=200)
 
+    def _build_jira_snapshot_items(self, raw_items: Any) -> list[JiraMissionSnapshotItem]:
+        """Build filtered JiraMissionSnapshotItem list excluding dismissed items."""
+        return [
+            JiraMissionSnapshotItem(
+                key=str(it.get("key") or ""),
+                project_key=str(it.get("project_key") or ""),
+                summary=str(it.get("summary") or ""),
+                status=str(it.get("status") or ""),
+                priority=str(it.get("priority") or ""),
+                labels=list(it.get("labels") or []),
+                mission_label=str(it.get("mission_label") or ""),
+                issue_url=str(it.get("issue_url") or ""),
+                wip_blocked=bool(it.get("wip_blocked", False)),
+            )
+            for it in (raw_items if isinstance(raw_items, list) else [])
+            if isinstance(it, dict) and not self._is_dismissed("jira", it)
+        ]
+
     async def _persist_platform_snapshot(
         self,
         platform: str,
@@ -977,21 +998,7 @@ class Headhunter:
                     next_retry_at=breaker_status.next_retry_at,
                     last_error=self._redact_snapshot_err(breaker_status.last_error),
                 )
-                filtered_items = [
-                    JiraMissionSnapshotItem(
-                        key=str(it.get("key") or ""),
-                        project_key=str(it.get("project_key") or ""),
-                        summary=str(it.get("summary") or ""),
-                        status=str(it.get("status") or ""),
-                        priority=str(it.get("priority") or ""),
-                        labels=list(it.get("labels") or []),
-                        mission_label=str(it.get("mission_label") or ""),
-                        issue_url=str(it.get("issue_url") or ""),
-                        wip_blocked=bool(it.get("wip_blocked", False)),
-                    )
-                    for it in raw_items
-                    if isinstance(it, dict) and not self._is_dismissed("jira", it)
-                ]
+                filtered_items = self._build_jira_snapshot_items(raw_items)
                 if refresh_poll_meta:
                     last_poll_at = time.time()
                     resolved_partial_error = self._redact_snapshot_err(partial_error)
@@ -1019,26 +1026,18 @@ class Headhunter:
                     existing_raw_items = (
                         existing_snap.get("items") if isinstance(existing_snap, dict) else None
                     )
-                    preserved_items = [
-                        JiraMissionSnapshotItem(
-                            key=str(it.get("key") or ""),
-                            project_key=str(it.get("project_key") or ""),
-                            summary=str(it.get("summary") or ""),
-                            status=str(it.get("status") or ""),
-                            priority=str(it.get("priority") or ""),
-                            labels=list(it.get("labels") or []),
-                            mission_label=str(it.get("mission_label") or ""),
-                            issue_url=str(it.get("issue_url") or ""),
-                            wip_blocked=bool(it.get("wip_blocked", False)),
-                        )
+                    existing_dict_count = sum(
+                        1
                         for it in (existing_raw_items if isinstance(existing_raw_items, list) else [])
                         if isinstance(it, dict)
-                    ]
+                    )
+                    preserved_items = self._build_jira_snapshot_items(existing_raw_items)
+                    dismissed_dropped = existing_dict_count - len(preserved_items)
                     if preserved_items:
                         final_items = preserved_items
                         ex_pending = existing_snap.get("pending_count")
                         final_pending = (
-                            ex_pending
+                            max(0, ex_pending - dismissed_dropped)
                             if isinstance(ex_pending, int) and not isinstance(ex_pending, bool)
                             else len(preserved_items)
                         )
@@ -1209,6 +1208,17 @@ class Headhunter:
                             f"Headhunter {label} circuit breaker OPEN "
                             f"(next_retry_at={cb.next_retry_at})"
                         )
+                elif key == "jira" and getattr(self._jira, "last_cycle_all_auth_failed", False) is True:
+                    partial = getattr(getattr(self, "_jira", None), "last_cycle_partial_error", None)
+                    cycle_err = (
+                        partial
+                        if isinstance(partial, str) and partial
+                        else "Jira auth error across all attempted issues"
+                    )
+                    logger.error(
+                        "Headhunter %s auth error across all attempted issues — not counting toward circuit breaker",
+                        label,
+                    )
                 else:
                     cb.record_success()
                     if key == "jira":
@@ -2273,12 +2283,40 @@ class Headhunter:
             logger.debug("Headhunter Jira close %s has anchored Brain close activity; marking sent", event.id)
             await self.blackboard.mark_feedback_sent(event.id)
             return
+        attempts_map = getattr(self, "_jira_feedback_auth_attempts", None)
+        if not isinstance(attempts_map, dict):
+            attempts_map = {}
+            self._jira_feedback_auth_attempts = attempts_map
         if not await self.blackboard.is_feedback_note_sent(event.id):
             try:
                 await self._jira.post_interruption_feedback(event, close_reason)
             except Exception as exc:
                 status = getattr(getattr(exc, "response", None), "status_code", None)
-                if isinstance(status, int) and 400 <= status < 500 and status not in (401, 403, 429):
+                if status in (401, 403):
+                    attempts = attempts_map.get(event.id, 0) + 1
+                    if event.id not in attempts_map and len(attempts_map) >= _MAX_JIRA_FEEDBACK_AUTH_ENTRIES:
+                        attempts_map.pop(next(iter(attempts_map)), None)
+                    attempts_map[event.id] = attempts
+                    if attempts >= _MAX_JIRA_FEEDBACK_AUTH_RETRIES:
+                        attempts_map.pop(event.id, None)
+                        logger.warning(
+                            "Headhunter Jira interruption note auth failure (%d) exhausted %d/%d retries for %s; marking sent",
+                            status,
+                            attempts,
+                            _MAX_JIRA_FEEDBACK_AUTH_RETRIES,
+                            event.id,
+                        )
+                        await self.blackboard.mark_feedback_sent(event.id)
+                    else:
+                        logger.warning(
+                            "Headhunter Jira interruption note auth failure (%d) for %s (attempt %d/%d); will retry",
+                            status,
+                            event.id,
+                            attempts,
+                            _MAX_JIRA_FEEDBACK_AUTH_RETRIES,
+                        )
+                elif isinstance(status, int) and 400 <= status < 500 and status != 429:
+                    attempts_map.pop(event.id, None)
                     logger.warning(
                         "Headhunter Jira interruption note permanently rejected (%d) for %s; marking sent",
                         status,
@@ -2292,6 +2330,7 @@ class Headhunter:
                         event.id,
                     )
                 return
+            attempts_map.pop(event.id, None)
             await self.blackboard.mark_feedback_note_sent(event.id)
         await self.blackboard.mark_feedback_sent(event.id)
 

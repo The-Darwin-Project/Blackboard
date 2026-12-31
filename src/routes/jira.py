@@ -681,6 +681,17 @@ async def _guard_and_check_state(
                     committed = bool(await cas_fn(key, expected_nonce, target_state, **cas_kwargs))
                     if not committed:
                         _rollback_debounce(action, key, reserved_ts)
+                        if action in ("approve", "reanalyze", "dismiss"):
+                            is_dismissed_fn = getattr(blackboard, "is_jira_mission_dismissed", None)
+                            if inspect.iscoroutinefunction(is_dismissed_fn):
+                                try:
+                                    if await is_dismissed_fn(key):
+                                        return state, None, JSONResponse(
+                                            status_code=409,
+                                            content={"detail": "mission_dismissed"},
+                                        )
+                                except RedisError:
+                                    raise HTTPException(503, "Blackboard state temporarily unavailable")
                         return state, None, JSONResponse(status_code=409, content={"detail": "mission_state_changed"})
                 else:
                     await blackboard.set_jira_mission_state(key, target_state)
@@ -698,6 +709,13 @@ async def _guard_and_check_state(
 
 
 def _resolve_cfg_or_503() -> tuple[str, dict[str, str]]:
+    if os.getenv("HEADHUNTER_JIRA_ENABLED", "true").strip().lower() in (
+        "false",
+        "0",
+        "no",
+        "off",
+    ):
+        raise HTTPException(503, "Jira mission polling is disabled")
     try:
         cfg = _jira_config()
     except ValueError:
