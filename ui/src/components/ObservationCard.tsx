@@ -12,6 +12,7 @@ import { LineChart, Line, ResponsiveContainer, Tooltip, YAxis } from 'recharts';
 import { TrendingUp, TrendingDown, Minus, MoreVertical, Pencil, Trash2, Download } from 'lucide-react';
 import type { ObservationSeries } from '../api/types';
 import { useDismissOnOutsideOrEscape } from '../hooks/useDismissOnOutsideOrEscape';
+import ConfirmDialog from './ui/ConfirmDialog';
 
 const TREND_CONFIG = {
   rising: { icon: TrendingUp, color: '#f59e0b', label: 'Rising' },
@@ -53,6 +54,7 @@ export default function ObservationCard({
   }, [namePattern]);
   const { icon: TrendIcon, color: trendColor, label: trendLabel } = TREND_CONFIG[series.trend];
   const [menuOpen, setMenuOpen] = useState(false);
+  const [confirmDeleteOpen, setConfirmDeleteOpen] = useState(false);
   const [renaming, setRenaming] = useState(false);
   const [renameValue, setRenameValue] = useState(series.name);
   const [renameError, setRenameError] = useState('');
@@ -91,6 +93,7 @@ export default function ObservationCard({
               type="checkbox"
               checked={selected ?? false}
               disabled={selectionDisabled && !selected}
+              aria-label={`Select ${series.name}`}
               title={selectionDisabled && !selected ? `Maximum ${maxReportSeries ?? FALLBACK_MAX_REPORT_SERIES} series per report` : undefined}
               onChange={() => onToggleSelect(series.name)}
               className="accent-amber-500 flex-shrink-0"
@@ -153,11 +156,10 @@ export default function ObservationCard({
                   )}
                   {onDelete && (
                     <button
+                      type="button"
                       onClick={() => {
                         setMenuOpen(false);
-                        if (confirm(`Delete observation "${series.name}"? This cannot be undone.`)) {
-                          onDelete(series.name);
-                        }
+                        setConfirmDeleteOpen(true);
                       }}
                       className="flex items-center gap-2 w-full px-3 py-1.5 text-xs text-red-400 hover:bg-bg-secondary"
                     >
@@ -213,6 +215,18 @@ export default function ObservationCard({
           </div>
         </div>
       </div>
+
+      {onDelete && (
+        <ConfirmDialog
+          open={confirmDeleteOpen}
+          title="Delete Observation"
+          description={`Delete observation "${series.name}"? This cannot be undone.`}
+          confirmLabel="Delete"
+          tone="danger"
+          onConfirm={() => { setConfirmDeleteOpen(false); onDelete(series.name); }}
+          onCancel={() => setConfirmDeleteOpen(false)}
+        />
+      )}
     </div>
   );
 }

@@ -1,13 +1,15 @@
 // BlackBoard/ui/src/components/notebook/NotebookPanel.tsx
 // @ai-rules:
 // 1. [Pattern]: React Query for GET/PATCH/DELETE. invalidateQueries on mutation success.
-// 2. [Pattern]: Inline edit on click → input, blur/Enter → PATCH. Hover-reveal dismiss → DELETE.
+// 2. [Pattern]: Inline edit on click → textarea, Enter → PATCH (Escape cancels). Focus/hover-reveal actions; ConfirmDialog on delete.
 // 3. [Gotcha]: During Nightwatcher drain (~seconds per 12h), PATCH/DELETE may 404 — acceptable UX.
-import { useState, useCallback } from 'react';
+import { useState, useCallback, useRef } from 'react';
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
-import { Trash2, FileText, Pencil, Check, X } from 'lucide-react';
+import { Trash2, Pencil, Check, X } from 'lucide-react';
 import { getNotebook, updateNote, deleteNote } from '../../api/client';
 import type { FieldNote } from '../../api/types';
+import ConfirmDialog from '../ui/ConfirmDialog';
+import { EmptyState, ErrorState, LoadingSkeleton } from '../ui/EmptyErrorState';
 
 const CATEGORY_COLORS: Record<string, string> = {
   'env-quirk': 'bg-amber-500/20 text-amber-300',
@@ -19,13 +21,15 @@ const CATEGORY_COLORS: Record<string, string> = {
 
 export default function NotebookPanel() {
   const queryClient = useQueryClient();
-  const { data, isLoading, isError } = useQuery({
+  const { data, isLoading, isError, error, refetch } = useQuery({
     queryKey: ['notebook'],
     queryFn: getNotebook,
     refetchInterval: 30_000,
   });
   const [editingId, setEditingId] = useState<string | null>(null);
   const [editContent, setEditContent] = useState('');
+  const [pendingDelete, setPendingDelete] = useState<FieldNote | null>(null);
+  const deletingRef = useRef(false);
 
   const patchMutation = useMutation({
     mutationFn: (vars: { id: string; content: string }) =>
@@ -38,13 +42,16 @@ export default function NotebookPanel() {
 
   const deleteMutation = useMutation({
     mutationFn: (id: string) => deleteNote(id),
-    onSuccess: () => queryClient.invalidateQueries({ queryKey: ['notebook'] }),
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ['notebook'] });
+    },
   });
 
   const startEdit = useCallback((note: FieldNote) => {
+    patchMutation.reset();
     setEditingId(note.note_id);
     setEditContent(note.content);
-  }, []);
+  }, [patchMutation]);
 
   const commitEdit = useCallback((noteId: string) => {
     if (editContent.trim()) {
@@ -55,20 +62,30 @@ export default function NotebookPanel() {
   }, [editContent, patchMutation]);
 
   if (isLoading) {
-    return <div className="flex items-center justify-center h-full text-text-muted text-sm">Loading field notes...</div>;
+    return (
+      <div className="p-4">
+        <LoadingSkeleton rows={4} label="Loading field notes…" />
+      </div>
+    );
   }
   if (isError) {
-    return <div className="flex items-center justify-center h-full text-red-400 text-sm">Failed to load field notes.</div>;
+    return (
+      <div className="p-4">
+        <ErrorState
+          message="Failed to load field notes."
+          detail={error instanceof Error ? error.message : undefined}
+          onRetry={() => refetch()}
+        />
+      </div>
+    );
   }
 
   const notes = data?.notes ?? [];
 
   if (notes.length === 0) {
     return (
-      <div className="flex flex-col items-center justify-center h-full gap-2 text-text-muted">
-        <FileText size={28} className="opacity-40" />
-        <p className="text-sm">No field notes yet.</p>
-        <p className="text-xs opacity-60">FRIDAY will capture knowledge during event processing.</p>
+      <div className="p-4">
+        <EmptyState message="No field notes yet. FRIDAY will capture knowledge during event processing." />
       </div>
     );
   }
@@ -80,7 +97,7 @@ export default function NotebookPanel() {
       </h2>
       <div className="space-y-2">
         {notes.map(note => (
-          <div key={note.note_id} className="group relative rounded-lg border border-border bg-bg-secondary p-3 hover:border-border-hover transition-colors">
+          <div key={note.note_id} className="group relative rounded-lg border border-border bg-bg-secondary p-3 hover:border-accent/40 transition-colors">
             <div className="flex items-start justify-between gap-2">
               <div className="flex-1 min-w-0">
                 <div className="flex items-center gap-2 mb-1.5">
@@ -102,30 +119,35 @@ export default function NotebookPanel() {
                       onChange={e => setEditContent(e.target.value)}
                       onKeyDown={e => {
                         if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); commitEdit(note.note_id); }
-                        if (e.key === 'Escape') setEditingId(null);
+                        if (e.key === 'Escape') { patchMutation.reset(); setEditingId(null); }
                       }}
                       rows={3}
                       maxLength={2000}
                       autoFocus
                     />
-                    <button onClick={() => commitEdit(note.note_id)} className="p-1 text-emerald-400 hover:text-emerald-300" title="Save">
+                    <button type="button" onClick={() => commitEdit(note.note_id)} aria-label="Save note" className="p-1 text-emerald-400 hover:text-emerald-300" title="Save">
                       <Check size={14} />
                     </button>
-                    <button onClick={() => setEditingId(null)} className="p-1 text-text-muted hover:text-text-secondary" title="Cancel">
+                    <button type="button" onClick={() => { patchMutation.reset(); setEditingId(null); }} aria-label="Cancel edit" className="p-1 text-text-muted hover:text-text-secondary" title="Cancel">
                       <X size={14} />
                     </button>
+                    {patchMutation.isError && (
+                      <span role="alert" className="text-[10px] text-rose-400 ml-1">Save failed</span>
+                    )}
                   </div>
                 ) : (
                   <p className="text-xs text-text-secondary whitespace-pre-wrap break-words">{note.content}</p>
                 )}
               </div>
               {editingId !== note.note_id && (
-                <div className="flex items-center gap-0.5 opacity-0 group-hover:opacity-100 transition-opacity flex-shrink-0">
-                  <button onClick={() => startEdit(note)} className="p-1 text-text-muted hover:text-accent" title="Edit">
+                <div className="flex items-center gap-0.5 sm:opacity-0 sm:group-hover:opacity-100 focus-within:opacity-100 transition-opacity flex-shrink-0">
+                  <button type="button" onClick={() => startEdit(note)} aria-label="Edit field note" className="p-1 text-text-muted hover:text-accent" title="Edit">
                     <Pencil size={12} />
                   </button>
                   <button
-                    onClick={() => deleteMutation.mutate(note.note_id)}
+                    type="button"
+                    onClick={() => { deleteMutation.reset(); setPendingDelete(note); }}
+                    aria-label="Dismiss field note"
                     className="p-1 text-text-muted hover:text-red-400"
                     title="Dismiss"
                   >
@@ -137,6 +159,26 @@ export default function NotebookPanel() {
           </div>
         ))}
       </div>
+
+      <ConfirmDialog
+        open={pendingDelete !== null}
+        title="Dismiss Field Note"
+        description={pendingDelete ? `Dismiss field note from evt:${pendingDelete.event_id.slice(0, 8)}? This cannot be undone.` : undefined}
+        confirmLabel="Dismiss"
+        tone="danger"
+        busy={deleteMutation.isPending}
+        error={deleteMutation.isError ? 'Failed to dismiss field note. Try again.' : null}
+        onCancel={() => { if (deleteMutation.isPending || deletingRef.current) return; deleteMutation.reset(); setPendingDelete(null); }}
+        onConfirm={() => {
+          if (!pendingDelete || deleteMutation.isPending || deletingRef.current) return;
+          const targetId = pendingDelete.note_id;
+          deletingRef.current = true;
+          deleteMutation.mutate(targetId, {
+            onSuccess: () => setPendingDelete(prev => (prev?.note_id === targetId ? null : prev)),
+            onSettled: () => { deletingRef.current = false; },
+          });
+        }}
+      />
     </div>
   );
 }

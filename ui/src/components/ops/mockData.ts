@@ -6,6 +6,13 @@
 
 import type { HeadhunterTodo } from '../../api/client';
 
+/** True only when demo mode is explicitly opted into via VITE_DEMO_MODE=true or ?demo=1 in dev. */
+export function isExplicitDemoMode(): boolean {
+  if (import.meta.env.VITE_DEMO_MODE === 'true') return true;
+  if (!import.meta.env.DEV || typeof window === 'undefined') return false;
+  return new URLSearchParams(window.location.search).get('demo') === '1';
+}
+
 export const MOCK_EVENTS = [
   {
     id: 'evt-demo0001',

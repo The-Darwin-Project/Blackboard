@@ -1,5 +1,6 @@
 // BlackBoard/ui/src/components/TokenUtilizationPage.test.tsx
 import { render, screen, within, waitFor, fireEvent } from '@testing-library/react';
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { beforeEach, afterEach, describe, it, expect, vi } from 'vitest';
 import type { ReactNode } from 'react';
 import TokenUtilizationPage from './TokenUtilizationPage';
@@ -18,6 +19,11 @@ vi.mock('recharts', async (importOriginal) => {
 
 vi.mock('../hooks/useFlowHistory', () => ({ useFlowHistory: vi.fn() }));
 import { useFlowHistory } from '../hooks/useFlowHistory';
+
+const mockUseWorkspaceScope = vi.fn();
+vi.mock('../contexts/WorkspaceScopeContext', () => ({
+  useWorkspaceScope: () => mockUseWorkspaceScope(),
+}));
 
 type FlowHistoryResult = ReturnType<typeof useFlowHistory>;
 
@@ -45,10 +51,20 @@ function makeSnapshot(overrides: Partial<FlowSnapshot> = {}): FlowSnapshot {
   };
 }
 
+function renderPage() {
+  const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  return render(
+    <QueryClientProvider client={qc}>
+      <TokenUtilizationPage />
+    </QueryClientProvider>,
+  );
+}
+
 describe('TokenUtilizationPage', () => {
   beforeEach(() => {
     vi.clearAllMocks();
     localStorage.clear();
+    mockUseWorkspaceScope.mockReturnValue({ queryScopeKey: undefined });
     vi.stubGlobal('fetch', vi.fn().mockResolvedValue({ ok: false }));
   });
 
@@ -70,7 +86,7 @@ describe('TokenUtilizationPage', () => {
       ],
     });
 
-    render(<TokenUtilizationPage />);
+    renderPage();
     
     expect(screen.getByText('60.0% hit (Brain: 90.0%)')).toBeInTheDocument();
   });
@@ -87,7 +103,7 @@ describe('TokenUtilizationPage', () => {
       ],
     });
 
-    render(<TokenUtilizationPage />);
+    renderPage();
     
     expect(screen.getByText('0.0% hit (Brain: 0.0%)')).toBeInTheDocument();
   });
@@ -104,7 +120,7 @@ describe('TokenUtilizationPage', () => {
       ],
     });
 
-    render(<TokenUtilizationPage />);
+    renderPage();
     
     expect(screen.getByText('0.0% hit (Brain: 0.0%)')).toBeInTheDocument();
   });
@@ -115,7 +131,7 @@ describe('TokenUtilizationPage', () => {
       isLoading: true,
     });
 
-    const { container } = render(<TokenUtilizationPage />);
+    const { container } = renderPage();
     expect(container.querySelector('.animate-pulse')).toBeInTheDocument();
   });
 
@@ -125,7 +141,7 @@ describe('TokenUtilizationPage', () => {
       error: new Error('Failed to fetch'),
     });
 
-    render(<TokenUtilizationPage />);
+    renderPage();
     expect(screen.getByText(/Token data unavailable/)).toBeInTheDocument();
   });
 
@@ -134,7 +150,9 @@ describe('TokenUtilizationPage', () => {
       data: [],
     });
 
-    render(<TokenUtilizationPage />);
+    renderPage();
+    expect(screen.getByText('Token Utilization')).toBeInTheDocument();
+    expect(screen.getByRole('group', { name: 'Time range' })).toBeInTheDocument();
     expect(screen.getByText('Collecting data... first snapshot in ~60s.')).toBeInTheDocument();
   });
 
@@ -169,7 +187,7 @@ describe('TokenUtilizationPage', () => {
       ],
     });
 
-    render(<TokenUtilizationPage />);
+    renderPage();
 
     expect(screen.getByText('Claude Tokens')).toBeInTheDocument();
     expect(screen.getByText('in-process + sidecar:claude')).toBeInTheDocument();
@@ -211,7 +229,7 @@ describe('TokenUtilizationPage', () => {
       data: [makeSnapshot({ claude_token_total_delta: 100, sidecar_token_total_delta: 50 } as Partial<FlowSnapshot>)],
     });
 
-    render(<TokenUtilizationPage />);
+    renderPage();
     expect(screen.getByText('Total Tokens')).toBeInTheDocument();
     expect(screen.getByText('Claude Tokens')).toBeInTheDocument();
     expect(screen.getByText('Sidecar Tokens')).toBeInTheDocument();
@@ -296,7 +314,7 @@ describe('TokenUtilizationPage', () => {
       data: [makeSnapshot()],
     });
 
-    render(<TokenUtilizationPage />);
+    renderPage();
 
     const tableCard = await screen.findByTestId('token-rollup-7d');
     const view = within(tableCard);
@@ -370,7 +388,7 @@ describe('TokenUtilizationPage', () => {
       data: [makeSnapshot()],
     });
 
-    render(<TokenUtilizationPage />);
+    renderPage();
 
     const badges = await screen.findByTestId('cache-control-latch-badges');
     expect(badges).toBeInTheDocument();
@@ -411,7 +429,7 @@ describe('TokenUtilizationPage', () => {
     const consoleErrorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
     const consoleWarnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
 
-    const { unmount } = render(<TokenUtilizationPage />);
+    const { unmount } = renderPage();
     
     unmount();
     
@@ -430,7 +448,7 @@ describe('TokenUtilizationPage', () => {
   it('clicks Retry button to call refetch() when flow history errors', () => {
     const refetch = vi.fn();
     mockFlowHistory({ data: undefined, error: new Error('boom'), refetch });
-    render(<TokenUtilizationPage />);
+    renderPage();
     fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
     expect(refetch).toHaveBeenCalledTimes(1);
   });
@@ -447,10 +465,78 @@ describe('TokenUtilizationPage', () => {
       data: [makeSnapshot()],
     });
 
-    render(<TokenUtilizationPage />);
+    renderPage();
     await waitFor(() => {
       expect(screen.getByText('Total Tokens')).toBeInTheDocument();
       expect(screen.queryByTestId('token-rollup-7d')).not.toBeInTheDocument();
     });
+  });
+
+  it('stays fail-open on malformed /telemetry/tokens payload without caching null as healthy', async () => {
+    const fetchMock = vi.fn().mockImplementation(async (url: string) => {
+      if (url.startsWith('/telemetry/tokens')) {
+        return { ok: true, json: async () => ({ rows: 'bad', breakeven_hit_pct: 'nope' }) };
+      }
+      return { ok: false };
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    mockFlowHistory({ data: [makeSnapshot()] });
+
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    render(
+      <QueryClientProvider client={qc}>
+        <TokenUtilizationPage />
+      </QueryClientProvider>,
+    );
+
+    await waitFor(() => {
+      expect(fetchMock).toHaveBeenCalledWith('/telemetry/tokens?hours=168', expect.any(Object));
+    });
+    expect(screen.getByText('Total Tokens')).toBeInTheDocument();
+    expect(screen.queryByTestId('token-rollup-7d')).not.toBeInTheDocument();
+    const rollupQuery = qc.getQueryCache().find({ queryKey: ['token-rollup', 168] });
+    expect(rollupQuery?.state.status).toBe('error');
+    expect(rollupQuery?.state.data).toBeUndefined();
+  });
+
+  it('isolates /telemetry/llm and /telemetry/tokens cache across workspace scope switches', async () => {
+    let activeScope = 'team:alpha';
+    mockUseWorkspaceScope.mockImplementation(() => ({ queryScopeKey: activeScope }));
+    const fetchMock = vi.fn().mockImplementation(async (url: string) => {
+      if (url.startsWith('/telemetry/llm')) {
+        return {
+          ok: true,
+          json: async () => ({
+            pools: {},
+            callers: { [activeScope === 'team:alpha' ? 'alpha-caller' : 'beta-caller']: { total_tokens: 100, calls: 1 } },
+          }),
+        };
+      }
+      if (url.startsWith('/telemetry/tokens')) {
+        return { ok: true, json: async () => ({ hours: 168, breakeven_hit_pct: 20, rows: [] }) };
+      }
+      return { ok: false };
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    mockFlowHistory({ data: [makeSnapshot()] });
+
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const { rerender } = render(
+      <QueryClientProvider client={qc}>
+        <TokenUtilizationPage />
+      </QueryClientProvider>,
+    );
+
+    expect(await screen.findByText('alpha-caller')).toBeInTheDocument();
+
+    activeScope = 'team:beta';
+    rerender(
+      <QueryClientProvider client={qc}>
+        <TokenUtilizationPage />
+      </QueryClientProvider>,
+    );
+
+    expect(await screen.findByText('beta-caller')).toBeInTheDocument();
+    expect(screen.queryByText('alpha-caller')).not.toBeInTheDocument();
   });
 });

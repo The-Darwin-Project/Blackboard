@@ -8,6 +8,8 @@ import { describe, it, expect } from 'vitest';
 import { MultiGraph } from 'graphology';
 import {
   NEURON_DESCRIPTIONS,
+  PHASE_TOOL_PRIORITY,
+  TOOL_GROUPS,
   getExecutiveNeurons,
   getStructuralEdges,
 } from './cortex-constants';
@@ -589,6 +591,34 @@ describe('graphMerge & graphSync pure invariants (T-13c)', () => {
         source: 'phase:dispatch',
         target: 'tool:attach_jira_file',
       });
+    });
+
+    it('has zero dangling tool or executive edges across PHASE_TOOL_PRIORITY and TOOL_GROUPS (43 tools)', () => {
+      const executiveIds = new Set(getExecutiveNeurons().map((n) => n.id));
+      const allGroupedTools = Object.values(TOOL_GROUPS).flat();
+      expect(allGroupedTools).toHaveLength(43);
+      expect(new Set(allGroupedTools).size).toBe(43);
+
+      for (const tool of allGroupedTools) {
+        const toolId = `tool:${tool}`;
+        expect(executiveIds.has(toolId)).toBe(true);
+        expect(NEURON_DESCRIPTIONS[toolId]).toBeTruthy();
+      }
+
+      for (const [phase, tools] of Object.entries(PHASE_TOOL_PRIORITY)) {
+        expect(executiveIds.has(`phase:${phase}`)).toBe(true);
+        for (const tool of tools) {
+          expect(executiveIds.has(`tool:${tool}`)).toBe(true);
+        }
+      }
+
+      for (const edge of getStructuralEdges()) {
+        expect(executiveIds.has(edge.source)).toBe(true);
+        expect(executiveIds.has(edge.target)).toBe(true);
+      }
+
+      expect(NEURON_DESCRIPTIONS['agent:sysadmin']).not.toMatch(/Gemini CLI/i);
+      expect(NEURON_DESCRIPTIONS['agent:explorer']).not.toMatch(/Gemini Flash Lite/i);
     });
   });
 });

@@ -7,7 +7,7 @@
 // 5. [Pattern]: TurnBubble and MarkdownViewer extracted to own files (transparency compliance refactor).
 // 6. [Constraint]: Feed edge fade uses the .fade-edges-y class (index.css), never an inline full-width maskImage: that would fade the scrollbar thumb.
 // 7. [Pattern]: embedded={true} hides the 2-row sticky header (ConversationEventHeader), centers turns in max-w-3xl, and docks a pending-decision banner above the floating composer.
-import { lazy, Suspense, useState, useEffect, useLayoutEffect, useRef, useCallback, useMemo } from 'react';
+import { useState, useEffect, useLayoutEffect, useRef, useCallback, useMemo } from 'react';
 import { useEventDocument, useQueueInvalidation } from '../hooks/useQueue';
 import { useWSMessage } from '../contexts/WebSocketContext';
 import { useWorkspaceScope } from '../contexts/WorkspaceScopeContext';
@@ -18,9 +18,7 @@ import type { ApprovalBinding, ConversationTurn, EventEvidence } from '../api/ty
 import TurnBubble from './TurnBubble';
 import ConversationEventHeader from './ConversationEventHeader';
 import ConfirmDialog from './ui/ConfirmDialog';
-import ErrorBoundary from './ErrorBoundary';
-
-const MarkdownViewer = lazy(() => import('./MarkdownViewer'));
+import LazyMarkdownViewer from './LazyMarkdownViewer';
 
 function _escHtml(s: string): string {
   return s
@@ -377,20 +375,12 @@ export function ConversationFeed({ eventId, embedded = false, onInvalidateActive
   );
 
   const renderLazyViewer = (filename: string, content: string, onCloseViewer: () => void) => (
-    <ErrorBoundary
-      fallback={
-        <div role="alert" className="fixed inset-0 z-[1100] flex items-center justify-center bg-black/60 p-4">
-          <div className="rounded-lg border border-rose-500/40 bg-bg-secondary p-4 text-xs text-rose-200 flex items-center gap-3">
-            <span>Failed to load viewer. Try refreshing the page.</span>
-            <button type="button" onClick={onCloseViewer} className="rounded border border-border bg-bg-tertiary px-2.5 py-1 text-text-primary cursor-pointer">Close</button>
-          </div>
-        </div>
-      }
-    >
-      <Suspense fallback={null}>
-        <MarkdownViewer filename={filename} content={content} onClose={onCloseViewer} />
-      </Suspense>
-    </ErrorBoundary>
+    <LazyMarkdownViewer
+      resetKey={`${selectedEvent.id}:${filename}`}
+      filename={filename}
+      content={content}
+      onClose={onCloseViewer}
+    />
   );
 
   return (

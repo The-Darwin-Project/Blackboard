@@ -66,7 +66,7 @@ export default function Tabs<T extends string = string>({
 
   const listCls = variant === 'underline'
     ? 'flex items-center gap-1 overflow-x-auto border-b border-border'
-    : 'flex items-center gap-1 overflow-x-auto border-b border-border pb-2';
+    : 'flex items-center gap-1 overflow-x-auto';
 
   return (
     <TabsPrefixContext.Provider value={prefix}>

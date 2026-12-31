@@ -1,11 +1,12 @@
 // BlackBoard/ui/src/components/ops/GridTile.tsx
 // @ai-rules:
 // 1. [Pattern]: Generic tile wrapper — 2 modes: agent-stream, content-viewer.
-// 2. [Pattern]: Click handler on tile border triggers hotspot focus (not on inner content).
+// 2. [Pattern]: Sibling focus button header toggles hotspot focus (avoids nested interactive controls inside AgentStreamCard).
 // 3. [Pattern]: content-viewer renders InlineMarkdownViewer with close button.
 // 4. [Pattern]: Agent tile color from ACTOR_COLORS (fallback #4ade80). Content-viewer infers from title regex.
 // 5. [Pattern]: React.memo wraps export — parent passes ActiveStream object directly (no inline copy).
 import { memo } from 'react';
+import { Maximize2, Minimize2 } from 'lucide-react';
 import AgentStreamCard from '../AgentStreamCard';
 import InlineMarkdownViewer from './InlineMarkdownViewer';
 import { ACTOR_COLORS } from '../../constants/colors';
@@ -46,7 +47,8 @@ function GridTile({
             <span className="w-2.5 h-2.5 rounded-full flex-shrink-0" style={{ background: headerColor }} />
             <span className="text-xs font-semibold truncate" style={{ color: headerColor }}>{contentTile.title}</span>
           </div>
-          <button onClick={() => onCloseContent?.(contentTile.id)}
+          <button type="button" onClick={() => onCloseContent?.(contentTile.id)}
+            aria-label="Close tile"
             className="hover:text-text-primary text-sm ml-2 flex-shrink-0 cursor-pointer"
             style={{ color: `${headerColor}80` }}
             title="Close tile">&times;</button>
@@ -63,18 +65,34 @@ function GridTile({
   const isActive = agentState?.isActive || false;
 
   return (
-    <div className="relative h-full flex flex-col min-w-0 overflow-hidden focus-visible:outline focus-visible:outline-2 focus-visible:outline-accent/50 focus-visible:outline-offset-[-2px]"
-      role="button" tabIndex={0}
+    <div
+      className="relative h-full flex flex-col min-w-0 overflow-hidden rounded-lg"
       onClick={(e) => {
-        if ((e.target as HTMLElement).closest('button')) return;
+        if ((e.target as HTMLElement).closest('button, a, input, select, textarea')) return;
         onTileClick(tileId);
       }}
-      onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); onTileClick(tileId); } }}
-      style={{ cursor: 'pointer' }}>
+      style={{ cursor: 'pointer' }}
+    >
       {isHotspot && (
         <div className="absolute inset-0 rounded-lg pointer-events-none z-10"
           style={{ boxShadow: `inset 0 0 0 2px ${color}, 0 0 12px ${color}33` }} />
       )}
+      <button
+        type="button"
+        aria-pressed={isHotspot}
+        aria-label={isHotspot ? `Exit focus on ${name} stream` : `Focus ${name} stream`}
+        onClick={() => onTileClick(tileId)}
+        className="flex-shrink-0 flex items-center justify-between gap-2 px-2.5 py-1 text-left bg-bg-secondary hover:bg-bg-tertiary border-b border-border/60 transition-colors focus-visible:outline focus-visible:outline-2 focus-visible:outline-accent/50 focus-visible:outline-offset-[-2px]"
+      >
+        <span className="flex items-center gap-1.5 min-w-0">
+          <span className="w-2 h-2 rounded-full flex-shrink-0" style={{ background: color }} />
+          <span className="text-[11px] font-medium truncate text-text-secondary">{name}</span>
+          {isActive && <span className="text-[10px] text-status-healthy">live</span>}
+        </span>
+        {isHotspot
+          ? <Minimize2 size={12} className="text-text-muted flex-shrink-0" aria-hidden="true" />
+          : <Maximize2 size={12} className="text-text-muted flex-shrink-0" aria-hidden="true" />}
+      </button>
       <div className="flex-1 min-h-0 min-w-0 flex">
         <AgentStreamCard
           agentName={name}

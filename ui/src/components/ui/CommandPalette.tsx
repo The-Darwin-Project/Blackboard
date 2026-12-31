@@ -9,6 +9,7 @@ import { Search } from 'lucide-react';
 import { buildCommandPaletteItems, deriveAdminAccess } from '../../constants/navigation';
 import { useConfig } from '../../hooks/useConfig';
 import { useIamMe } from '../../hooks/useIam';
+import { OverlayDepthContext } from '../../utils/overlayStack';
 import Modal from './Modal';
 
 export const OPEN_COMMAND_PALETTE_EVENT = 'darwin:openCommandPalette';
@@ -33,7 +34,6 @@ function PaletteBody({ items, inputRef, onClose }: {
   useEffect(() => {
     if (safeIdx >= 0) optionRefs.current[safeIdx]?.scrollIntoView?.({ block: 'nearest' });
   }, [safeIdx]);
-
   const select = (item: CommandPaletteItem) => { navigate(item.id); onClose(); };
   const onKeyDown = (e: KeyboardEvent<HTMLInputElement>) => {
     if (!filtered.length) return;
@@ -78,6 +78,7 @@ function QueryBackedBody({ inputRef, onClose }: { inputRef: RefObject<HTMLInputE
 
 export default function CommandPalette({ items }: { items?: ReadonlyArray<CommandPaletteItem> }) {
   const queryClient = useContext(QueryClientContext);
+  const depth = useContext(OverlayDepthContext);
   const inputRef = useRef<HTMLInputElement>(null);
   const [open, setOpen] = useState(false);
   useEffect(() => {
@@ -89,10 +90,11 @@ export default function CommandPalette({ items }: { items?: ReadonlyArray<Comman
     window.addEventListener('keydown', onKeyDown); window.addEventListener(OPEN_COMMAND_PALETTE_EVENT, onOpen);
     return () => { window.removeEventListener('keydown', onKeyDown); window.removeEventListener(OPEN_COMMAND_PALETTE_EVENT, onOpen); };
   }, []);
-  const close = () => setOpen(false);
   return (
-    <Modal open={open} onClose={close} ariaLabel="Quick jump" maxWidthClass="max-w-lg" showCloseButton={false} initialFocusRef={inputRef}>
-      {open && (items ? <PaletteBody items={items} inputRef={inputRef} onClose={close} /> : queryClient ? <QueryBackedBody inputRef={inputRef} onClose={close} /> : <PaletteBody items={buildCommandPaletteItems(false, false)} inputRef={inputRef} onClose={close} />)}
-    </Modal>
+    <OverlayDepthContext.Provider value={depth + 10}>{/* Outranks nested Modal/MarkdownViewer stacks (e.g. depth=1 -> 11). */}
+      <Modal open={open} onClose={() => setOpen(false)} ariaLabel="Quick jump" maxWidthClass="max-w-lg" showCloseButton={false} initialFocusRef={inputRef}>
+        {open && (items ? <PaletteBody items={items} inputRef={inputRef} onClose={() => setOpen(false)} /> : queryClient ? <QueryBackedBody inputRef={inputRef} onClose={() => setOpen(false)} /> : <PaletteBody items={buildCommandPaletteItems(false, false)} inputRef={inputRef} onClose={() => setOpen(false)} />)}
+      </Modal>
+    </OverlayDepthContext.Provider>
   );
 }

@@ -2,17 +2,16 @@
 // @ai-rules:
 // 1. [Constraint]: <= 100L; uses useDismissOnOutsideOrEscape, handleMenuKeyDown, ConfirmDialog, and lazy MarkdownViewer inside ErrorBoundary.
 // 2. [Pattern]: Guards QueryClient via context, readOnly mutations, and async staleness via busyRef/loadingRef/eventIdRef.
-import { lazy, Suspense, useContext, useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { useContext, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { QueryClientContext } from '@tanstack/react-query';
 import { Copy, FileText, MoreHorizontal, ShieldAlert, Trash2, X } from 'lucide-react';
 import { closeEvent, dispatchOpsError, enforceCasualDomain, getEventReport } from '../../api/client';
 import { useDismissOnOutsideOrEscape } from '../../hooks/useDismissOnOutsideOrEscape';
 import { handleMenuKeyDown } from '../../utils/menuKeyboard';
 import { sanitizeClipboardText } from '../../utils/clipboard';
-import ErrorBoundary from '../ErrorBoundary';
+import LazyMarkdownViewer from '../LazyMarkdownViewer';
 import ConfirmDialog from '../ui/ConfirmDialog';
 
-const MarkdownViewer = lazy(() => import('../MarkdownViewer'));
 export interface WorkspaceSessionActionsMenuProps { eventId: string; status?: string; source?: string; readOnly?: boolean; onDeselectEvent?: () => void; }
 const ITEM_CLS = 'w-full flex items-center gap-2 px-3 py-1.5 text-left text-xs text-text-secondary hover:bg-bg-tertiary hover:text-text-primary focus:bg-bg-tertiary focus:text-text-primary focus:outline-none transition-colors';
 
@@ -75,7 +74,7 @@ export default function WorkspaceSessionActionsMenu({ eventId, status, source, r
   const handleCopyId = () => { setOpen(false); try { void Promise.resolve(navigator.clipboard?.writeText(sanitizeClipboardText(eventId))).catch(() => {}); } catch { /* ignore */ } };
   const isClose = confirmKind === 'close';
   return (
-    <div ref={menuRef} className="relative flex-shrink-0">
+    <div ref={menuRef} className="relative flex-shrink-0" onBlur={(e) => { if (open && e.currentTarget.contains(e.target as Node) && e.relatedTarget && !e.currentTarget.contains(e.relatedTarget as Node)) setOpen(false); }}>
       <button ref={triggerRef} type="button" aria-label="Session actions" aria-haspopup="menu" aria-expanded={open} title="Session actions" onClick={() => setOpen((v) => !v)} className="p-1 rounded text-text-muted hover:text-text-primary hover:bg-bg-tertiary transition-colors"><MoreHorizontal size={14} /></button>
       {open && (
         <div ref={listRef} role="menu" onKeyDown={handleMenuKeyDown} className="absolute left-0 top-full mt-1 w-48 rounded-lg border border-border bg-bg-secondary shadow-xl py-1 z-50">
@@ -88,11 +87,7 @@ export default function WorkspaceSessionActionsMenu({ eventId, status, source, r
       )}
       {loadingReport && <div role="status" className="fixed top-12 right-4 z-50 flex items-center gap-2 rounded-lg border border-border bg-bg-secondary px-3 py-2 text-xs text-text-secondary shadow-lg"><span>Loading report…</span><button type="button" aria-label="Cancel report loading" onClick={() => { reportSeqRef.current += 1; loadingRef.current = false; setLoadingReport(false); }} className="p-0.5 hover:text-text-primary"><X size={12} /></button></div>}
       {reportErr && <div role="alert" className="fixed top-12 right-4 z-50 flex items-center gap-2 rounded-lg border border-rose-500/40 bg-rose-950/90 px-3 py-2 text-xs text-rose-200 shadow-lg"><span>{reportErr}</span><button type="button" aria-label="Dismiss report error" onClick={() => setReportErr(null)} className="p-0.5 hover:text-white"><X size={12} /></button></div>}
-      {report !== null && (
-        <ErrorBoundary resetKey={report} fallback={<div role="alert" className="fixed top-12 right-4 z-50 flex items-center gap-2 rounded-lg border border-rose-500/40 bg-rose-950/90 px-3 py-2 text-xs text-rose-200 shadow-lg"><span>Failed to load report viewer.</span><button type="button" aria-label="Dismiss viewer error" onClick={() => setReport(null)} className="p-0.5 hover:text-white"><X size={12} /></button></div>}>
-          <Suspense fallback={<div role="status" className="fixed top-12 right-4 z-50 rounded-lg border border-border bg-bg-secondary px-3 py-2 text-xs text-text-secondary shadow-lg">Loading viewer…</div>}><MarkdownViewer filename={`event-${eventId}.md`} content={report} onClose={() => setReport(null)} /></Suspense>
-        </ErrorBoundary>
-      )}
+      {report !== null && <LazyMarkdownViewer resetKey={eventId} filename={`event-${eventId}.md`} content={report} errorLabel="Failed to load report viewer." onClose={() => setReport(null)} />}
       <ConfirmDialog open={confirmKind !== null} title={isClose ? 'Force Close Event' : 'Enforce CASUAL Domain'} description={isClose ? `Force-close event ${eventId}? This stops all Brain processing.` : `Enforce CASUAL domain on ${eventId}? This restricts FRIDAY to conversational tools only.`} confirmLabel={isClose ? 'Force Close' : 'Enforce Casual'} tone={isClose ? 'danger' : 'warning'} busy={busy} error={actionErr} onConfirm={() => void handleConfirm()} onCancel={() => { if (!busy) setConfirmKind(null); }} />
     </div>
   );

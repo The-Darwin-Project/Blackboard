@@ -3,7 +3,7 @@
 // 1. [Constraint]: All color maps are shared across multiple components; any new field must be documented.
 // 2. [Pattern]: border drives card left border color (status-based), bg/text drive pill badges.
 // 3. [Gotcha]: DOMAIN_COLORS border is for pill badges only; card border uses STATUS_COLORS.border.
-// 4. [Pattern]: SEVERITY_COLORS used by ReportHeader and ReportGrid for severity badge pills.
+// 4. [Pattern]: SEVERITY_COLORS used by ReportHeader and EventHistoryGrid/EventHistoryTable for severity badge pills.
 /** Shared agent/actor color map used by ConversationFeed, AgentStreamCard, etc. */
 export const ACTOR_COLORS: Record<string, string> = {
   brain: '#8b5cf6',

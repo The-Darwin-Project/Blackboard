@@ -7,9 +7,11 @@
 // 5. [Pattern]: useKnowledgeScroll (useInfiniteQuery) replaces the old full-collection useKnowledge --
 //    "loaded N" + "Load more" never implies N is the corpus size. Scope filter is server-side
 //    (Qdrant indexed); q is a free-text substring applied on each fetched page only.
-import { useState, useCallback, useMemo } from 'react';
+import { useState, useCallback, useMemo, useRef } from 'react';
 import { Link } from 'react-router-dom';
-import { Plus, Trash2, Library, Pencil, Check, X, AlertTriangle, Search, Loader2, Network } from 'lucide-react';
+import { Plus, Trash2, Pencil, Check, X, AlertTriangle, Search, Loader2, Network } from 'lucide-react';
+import ConfirmDialog from '../ui/ConfirmDialog';
+import { EmptyState, ErrorState, LoadingSkeleton } from '../ui/EmptyErrorState';
 import { useKnowledgeScroll, useCreateKnowledge, useUpdateKnowledge, useDeleteKnowledge } from '../../hooks/useMemory';
 import { useDebouncedValue } from '../../hooks/useDebouncedValue';
 import type { KnowledgeScope } from '../../api/types';
@@ -73,19 +75,22 @@ export default function KnowledgeView() {
   const debouncedSearch = useDebouncedValue(search);
 
   const {
-    data, isLoading, isError, fetchNextPage, hasNextPage, isFetchingNextPage,
+    data, isLoading, isError, error, refetch, fetchNextPage, hasNextPage, isFetchingNextPage,
   } = useKnowledgeScroll({ scope: scopeFilter || undefined, q: debouncedSearch || undefined });
   const createMutation = useCreateKnowledge();
   const updateMutation = useUpdateKnowledge();
   const deleteMutation = useDeleteKnowledge();
 
   const items = useMemo(() => data?.pages.flatMap(p => p.items) ?? [], [data]);
+  const isFiltered = Boolean(scopeFilter || search.trim());
 
   const [showForm, setShowForm] = useState(false);
   const [form, setForm] = useState<CreateForm>(EMPTY_FORM);
   const [expanded, setExpanded] = useState<string | null>(null);
   const [editingId, setEditingId] = useState<string | null>(null);
   const [editFact, setEditFact] = useState('');
+  const [pendingDelete, setPendingDelete] = useState<{ id: string; topic: string } | null>(null);
+  const deletingRef = useRef(false);
 
   const submitFact = () => {
     const trimmedTopic = form.topic.trim();
@@ -120,10 +125,22 @@ export default function KnowledgeView() {
   }, [editFact, updateMutation]);
 
   if (isLoading) {
-    return <div className="flex items-center justify-center h-full text-text-muted text-sm">Loading reference facts...</div>;
+    return (
+      <div className="p-4">
+        <LoadingSkeleton rows={4} label="Loading reference facts…" />
+      </div>
+    );
   }
   if (isError) {
-    return <div className="flex items-center justify-center h-full text-red-400 text-sm">Failed to load reference facts.</div>;
+    return (
+      <div className="p-4">
+        <ErrorState
+          message="Failed to load reference facts."
+          detail={error instanceof Error ? error.message : undefined}
+          onRetry={() => refetch()}
+        />
+      </div>
+    );
   }
 
   return (
@@ -207,11 +224,12 @@ export default function KnowledgeView() {
       )}
 
       {items.length === 0 && !showForm ? (
-        <div className="flex flex-col items-center justify-center py-16 gap-2 text-text-muted">
-          <Library size={24} className="opacity-50" />
-          <span className="text-sm">No reference facts yet.</span>
-          <span className="text-xs">Create one manually or let the Nightwatcher digest them from Field Notes.</span>
-        </div>
+        <EmptyState
+          message="No reference facts yet. Create one manually or let the Nightwatcher digest them from Field Notes."
+          isFiltered={isFiltered}
+          filterHint="No reference facts match your active filters."
+          onClearFilter={() => { setSearch(''); setScopeFilter(''); }}
+        />
       ) : (
         <div className="space-y-2">
           {items.map((point) => {
@@ -273,18 +291,26 @@ export default function KnowledgeView() {
                         <Network size={11} /> View in Cortex
                       </Link>
                       <div className="flex items-center gap-0.5 opacity-0 group-hover:opacity-100 focus-within:opacity-100 transition-opacity">
-                        <button onClick={(e) => { e.stopPropagation(); startEdit(p.knowledge_id, p.fact); }}
-                          className="p-1 text-text-muted hover:text-accent" title="Edit fact">
+                        <button
+                          type="button"
+                          onClick={(e) => { e.stopPropagation(); startEdit(p.knowledge_id, p.fact); }}
+                          className="p-1 text-text-muted hover:text-accent"
+                          aria-label={`Edit fact ${p.topic}`}
+                          title="Edit fact"
+                        >
                           <Pencil size={12} />
                         </button>
-                        <button onClick={(e) => {
+                        <button
+                          type="button"
+                          onClick={(e) => {
                             e.stopPropagation();
-                            if (window.confirm(`Delete fact "${p.topic}"? This cannot be undone.`)) {
-                              deleteMutation.mutate(p.knowledge_id);
-                            }
+                            deleteMutation.reset?.();
+                            setPendingDelete({ id: p.knowledge_id, topic: p.topic });
                           }}
                           className="p-1.5 rounded text-text-muted hover:text-red-400 hover:bg-red-400/10 transition-colors"
-                          title="Delete fact">
+                          aria-label={`Delete fact ${p.topic}`}
+                          title="Delete fact"
+                        >
                           <Trash2 size={12} />
                         </button>
                       </div>
@@ -316,6 +342,26 @@ export default function KnowledgeView() {
           )}
         </div>
       )}
+
+      <ConfirmDialog
+        open={pendingDelete !== null}
+        title="Delete Fact"
+        description={pendingDelete ? `Delete fact "${pendingDelete.topic}"? This cannot be undone.` : undefined}
+        confirmLabel="Delete"
+        tone="danger"
+        busy={deleteMutation.isPending}
+        error={deleteMutation.isError ? 'Failed to delete fact. Try again.' : null}
+        onCancel={() => { if (deleteMutation.isPending || deletingRef.current) return; deleteMutation.reset?.(); setPendingDelete(null); }}
+        onConfirm={() => {
+          if (!pendingDelete || deleteMutation.isPending || deletingRef.current) return;
+          const targetId = pendingDelete.id;
+          deletingRef.current = true;
+          deleteMutation.mutate(targetId, {
+            onSuccess: () => setPendingDelete(prev => (prev?.id === targetId ? null : prev)),
+            onSettled: () => { deletingRef.current = false; },
+          });
+        }}
+      />
     </div>
   );
 }

@@ -4,7 +4,7 @@
 // 2. [Pattern]: data-report-content attribute for @media print CSS targeting.
 // 3. [Gotcha]: Report metadata (domain, severity, source) comes from ReportFull fields, NOT parsed from markdown.
 // 4. [Pattern]: Mermaid rendered via SafeMarkdownPreview inside CollapsibleSection (Architecture Diagram).
-// 5. [Constraint]: Raw markdown is NOT passed here -- ReportToolbar receives it separately from ReportsPage.
+// 5. [Constraint]: Raw markdown is NOT passed here -- ReportToolbar receives it separately from EventHistory.
 import { useState, useMemo } from 'react';
 import SafeMarkdownPreview from './ui/SafeMarkdownPreview';
 import { getCodeString } from 'rehype-rewrite';

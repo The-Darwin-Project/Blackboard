@@ -26,6 +26,8 @@ import { SCOPE_STORAGE_KEY } from '../../utils/workspaceScope';
 import ProfilePreferencesModal from '../onboarding/ProfilePreferencesModal';
 import WorkspaceHubFilterPopover, { type HubGroupBy, type HubSortBy } from './WorkspaceHubFilterPopover';
 import WorkspaceTaskItem from './WorkspaceTaskItem';
+import { closeEvent, dispatchOpsError } from '../../api/client';
+import ConfirmDialog from '../ui/ConfirmDialog';
 import ContextMenu, { type ContextMenuItem } from '../ops/ContextMenu';
 import { eventMenuItems } from '../ops/sidebarMenus';
 import type { ActiveEvent } from '../../api/types';
@@ -96,12 +98,25 @@ export default function WorkspaceSessionsHub({
   const [closedOpen, setClosedOpen] = useState(false);
   const [collapsedProjects, setCollapsedProjects] = useState<Set<string>>(() => new Set());
   const [ctxMenu, setCtxMenu] = useState<{ x: number; y: number; items: ContextMenuItem[] } | null>(null);
+  const [closeEventId, setCloseEventId] = useState<string | null>(null);
+  const [closeBusy, setCloseBusy] = useState(false);
+  const [closeError, setCloseError] = useState<string | null>(null);
+  const closeBusyRef = useRef(false);
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => { mountedRef.current = false; };
+  }, []);
   const [prevIsOpen, setPrevIsOpen] = useState(isOpen);
   if (prevIsOpen !== isOpen) {
     setPrevIsOpen(isOpen);
     if (!isOpen) {
       if (showSettings) setShowSettings(false);
       if (ctxMenu) setCtxMenu(null);
+      if (!closeBusy && closeEventId !== null) {
+        setCloseEventId(null);
+        setCloseError(null);
+      }
     }
   }
 
@@ -213,7 +228,37 @@ export default function WorkspaceSessionsHub({
 
   const handleContextMenu = (e: React.MouseEvent<HTMLDivElement>, evt: ActiveEvent) => {
     e.preventDefault();
-    setCtxMenu({ x: e.clientX, y: e.clientY, items: eventMenuItems(evt, handleSelect, invalidateAll) });
+    setCtxMenu({
+      x: e.clientX,
+      y: e.clientY,
+      items: eventMenuItems(evt, handleSelect, invalidateAll, undefined, (id) => {
+        setCloseError(null);
+        setCloseEventId(id);
+      }),
+    });
+  };
+
+  const confirmCloseEvent = () => {
+    if (!closeEventId || closeBusyRef.current) return;
+    const reqId = closeEventId;
+    closeBusyRef.current = true;
+    setCloseBusy(true);
+    setCloseError(null);
+    closeEvent(reqId)
+      .then(() => {
+        invalidateAll();
+        if (!mountedRef.current) return;
+        setCloseEventId(null);
+      })
+      .catch((err: unknown) => {
+        dispatchOpsError(err, reqId);
+        if (!mountedRef.current) return;
+        setCloseError(err instanceof Error ? err.message : 'Failed to close event');
+      })
+      .finally(() => {
+        closeBusyRef.current = false;
+        if (mountedRef.current) setCloseBusy(false);
+      });
   };
 
   const { size: width, isResizing, startResize, panelRef } = useResizablePanel({
@@ -408,6 +453,17 @@ export default function WorkspaceSessionsHub({
       </div>
 
       {ctxMenu && <ContextMenu x={ctxMenu.x} y={ctxMenu.y} items={ctxMenu.items} onClose={() => setCtxMenu(null)} />}
+      <ConfirmDialog
+        open={closeEventId !== null}
+        title="Force Close Event"
+        description={closeEventId ? `Force close ${closeEventId}?` : undefined}
+        confirmLabel="Force Close"
+        tone="danger"
+        busy={closeBusy}
+        error={closeError}
+        onConfirm={confirmCloseEvent}
+        onCancel={() => { if (!closeBusy) { setCloseEventId(null); setCloseError(null); } }}
+      />
       {showSettings && canOpenSettings && <ProfilePreferencesModal onClose={() => setShowSettings(false)} />}
     </aside>
   );

@@ -20,10 +20,10 @@ import {
 } from '../../hooks/useCortexData';
 import { useActiveEvents } from '../../hooks/useQueue';
 import { getEventReport, getKnowledgeById, getLessonById, getMemory } from '../../api/client';
+import LazyMarkdownViewer from '../LazyMarkdownViewer';
 import CortexGraph from './CortexGraph';
 import CortexToolbar, { type CortexViewLens, type DagDirection, type DagScope, type OffRingCollection } from './CortexToolbar';
 import CortexInspectorRail, { type InspectorRailTab } from './CortexInspectorRail';
-import MarkdownViewer from '../MarkdownViewer';
 import { getExecutiveNeurons } from './cortex-constants';
 import { normalizeTopologyType, resolveCanonicalPulseId } from './graphMerge';
 import type { Neuron } from './types';
@@ -125,14 +125,32 @@ const CortexPage: FC = () => {
   const [selectedEventId, setSelectedEventId] = useState<string | null>(null);
   const [railOpen, setRailOpen] = useState(true);
   const [activeTab, setActiveTab] = useState<InspectorRailTab>(() => (urlFocusId ? 'inspector' : 'feed'));
-  const [reportViewer, setReportViewer] = useState<{ title: string; content: string } | null>(null);
+  const [reportViewer, setReportViewer] = useState<{ eventId: string; title: string; content: string } | null>(null);
   const [lookupNeuron, setLookupNeuron] = useState<Neuron | null>(null);
   const [failedLookupId, setFailedLookupId] = useState<string | null>(null);
   const [lookupCollection, setLookupCollection] = useState<OffRingCollection>('knowledge');
   const [lookupId, setLookupId] = useState('');
   const [lookupError, setLookupError] = useState<string | null>(null);
 
-  const inFlightLookupRef = useRef<string | null>(null);
+  const mountedRef = useRef(true);
+  const reportSeqRef = useRef(0);
+  const lookupSeqRef = useRef(0);
+  const lookupReqRef = useRef<{ seq: number; id: string } | null>(null);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      reportSeqRef.current += 1;
+      lookupReqRef.current = null;
+      lookupSeqRef.current += 1;
+    };
+  }, []);
+
+  const cancelPendingLookup = useCallback(() => {
+    lookupReqRef.current = null;
+    lookupSeqRef.current += 1;
+  }, []);
 
   const neurons: Neuron[] = useMemo(() => graphData?.neurons ?? [], [graphData?.neurons]);
   const executiveHeat = graphData?.executive_heat;
@@ -208,11 +226,12 @@ const CortexPage: FC = () => {
   }, [setSearchParams]);
 
   const triggerOffRingResolve = useCallback((canonicalId: string, collection: OffRingCollection, rawId: string) => {
-    inFlightLookupRef.current = canonicalId;
+    const seq = ++lookupSeqRef.current;
+    lookupReqRef.current = { seq, id: canonicalId };
     fetchOffRingNeuron(collection, rawId)
       .then(neuron => {
-        if (inFlightLookupRef.current !== canonicalId) return;
-        inFlightLookupRef.current = null;
+        if (!mountedRef.current || lookupReqRef.current?.seq !== seq) return;
+        lookupReqRef.current = null;
         const resolved = neuron.id === canonicalId ? neuron : { ...neuron, id: canonicalId };
         setFailedLookupId(null);
         setLookupNeuron(resolved);
@@ -222,8 +241,8 @@ const CortexPage: FC = () => {
         updateFocusParam(canonicalId);
       })
       .catch(() => {
-        if (inFlightLookupRef.current !== canonicalId) return;
-        inFlightLookupRef.current = null;
+        if (!mountedRef.current || lookupReqRef.current?.seq !== seq) return;
+        lookupReqRef.current = null;
         setFailedLookupId(canonicalId);
         setLookupError(`No ${collection} found for "${rawId}"`);
       });
@@ -233,7 +252,7 @@ const CortexPage: FC = () => {
   useEffect(() => {
     if (!urlFocusId || isLoading || topologyLoading) return;
     if (knownNodeIds.has(urlFocusId) || lookupNeuron?.id === urlFocusId) return;
-    if (inFlightLookupRef.current === urlFocusId || failedLookupId === urlFocusId) return;
+    if (lookupReqRef.current?.id === urlFocusId || failedLookupId === urlFocusId) return;
     const [prefix, ...rest] = urlFocusId.split(':');
     const rawId = rest.join(':');
     if (isValidOffRingId(rawId) && isOffRingCollection(prefix)) {
@@ -257,7 +276,7 @@ const CortexPage: FC = () => {
     setLookupError(null);
     setFailedLookupId(null);
     if (knownNodeIds.has(canonicalId) || lookupNeuron?.id === canonicalId) {
-      inFlightLookupRef.current = null;
+      cancelPendingLookup();
       setSelectedEdgeId(null);
       setRailOpen(true);
       setActiveTab('inspector');
@@ -269,31 +288,35 @@ const CortexPage: FC = () => {
     if (isValidOffRingId(rawId) && isOffRingCollection(prefix)) {
       triggerOffRingResolve(canonicalId, prefix, rawId);
     }
-  }, [aliasToCanonicalMap, knownNodeIds, lookupNeuron, updateFocusParam, triggerOffRingResolve]);
+  }, [aliasToCanonicalMap, knownNodeIds, lookupNeuron, cancelPendingLookup, updateFocusParam, triggerOffRingResolve]);
 
   const handleClickNeuron = useCallback((id: string | null) => {
     if (id === null) {
-      inFlightLookupRef.current = null;
+      cancelPendingLookup();
       setSelectedEdgeId(null);
       updateFocusParam(null);
       return;
     }
     if (activeEvents?.some(e => e.id === id)) {
       handleSelectEvent(id);
+      const seq = ++reportSeqRef.current;
       getEventReport(id)
-        .then(data => setReportViewer({ title: `Report: ${id.slice(0, 12)}`, content: data.markdown }))
+        .then(data => {
+          if (!mountedRef.current || reportSeqRef.current !== seq) return;
+          setReportViewer({ eventId: id, title: `Report: ${id.slice(0, 12)}`, content: data.markdown });
+        })
         .catch(() => {});
       return;
     }
     const canonicalId = resolveCanonicalPulseId(id, aliasToCanonicalMap);
     if (selectedNodeId === canonicalId) {
-      inFlightLookupRef.current = null;
+      cancelPendingLookup();
       setSelectedEdgeId(null);
       updateFocusParam(null);
       return;
     }
     handleSelectNode(canonicalId);
-  }, [activeEvents, aliasToCanonicalMap, selectedNodeId, handleSelectEvent, handleSelectNode, updateFocusParam]);
+  }, [activeEvents, aliasToCanonicalMap, selectedNodeId, cancelPendingLookup, handleSelectEvent, handleSelectNode, updateFocusParam]);
 
   const handleClickEdge = useCallback((edgeId: string | null) => {
     if (edgeId === null) {
@@ -301,22 +324,22 @@ const CortexPage: FC = () => {
       return;
     }
     if (!topology?.edges.some(e => e.id === edgeId)) return;
-    inFlightLookupRef.current = null;
+    cancelPendingLookup();
     setSelectedEdgeId(edgeId);
     updateFocusParam(null);
     setRailOpen(true);
     setActiveTab('inspector');
-  }, [topology, updateFocusParam]);
+  }, [topology, cancelPendingLookup, updateFocusParam]);
 
   const handleCloseInspector = useCallback(() => {
-    inFlightLookupRef.current = null;
+    cancelPendingLookup();
     setSelectedEdgeId(null);
     updateFocusParam(null);
-  }, [updateFocusParam]);
+  }, [cancelPendingLookup, updateFocusParam]);
 
   const handleTraceCausalDag = useCallback((eventId: string) => {
     const canonicalFocus = eventId.startsWith('event:') ? eventId : `event:${eventId}`;
-    inFlightLookupRef.current = null;
+    cancelPendingLookup();
     setFailedLookupId(null);
     setSelectedEdgeId(null);
     setIncludeEvents(true);
@@ -328,7 +351,7 @@ const CortexPage: FC = () => {
       next.set('focus', canonicalFocus);
       return next;
     }, { replace: true });
-  }, [setSearchParams]);
+  }, [cancelPendingLookup, setSearchParams]);
 
   const handleTogglePhysics = useCallback(() => setPhysicsEnabled(prev => !prev), []);
   const handleLookupCollectionChange = useCallback((col: OffRingCollection) => {
@@ -349,8 +372,12 @@ const CortexPage: FC = () => {
     }
     setLookupError(null);
     setFailedLookupId(null);
+    const seq = ++lookupSeqRef.current;
+    lookupReqRef.current = { seq, id: `${lookupCollection}:${id}` };
     try {
       const neuron = await fetchOffRingNeuron(lookupCollection, id);
+      if (!mountedRef.current || lookupReqRef.current?.seq !== seq) return;
+      lookupReqRef.current = null;
       const canonicalId = resolveCanonicalPulseId(neuron.id, aliasToCanonicalMap);
       if (lookupCollection === 'event' || lookupCollection === 'memory' || isEventFocus(canonicalId)) {
         setIncludeEvents(true);
@@ -361,6 +388,8 @@ const CortexPage: FC = () => {
       setActiveTab('inspector');
       updateFocusParam(canonicalId);
     } catch {
+      if (!mountedRef.current || lookupReqRef.current?.seq !== seq) return;
+      lookupReqRef.current = null;
       setLookupError(`No ${lookupCollection} found for "${id}"`);
     }
   }, [lookupId, lookupCollection, aliasToCanonicalMap, updateFocusParam]);
@@ -401,13 +430,13 @@ const CortexPage: FC = () => {
   );
 
   const handleClearSpotlight = useCallback(() => {
-    inFlightLookupRef.current = null;
+    cancelPendingLookup();
     setSearchQuery('');
     setTypeFilter('all');
     setSelectedCommunity(null);
     setSelectedEdgeId(null);
     updateFocusParam(null);
-  }, [updateFocusParam]);
+  }, [cancelPendingLookup, updateFocusParam]);
 
   const dimmedIds = useMemo(() => {
     const dimmed = new Set<string>();
@@ -499,7 +528,7 @@ const CortexPage: FC = () => {
   const communityCount = topology?.stats?.community_count ?? topology?.communities.length ?? 0;
 
   return (
-    <div className="h-full flex flex-col overflow-hidden bg-[#080d17]">
+    <div className="h-full flex flex-col overflow-hidden bg-cortex-canvas">
       <CortexToolbar
         view={view}
         onViewChange={handleViewChange}
@@ -533,7 +562,7 @@ const CortexPage: FC = () => {
         lookupError={lookupError}
       />
 
-      <div className="flex-1 flex overflow-hidden min-h-0">
+      <div className="flex-1 flex overflow-hidden min-h-0 relative">
         {/* Center: Graph + active events bar */}
         <div className="flex-1 flex flex-col overflow-hidden min-w-0 relative">
           <CortexGraph
@@ -559,15 +588,21 @@ const CortexPage: FC = () => {
           />
 
           {reportViewer && (
-            <MarkdownViewer
+            <LazyMarkdownViewer
+              resetKey={reportViewer.eventId}
               filename={reportViewer.title}
               content={reportViewer.content}
-              onClose={() => setReportViewer(null)}
+              loadingLabel="Loading report…"
+              errorLabel="Failed to load report viewer."
+              onClose={() => {
+                reportSeqRef.current += 1;
+                setReportViewer(null);
+              }}
             />
           )}
 
           {/* Active events bar */}
-          <div className="flex-shrink-0 border-t border-border px-3 py-1.5 flex items-center gap-1.5 overflow-x-auto">
+          <div className="flex-shrink-0 border-t border-border bg-bg-secondary px-3 py-1.5 flex items-center gap-1.5 overflow-x-auto">
             <Brain size={12} className="text-text-muted flex-shrink-0" />
             {(!activeEvents || activeEvents.length === 0) && (
               <span className="text-[10px] text-text-muted">No active events</span>
@@ -581,11 +616,13 @@ const CortexPage: FC = () => {
               return (
                 <button
                   key={evt.id}
+                  type="button"
+                  aria-pressed={isActive}
                   onClick={() => handleSelectEvent(evt.id)}
                   className={`relative px-2 py-1 rounded text-[10px] font-mono transition-colors flex-shrink-0 ${
                     isActive
-                      ? 'bg-accent/20 text-accent border border-accent/40'
-                      : 'bg-bg-tertiary text-text-secondary hover:bg-bg-secondary border border-transparent'
+                      ? 'bg-accent/20 text-accent-text border border-accent/40'
+                      : 'bg-bg-tertiary text-text-secondary hover:bg-bg-primary border border-transparent'
                   }`}
                 >
                   {evt.id.slice(0, 8)}

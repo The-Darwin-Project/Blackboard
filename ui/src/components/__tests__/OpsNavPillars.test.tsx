@@ -35,6 +35,10 @@ describe('OpsNavPillars and useDismissOnOutsideOrEscape', () => {
     expect(document.activeElement).toBe(topology);
 
     const outside = screen.getByRole('button', { name: 'Outside' });
+    // Safari mouse clicks dispatch blur with relatedTarget === null; menu must stay open for onClick.
+    fireEvent.blur(topology, { relatedTarget: null });
+    expect(screen.getByRole('menu', { name: 'Live' })).toBeInTheDocument();
+
     fireEvent.blur(topology, { relatedTarget: outside });
     expect(screen.queryByRole('menu', { name: 'Live' })).toBeNull();
   });

@@ -53,7 +53,7 @@ export default function OpsNavPillars({
         const isActive = items.some((it) => it.id === activeTab);
         return (
           <div key={pillar.key} className="relative"
-            onBlur={(e) => { if (isOpen && !e.currentTarget.contains(e.relatedTarget as Node | null)) setOpenKey(null); }}>
+            onBlur={(e) => { if (isOpen && e.relatedTarget && !e.currentTarget.contains(e.relatedTarget as Node)) setOpenKey(null); }}>
             <button type="button" aria-expanded={isOpen} aria-haspopup="menu" aria-current={isActive ? 'true' : undefined}
               onClick={() => setOpenKey(isOpen ? null : pillar.key)} className={btnCls(isActive || isOpen)}>
               <span>{pillar.label}</span>

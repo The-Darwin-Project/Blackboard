@@ -1,6 +1,6 @@
 // BlackBoard/ui/src/components/cortex/CortexToolbar.tsx
 // @ai-rules:
-// 1. [Constraint]: Use explicit px text sizing (text-[10px]/text-[11px]) to stay crisp under html { font-size: 124% }.
+// 1. [Constraint]: Use explicit px text sizing (text-[10px]/text-[11px]) to keep toolbar density crisp and predictable.
 // 2. [Pattern]: Lens button labels match /Live Orbit/i, /Knowledge Nebulae/i, /Causal DAG/i for URL-synced lens ATDD contracts;
 //    Motion Play/Pause toggle is disabled with aria-pressed="false" in 'dag' lens.
 // 3. [Gotcha]: Cluster pills render c.id as button text so getByRole('button', { name }) stays unambiguous; c.label is used only in title and <option> — prefer getByRole over broad getByText in tests.
@@ -67,8 +67,8 @@ const TYPE_OPTIONS: ReadonlyArray<{ value: string; label: string }> = [
 const pillCls = (active: boolean) =>
   `px-2 py-1 rounded text-[10px] font-medium transition-colors border whitespace-nowrap ${
     active
-      ? 'bg-sky-500/20 text-sky-300 border-sky-400/50'
-      : 'bg-slate-900/80 text-slate-400 border-slate-800 hover:text-slate-200 hover:border-slate-700'
+      ? 'bg-accent/20 text-accent-text border-accent/50'
+      : 'bg-bg-primary/80 text-text-secondary border-border hover:text-text-primary hover:border-text-muted'
   }`;
 
 const CortexToolbar: FC<CortexToolbarProps> = ({
@@ -119,18 +119,18 @@ const CortexToolbar: FC<CortexToolbarProps> = ({
   const motionActive = Boolean(physicsEnabled) && view !== 'dag';
 
   return (
-    <div className="flex-shrink-0 bg-[#080d17] border-b border-slate-800/90 px-3 py-1.5 space-y-1.5 select-none">
+    <div className="flex-shrink-0 bg-bg-secondary border-b border-border px-3 py-1.5 space-y-1.5 select-none">
       {/* Row 1: KPI ribbon + 3 Lens pills (left) | DAG controls + Past Events (right) */}
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex flex-wrap items-center gap-1.5">
-          <div className="flex items-center gap-2 px-2 py-1 rounded bg-slate-900/90 border border-slate-800 text-[10px] font-mono text-slate-300">
-            <span><strong className="text-slate-100">{nodeCount}</strong> nodes</span>
-            <span className="text-slate-700">|</span>
-            <span><strong className="text-slate-100">{edgeCount}</strong> edges</span>
-            <span className="text-slate-700">|</span>
-            <span><strong className="text-slate-100">{communityCount}</strong> clusters</span>
-            <span className="text-slate-700">|</span>
-            <span><strong className="text-emerald-400">{activeEventCount}</strong> active</span>
+          <div className="flex items-center gap-2 px-2 py-1 rounded bg-bg-primary border border-border text-[10px] font-mono text-text-secondary">
+            <span><strong className="text-text-primary">{nodeCount}</strong> nodes</span>
+            <span className="text-border">|</span>
+            <span><strong className="text-text-primary">{edgeCount}</strong> edges</span>
+            <span className="text-border">|</span>
+            <span><strong className="text-text-primary">{communityCount}</strong> clusters</span>
+            <span className="text-border">|</span>
+            <span><strong className="text-status-healthy">{activeEventCount}</strong> active</span>
           </div>
           <div className="flex flex-wrap items-center gap-1" role="group" aria-label="Cortex lenses">
             {LENS_OPTIONS.map(lens => (
@@ -158,8 +158,8 @@ const CortexToolbar: FC<CortexToolbarProps> = ({
 
         <div className="flex flex-wrap items-center gap-1.5">
           {view === 'dag' && (
-            <div className="flex items-center gap-1 pl-1.5 border-l border-slate-800">
-              <div className="flex items-center rounded overflow-hidden border border-slate-800">
+            <div className="flex items-center gap-1 pl-1.5 border-l border-border">
+              <div className="flex items-center rounded overflow-hidden border border-border">
                 {(['LR', 'UD'] as const).map(dir => (
                   <button
                     key={dir}
@@ -168,23 +168,23 @@ const CortexToolbar: FC<CortexToolbarProps> = ({
                     onClick={() => onDagDirectionChange(dir)}
                     className={`px-1.5 py-1 text-[10px] font-mono transition-colors ${
                       dagDirection === dir
-                        ? 'bg-indigo-500/25 text-indigo-300'
-                        : 'bg-slate-900 text-slate-400 hover:text-slate-200'
+                        ? 'bg-accent/25 text-accent-text'
+                        : 'bg-bg-primary text-text-secondary hover:text-text-primary'
                     }`}
                   >
                     {dir}
                   </button>
                 ))}
               </div>
-              <div className="flex items-center rounded overflow-hidden border border-slate-800">
+              <div className="flex items-center rounded overflow-hidden border border-border">
                 <button
                   type="button"
                   aria-pressed={dagScope === 'focused'}
                   onClick={() => onDagScopeChange('focused')}
                   className={`px-2 py-1 text-[10px] transition-colors ${
                     dagScope === 'focused'
-                      ? 'bg-indigo-500/25 text-indigo-300'
-                      : 'bg-slate-900 text-slate-400 hover:text-slate-200'
+                      ? 'bg-accent/25 text-accent-text'
+                      : 'bg-bg-primary text-text-secondary hover:text-text-primary'
                   }`}
                 >
                   C0 Focused
@@ -195,8 +195,8 @@ const CortexToolbar: FC<CortexToolbarProps> = ({
                   onClick={() => onDagScopeChange('all')}
                   className={`px-2 py-1 text-[10px] transition-colors ${
                     dagScope === 'all'
-                      ? 'bg-indigo-500/25 text-indigo-300'
-                      : 'bg-slate-900 text-slate-400 hover:text-slate-200'
+                      ? 'bg-accent/25 text-accent-text'
+                      : 'bg-bg-primary text-text-secondary hover:text-text-primary'
                   }`}
                 >
                   All Chains
@@ -233,14 +233,14 @@ const CortexToolbar: FC<CortexToolbarProps> = ({
       {/* Row 2: Search + Type Filter + Clear Spotlight + Community Pills & Dropdown */}
       <div className="flex flex-wrap items-center gap-1.5">
         <div className="relative flex items-center">
-          <Search size={11} className="absolute left-2 text-slate-500 pointer-events-none" />
+          <Search size={11} className="absolute left-2 text-text-muted pointer-events-none" />
           <input
             type="search"
             value={searchQuery}
             onChange={e => onSearchChange(e.target.value)}
             placeholder="Search nodes..."
             aria-label="Search cortex nodes"
-            className="w-40 pl-6 pr-2 py-1 rounded bg-slate-950 border border-slate-800 text-[11px] text-slate-200 placeholder:text-slate-500 focus:outline-none focus:border-sky-500/60"
+            className="w-40 pl-6 pr-2 py-1 rounded bg-bg-primary border border-border text-[11px] text-text-primary placeholder:text-text-muted focus:outline-none focus:border-border-focus"
           />
         </div>
 
@@ -248,7 +248,7 @@ const CortexToolbar: FC<CortexToolbarProps> = ({
           value={typeFilter}
           onChange={e => onTypeFilterChange(e.target.value)}
           aria-label="Filter by node type"
-          className="px-2 py-1 rounded bg-slate-950 border border-slate-800 text-[10px] text-slate-300 focus:outline-none focus:border-sky-500/60"
+          className="px-2 py-1 rounded bg-bg-primary border border-border text-[10px] text-text-secondary focus:outline-none focus:border-border-focus"
         >
           {TYPE_OPTIONS.map(opt => (
             <option key={opt.value} value={opt.value}>{opt.label}</option>
@@ -279,12 +279,12 @@ const CortexToolbar: FC<CortexToolbarProps> = ({
               ID Lookup
             </button>
             {showLookup && (
-              <div className="flex items-center gap-1 pl-1 border-l border-slate-800">
+              <div className="flex items-center gap-1 pl-1 border-l border-border">
                 <select
                   value={lookupCollection}
                   onChange={e => onLookupCollectionChange?.(e.target.value as OffRingCollection)}
                   aria-label="Off-ring collection"
-                  className="bg-slate-950 border border-slate-800 rounded px-1.5 py-1 text-[10px] text-slate-300 focus:outline-none focus:border-sky-500/60"
+                  className="bg-bg-primary border border-border rounded px-1.5 py-1 text-[10px] text-text-secondary focus:outline-none focus:border-border-focus"
                 >
                   <option value="knowledge">Fact ID</option>
                   <option value="lesson">Lesson ID</option>
@@ -303,19 +303,19 @@ const CortexToolbar: FC<CortexToolbarProps> = ({
                   }}
                   placeholder="Lookup off-ring by ID..."
                   aria-label="Lookup off-ring neuron ID"
-                  className="w-36 bg-slate-950 border border-slate-800 rounded px-2 py-1 text-[10px] text-slate-200 placeholder:text-slate-500 focus:outline-none focus:border-sky-500/60"
+                  className="w-36 bg-bg-primary border border-border rounded px-2 py-1 text-[10px] text-text-primary placeholder:text-text-muted focus:outline-none focus:border-border-focus"
                 />
                 <button
                   type="button"
                   onClick={onLookupSubmit}
                   aria-label="Look up off-ring neuron"
-                  className="p-1 rounded text-slate-400 hover:text-sky-300 hover:bg-slate-800/80 transition-colors"
+                  className="p-1 rounded text-text-secondary hover:text-accent-text hover:bg-bg-tertiary transition-colors"
                   title="Look up"
                 >
                   <Search size={11} />
                 </button>
                 {lookupError && (
-                  <span className="text-[10px] text-red-400 whitespace-nowrap">{lookupError}</span>
+                  <span role="alert" className="text-[10px] text-rose-400 whitespace-nowrap">{lookupError}</span>
                 )}
               </div>
             )}
@@ -340,7 +340,7 @@ const CortexToolbar: FC<CortexToolbarProps> = ({
             value={selectedCommunity ?? ''}
             onChange={e => onCommunityChange(e.target.value || null)}
             aria-label="Filter by community"
-            className="px-2 py-1 rounded bg-slate-950 border border-slate-800 text-[10px] text-slate-300 focus:outline-none focus:border-sky-500/60"
+            className="px-2 py-1 rounded bg-bg-primary border border-border text-[10px] text-text-secondary focus:outline-none focus:border-border-focus"
           >
             <option value="">All Communities</option>
             {communities.map(c => (

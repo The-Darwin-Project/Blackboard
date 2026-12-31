@@ -1,47 +1,57 @@
 // BlackBoard/ui/src/components/EventHistory.tsx
 // @ai-rules:
 // 1. [Pattern]: Two-state layout. No selection: full table/grid. Selection: compact card strip + full-width report.
-// 2. [Pattern]: Feature-flag gated via VITE_EVENT_HISTORY_ENABLED in App.tsx, not here.
-// 3. [Pattern]: URL state via useSearchParams for shareable filter links.
+// 2. [Pattern]: Primary /reports and /reports/:eventId view (legacy ReportsPage retired).
+// 3. [Pattern]: URL state via useSearchParams + useParams for shareable filter & report links.
 // 4. [Pattern]: CompactCardStrip auto-scrolls selected card into view. Horizontal scroll for navigation.
 import { useState, useMemo, useCallback, useEffect, useRef } from 'react';
-import { useSearchParams } from 'react-router-dom';
+import { useParams, useSearchParams, useNavigate } from 'react-router-dom';
 import { useQuery } from '@tanstack/react-query';
 import { getReport } from '../api/client';
 import { useReportSearch } from '../hooks/useReportSearch';
+import { useDebouncedValue } from '../hooks/useDebouncedValue';
+import { useWorkspaceScope } from '../contexts/WorkspaceScopeContext';
+import { scopedKey } from '../utils/workspaceScope';
+import { DOMAIN_COLORS, SEVERITY_COLORS } from '../constants/colors';
+import { resolveDescription } from '../utils/eventFormat';
 import EventHistoryToolbar, { timeRangeToEpoch } from './EventHistoryToolbar';
 import EventHistoryTable from './EventHistoryTable';
 import EventHistoryGrid from './EventHistoryGrid';
 import ReportContent from './ReportContent';
 import ReportToolbar from './ReportToolbar';
+import { EmptyState, ErrorState, LoadingSkeleton } from './ui/EmptyErrorState';
 
 type ViewMode = 'table' | 'grid';
 type TimeRange = '1h' | '6h' | '24h' | '7d' | '30d';
 
 export default function EventHistory() {
+  const { eventId: routeEventId } = useParams<{ eventId?: string }>();
+  const navigate = useNavigate();
   const [searchParams, setSearchParams] = useSearchParams();
+  const { queryScopeKey } = useWorkspaceScope();
 
-  const [viewMode, setViewMode] = useState<ViewMode>(
-    () => (localStorage.getItem('darwin:eventHistoryView') as ViewMode) || 'table',
-  );
+  const [viewMode, setViewMode] = useState<ViewMode>(() => {
+    try {
+      return localStorage.getItem('darwin:eventHistoryView') === 'grid' ? 'grid' : 'table';
+    } catch {
+      return 'table';
+    }
+  });
   const [timeRange, setTimeRange] = useState<TimeRange>(
     () => (searchParams.get('range') as TimeRange) || '24h',
   );
   const [service, setService] = useState(() => searchParams.get('service') || '');
   const [source, setSource] = useState(() => searchParams.get('source') || '');
   const [searchQuery, setSearchQuery] = useState(() => searchParams.get('q') || '');
-  const [debouncedQuery, setDebouncedQuery] = useState(searchQuery);
-  const [selectedId, setSelectedId] = useState<string | null>(
-    () => searchParams.get('id'),
-  );
+  const debouncedQuery = useDebouncedValue(searchQuery, 300);
+  const selectedId = routeEventId ?? searchParams.get('id');
 
   useEffect(() => {
-    const timer = setTimeout(() => setDebouncedQuery(searchQuery), 300);
-    return () => clearTimeout(timer);
-  }, [searchQuery]);
-
-  useEffect(() => {
-    localStorage.setItem('darwin:eventHistoryView', viewMode);
+    try {
+      localStorage.setItem('darwin:eventHistoryView', viewMode);
+    } catch {
+      // Ignore storage quota / privacy mode errors
+    }
   }, [viewMode]);
 
   const filters = useMemo(() => {
@@ -59,6 +69,7 @@ export default function EventHistory() {
     data,
     isLoading,
     isError,
+    refetch,
     fetchNextPage,
     hasNextPage,
     isFetchingNextPage,
@@ -80,15 +91,24 @@ export default function EventHistory() {
     return [...set].sort();
   }, [allReports]);
 
-  const syncParams = useCallback(() => {
+  const buildFilterParams = useCallback((): Record<string, string> => {
     const p: Record<string, string> = {};
     if (timeRange !== '24h') p.range = timeRange;
     if (service) p.service = service;
     if (source) p.source = source;
     if (searchQuery) p.q = searchQuery;
-    if (selectedId) p.id = selectedId;
-    setSearchParams(p, { replace: true });
-  }, [timeRange, service, source, searchQuery, selectedId, setSearchParams]);
+    return p;
+  }, [timeRange, service, source, searchQuery]);
+
+  const syncParams = useCallback(() => {
+    const p = buildFilterParams();
+    // Omit ?id= when routeEventId is active so URLs never contradict (/reports/evt-a?id=evt-b).
+    if (!routeEventId && selectedId) p.id = selectedId;
+    const nextSearch = new URLSearchParams(p).toString();
+    if (nextSearch !== searchParams.toString()) {
+      setSearchParams(p, { replace: true });
+    }
+  }, [buildFilterParams, routeEventId, selectedId, searchParams, setSearchParams]);
 
   useEffect(syncParams, [syncParams]);
 
@@ -96,31 +116,62 @@ export default function EventHistory() {
     if (!selectedId) {
       window.dispatchEvent(new CustomEvent('darwin:collapseSidebar'));
     }
-    setSelectedId(id);
-  }, [selectedId]);
+    const p = buildFilterParams();
+    if (routeEventId) {
+      const nextSearch = new URLSearchParams(p).toString();
+      navigate(
+        { pathname: `/reports/${encodeURIComponent(id)}`, search: nextSearch ? `?${nextSearch}` : '' },
+        { replace: true },
+      );
+      return;
+    }
+    p.id = id;
+    setSearchParams(p, { replace: true });
+  }, [selectedId, buildFilterParams, routeEventId, navigate, setSearchParams]);
 
-  const { data: selectedReport } = useQuery({
-    queryKey: ['report', selectedId],
+  const onClose = useCallback(() => {
+    window.dispatchEvent(new CustomEvent('darwin:expandSidebar'));
+    const nextSearch = new URLSearchParams(buildFilterParams()).toString();
+    navigate({ pathname: '/reports', search: nextSearch ? `?${nextSearch}` : '' }, { replace: true });
+  }, [buildFilterParams, navigate]);
+
+  const {
+    data: selectedReport,
+    isLoading: reportLoading,
+    isError: reportError,
+    refetch: refetchReport,
+  } = useQuery({
+    queryKey: scopedKey(['report', selectedId], queryScopeKey),
     queryFn: () => getReport(selectedId!),
     enabled: !!selectedId,
   });
 
+  const hasActiveFilters = Boolean(service || source || searchQuery || timeRange !== '24h');
+  const clearFilters = useCallback(() => {
+    setService('');
+    setSource('');
+    setSearchQuery('');
+    setTimeRange('24h');
+  }, []);
+
   return (
     <div className="h-full flex flex-col">
-      <EventHistoryToolbar
-        viewMode={viewMode}
-        onViewModeChange={setViewMode}
-        timeRange={timeRange}
-        onTimeRangeChange={setTimeRange}
-        service={service}
-        onServiceChange={setService}
-        source={source}
-        onSourceChange={setSource}
-        searchQuery={searchQuery}
-        onSearchChange={setSearchQuery}
-        serviceOptions={serviceOptions}
-        sourceOptions={sourceOptions}
-      />
+      <div data-no-print>
+        <EventHistoryToolbar
+          viewMode={viewMode}
+          onViewModeChange={setViewMode}
+          timeRange={timeRange}
+          onTimeRangeChange={setTimeRange}
+          service={service}
+          onServiceChange={setService}
+          source={source}
+          onSourceChange={setSource}
+          searchQuery={searchQuery}
+          onSearchChange={setSearchQuery}
+          serviceOptions={serviceOptions}
+          sourceOptions={sourceOptions}
+        />
+      </div>
 
       <div className="flex-1 flex flex-col overflow-hidden">
         {selectedId ? (
@@ -130,23 +181,27 @@ export default function EventHistory() {
               reports={allReports}
               selectedId={selectedId}
               onSelect={onSelect}
-              onClose={() => {
-                setSelectedId(null);
-                window.dispatchEvent(new CustomEvent('darwin:expandSidebar'));
-              }}
+              onClose={onClose}
             />
 
             {/* Report detail -- full width, full remaining height */}
             <div className="flex-1 flex flex-col overflow-hidden">
-              {selectedReport ? (
+              {reportError ? (
+                <div className="p-6">
+                  <ErrorState
+                    message="Failed to load report."
+                    onRetry={() => void refetchReport()}
+                  />
+                </div>
+              ) : reportLoading || !selectedReport ? (
+                <div className="p-6">
+                  <LoadingSkeleton rows={4} heightClass="h-20" label="Loading report…" />
+                </div>
+              ) : (
                 <>
                   <ReportContent report={selectedReport} />
                   <ReportToolbar markdown={selectedReport.markdown} eventId={selectedReport.event_id} />
                 </>
-              ) : (
-                <div className="flex-1 flex items-center justify-center text-text-muted">
-                  Loading report...
-                </div>
               )}
             </div>
           </>
@@ -155,12 +210,24 @@ export default function EventHistory() {
             {/* Expanded: full table or grid */}
             <div className="flex-1 flex flex-col overflow-hidden">
               {isLoading ? (
-                <div className="flex-1 flex items-center justify-center text-text-muted text-sm">
-                  Loading events...
+                <div className="p-4">
+                  <LoadingSkeleton rows={6} heightClass="h-12" label="Loading events…" />
                 </div>
               ) : isError ? (
-                <div className="flex-1 flex items-center justify-center text-red-400 text-sm">
-                  Failed to load events.
+                <div className="p-4">
+                  <ErrorState
+                    message="Failed to load events."
+                    onRetry={() => void refetch()}
+                  />
+                </div>
+              ) : allReports.length === 0 ? (
+                <div className="p-6">
+                  <EmptyState
+                    message="No closed event reports yet."
+                    isFiltered={hasActiveFilters}
+                    filterHint="No events match your active filters."
+                    onClearFilter={clearFilters}
+                  />
                 </div>
               ) : viewMode === 'table' ? (
                 <EventHistoryTable reports={allReports} selectedId={selectedId} onSelect={onSelect} />
@@ -193,9 +260,6 @@ export default function EventHistory() {
   );
 }
 
-import { DOMAIN_COLORS, SEVERITY_COLORS } from '../constants/colors';
-import { resolveDescription } from '../utils/eventFormat';
-
 function CompactCardStrip({ reports, selectedId, onSelect, onClose }: {
   reports: import('../api/types').ReportMeta[];
   selectedId: string;
@@ -210,7 +274,7 @@ function CompactCardStrip({ reports, selectedId, onSelect, onClose }: {
   }, [selectedId]);
 
   return (
-    <div className="flex-shrink-0 border-b border-border bg-bg-secondary">
+    <div data-no-print className="flex-shrink-0 border-b border-border bg-bg-secondary">
       <div className="flex items-center gap-2 px-2 py-1.5">
         <button
           type="button"
@@ -224,9 +288,13 @@ function CompactCardStrip({ reports, selectedId, onSelect, onClose }: {
         <div ref={scrollRef} className="flex-1 flex gap-1.5 overflow-x-auto scrollbar-thin py-0.5">
           {reports.map((r) => {
             const isSelected = r.event_id === selectedId;
-            const domain = (r.domain || 'complicated') as keyof typeof DOMAIN_COLORS;
-            const dc = DOMAIN_COLORS[domain] || DOMAIN_COLORS.complicated;
-            const sc = SEVERITY_COLORS[r.severity] || SEVERITY_COLORS.info;
+            const rawDomain = r.domain || 'complicated';
+            const dc = Object.hasOwn(DOMAIN_COLORS, rawDomain)
+              ? DOMAIN_COLORS[rawDomain as keyof typeof DOMAIN_COLORS]
+              : DOMAIN_COLORS.complicated;
+            const sc = Object.hasOwn(SEVERITY_COLORS, r.severity)
+              ? SEVERITY_COLORS[r.severity]
+              : SEVERITY_COLORS.info;
             return (
               <button
                 key={r.event_id}

@@ -139,6 +139,7 @@ LINE_BUDGET_FILES = [
     "src/channels/approval_binding_blocks.py",
     "ui/src/components/approval/ApprovalBindingBanner.tsx",
     "ui/src/components/approval/ApprovalStatusAlerts.tsx",
+    "ui/src/components/timekeeper/scheduleTime.ts",
 ]
 
 # VMER-2983 / VMER-3021: closed-event PG archival modules -- each <= 100L + @ai-rules header.
@@ -212,7 +213,7 @@ class TestModularityAndHeaders:
 
     def test_line_budget_registry_entries_are_unique(self):
         assert len(ARCHIVE_BUDGET_MODULES) == 52
-        assert len(LINE_BUDGET_FILES) == 116 + len(ARCHIVE_BUDGET_MODULES)
+        assert len(LINE_BUDGET_FILES) == 117 + len(ARCHIVE_BUDGET_MODULES)
         assert len(set(LINE_BUDGET_FILES)) == len(LINE_BUDGET_FILES)
 
     def test_pod_poison_has_no_agents_or_relative_imports(self):

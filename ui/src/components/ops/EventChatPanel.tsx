@@ -3,7 +3,7 @@
 // 1. [Origin]: Extracted from EventSidebar lines 390-500. Full-height event conversation panel.
 // 2. [Pattern]: Two-header design: identity card + ConversationFeed (owns its own actions header).
 // 3. [Pattern]: key={eventId} on ConversationFeed forces state reset on event switch.
-// 4. [Pattern]: Resize handle on right edge. Width persisted in localStorage (darwin:chatPanelWidth).
+// 4. [Pattern]: Resize handle on right edge. Width persisted in localStorage (darwin:chatPanelWidth) and clamped against viewport.
 //    [Constraint]: Panel root keeps `pr-1.5` to reserve the gutter under the absolute `right-0 w-1.5` resize handle; otherwise the handle overlaps the
 //    inner scrollbar and steals mouse-drag on its thumb. Keep pr-1.5 in sync with the handle width.
 // 5. [Constraint]: ConversationFeed gets onOpenContentTile from OpsStateContext for grid content tiles.
@@ -12,8 +12,7 @@ import { useResizablePanel } from '../../hooks/useResizablePanel';
 import { useOpsControl } from '../../contexts/OpsStateContext';
 import { useEventDocument, useActiveEvents, useQueueInvalidation } from '../../hooks/useQueue';
 import { STATUS_COLORS } from '../../constants/colors';
-import { MOCK_EVENTS, MOCK_EVENT_DOC } from './mockData';
-import { formatTokenCount } from '../../utils/formatTokens';
+import { MOCK_EVENTS, MOCK_EVENT_DOC, isExplicitDemoMode } from './mockData';
 import { safeHttpUrl, safeOpen } from '../../utils/safeOpen';
 import SourceIcon from '../SourceIcon';
 import { ConversationFeed } from '../ConversationFeed';
@@ -24,62 +23,12 @@ import CollapsibleSection from '../CollapsibleSection';
 import DeferCountdownBar from '../DeferCountdownBar';
 import MockConversationFeed from './MockConversationFeed';
 import CiContextCard from '../CiContextCard';
+import { TokenUsageMini } from '../ui';
 import type { ConversationTurn, TokenUsageDict, CiContext, EventEvidence } from '../../api/types';
 
-const DEV_MODE = import.meta.env.DEV;
 const MIN_WIDTH = 350;
-const DEFAULT_WIDTH = 500;
+const DEFAULT_WIDTH = 400;
 const MAX_WIDTH = 900;
-
-const TOKEN_SEGMENTS: { key: keyof TokenUsageDict; label: string; color: string }[] = [
-  { key: 'input_tokens', label: 'In', color: '#34d399' },
-  { key: 'output_tokens', label: 'Out', color: '#f472b6' },
-  { key: 'thinking_tokens', label: 'Think', color: '#a78bfa' },
-  { key: 'cached_tokens', label: 'Cache', color: '#fbbf24' },
-];
-
-function TokenUsageMini({ usage, isLive }: { usage: TokenUsageDict; isLive: boolean }) {
-  const total = usage.total_tokens || 0;
-  return (
-    <div className="pt-1.5 mt-1 border-t border-border/50">
-      <div className="flex justify-between items-center mb-1">
-        <span className="text-[12px] text-text-muted">
-          Tokens{isLive ? <span className="text-emerald-400 ml-1 text-[10px]">live</span> : ''}
-        </span>
-        <span className="text-[13px] font-mono text-blue-400">{formatTokenCount(total)}</span>
-      </div>
-      {total > 0 && (
-        <>
-          <div className="flex h-1.5 rounded-full overflow-hidden bg-bg-tertiary mb-1">
-            {TOKEN_SEGMENTS.map(({ key, color }) => {
-              const val = usage[key] || 0;
-              const pct = (val / total) * 100;
-              return pct > 0 ? <div key={key} style={{ width: `${pct}%`, background: color }} /> : null;
-            })}
-          </div>
-          <div className="flex flex-wrap gap-x-3 gap-y-0.5">
-            {TOKEN_SEGMENTS.map(({ key, label, color }) => {
-              const val = usage[key] || 0;
-              if (!val) return null;
-              return (
-                <span key={key} className="text-[10px] flex items-center gap-1">
-                  <span className="w-1.5 h-1.5 rounded-full inline-block" style={{ background: color }} />
-                  <span className="text-text-muted">{label}</span>
-                  <span className="font-mono" style={{ color }}>{formatTokenCount(val)}</span>
-                </span>
-              );
-            })}
-            {(usage.calls || 0) > 0 && (
-              <span className="text-[10px] text-text-muted">
-                {usage.calls} calls
-              </span>
-            )}
-          </div>
-        </>
-      )}
-    </div>
-  );
-}
 
 interface EventChatPanelProps {
   eventId: string;
@@ -93,22 +42,22 @@ export default function EventChatPanel({ eventId, onClose }: EventChatPanelProps
   const { hasPlan, steps: planSteps } = usePlanState(eventDoc?.conversation || []);
   const { invalidateActive } = useQueueInvalidation();
 
-  const isDemoMode = DEV_MODE && (!activeEvents || activeEvents.length === 0);
+  const isDemoMode = isExplicitDemoMode() && (!activeEvents || activeEvents.length === 0);
   const isMockEvent = isDemoMode && eventId?.startsWith('evt-demo');
   const events = isDemoMode ? MOCK_EVENTS : activeEvents || [];
   const listEvt = events.find(e => e.id === eventId);
 
   const { size: width, isResizing, startResize, panelRef } = useResizablePanel({
     direction: 'horizontal', min: MIN_WIDTH, max: MAX_WIDTH, defaultSize: DEFAULT_WIDTH,
-    storageKey: 'darwin:chatPanelWidth',
+    storageKey: 'darwin:chatPanelWidth', maxViewportRatio: 0.45,
   });
 
   if (!isMockEvent && docLoading) {
     return (
-      <div ref={panelRef} className="flex-shrink-0 h-full bg-bg-secondary border-r border-border flex flex-col" style={{ width }}>
+      <div ref={panelRef} className="flex-shrink-0 h-full bg-bg-secondary border-r border-border flex flex-col pr-1.5" style={{ width }}>
         <div className="flex items-center justify-between px-3 py-2 border-b border-border flex-shrink-0">
           <span className="text-xs font-semibold text-text-secondary uppercase tracking-wider">Event</span>
-          <button onClick={onClose} className="p-1 rounded hover:bg-bg-tertiary text-text-muted hover:text-text-secondary" title="Close"><X size={16} /></button>
+          <button type="button" onClick={onClose} aria-label="Close event" className="p-1 rounded hover:bg-bg-tertiary text-text-muted hover:text-text-secondary" title="Close"><X size={16} /></button>
         </div>
         <div className="flex-1 flex items-center justify-center">
           <div className="text-text-muted text-sm animate-pulse">Loading event...</div>
@@ -119,15 +68,15 @@ export default function EventChatPanel({ eventId, onClose }: EventChatPanelProps
 
   if (!isMockEvent && (docError || !eventDoc)) {
     return (
-      <div ref={panelRef} className="flex-shrink-0 h-full bg-bg-secondary border-r border-border flex flex-col" style={{ width }}>
+      <div ref={panelRef} className="flex-shrink-0 h-full bg-bg-secondary border-r border-border flex flex-col pr-1.5" style={{ width }}>
         <div className="flex items-center justify-between px-3 py-2 border-b border-border flex-shrink-0">
           <span className="text-xs font-semibold text-text-secondary uppercase tracking-wider">Event</span>
-          <button onClick={onClose} className="p-1 rounded hover:bg-bg-tertiary text-text-muted hover:text-text-secondary" title="Close"><X size={16} /></button>
+          <button type="button" onClick={onClose} aria-label="Close event" className="p-1 rounded hover:bg-bg-tertiary text-text-muted hover:text-text-secondary" title="Close"><X size={16} /></button>
         </div>
         <div className="flex-1 flex flex-col items-center justify-center gap-2 px-4">
           <span className="text-text-muted text-sm">Event conversation unavailable</span>
           <span className="text-text-muted text-xs">Document may have been archived or cleaned up.</span>
-          <button onClick={onClose}
+          <button type="button" onClick={onClose}
             className="mt-2 text-xs px-3 py-1 rounded border border-border hover:bg-bg-tertiary text-text-secondary transition-colors">
             Close
           </button>
@@ -155,7 +104,7 @@ export default function EventChatPanel({ eventId, onClose }: EventChatPanelProps
                 style={{ background: STATUS_COLORS[doc.status]?.bg || '#1e293b', color: STATUS_COLORS[doc.status]?.text || '#93c5fd' }}>
                 {STATUS_COLORS[doc.status]?.label || doc.status}
               </span>
-              <button onClick={onClose}
+              <button type="button" onClick={onClose} aria-label="Close event"
                 className="flex items-center justify-center w-6 h-6 rounded border border-border hover:border-red-500/50 hover:bg-red-500/10 text-text-muted hover:text-red-400 transition-colors text-sm font-bold flex-shrink-0"
                 title="Close event">&times;</button>
             </div>
