@@ -1022,7 +1022,7 @@ class TestArgoCDRestClientProbeScenarios:
     async def test_probe8_15_field_mask_and_grpc_gateway_envelope_and_ssl_context(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """Probe 8: list_applications requests all 15 fields (incl. spec.destination.namespace), parses gRPC envelope, and creates SSL context with trust_env=True (G8, D-3)."""
+        """Probe 8: list_applications omits fields= by default, forwards explicit fields= when opted in, parses gRPC envelope, and creates SSL context with trust_env=True (G8, D-3)."""
         from src.observers.argocd_client import ArgoCDRestClient, LIST_APPLICATIONS_FIELDS
 
         fields_set = (
@@ -1032,12 +1032,11 @@ class TestArgoCDRestClientProbeScenarios:
         )
         assert fields_set == _EXPECTED_15_FIELDS
 
-        captured_fields: str = ""
+        captured_params: list[httpx.QueryParams] = []
 
         async def _handler(req: httpx.Request) -> httpx.Response:
-            nonlocal captured_fields
             if req.url.path == "/api/v1/applications":
-                captured_fields = req.url.params.get("fields", "")
+                captured_params.append(req.url.params)
                 return httpx.Response(
                     200,
                     json={"metadata": {"resourceVersion": "11"}, "items": [{"metadata": {"name": "web"}}]},
@@ -1054,10 +1053,23 @@ class TestArgoCDRestClientProbeScenarios:
         )
         client = _make_client(_make_config(), _static_creds_fn(creds), _handler)
         try:
+            # Default: no fields= query parameter (avoids ArgoCD RemoveMapFields silent drops)
             items, rv = await client.list_applications()
             assert (len(items), rv) == (1, "11")
-            assert set(captured_fields.split(",")) == _EXPECTED_15_FIELDS
-            assert "items.spec.destination.namespace" in captured_fields
+            assert "fields" not in captured_params[0]
+
+            # Explicit opt-in: forwards fields= query parameter unchanged
+            items_proj, rv_proj = await client.list_applications(fields=LIST_APPLICATIONS_FIELDS)
+            assert (len(items_proj), rv_proj) == (1, "11")
+            explicit_fields = captured_params[1].get("fields", "")
+            assert set(explicit_fields.split(",")) == _EXPECTED_15_FIELDS
+            assert "items.spec.destination.namespace" in explicit_fields
+
+            # test_connection() still sends fields="items.metadata.name"
+            conn = await client.test_connection()
+            assert conn["ok"] is True
+            assert captured_params[2].get("fields") == "items.metadata.name"
+
             events = [e async for e in client.stream_applications("11")]
             assert events == [{"type": "MODIFIED", "application": {"metadata": {"name": "web", "namespace": "prod"}}}]
         finally:
