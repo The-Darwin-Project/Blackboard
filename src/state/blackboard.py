@@ -5542,9 +5542,10 @@ return 1
         new_state: dict,
         *,
         forbid_phases: tuple[str, ...] = (),
+        ignore_dismissed: bool = False,
         ttl_seconds: int = 604800,
     ) -> bool:
-        """Atomically write Jira mission state iff not dismissed, not in forbid_phases, and op_nonce matches (WATCH/MULTI)."""
+        """Atomically write Jira mission state iff not dismissed (unless ignore_dismissed), not in forbid_phases, and op_nonce matches (WATCH/MULTI)."""
         if not is_valid_jira_key(issue_key):
             raise ValueError("Invalid Jira issue key format")
         state_key = f"{self.JIRA_MISSION_PREFIX}{issue_key}"
@@ -5554,7 +5555,7 @@ return 1
         async with self.redis.pipeline(transaction=True) as pipe:
             try:
                 await pipe.watch(state_key, dismissed_key)
-                if await pipe.exists(dismissed_key):
+                if not ignore_dismissed and await pipe.exists(dismissed_key):
                     await pipe.unwatch()
                     return False
                 raw = await pipe.get(state_key)
@@ -5579,6 +5580,8 @@ return 1
                         return False
                 pipe.multi()
                 pipe.set(state_key, payload, ex=ttl)
+                if ignore_dismissed:
+                    pipe.delete(dismissed_key)
                 await pipe.execute()
                 return True
             except WatchError:

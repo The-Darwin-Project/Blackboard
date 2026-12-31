@@ -1,7 +1,7 @@
 # BlackBoard/src/routes/headhunter_operator_helpers.py
 # @ai-rules:
 # 1. [Constraint]: <= 100L; shared Headhunter operator auth, DI, poll-lock, and bounded debounce helpers (excluded from locked LINE_BUDGET_FILES count).
-# 2. [Security]: assert_onboarded runs unconditionally BEFORE is_platform_admin/repo_candidates/RBAC; degraded IAM break-glass is OBS_ADMIN_GROUPS-only.
+# 2. [Security]: assert_onboarded runs when onboarding is enforced BEFORE is_platform_admin/repo_candidates/RBAC; degraded IAM break-glass is OBS_ADMIN_GROUPS-only.
 """Shared operator auth, dependency resolution, poll-lock, and bounded debounce helpers."""
 from __future__ import annotations
 import asyncio

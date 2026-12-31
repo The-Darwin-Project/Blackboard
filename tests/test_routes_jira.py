@@ -1564,6 +1564,62 @@ class TestStep5T9HardenedMutations:
         assert isinstance(saved_state["op_nonce"], str) and bool(saved_state["op_nonce"].strip())
         assert saved_state["op_nonce"] != "old-nonce"
 
+    @pytest.mark.asyncio
+    async def test_retry_succeeds_on_tombstoned_mission_with_real_blackboard_cas(self, monkeypatch):
+        """retry_mission with real BlackboardState clears dismissed tombstone atomically via CAS and returns 200."""
+        monkeypatch.setattr(auth, "DEX_ENABLED", False)
+        monkeypatch.setattr(auth, "TRUSTED_PROXY_ENABLED", False)
+        fake_redis = fakeredis.aioredis.FakeRedis(decode_responses=True)
+        bb = BlackboardState(redis=fake_redis)
+        prior_state = {
+            "phase": "stalled",
+            "analysis": "cached plan",
+            "op_nonce": "old-nonce",
+            "last_comment_id": "c-607",
+        }
+        hh = _make_fake_hh()
+        app = FastAPI()
+        app.include_router(router)
+        app.dependency_overrides[get_blackboard] = lambda: bb
+        brain = MagicMock()
+        brain.agents = {"_headhunter": hh}
+        app.dependency_overrides[get_brain] = lambda: brain
+        http_client = _mock_jira_http_client(status_name="To Do", assignee_id="bot-acct-123")
+        tombstone_seen_in_clear_call: list[bool] = []
+        real_clear = bb.clear_jira_mission_dismissed
+
+        async def _spy_clear(issue_key: str) -> None:
+            tombstone_seen_in_clear_call.append(await bb.is_jira_mission_dismissed(issue_key))
+            await real_clear(issue_key)
+
+        try:
+            await bb.set_jira_mission_state("PROJ-607", prior_state, ttl_seconds=604800)
+            await bb.set_jira_mission_dismissed("PROJ-607", ttl_seconds=1800)
+            with (
+                patch.object(bb, "clear_jira_mission_dismissed", side_effect=_spy_clear),
+                patch.dict(os.environ, _ENV, clear=True),
+                patch("httpx.AsyncClient", return_value=http_client),
+            ):
+                async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+                    resp = await client.post("/jira/missions/PROJ-607/retry")
+
+            assert resp.status_code == 200
+            assert resp.json() == {"status": "retried", "key": "PROJ-607"}
+            assert await bb.is_jira_mission_dismissed("PROJ-607") is False
+            assert tombstone_seen_in_clear_call in ([], [False])
+            saved_state = await bb.get_jira_mission_state("PROJ-607")
+            assert saved_state is not None
+            assert saved_state["phase"] == "analyzed"
+            assert saved_state["analysis"] == "cached plan"
+            assert saved_state["last_comment_id"] == "c-607"
+            assert isinstance(saved_state["op_nonce"], str) and bool(saved_state["op_nonce"].strip())
+            assert saved_state["op_nonce"] != "old-nonce"
+            hh.clear_dismissed.assert_called_once_with("jira", "PROJ-607")
+            hh.patch_jira_mission_in_snapshot.assert_awaited_once_with("PROJ-607", status="To Do")
+            hh.trigger_poll.assert_called_once()
+        finally:
+            await fake_redis.aclose()
+
     @pytest.mark.parametrize("action", ("approve", "retry"))
     def test_fetch_live_jira_issue_returns_404_on_mismatched_key(self, monkeypatch, action: str):
         """approve/retry return 404 when Jira response body['key'] mismatches requested key."""

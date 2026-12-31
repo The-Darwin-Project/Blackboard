@@ -1674,6 +1674,45 @@ class TestStep3TriStateReconcilerAndProbe:
             await fake_redis.aclose()
 
     @pytest.mark.asyncio
+    async def test_cas_set_jira_mission_state_ignore_dismissed_tombstone_contract(self):
+        """Given a dismissed tombstone, ignore_dismissed enforces nonce match and atomically clears tombstone."""
+        from src.state.blackboard import BlackboardState
+
+        fake_redis = fakeredis.aioredis.FakeRedis(decode_responses=True)
+        bb = BlackboardState(redis=fake_redis)
+        initial_state = {"phase": "stalled", "analysis": "cached", "op_nonce": "n1"}
+        new_state = {"phase": "analyzed", "analysis": "cached", "op_nonce": "n2"}
+        try:
+            await bb.set_jira_mission_state("PROJ-307", initial_state, ttl_seconds=604800)
+            await bb.set_jira_mission_dismissed("PROJ-307", ttl_seconds=1800)
+
+            # Matching nonce with ignore_dismissed=False returns False and leaves state + tombstone intact
+            ok_blocked = await bb.cas_set_jira_mission_state(
+                "PROJ-307", "n1", new_state, ignore_dismissed=False
+            )
+            assert ok_blocked is False
+            assert await bb.is_jira_mission_dismissed("PROJ-307") is True
+            assert await bb.get_jira_mission_state("PROJ-307") == initial_state
+
+            # Mismatched nonce with ignore_dismissed=True returns False and leaves BOTH state + tombstone intact
+            ok_mismatch = await bb.cas_set_jira_mission_state(
+                "PROJ-307", "wrong-nonce", new_state, ignore_dismissed=True
+            )
+            assert ok_mismatch is False
+            assert await bb.is_jira_mission_dismissed("PROJ-307") is True
+            assert await bb.get_jira_mission_state("PROJ-307") == initial_state
+
+            # Matching nonce with ignore_dismissed=True writes new_state and atomically deletes tombstone
+            ok_override = await bb.cas_set_jira_mission_state(
+                "PROJ-307", "n1", new_state, ignore_dismissed=True
+            )
+            assert ok_override is True
+            assert await bb.is_jira_mission_dismissed("PROJ-307") is False
+            assert await bb.get_jira_mission_state("PROJ-307") == new_state
+        finally:
+            await fake_redis.aclose()
+
+    @pytest.mark.asyncio
     @pytest.mark.parametrize("initial_phase", ["stalled", "event_created"])
     async def test_m3_planning_return_with_only_interruption_note_runs_fresh_analysis(
         self, step3_jira_head, fake_bb, initial_phase

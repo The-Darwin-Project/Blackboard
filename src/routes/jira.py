@@ -5,7 +5,7 @@
 # 3. [Pattern]: POST mutation routes validate live Jira labels/status/assignee via httpx + Basic auth + resolve_ca_bundle() + follow_redirects=False (outside _poll_lock); never call .json() on 204 PUT /assignee.
 # 4. [Constraint]: No hardcoded org-specific values -- all from env vars.
 # 5. [Pattern]: Redis key format: darwin:headhunter:jira:{issue_key} (shared with headhunter_jira.py via BlackboardState facade).
-# 6. [Security]: POST mutation routes enforce unconditional assert_onboarded BEFORE RBAC/400, OBS_ADMIN_GROUPS-only degraded IAM break-glass, live label ownership (404), flat 409 JSONResponse conflicts, redacted 502 upstream errors, and [Audit] logs.
+# 6. [Security]: POST mutation routes enforce assert_onboarded (when onboarding is enforced) BEFORE RBAC/400, OBS_ADMIN_GROUPS-only degraded IAM break-glass, live label ownership (404), flat 409 JSONResponse conflicts, redacted 502 upstream errors, and [Audit] logs.
 """Jira Missions API -- pure-Redis read path and hardened operator mutations."""
 from __future__ import annotations
 
@@ -857,6 +857,7 @@ async def retry_mission(
                     expected_nonce,
                     clean_state,
                     forbid_phases=forbid_phases,
+                    ignore_dismissed=True,
                 )
             )
             if not committed:

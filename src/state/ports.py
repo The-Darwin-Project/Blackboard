@@ -631,6 +631,7 @@ class EventRepository(Protocol):
         new_state: dict,
         *,
         forbid_phases: tuple[str, ...] = (),
+        ignore_dismissed: bool = False,
         ttl_seconds: int = 604800,
     ) -> bool: ...
 
