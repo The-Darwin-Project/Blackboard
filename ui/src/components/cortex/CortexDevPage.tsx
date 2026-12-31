@@ -1,7 +1,7 @@
 // BlackBoard/ui/src/components/cortex/CortexDevPage.tsx
 // @ai-rules:
 // 1. [Constraint]: Dev-only page. Renders EventDrillDown with mock data, no backend needed.
-// 2. [Pattern]: Accessible at /cortex-dev route. Not included in production nav.
+// 2. [Pattern]: Accessible at /cortex-dev only when import.meta.env.DEV is true (excluded from production build/nav).
 // 3. [Gotcha]: QueryClientProvider is needed for useQuery inside EventDrillDown (returns empty).
 import { useState, type FC } from 'react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';

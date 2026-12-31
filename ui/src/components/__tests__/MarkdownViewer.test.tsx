@@ -1,0 +1,80 @@
+// BlackBoard/ui/src/components/__tests__/MarkdownViewer.test.tsx
+// @ai-rules:
+// 1. [Constraint]: Tests MarkdownViewer LIFO Escape, Tab focus trap, button/right-click drag guard, blur cleanup, and safe focus restore.
+import { useState } from 'react';
+import { describe, expect, it, vi } from 'vitest';
+import { fireEvent, render, screen } from '@testing-library/react';
+import MarkdownViewer from '../MarkdownViewer';
+
+vi.mock('../ui/SafeMarkdownPreview', () => ({
+  default: ({ source }: { source: string }) => <div data-testid="safe-md">{source}</div>,
+}));
+
+describe('MarkdownViewer', () => {
+  it('focuses close button, traps Tab, closes on Escape without bubbling, and restores trigger focus', () => {
+    function Harness() {
+      const [open, setOpen] = useState(false);
+      return (
+        <div>
+          <button type="button" onClick={() => setOpen(true)}>Open doc</button>
+          {open && <MarkdownViewer filename="report.md" content="# Report" onClose={() => setOpen(false)} />}
+        </div>
+      );
+    }
+
+    render(<Harness />);
+    const trigger = screen.getByRole('button', { name: 'Open doc' });
+    trigger.focus();
+    fireEvent.click(trigger);
+
+    const maxBtn = screen.getByRole('button', { name: 'Maximize' });
+    const closeBtn = screen.getByRole('button', { name: 'Close viewer' });
+    expect(document.activeElement).toBe(closeBtn);
+
+    // Tab wraps within the viewer
+    fireEvent.keyDown(window, { key: 'Tab' });
+    expect(document.activeElement).toBe(maxBtn);
+    fireEvent.keyDown(window, { key: 'Tab', shiftKey: true });
+    expect(document.activeElement).toBe(closeBtn);
+
+    // Escape closes viewer and stops propagation
+    const bubbleEscape = vi.fn();
+    window.addEventListener('keydown', bubbleEscape);
+    try {
+      fireEvent.keyDown(window, { key: 'Escape' });
+    } finally {
+      window.removeEventListener('keydown', bubbleEscape);
+    }
+    expect(screen.queryByRole('dialog')).toBeNull();
+    expect(bubbleEscape).not.toHaveBeenCalled();
+    expect(document.activeElement).toBe(trigger);
+  });
+
+  it('ignores non-primary button and header button mousedown for drag, and cleans up drag on window blur', () => {
+    render(<MarkdownViewer filename="notes.md" content="hello" onClose={vi.fn()} />);
+    const dialog = screen.getByRole('dialog');
+    const initialLeft = dialog.style.left;
+    const closeBtn = screen.getByRole('button', { name: 'Close viewer' });
+    const header = closeBtn.closest('div')!.parentElement!;
+
+    // Right-click on header does not drag
+    fireEvent.mouseDown(header, { button: 2, clientX: 10, clientY: 10 });
+    fireEvent.mouseMove(document, { clientX: 200, clientY: 200 });
+    expect(dialog.style.left).toBe(initialLeft);
+
+    // Left-click on header button does not drag
+    fireEvent.mouseDown(closeBtn, { button: 0, clientX: 10, clientY: 10 });
+    fireEvent.mouseMove(document, { clientX: 200, clientY: 200 });
+    expect(dialog.style.left).toBe(initialLeft);
+
+    // Left-click drag stops when window blurs
+    fireEvent.mouseDown(header, { button: 0, clientX: 100, clientY: 60 });
+    fireEvent.mouseMove(document, { clientX: 150, clientY: 80 });
+    const movedLeft = dialog.style.left;
+    expect(movedLeft).not.toBe(initialLeft);
+
+    fireEvent.blur(window);
+    fireEvent.mouseMove(document, { clientX: 300, clientY: 200 });
+    expect(dialog.style.left).toBe(movedLeft);
+  });
+});

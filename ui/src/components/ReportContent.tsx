@@ -3,10 +3,10 @@
 // 1. [Pattern]: Composes ReportHeader, CollapsibleSection, ReportTurnCard from parsed markdown.
 // 2. [Pattern]: data-report-content attribute for @media print CSS targeting.
 // 3. [Gotcha]: Report metadata (domain, severity, source) comes from ReportFull fields, NOT parsed from markdown.
-// 4. [Pattern]: Mermaid rendered via MarkdownPreview inside CollapsibleSection (Architecture Diagram).
+// 4. [Pattern]: Mermaid rendered via SafeMarkdownPreview inside CollapsibleSection (Architecture Diagram).
 // 5. [Constraint]: Raw markdown is NOT passed here -- ReportToolbar receives it separately from ReportsPage.
 import { useState, useMemo } from 'react';
-import MarkdownPreview from '@uiw/react-markdown-preview';
+import SafeMarkdownPreview from './ui/SafeMarkdownPreview';
 import { getCodeString } from 'rehype-rewrite';
 import MermaidBlock from './MermaidBlock';
 import type { ReportFull } from '../api/types';
@@ -17,7 +17,7 @@ import CollapsibleSection from './CollapsibleSection';
 
 function SectionMarkdown({ source }: { source: string }) {
   return (
-    <MarkdownPreview
+    <SafeMarkdownPreview
       source={source}
       style={{ background: 'transparent', fontSize: 13, lineHeight: 1.6, color: '#e2e8f0' }}
       wrapperElement={{ 'data-color-mode': 'dark' }}

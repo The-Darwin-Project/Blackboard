@@ -6,8 +6,8 @@
  *    makes Chromium 121+ ignore the ::-webkit-scrollbar rules.
  * 3. [Pattern]: Use .fade-edges-y for vertical edge-fade masks on scroll containers. It keeps the right-most 16px (scrollbar strip) opaque.
  *    Never put a full-width mask-image on an element that owns a scrollbar: it fades the thumb and makes it undraggable at the edges.
- * 4. [Constraint]: Resizable panels (EventSidebar, EventChatPanel, WorkspaceSessionsHub) reserve `pr-1.5` for their absolute right-0 w-1.5 resize handle.
- *    Keep that gutter in sync with the handle width so the handle never overlaps an inner scrollbar.
+ * 4. [Constraint]: Resizable panels (EventSidebar, EventChatPanel, WorkspaceSessionsHub) reserve `pr-1.5` for their right-edge handle;
+ *    right-docked WorkspaceInspector reserves `pl-1.5` for its left-edge handle so handles never overlap scrollbars.
  * 5. [Pattern]: Theme tokens are defined in @theme below (Tailwind v4); reference them via var(--color-*) in plain CSS.
  */
 @import "tailwindcss";
@@ -18,6 +18,8 @@
   --color-bg-primary: #0f172a;
   --color-bg-secondary: #1e293b;
   --color-bg-tertiary: #334155;
+  --color-bg-void: #030712;
+  --color-cortex-canvas: #080d17;
   
   /* Text colors */
   --color-text-primary: #f8fafc;
@@ -32,10 +34,11 @@
   --color-status-approved: #22c55e;
   --color-status-rejected: #ef4444;
   
-  /* Agent colors */
-  --color-agent-aligner: #8b5cf6;
+  /* Agent colors (mirrored subset of ACTOR_COLORS in src/constants/colors.ts for CSS utilities) */
+  --color-agent-aligner: #6b7280;
   --color-agent-architect: #3b82f6;
-  --color-agent-sysadmin: #10b981;
+  --color-agent-sysadmin: #f59e0b;
+  --color-agent-developer: #10b981;
   
   /* Accent */
   --color-accent: #6366f1;
@@ -46,9 +49,9 @@
   --color-border-focus: #6366f1;
 }
 
-/* Base styles -- 124% root scales all rem-based Tailwind classes (text-xs, text-sm, etc.) */
+/* Base styles -- 100% root keeps Tailwind density aligned with inline px values */
 html {
-  font-size: 124%;
+  font-size: 100%;
 }
 html, body {
   @apply bg-bg-primary text-text-primary antialiased;
@@ -179,11 +182,31 @@ html, body {
   animation: neuron-spark 1.2s ease-out forwards;
 }
 
+/* CortexHeartbeat EKG/sine wave animations */
+@keyframes ekg-draw {
+  from { stroke-dashoffset: 400; }
+  to   { stroke-dashoffset: 0; }
+}
+@keyframes sine-scroll {
+  from { transform: translateX(0); opacity: 0.7; }
+  60%  { opacity: 0.5; }
+  to   { transform: translateX(-150px); opacity: 0; }
+}
+
 @media (prefers-reduced-motion: reduce) {
   .skill-ripple,
   .neuron-spark {
     animation: none;
     opacity: 0;
+  }
+  .cortex-heartbeat-anim {
+    animation: none !important;
+    stroke-dashoffset: 0 !important;
+    opacity: 0.45 !important;
+  }
+  .friday-thinking-dots,
+  .terminal-cursor {
+    animation: none;
   }
 }
 

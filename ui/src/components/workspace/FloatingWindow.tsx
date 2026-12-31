@@ -8,9 +8,10 @@
 // 5. [Gotcha]: Drag/resize handlers read posRef/sizeRef (synced in a layout effect, never during render) so their identity is stable.
 // 6. [Gotcha]: Auto-scroll depends on the `messages` array identity, not its length: the buffer is capped (MAX_BUFFER) and length stops changing.
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
-import { Copy, X } from 'lucide-react';
+import { Check, Copy, X } from 'lucide-react';
 import { ACTOR_COLORS } from '../../constants/colors';
 import { copyLogLines } from '../../utils/clipboard';
+import { pushOverlayEscape } from '../ui/overlayStack';
 
 export interface FloatingWindowProps {
   agentName: string;
@@ -40,10 +41,11 @@ export function FloatingWindow({
   messages = EMPTY_MESSAGES,
   onClose,
 }: FloatingWindowProps) {
-  const color = ACTOR_COLORS[agentName] || '#6b7280';
+  const color = Object.hasOwn(ACTOR_COLORS, agentName) ? ACTOR_COLORS[agentName] : '#6b7280';
   const [initial] = useState(initialGeometry);
   const [pos, setPos] = useState(initial.pos);
   const [size, setSize] = useState(initial.size);
+  const [copied, setCopied] = useState(false);
 
   const dragRef = useRef<{ startX: number; startY: number; origX: number; origY: number } | null>(null);
   const resizeRef = useRef<{ startX: number; startY: number; origW: number; origH: number } | null>(null);
@@ -52,6 +54,9 @@ export function FloatingWindow({
   // Active listener cleanup refs for unmount safety
   const cleanupDragRef = useRef<(() => void) | null>(null);
   const cleanupResizeRef = useRef<(() => void) | null>(null);
+  const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const mountedRef = useRef(true);
+  const onCloseRef = useRef(onClose);
 
   // Refs mirror the latest geometry so handlers stay stable (no listener churn); synced after commit, not during render
   const posRef = useRef(pos);
@@ -59,7 +64,11 @@ export function FloatingWindow({
   useLayoutEffect(() => {
     posRef.current = pos;
     sizeRef.current = size;
-  }, [pos, size]);
+    onCloseRef.current = onClose;
+  }, [pos, size, onClose]);
+
+  // Shared LIFO Escape closes only the topmost overlay instead of deselecting the Workspace session
+  useEffect(() => pushOverlayEscape(() => onCloseRef.current()), []);
 
   // Auto-scroll when messages update (identity changes even when the capped buffer length does not)
   useEffect(() => {
@@ -68,9 +77,15 @@ export function FloatingWindow({
     }
   }, [messages]);
 
-  // Ensure window listeners are cleaned up if component unmounts mid-drag or mid-resize
+  // Ensure window listeners and timers are cleaned up if component unmounts mid-drag or mid-resize
   useEffect(() => {
+    mountedRef.current = true;
     return () => {
+      mountedRef.current = false;
+      if (copyTimerRef.current) {
+        clearTimeout(copyTimerRef.current);
+        copyTimerRef.current = null;
+      }
       if (cleanupDragRef.current) {
         cleanupDragRef.current();
         cleanupDragRef.current = null;
@@ -84,6 +99,7 @@ export function FloatingWindow({
 
   // Window drag handler
   const handleMouseDownHeader = useCallback((e: React.MouseEvent) => {
+    if (e.button !== 0 || (e.target as HTMLElement | null)?.closest('button')) return;
     e.preventDefault();
     if (cleanupDragRef.current) {
       cleanupDragRef.current();
@@ -114,20 +130,20 @@ export function FloatingWindow({
       dragRef.current = null;
       window.removeEventListener('mousemove', handleMouseMove);
       window.removeEventListener('mouseup', handleMouseUp);
+      window.removeEventListener('blur', handleMouseUp);
       cleanupDragRef.current = null;
     };
 
-    cleanupDragRef.current = () => {
-      window.removeEventListener('mousemove', handleMouseMove);
-      window.removeEventListener('mouseup', handleMouseUp);
-    };
+    cleanupDragRef.current = handleMouseUp;
 
     window.addEventListener('mousemove', handleMouseMove);
     window.addEventListener('mouseup', handleMouseUp);
+    window.addEventListener('blur', handleMouseUp);
   }, []);
 
   // Window resize handler
   const handleMouseDownResize = useCallback((e: React.MouseEvent) => {
+    if (e.button !== 0) return;
     e.preventDefault();
     e.stopPropagation();
     if (cleanupResizeRef.current) {
@@ -159,16 +175,15 @@ export function FloatingWindow({
       resizeRef.current = null;
       window.removeEventListener('mousemove', handleMouseMove);
       window.removeEventListener('mouseup', handleMouseUp);
+      window.removeEventListener('blur', handleMouseUp);
       cleanupResizeRef.current = null;
     };
 
-    cleanupResizeRef.current = () => {
-      window.removeEventListener('mousemove', handleMouseMove);
-      window.removeEventListener('mouseup', handleMouseUp);
-    };
+    cleanupResizeRef.current = handleMouseUp;
 
     window.addEventListener('mousemove', handleMouseMove);
     window.addEventListener('mouseup', handleMouseUp);
+    window.addEventListener('blur', handleMouseUp);
   }, []);
 
   // Viewport resize re-clamping (uses refs to avoid listener churn on drag)
@@ -193,11 +208,23 @@ export function FloatingWindow({
     };
   }, []);
 
-  const handleCopyLogs = useCallback(() => copyLogLines(messages), [messages]);
+  const handleCopyLogs = useCallback(() => {
+    void copyLogLines(messages).then((ok) => {
+      if (!ok || !mountedRef.current) return;
+      if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
+      setCopied(true);
+      copyTimerRef.current = setTimeout(() => {
+        copyTimerRef.current = null;
+        if (mountedRef.current) setCopied(false);
+      }, 1500);
+    });
+  }, [messages]);
 
   return (
     <div
       data-testid="floating-window"
+      role="dialog"
+      aria-label={`${agentName} live stream`}
       style={{
         position: 'fixed',
         top: pos.y,
@@ -242,7 +269,7 @@ export function FloatingWindow({
             {agentName}
           </span>
           {eventId && (
-            <span style={{ color: '#475569', fontSize: 10, fontFamily: 'monospace' }}>
+            <span className="text-slate-400" style={{ fontSize: 10, fontFamily: 'monospace' }}>
               {eventId}
             </span>
           )}
@@ -250,19 +277,28 @@ export function FloatingWindow({
         <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
           <button
             onClick={handleCopyLogs}
-            aria-label="Copy logs"
-            title="Copy logs"
+            aria-label={copied ? 'Copied logs' : 'Copy logs'}
+            title={copied ? 'Copied' : 'Copy logs'}
             style={{
               background: 'transparent',
               border: 'none',
-              color: '#64748b',
+              color: copied ? '#34d399' : '#94a3b8',
               cursor: 'pointer',
               padding: 2,
               display: 'flex',
               alignItems: 'center',
+              gap: 3,
+              fontSize: 10,
             }}
           >
-            <Copy size={13} />
+            {copied ? (
+              <>
+                <Check size={13} />
+                <span>Copied</span>
+              </>
+            ) : (
+              <Copy size={13} />
+            )}
           </button>
           <button
             onClick={onClose}
@@ -296,7 +332,7 @@ export function FloatingWindow({
         }}
       >
         {messages.length === 0 ? (
-          <div style={{ color: '#334155', fontStyle: 'italic', fontSize: 11 }}>Idle</div>
+          <div className="text-text-muted" style={{ fontStyle: 'italic', fontSize: 11 }}>Idle</div>
         ) : (
           messages.slice(-100).map((line, i) => (
             <div

@@ -36,13 +36,18 @@ export const sanitizeClipboardText = (text: string): string =>
 export const sanitizeClipboardLog = (text: string): string =>
   stripAnsiSequences(text).replace(/\r\n/g, '\n').replace(LOG_UNSAFE_CHARS, '');
 
-/** Copies stream log lines (joined by "\n") to the clipboard. No-op for empty input; never throws or rejects unhandled. */
-export function copyLogLines(lines: readonly string[]): void {
-  if (lines.length === 0) return;
+/** Copies stream log lines (joined by "\n") to the clipboard. Returns false for empty/unavailable/failed writes; never throws or rejects. */
+export function copyLogLines(lines: readonly string[]): Promise<boolean> {
+  if (lines.length === 0) return Promise.resolve(false);
   try {
-    const pending = navigator.clipboard?.writeText(sanitizeClipboardLog(lines.join('\n')));
-    void Promise.resolve(pending).catch(() => {});
+    const writeText = navigator.clipboard?.writeText;
+    if (!writeText) return Promise.resolve(false);
+    return Promise.resolve(writeText.call(navigator.clipboard, sanitizeClipboardLog(lines.join('\n')))).then(
+      () => true,
+      () => false,
+    );
   } catch {
     // Clipboard unavailable or blocked; copy is best-effort.
+    return Promise.resolve(false);
   }
 }

@@ -15,6 +15,14 @@ import { computeActiveEventRadius, getNeuronColor, resolveCanonicalPulseId, type
 import type { WorkingSetRefs } from './graphSync';
 import type { PulseBatch } from './types';
 
+function prefersReducedMotion(): boolean {
+  return (
+    typeof window !== 'undefined' &&
+    typeof window.matchMedia === 'function' &&
+    window.matchMedia('(prefers-reduced-motion: reduce)').matches
+  );
+}
+
 export interface PulseEffectsOverlayProps {
   liveBatches: PulseBatch[];
   activeEvents: ActiveEvent[];
@@ -55,8 +63,11 @@ export const PulseEffectsOverlay: FC<PulseEffectsOverlayProps> = ({
       intervals.clear();
       for (const t of timeouts) window.clearTimeout(t);
       timeouts.clear();
+      const box = sigma.getContainer();
+      box?.querySelectorAll('.neuron-spark, .skill-ripple').forEach((node) => node.remove());
+      activeRipplesRef.current = 0;
     };
-  }, []);
+  }, [sigma]);
 
   useEffect(() => {
     const graph = sigma.getGraph() as MultiGraph;
@@ -153,6 +164,7 @@ export const PulseEffectsOverlay: FC<PulseEffectsOverlayProps> = ({
             schedule(() => {
               if (!graph.hasNode(targetId)) return;
               graph.setNodeAttribute(targetId, 'size', (graph.getNodeAttribute(targetId, 'trueBaseSize') as number) || baseSize);
+              if (prefersReducedMotion()) return;
               const box = sigma.getContainer();
               if (!box || !graph.hasNode(targetId)) return;
               const attrs = graph.getNodeAttributes(targetId);
@@ -167,8 +179,18 @@ export const PulseEffectsOverlay: FC<PulseEffectsOverlayProps> = ({
               spark.style.setProperty('--dx', `${Math.cos(a) * d}px`);
               spark.style.setProperty('--dy', `${Math.sin(a) * d}px`);
               box.appendChild(spark);
-              spark.addEventListener('animationend', () => spark.remove());
-              schedule(() => spark.remove(), 1400);
+              let sparkTimer = 0;
+              const removeSpark = () => {
+                window.clearTimeout(sparkTimer);
+                spark.removeEventListener('animationend', removeSpark);
+                spark.remove();
+              };
+              spark.addEventListener('animationend', removeSpark);
+              sparkTimer = window.setTimeout(() => {
+                pendingTimeoutsRef.current.delete(sparkTimer);
+                removeSpark();
+              }, 1400);
+              pendingTimeoutsRef.current.add(sparkTimer);
             }, 3000);
           }, 2000);
 
@@ -193,7 +215,7 @@ export const PulseEffectsOverlay: FC<PulseEffectsOverlayProps> = ({
           }, 1000);
           activityTimersRef.current.set(edgeId, timer);
 
-          if (pulse.neuron_type === 'skill') {
+          if (pulse.neuron_type === 'skill' && !prefersReducedMotion()) {
             const box = sigma.getContainer();
             if (box && activeRipplesRef.current < 10) {
               activeRipplesRef.current++;
@@ -206,9 +228,19 @@ export const PulseEffectsOverlay: FC<PulseEffectsOverlayProps> = ({
               ripple.style.color = attrs.color as string;
               box.appendChild(ripple);
               let cleaned = false;
-              const cleanup = () => { if (cleaned) return; cleaned = true; ripple.remove(); activeRipplesRef.current--; };
+              let rippleTimer = 0;
+              const cleanup = () => {
+                if (cleaned) return;
+                cleaned = true;
+                window.clearTimeout(rippleTimer);
+                pendingTimeoutsRef.current.delete(rippleTimer);
+                ripple.removeEventListener('animationend', cleanup);
+                ripple.remove();
+                activeRipplesRef.current--;
+              };
               ripple.addEventListener('animationend', cleanup);
-              schedule(cleanup, 700);
+              rippleTimer = window.setTimeout(cleanup, 700);
+              pendingTimeoutsRef.current.add(rippleTimer);
             }
           }
         };

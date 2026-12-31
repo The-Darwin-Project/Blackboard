@@ -64,7 +64,7 @@ export default function IncidentsPage() {
         </h2>
       </div>
 
-      <div className="border border-border rounded-lg overflow-hidden">
+      <div className="border border-border rounded-lg overflow-x-auto">
         <table className="w-full text-xs" style={{ tableLayout: 'auto' }}>
           <thead>
             <tr className="bg-bg-secondary border-b border-border">
@@ -78,8 +78,15 @@ export default function IncidentsPage() {
           <tbody>
             {incidents.map((row, i) => (
               <tr key={row.issue_key || i}
-                className="border-b border-border hover:bg-bg-tertiary cursor-pointer transition-colors"
-                onClick={() => safeOpen(row.issue_url)}>
+                tabIndex={0}
+                className="border-b border-border hover:bg-bg-tertiary cursor-pointer transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-accent"
+                onClick={() => safeOpen(row.issue_url)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' || e.key === ' ') {
+                    e.preventDefault();
+                    safeOpen(row.issue_url);
+                  }
+                }}>
                 {COLUMNS.map(col => {
                   const val = String(row[col.key] ?? '');
                   const td = col.wrap

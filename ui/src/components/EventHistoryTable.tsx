@@ -128,23 +128,28 @@ export default function EventHistoryTable({ reports, selectedId, onSelect }: Pro
   return (
     <div className="flex-1 overflow-auto">
       {isNonTimeSort && (
-        <div className="px-3 py-1 text-xs text-text-muted bg-bg-tertiary border-b border-border-primary">
+        <div className="px-3 py-1 text-xs text-text-muted bg-bg-tertiary border-b border-border">
           Sorting loaded results
         </div>
       )}
       <table className="w-full text-sm">
-        <thead className="sticky top-0 bg-bg-secondary border-b border-border-primary">
+        <thead className="sticky top-0 bg-bg-secondary border-b border-border">
           {table.getHeaderGroups().map((hg) => (
             <tr key={hg.id}>
               {hg.headers.map((header) => (
                 <th
                   key={header.id}
-                  onClick={header.column.getToggleSortingHandler()}
                   aria-sort={header.column.getIsSorted() === 'asc' ? 'ascending' : header.column.getIsSorted() === 'desc' ? 'descending' : 'none'}
-                  className="px-3 py-2 text-left text-xs font-medium text-text-muted cursor-pointer hover:text-text-secondary select-none"
+                  className="px-3 py-2 text-left text-xs font-medium text-text-muted select-none"
                 >
-                  {flexRender(header.column.columnDef.header, header.getContext())}
-                  {header.column.getIsSorted() === 'asc' ? ' \u2191' : header.column.getIsSorted() === 'desc' ? ' \u2193' : ''}
+                  <button
+                    type="button"
+                    onClick={header.column.getToggleSortingHandler()}
+                    className="flex items-center gap-1 w-full text-left cursor-pointer hover:text-text-secondary focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-accent rounded"
+                  >
+                    {flexRender(header.column.columnDef.header, header.getContext())}
+                    {header.column.getIsSorted() === 'asc' ? ' \u2191' : header.column.getIsSorted() === 'desc' ? ' \u2193' : ''}
+                  </button>
                 </th>
               ))}
             </tr>
@@ -162,9 +167,14 @@ export default function EventHistoryTable({ reports, selectedId, onSelect }: Pro
             <tr
               key={row.id}
               onClick={() => onSelect(row.original.event_id)}
-              onKeyDown={(e) => { if (e.key === 'Enter') onSelect(row.original.event_id); }}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' || e.key === ' ') {
+                  e.preventDefault();
+                  onSelect(row.original.event_id);
+                }
+              }}
               tabIndex={0}
-              className={`cursor-pointer border-b border-border-primary transition-colors ${
+              className={`cursor-pointer border-b border-border transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-accent ${
                 row.original.event_id === selectedId
                   ? 'bg-accent/10'
                   : 'hover:bg-bg-tertiary'

@@ -11,6 +11,7 @@ import { memo } from 'react';
 import { Handle, Position, type NodeProps } from '@xyflow/react';
 import type { HealthStatus, NodeType } from '../../api/types';
 import { ARGOCD_HEALTH_COLORS, SYNC_ICONS } from './constants';
+import { parseHttpUrl } from '../../utils/safeOpen';
 import './ArchitectureGraph.css';
 
 const HEALTH_COLORS: Record<HealthStatus, string> = {
@@ -59,6 +60,7 @@ function ServiceNodeComponent({ data }: NodeProps & { data: ServiceNodeData }) {
   const version = data.version || '?';
   const isGenericTag = GENERIC_TAGS.has(version.toLowerCase());
   const sourceUrl = data.gitops_repo_url || data.source_repo_url;
+  const safeUrl = sourceUrl ? parseHttpUrl(sourceUrl) : null;
   const syncIcon = data.sync_status ? SYNC_ICONS[data.sync_status] : undefined;
 
   const stateClass = health === 'critical' ? ' service-node-critical'
@@ -110,13 +112,13 @@ function ServiceNodeComponent({ data }: NodeProps & { data: ServiceNodeData }) {
               {ready ?? 0}/{desired}
             </span>
           )}
-          {sourceUrl && (
+          {safeUrl && (
             <a
-              href={sourceUrl}
+              href={safeUrl.href}
               target="_blank"
               rel="noopener noreferrer"
               className="service-node-badge service-node-badge-gitops"
-              title={`Source: ${sourceUrl}`}
+              title={`Source: ${safeUrl.href}`}
               onClick={(e) => e.stopPropagation()}
             >
               🔗 Source

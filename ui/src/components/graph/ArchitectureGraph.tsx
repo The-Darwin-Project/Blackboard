@@ -271,17 +271,15 @@ function ArchitectureGraphInner({ onNodeClick, onTicketClick }: Props) {
     () => (localStorage.getItem(LAYOUT_KEY) as LayoutType) || 'grid',
   );
   const prevHashRef = useRef('');
-  const structureChangedRef = useRef(false);
 
-  const { rfNodes, rfEdges } = useMemo(() => {
-    if (!data?.nodes?.length && !data?.apps?.length) return { rfNodes: [], rfEdges: [] };
+  const { rfNodes, rfEdges, hash } = useMemo(() => {
+    if (!data?.nodes?.length && !data?.apps?.length) {
+      return { rfNodes: [] as Node[], rfEdges: [] as Edge[], hash: '' };
+    }
 
-    const hash = computeIdHash(data, layout);
-    structureChangedRef.current = hash !== prevHashRef.current;
-    prevHashRef.current = hash;
-
+    const nextHash = computeIdHash(data, layout);
     const built = buildGraph(data, layout);
-    return { rfNodes: built.nodes, rfEdges: built.edges };
+    return { rfNodes: built.nodes, rfEdges: built.edges, hash: nextHash };
   }, [data, layout]);
 
   const [nodes, setNodes, onNodesChange] = useNodesState(rfNodes);
@@ -290,10 +288,13 @@ function ArchitectureGraphInner({ onNodeClick, onTicketClick }: Props) {
   useEffect(() => {
     setNodes(rfNodes);
     setEdges(rfEdges);
-    if (structureChangedRef.current) {
-      requestAnimationFrame(() => fitView({ padding: 0.15, duration: 300 }));
+    const structureChanged = Boolean(hash) && hash !== prevHashRef.current;
+    prevHashRef.current = hash;
+    if (structureChanged) {
+      const rafId = requestAnimationFrame(() => fitView({ padding: 0.15, duration: 300 }));
+      return () => cancelAnimationFrame(rafId);
     }
-  }, [rfNodes, rfEdges, setNodes, setEdges, fitView]);
+  }, [rfNodes, rfEdges, hash, setNodes, setEdges, fitView]);
 
   const changeLayout = useCallback((l: LayoutType) => {
     setLayout(l);

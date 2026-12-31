@@ -1,5 +1,5 @@
 // BlackBoard/ui/src/components/timekeeper/TimeKeeperPage.tsx
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { Plus } from 'lucide-react';
 import { useSchedules, useCreateSchedule, useUpdateSchedule, useDeleteSchedule, useToggleSchedule } from '../../hooks/useTimeKeeper';
 import type { ScheduleCreatePayload, ScheduleItem } from '../../api/client';
@@ -16,6 +16,12 @@ export default function TimeKeeperPage() {
 
   const [showForm, setShowForm] = useState(false);
   const [editItem, setEditItem] = useState<ScheduleItem | null>(null);
+  const [nowMs, setNowMs] = useState(() => Date.now());
+
+  useEffect(() => {
+    const id = setInterval(() => setNowMs(Date.now()), 30_000);
+    return () => clearInterval(id);
+  }, []);
 
   function handleCreate(payload: ScheduleCreatePayload) {
     createMutation.mutate(payload, { onSuccess: () => setShowForm(false) });
@@ -44,14 +50,15 @@ export default function TimeKeeperPage() {
         </button>
       </div>
 
-      <ScheduleStats schedules={schedules} />
+      <ScheduleStats schedules={schedules} nowMs={nowMs} />
 
       {isLoading ? (
         <div className="text-center text-text-secondary py-12">Loading schedules...</div>
       ) : (
-        <div className="flex-1 rounded-xl bg-bg-secondary border border-border overflow-hidden">
+        <div className="flex-1 min-h-0 rounded-xl bg-bg-secondary border border-border overflow-hidden">
           <ScheduleList
             schedules={schedules}
+            nowMs={nowMs}
             onEdit={(s) => setEditItem(s)}
             onToggle={(id) => toggleMutation.mutate(id)}
             onDelete={handleDelete}
@@ -73,6 +80,7 @@ export default function TimeKeeperPage() {
 
       {editItem && (
         <ScheduleForm
+          key={editItem.id}
           onClose={() => setEditItem(null)}
           onSubmit={handleUpdate}
           editItem={editItem}

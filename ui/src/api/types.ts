@@ -1246,6 +1246,12 @@ export interface CognitiveTopologyResponse {
   generated_at: number;
 }
 
+export interface WSMessage {
+  type: string;
+  event_id?: string;
+  [key: string]: unknown;
+}
+
 export function getAgentFromEventType(eventType: EventType): Agent {
   switch (eventType) {
     // Aligner events (observation)

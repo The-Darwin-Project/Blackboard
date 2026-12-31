@@ -31,6 +31,7 @@
     "react-dom": "^19.3.1",
     "react-router-dom": "^7.13.0",
     "recharts": "^3.7.0",
+    "rehype-sanitize": "^6.0.0",
     "sigma": "^3.0.3",
     "three": "^0.184.0"
   },
@@ -58,6 +59,8 @@
   "overrides": {
     "@typescript-eslint/typescript-estree": {
       "minimatch": "^11.0.4"
-    }
+    },
+    "parse5": "^8.1.1",
+    "es-toolkit": "^1.53.1"
   }
 }

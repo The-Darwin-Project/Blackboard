@@ -8,10 +8,29 @@ const mockSigninRedirect = vi.fn();
 const mockSigninRedirectCallback = vi.fn();
 const mockGetUser = vi.fn();
 
+interface FakeUserManagerLike {
+  events: {
+    addUserLoaded: ReturnType<typeof vi.fn>;
+    addUserUnloaded: ReturnType<typeof vi.fn>;
+    addAccessTokenExpired: ReturnType<typeof vi.fn>;
+    addSilentRenewError: ReturnType<typeof vi.fn>;
+    removeUserLoaded: ReturnType<typeof vi.fn>;
+    removeUserUnloaded: ReturnType<typeof vi.fn>;
+    removeAccessTokenExpired: ReturnType<typeof vi.fn>;
+    removeSilentRenewError: ReturnType<typeof vi.fn>;
+  };
+  signinRedirect: (...args: unknown[]) => unknown;
+  signinRedirectCallback: (...args: unknown[]) => unknown;
+  getUser: (...args: unknown[]) => unknown;
+  signoutRedirect: ReturnType<typeof vi.fn>;
+  signinSilent: ReturnType<typeof vi.fn>;
+}
+
+const getFakeManager = () => (window as unknown as { fakeUserManagerInstance: FakeUserManagerLike }).fakeUserManagerInstance;
+
 vi.mock('oidc-client-ts', () => {
-  let fakeUserManagerInstance: any = null;
-  class FakeUserManager {
-    constructor() { (window as any).fakeUserManagerInstance = this; }
+  class FakeUserManager implements FakeUserManagerLike {
+    constructor() { (window as unknown as { fakeUserManagerInstance: FakeUserManagerLike }).fakeUserManagerInstance = this; }
     events = {
       addUserLoaded: vi.fn(),
       addUserUnloaded: vi.fn(),
@@ -67,6 +86,8 @@ const AUTH_DISABLED_CONFIG = {
 };
 
 beforeEach(() => {
+  localStorage.clear();
+  sessionStorage.clear();
   vi.restoreAllMocks();
   mockSigninRedirect.mockReset();
   mockSigninRedirectCallback.mockReset();
@@ -77,6 +98,8 @@ beforeEach(() => {
 
 afterEach(() => {
   cleanup();
+  localStorage.clear();
+  sessionStorage.clear();
 });
 
 describe('AuthContext post-login redirect', () => {
@@ -235,15 +258,19 @@ function RenewProbe() {
 
 describe('AuthContext token renewal', () => {
   beforeEach(() => {
+    localStorage.clear();
+    sessionStorage.clear();
     vi.clearAllMocks();
     vi.useFakeTimers({ shouldAdvanceTime: true });
-    vi.spyOn(apiClient, 'getConfig').mockResolvedValue(AUTH_ENABLED_CONFIG as any); //
+    vi.spyOn(apiClient, 'getConfig').mockResolvedValue(AUTH_ENABLED_CONFIG);
     mockGetUser.mockResolvedValue({ access_token: 'valid-token', profile: { email: 'test@example.com' } });
   });
 
   afterEach(() => {
     vi.useRealTimers();
     cleanup();
+    localStorage.clear();
+    sessionStorage.clear();
   });
 
   it('onAccessTokenExpired sets isRenewing=true without clearing user', async () => {
@@ -257,7 +284,7 @@ describe('AuthContext token renewal', () => {
       expect(screen.getByTestId('authed').textContent).toBe('true');
     });
     
-    const mgr = (window as any).fakeUserManagerInstance;
+    const mgr = getFakeManager();
     const expiredCallback = mgr.events.addAccessTokenExpired.mock.calls[0][0];
     
     act(() => {
@@ -280,7 +307,7 @@ describe('AuthContext token renewal', () => {
       expect(screen.getByTestId('authed').textContent).toBe('true');
     });
     
-    const mgr = (window as any).fakeUserManagerInstance;
+    const mgr = getFakeManager();
     const expiredCallback = mgr.events.addAccessTokenExpired.mock.calls[0][0];
     const loadedCallback = mgr.events.addUserLoaded.mock.calls[0][0];
     
@@ -306,7 +333,7 @@ describe('AuthContext token renewal', () => {
       expect(screen.getByTestId('authed').textContent).toBe('true');
     });
     
-    const mgr = (window as any).fakeUserManagerInstance;
+    const mgr = getFakeManager();
     const expiredCallback = mgr.events.addAccessTokenExpired.mock.calls[0][0];
     const errorCallback = mgr.events.addSilentRenewError.mock.calls[0][0];
     
@@ -337,7 +364,7 @@ describe('AuthContext token renewal', () => {
       expect(screen.getByTestId('authed').textContent).toBe('true');
     });
     
-    const mgr = (window as any).fakeUserManagerInstance;
+    const mgr = getFakeManager();
     const expiredCallback = mgr.events.addAccessTokenExpired.mock.calls[0][0];
     
     act(() => {
@@ -366,7 +393,7 @@ describe('AuthContext token renewal', () => {
       expect(screen.getByTestId('authed').textContent).toBe('true');
     });
     
-    const mgr = (window as any).fakeUserManagerInstance;
+    const mgr = getFakeManager();
     
     act(() => {
       screen.getByText('renew').click();

@@ -12,7 +12,7 @@ import { submitFeedback } from '../api/client';
 import type { ApprovalBinding, ConversationTurn, MessageStatus } from '../api/types';
 import { ACTOR_COLORS, ACTOR_LABELS, STATUS_COLORS, PHASE_COLORS } from '../constants/colors';
 import { RefreshCw } from 'lucide-react';
-import MarkdownPreview from '@uiw/react-markdown-preview';
+import SafeMarkdownPreview from './ui/SafeMarkdownPreview';
 import { getCodeString } from 'rehype-rewrite';
 import MermaidBlock from './MermaidBlock';
 import MarkdownViewer from './MarkdownViewer';
@@ -60,12 +60,12 @@ function HuddleResultViewer({ result }: { result: string }) {
     <div style={{ margin: '4px 0' }}>
       <div style={{ padding: '8px 12px', borderLeft: '3px solid #22c55e', marginBottom: 8, background: 'rgba(16, 185, 129, 0.06)', borderRadius: 4 }}>
         <div style={{ fontSize: 10, fontWeight: 600, color: '#22c55e', marginBottom: 4 }}>DEVELOPER</div>
-        <MarkdownPreview source={devExpanded ? devText : devText.slice(0, PREVIEW_LEN) + (!devExpanded && devText.length > PREVIEW_LEN ? '\n...' : '')} style={{ fontSize: 13, background: 'transparent', color: '#e2e8f0' }} wrapperElement={{ 'data-color-mode': 'dark' }} />
+        <SafeMarkdownPreview source={devExpanded ? devText : devText.slice(0, PREVIEW_LEN) + (!devExpanded && devText.length > PREVIEW_LEN ? '\n...' : '')} style={{ fontSize: 13, background: 'transparent', color: '#e2e8f0' }} wrapperElement={{ 'data-color-mode': 'dark' }} />
         {devText.length > PREVIEW_LEN && <button onClick={() => setDevExpanded(!devExpanded)} style={{ background: '#22c55e22', color: '#22c55e', border: '1px solid #22c55e44', padding: '2px 10px', borderRadius: 6, fontSize: 11, cursor: 'pointer', marginTop: 4 }}>{devExpanded ? 'Collapse' : 'View full'}</button>}
       </div>
       <div style={{ padding: '8px 12px', borderLeft: '3px solid #8b5cf6', background: 'rgba(168, 85, 247, 0.06)', borderRadius: 4 }}>
         <div style={{ fontSize: 10, fontWeight: 600, color: '#8b5cf6', marginBottom: 4 }}>QE ASSESSMENT</div>
-        <MarkdownPreview source={qeExpanded ? qeText : qeText.slice(0, PREVIEW_LEN) + (!qeExpanded && qeText.length > PREVIEW_LEN ? '\n...' : '')} style={{ fontSize: 13, background: 'transparent', color: '#e2e8f0' }} wrapperElement={{ 'data-color-mode': 'dark' }} />
+        <SafeMarkdownPreview source={qeExpanded ? qeText : qeText.slice(0, PREVIEW_LEN) + (!qeExpanded && qeText.length > PREVIEW_LEN ? '\n...' : '')} style={{ fontSize: 13, background: 'transparent', color: '#e2e8f0' }} wrapperElement={{ 'data-color-mode': 'dark' }} />
         {qeText.length > PREVIEW_LEN && <button onClick={() => setQeExpanded(!qeExpanded)} style={{ background: '#8b5cf622', color: '#8b5cf6', border: '1px solid #8b5cf644', padding: '2px 10px', borderRadius: 6, fontSize: 11, cursor: 'pointer', marginTop: 4 }}>{qeExpanded ? 'Collapse' : 'View full'}</button>}
       </div>
     </div>
@@ -78,7 +78,7 @@ function ResultViewer({ result }: { result: string }) {
   return (
     <div style={{ margin: '4px 0' }}>
       <div style={{ position: 'relative', maxHeight: expanded ? undefined : 160, overflow: 'hidden' }}>
-        <MarkdownPreview source={result} style={{ fontSize: 13, background: 'transparent', color: '#e2e8f0', lineHeight: 1.6 }} wrapperElement={{ 'data-color-mode': 'dark' }} components={{ code: ({ children, className, ...props }) => { const code = props.node?.children ? getCodeString(props.node.children) : String(children ?? ''); if (typeof code === 'string' && typeof className === 'string' && /^language-mermaid/.test(className.toLowerCase())) return <MermaidBlock code={code} />; return <code className={String(className ?? '')}>{children}</code>; } }} />
+        <SafeMarkdownPreview source={result} style={{ fontSize: 13, background: 'transparent', color: '#e2e8f0', lineHeight: 1.6 }} wrapperElement={{ 'data-color-mode': 'dark' }} components={{ code: ({ children, className, ...props }) => { const code = props.node?.children ? getCodeString(props.node.children) : String(children ?? ''); if (typeof code === 'string' && typeof className === 'string' && /^language-mermaid/.test(className.toLowerCase())) return <MermaidBlock code={code} />; return <code className={String(className ?? '')}>{children}</code>; } }} />
         {!expanded && (
           <div style={{ position: 'absolute', bottom: 0, left: 0, right: 0, height: 48, background: 'linear-gradient(transparent, rgba(15, 23, 42, 0.85))', pointerEvents: 'none' }} />
         )}
@@ -254,7 +254,7 @@ export default function TurnBubble({ turn, eventId, attachment, recallApplied, a
         </div>
         {thoughtsExpanded && body && (
           <div style={{ marginTop: 6, padding: '8px 12px', background: '#1e293b', borderRadius: 6, border: '1px solid #334155', maxHeight: 300, overflow: 'auto' }}>
-            <MarkdownPreview source={body} style={{ fontSize: 13, background: 'transparent', color: '#94a3b8' }} wrapperElement={{ 'data-color-mode': 'dark' }} />
+            <SafeMarkdownPreview source={body} style={{ fontSize: 13, background: 'transparent', color: '#94a3b8' }} wrapperElement={{ 'data-color-mode': 'dark' }} />
           </div>
         )}
       </div>
@@ -337,7 +337,7 @@ export default function TurnBubble({ turn, eventId, attachment, recallApplied, a
         </div>
       </div>
       <div data-testid="turn-bubble-body" style={{ overflowX: 'auto' }}>
-        {turn.thoughts && <MarkdownPreview source={turn.thoughts} style={{ margin: '4px 0', fontSize: 14, background: 'transparent', color: '#e2e8f0' }} wrapperElement={{ 'data-color-mode': 'dark' }} />}
+        {turn.thoughts && <SafeMarkdownPreview source={turn.thoughts} style={{ margin: '4px 0', fontSize: 14, background: 'transparent', color: '#e2e8f0' }} wrapperElement={{ 'data-color-mode': 'dark' }} />}
         <TurnAttachments attachments={turn.attachments} legacyImage={turn.image} />
         {turn.result && (
           turn.actor === 'developer' && turn.result.includes('## Developer Result') && turn.result.includes('## QE Assessment') ? (
@@ -345,11 +345,11 @@ export default function TurnBubble({ turn, eventId, attachment, recallApplied, a
           ) : turn.action === 'execute' && turn.result.length > 500 ? (
             <ResultViewer result={turn.result} />
           ) : (
-            <MarkdownPreview source={turn.result} style={{ margin: '4px 0', fontSize: 14, background: 'transparent', color: '#4ade80' }} wrapperElement={{ 'data-color-mode': 'dark' }} />
+            <SafeMarkdownPreview source={turn.result} style={{ margin: '4px 0', fontSize: 14, background: 'transparent', color: '#4ade80' }} wrapperElement={{ 'data-color-mode': 'dark' }} />
           )
         )}
-        {turn.plan && <MarkdownPreview source={turn.plan} style={{ background: '#1e1e2e', padding: 12, borderRadius: 8, fontSize: 13, overflow: 'auto', maxHeight: 300, color: '#e2e8f0' }} wrapperElement={{ 'data-color-mode': 'dark' }} components={{ code: ({ children, className, ...props }) => { const code = props.node?.children ? getCodeString(props.node.children) : String(children ?? ''); if (typeof code === 'string' && typeof className === 'string' && /^language-mermaid/.test(className.toLowerCase())) return <MermaidBlock code={code} />; return <code className={String(className ?? '')}>{children}</code>; } }} />}
-        {turn.evidence && <MarkdownPreview source={turn.evidence} style={{ margin: '4px 0', fontSize: 13, background: 'transparent', color: '#94a3b8' }} wrapperElement={{ 'data-color-mode': 'dark' }} />}
+        {turn.plan && <SafeMarkdownPreview source={turn.plan} style={{ background: '#1e1e2e', padding: 12, borderRadius: 8, fontSize: 13, overflow: 'auto', maxHeight: 300, color: '#e2e8f0' }} wrapperElement={{ 'data-color-mode': 'dark' }} components={{ code: ({ children, className, ...props }) => { const code = props.node?.children ? getCodeString(props.node.children) : String(children ?? ''); if (typeof code === 'string' && typeof className === 'string' && /^language-mermaid/.test(className.toLowerCase())) return <MermaidBlock code={code} />; return <code className={String(className ?? '')}>{children}</code>; } }} />}
+        {turn.evidence && <SafeMarkdownPreview source={turn.evidence} style={{ margin: '4px 0', fontSize: 13, background: 'transparent', color: '#94a3b8' }} wrapperElement={{ 'data-color-mode': 'dark' }} />}
       </div>
       {turn.pendingApproval && Boolean(eventId) && (
         <ApprovalDecisionCard eventId={eventId!} turn={turn} approvalBinding={approvalBinding} onStatusChange={onStatusChange} />

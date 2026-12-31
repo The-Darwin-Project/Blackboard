@@ -35,10 +35,12 @@
  *   useWSMessage((msg) => { ... }); // subscribe to messages
  *   useWSReconnect(() => { ... });  // called once per reconnect (not initial connect)
  */
-import { createContext, useContext, useEffect, useRef, useState, useCallback, useMemo, type ReactNode } from 'react';
-import type { WSMessage } from '../hooks/useWebSocket';
+import { createContext, useContext, useEffect, useLayoutEffect, useRef, useState, useCallback, useMemo, type ReactNode } from 'react';
+import type { WSMessage } from '../api/types';
 import { getWSAuthFailureCallback } from '../api/client';
 import { useAuth } from './AuthContext';
+
+export type { WSMessage };
 
 type MessageHandler = (msg: WSMessage) => void;
 type ReconnectHandler = () => void;
@@ -102,14 +104,18 @@ export function WebSocketProvider({ children }: { children: ReactNode }) {
   // Mirror auth state/callbacks into refs for stable connect identity
   const { getAccessToken, renewToken, isRenewing: isAuthRenewing } = useAuth();
   const getAccessTokenRef = useRef(getAccessToken);
-  getAccessTokenRef.current = getAccessToken;
   const renewTokenRef = useRef(renewToken);
-  renewTokenRef.current = renewToken;
   const isAuthRenewingRef = useRef(isAuthRenewing);
-  isAuthRenewingRef.current = isAuthRenewing;
 
-  // connectRef lets effects call the latest connect without adding it as a dep
+  // Refs let effects/callbacks call the latest handlers without dep churn
   const connectRef = useRef<() => void>(() => {});
+  const handleAuthRenewalRef = useRef<() => Promise<void>>(async () => {});
+
+  useLayoutEffect(() => {
+    getAccessTokenRef.current = getAccessToken;
+    renewTokenRef.current = renewToken;
+    isAuthRenewingRef.current = isAuthRenewing;
+  });
 
   const connect = useCallback(() => {
     // Entry guards: prevent parallel connects and defer during auth renewal
@@ -259,7 +265,7 @@ export function WebSocketProvider({ children }: { children: ReactNode }) {
           if (consecutive1006DropsRef.current >= IMMEDIATE_1006_BACKSTOP) {
             console.warn('[WS] 1006 backstop reached -- triggering auth verification via renewToken');
             consecutive1006DropsRef.current = 0;
-            handleAuthRenewal();
+            handleAuthRenewalRef.current();
             return;
           }
         }
@@ -284,8 +290,6 @@ export function WebSocketProvider({ children }: { children: ReactNode }) {
       console.error('[WS] Connect failed:', e);
     }
   }, []);
-
-  connectRef.current = connect;
 
   const handleAuthRenewal = useCallback(async () => {
     if (isRenewingRef.current) return;
@@ -321,6 +325,11 @@ export function WebSocketProvider({ children }: { children: ReactNode }) {
       isRenewingRef.current = false;
     }
   }, []);
+
+  useLayoutEffect(() => {
+    connectRef.current = connect;
+    handleAuthRenewalRef.current = handleAuthRenewal;
+  }, [connect, handleAuthRenewal]);
 
   useEffect(() => {
     isMountedRef.current = true;
@@ -427,15 +436,20 @@ export function WebSocketProvider({ children }: { children: ReactNode }) {
 }
 
 /** Get WS connection state (connected, reconnecting, connectionDegraded, send, reconnect). */
+// eslint-disable-next-line react-refresh/only-export-components
 export function useWSConnection() {
   return useContext(WSConnectionContext);
 }
 
 /** Subscribe to WS messages. Handler is called for every message. */
+// eslint-disable-next-line react-refresh/only-export-components
 export function useWSMessage(handler: MessageHandler) {
   const { subscribe } = useContext(WSSubscribersContext);
   const handlerRef = useRef(handler);
-  handlerRef.current = handler;
+
+  useLayoutEffect(() => {
+    handlerRef.current = handler;
+  });
 
   useEffect(() => {
     const stableHandler: MessageHandler = (msg) => handlerRef.current(msg);
@@ -444,10 +458,14 @@ export function useWSMessage(handler: MessageHandler) {
 }
 
 /** Subscribe to WS reconnect events. Called once per reconnect (not initial connect). */
+// eslint-disable-next-line react-refresh/only-export-components
 export function useWSReconnect(handler: ReconnectHandler) {
   const { subscribeReconnect } = useContext(WSSubscribersContext);
   const handlerRef = useRef(handler);
-  handlerRef.current = handler;
+
+  useLayoutEffect(() => {
+    handlerRef.current = handler;
+  });
 
   useEffect(() => {
     const stableHandler: ReconnectHandler = () => handlerRef.current();

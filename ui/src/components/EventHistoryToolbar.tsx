@@ -46,11 +46,11 @@ export default function EventHistoryToolbar({
   const hasActiveFilters = service || source || searchQuery || timeRange !== '24h';
 
   return (
-    <div className="flex flex-col gap-2 p-3 border-b border-border-primary bg-bg-secondary">
+    <div className="flex flex-col gap-2 p-3 border-b border-border bg-bg-secondary">
       {/* Row 1: View toggle + Time range + Search */}
       <div className="flex items-center gap-3">
         {/* View toggle */}
-        <div className="flex rounded-md border border-border-primary overflow-hidden">
+        <div className="flex rounded-md border border-border overflow-hidden">
           <button
             onClick={() => onViewModeChange('grid')}
             aria-pressed={viewMode === 'grid'}
@@ -70,7 +70,7 @@ export default function EventHistoryToolbar({
         </div>
 
         {/* Time range */}
-        <div className="flex rounded-md border border-border-primary overflow-hidden">
+        <div className="flex rounded-md border border-border overflow-hidden">
           {TIME_RANGES.map(({ key, label }) => (
             <button
               key={key}
@@ -89,7 +89,7 @@ export default function EventHistoryToolbar({
           onChange={(e) => onSearchChange(e.target.value)}
           placeholder="Search event ID, service, reason..."
           aria-label="Search events"
-          className="flex-1 bg-bg-primary border border-border-primary rounded-md px-3 py-1.5 text-sm text-text-primary placeholder-text-muted focus:outline-none focus:border-accent"
+          className="flex-1 bg-bg-primary border border-border rounded-md px-3 py-1.5 text-sm text-text-primary placeholder-text-muted focus:outline-none focus:border-accent"
         />
       </div>
 
@@ -98,7 +98,8 @@ export default function EventHistoryToolbar({
         <select
           value={service}
           onChange={(e) => onServiceChange(e.target.value)}
-          className="bg-bg-primary border border-border-primary rounded-md px-2 py-1 text-xs text-text-secondary"
+          aria-label="Filter by service"
+          className="bg-bg-primary border border-border rounded-md px-2 py-1 text-xs text-text-secondary"
         >
           <option value="">All services</option>
           {serviceOptions.map((s) => <option key={s} value={s}>{s}</option>)}
@@ -107,7 +108,8 @@ export default function EventHistoryToolbar({
         <select
           value={source}
           onChange={(e) => onSourceChange(e.target.value)}
-          className="bg-bg-primary border border-border-primary rounded-md px-2 py-1 text-xs text-text-secondary"
+          aria-label="Filter by source"
+          className="bg-bg-primary border border-border rounded-md px-2 py-1 text-xs text-text-secondary"
         >
           <option value="">All sources</option>
           {sourceOptions.map((s) => <option key={s} value={s}>{s}</option>)}
@@ -126,6 +128,7 @@ export default function EventHistoryToolbar({
   );
 }
 
+// eslint-disable-next-line react-refresh/only-export-components
 export function timeRangeToEpoch(range: TimeRange): { startTime: number; endTime: number } {
   const now = Date.now() / 1000;
   const durations: Record<TimeRange, number> = {

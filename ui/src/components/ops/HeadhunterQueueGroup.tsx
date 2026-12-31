@@ -4,7 +4,7 @@
 // 2. [Pattern]: Preserves platform filter toggles (All/GitLab/GitHub), degraded CB Reset/Poll Now banner,
 //    Q# position badges, check/pipeline status dots, and mutation error/debounced feedback banners.
 // 3. [Constraint]: Never pass extra args to resetHhBreaker.mutate(plat) or triggerHhPoll.mutate(); tests assert exact args.
-import { useState, useEffect, useRef, useMemo } from 'react';
+import { useState, useEffect, useRef, useMemo, useCallback } from 'react';
 import { GitMerge, X } from 'lucide-react';
 import type { HeadhunterTodo } from '../../api/client';
 import {
@@ -68,7 +68,15 @@ export default function HeadhunterQueueGroup({
 }: HeadhunterQueueGroupProps) {
   const [hhFilter, setHhFilter] = useState<'all' | 'gitlab' | 'github'>('all');
   const [dismissedError, setDismissedError] = useState<unknown>(null);
-  const [debouncedNotice, setDebouncedNotice] = useState<string | null>(null);
+  const [dismissedNotices, setDismissedNotices] = useState<{ poll: unknown; breaker: unknown; item: unknown }>({
+    poll: null,
+    breaker: null,
+    item: null,
+  });
+
+  const dismissNotice = useCallback((slot: 'poll' | 'breaker' | 'item', key: unknown) => {
+    setDismissedNotices((prev) => (prev[slot] === key ? prev : { ...prev, [slot]: key }));
+  }, []);
 
   const { data: hhStatus } = useHeadhunterStatus();
   const triggerHhPoll = useTriggerHeadhunterPoll();
@@ -99,21 +107,26 @@ export default function HeadhunterQueueGroup({
   const pollData = triggerHhPoll.data;
   const breakerData = resetHhBreaker.data;
   const itemData = hhItemAction.data;
-  useEffect(() => {
-    if (pollData?.debounced) setDebouncedNotice('Poll request debounced — try again shortly.');
-  }, [pollData]);
-  useEffect(() => {
-    if (breakerData?.debounced) setDebouncedNotice('Breaker reset debounced — try again shortly.');
-  }, [breakerData]);
-  useEffect(() => {
-    if (itemData?.debounced) setDebouncedNotice('Item action debounced — try again shortly.');
-  }, [itemData]);
+  type NoticeEntry = { slot: 'poll' | 'breaker' | 'item'; key: object; message: string };
+  const candidateNotices: Array<NoticeEntry | null> = [
+    pollData?.debounced ? { slot: 'poll', key: pollData, message: 'Poll request debounced — try again shortly.' } : null,
+    breakerData?.debounced ? { slot: 'breaker', key: breakerData, message: 'Breaker reset debounced — try again shortly.' } : null,
+    itemData?.debounced ? { slot: 'item', key: itemData, message: 'Item action debounced — try again shortly.' } : null,
+  ];
+  const debouncedEntry = candidateNotices.find((entry): entry is NoticeEntry => (
+    entry !== null && dismissedNotices[entry.slot] !== entry.key
+  )) ?? null;
+  const debouncedNotice = debouncedEntry?.message ?? null;
+  const activeNoticeSlot = debouncedEntry?.slot ?? null;
+  const activeNoticeKey = debouncedEntry?.key ?? null;
 
   useEffect(() => {
-    if (!debouncedNotice) return;
-    const timer = window.setTimeout(() => setDebouncedNotice(null), 5000);
+    if (activeNoticeSlot === null || activeNoticeKey === null) return;
+    const timer = window.setTimeout(() => {
+      dismissNotice(activeNoticeSlot, activeNoticeKey);
+    }, 5000);
     return () => window.clearTimeout(timer);
-  }, [debouncedNotice]);
+  }, [activeNoticeSlot, activeNoticeKey, dismissNotice]);
 
   const activeError = triggerHhPoll.error ?? resetHhBreaker.error ?? hhItemAction.error ?? null;
   const visibleError = activeError != null && activeError !== dismissedError ? activeError : null;
@@ -188,7 +201,11 @@ export default function HeadhunterQueueGroup({
           <span className="min-w-0">{debouncedNotice}</span>
           <button
             type="button"
-            onClick={() => setDebouncedNotice(null)}
+            onClick={() => {
+              if (activeNoticeSlot !== null && activeNoticeKey !== null) {
+                dismissNotice(activeNoticeSlot, activeNoticeKey);
+              }
+            }}
             aria-label="Dismiss notice"
             className="flex-shrink-0 p-0.5 rounded hover:bg-amber-500/20 text-amber-300"
           >

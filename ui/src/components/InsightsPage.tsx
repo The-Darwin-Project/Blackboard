@@ -7,12 +7,13 @@
 /**
  * FRIDAY Insights page -- global observation timeline with per-event drill-down.
  */
-import { useCallback, useMemo, useState } from 'react';
+import { useCallback, useMemo, useRef, useState } from 'react';
 import { Globe, BarChart3, Archive, Filter, FileText, Trash2, Download, Loader2 } from 'lucide-react';
 import { useOpsControl } from '../contexts/OpsStateContext';
 import { useObservations, useGlobalObservations } from '../hooks/useObservations';
 import { useActiveEvents } from '../hooks/useQueue';
 import { useDeleteObservation, useRenameObservation, useBulkDeleteObservations } from '../hooks/useObservationsMutations';
+import { useDismissOnOutsideOrEscape } from '../hooks/useDismissOnOutsideOrEscape';
 import { generateObservationsReport, exportObservations } from '../api/client';
 import ObservationCard from './ObservationCard';
 
@@ -27,6 +28,10 @@ export default function InsightsPage() {
   const [selected, setSelected] = useState<Set<string>>(new Set());
   const [generating, setGenerating] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
+  const [exportOpen, setExportOpen] = useState(false);
+  const exportRef = useRef<HTMLDivElement>(null);
+
+  useDismissOnOutsideOrEscape(exportOpen, exportRef, () => setExportOpen(false));
 
   const deleteMutation = useDeleteObservation();
   const renameMutation = useRenameObservation();
@@ -233,15 +238,40 @@ export default function InsightsPage() {
                 </button>
               )}
 
-              <div className="relative group/export">
-                <button className="flex items-center gap-1 text-xs px-2 py-1.5 rounded hover:bg-bg-tertiary text-text-secondary">
+              <div className="relative" ref={exportRef}>
+                <button
+                  type="button"
+                  onClick={() => setExportOpen((o) => !o)}
+                  aria-expanded={exportOpen}
+                  aria-haspopup="menu"
+                  className="flex items-center gap-1 text-xs px-2 py-1.5 rounded hover:bg-bg-tertiary text-text-secondary"
+                >
                   <Download size={12} />
                   Export
                 </button>
-                <div className="absolute right-0 top-full mt-1 hidden group-hover/export:block bg-bg-tertiary border border-border rounded-md shadow-lg py-1 z-20 min-w-[100px]">
-                  <button onClick={() => handleExport('csv')} className="block w-full text-left px-3 py-1.5 text-xs text-text-primary hover:bg-bg-secondary">CSV</button>
-                  <button onClick={() => handleExport('json')} className="block w-full text-left px-3 py-1.5 text-xs text-text-primary hover:bg-bg-secondary">JSON</button>
-                </div>
+                {exportOpen && (
+                  <div
+                    role="menu"
+                    className="absolute right-0 top-full mt-1 bg-bg-tertiary border border-border rounded-md shadow-lg py-1 z-20 min-w-[100px]"
+                  >
+                    <button
+                      type="button"
+                      role="menuitem"
+                      onClick={() => { setExportOpen(false); void handleExport('csv'); }}
+                      className="block w-full text-left px-3 py-1.5 text-xs text-text-primary hover:bg-bg-secondary"
+                    >
+                      CSV
+                    </button>
+                    <button
+                      type="button"
+                      role="menuitem"
+                      onClick={() => { setExportOpen(false); void handleExport('json'); }}
+                      className="block w-full text-left px-3 py-1.5 text-xs text-text-primary hover:bg-bg-secondary"
+                    >
+                      JSON
+                    </button>
+                  </div>
+                )}
               </div>
             </>
           )}
@@ -252,7 +282,7 @@ export default function InsightsPage() {
               <select
                 value={serviceFilter}
                 onChange={e => setServiceFilter(e.target.value)}
-                className="text-xs bg-bg-secondary border border-border-primary rounded px-1.5 py-0.5 text-text-primary"
+                className="text-xs bg-bg-secondary border border-border rounded px-1.5 py-0.5 text-text-primary"
               >
                 <option value="">All services</option>
                 {services.map(s => (
