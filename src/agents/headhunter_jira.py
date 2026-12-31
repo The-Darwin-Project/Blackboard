@@ -333,6 +333,22 @@ def format_jira_for_llm(issue: dict) -> str:
         parent_summary = _sanitize_jira_line(_as_dict(parent.get("fields")).get("summary") or "", max_len=256)
         parts.append(f"**Parent:** {parent_key} - {parent_summary}")
 
+    if isinstance(fields.get("subtasks"), list):
+        subtasks = [st for st in fields["subtasks"] if isinstance(st, dict)]
+        if not subtasks:
+            parts.append("**Subtasks:** None")
+        else:
+            parts.append("\n## Subtasks")
+            for st in subtasks:
+                st_fields = _as_dict(st.get("fields"))
+                st_status = _sanitize_jira_line(
+                    _as_dict(st_fields.get("status")).get("name") or "Unknown",
+                    max_len=256,
+                )
+                st_summary = _sanitize_jira_line(st_fields.get("summary") or "", max_len=256)
+                st_key = _sanitize_jira_line(st.get("key") or "?", max_len=256)
+                parts.append(f"- {st_key} [{st_status}] - {st_summary}")
+
     desc = fields.get("description") or ""
     if desc:
         if isinstance(desc, dict):
@@ -780,7 +796,7 @@ class HeadhunterJira:
         next_token: str | None = None
         fields = (
             "summary,description,status,priority,issuetype,project,assignee,"
-            "comment,issuelinks,parent,labels,components,fixVersions"
+            "comment,issuelinks,subtasks,parent,labels,components,fixVersions"
         )
         for page in range(1, self._MAX_JQL_PAGES + 1):
             params: dict[str, str] = {

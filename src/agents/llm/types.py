@@ -1033,9 +1033,9 @@ BRAIN_TOOL_SCHEMAS: list[dict] = [
     {
         "name": "fetch_jira_issue",
         "description": (
-            "Retrieve the current state of a Jira issue -- summary, description, status, "
-            "recent comments (last 5), issue links, labels, and fixVersions (the API "
-            "request also retrieves subtasks, currently unformatted in the snapshot). "
+            "Retrieve the current state of a Jira issue -- summary, description, "
+            "issue type, priority, status, recent comments (last 5), issue links, "
+            "subtasks, parent, components, labels, and fixVersions. "
             "Returns a structured summary snapshot for a single issue key (including "
             "tracked incident keys or sibling issues) that supplements the evidence "
             "snapshot taken at event creation time. Available for any issue key when "
