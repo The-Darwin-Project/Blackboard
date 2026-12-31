@@ -196,7 +196,6 @@ function AuthGate() {
                 <Route index element={<Dashboard />} />
                 <Route path="topology" element={<TopologyView />} />
                 <Route path="reports" element={<EventHistory />} />
-                <Route path="reports/:eventId" element={<EventHistory />} />
                 <Route path="incidents" element={<IncidentsPage />} />
                 <Route path="insights" element={<InsightsPage />} />
                 <Route path="wip" element={

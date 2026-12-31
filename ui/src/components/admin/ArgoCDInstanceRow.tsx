@@ -1,8 +1,8 @@
 // BlackBoard/ui/src/components/admin/ArgoCDInstanceRow.tsx
 // @ai-rules:
-// 1. [Constraint]: <= 100L; pure table row component for AdminArgoCDTab with per-row busy gating.
+// 1. [Constraint]: <= 100L; pure table row, feedback banner, and header helpers for AdminArgoCDTab.
 // 2. [Pattern]: Renders status/access_mode badges, enabled/alerting toggles, and Test/Edit/Delete actions.
-import type { ArgoCDInstance } from '../../api/types';
+import type { ArgoCDInstance, ArgoCDTestResult } from '../../api/types';
 import { AdminBtn, Badge } from './AdminPrimitives';
 
 const statusTone = (s: string) =>
@@ -59,6 +59,19 @@ export default function ArgoCDInstanceRow({
   );
 }
 
+export function ArgoCDTestFeedbackBanner({ feedback }: { feedback: { slug: string; result: ArgoCDTestResult } | null }) {
+  if (!feedback) return null;
+  const { slug, result } = feedback;
+  const tone = result.ok
+    ? 'border-emerald-500/40 bg-emerald-950/40 text-emerald-200'
+    : 'border-rose-500/40 bg-rose-950/50 text-rose-200';
+  const ver = result.server_version ? `, ${result.server_version}` : '';
+  const text = result.ok
+    ? `${slug}: OK (${result.app_count} apps, ${result.latency_ms}ms${ver})`
+    : `${slug}: failed (${result.error || 'error'})`;
+  return <div role={result.ok ? 'status' : 'alert'} className={`rounded border px-3 py-2 text-xs ${tone}`}>{text}</div>;
+}
+
 export function ArgoCDInstanceTable({
   instances, pendingSlugs, ...handlers
 }: Omit<ArgoCDInstanceRowProps, 'inst' | 'busy'> & { instances: ArgoCDInstance[]; pendingSlugs: ReadonlySet<string> }) {
@@ -67,10 +80,8 @@ export function ArgoCDInstanceTable({
       <table className="w-full text-left text-xs">
         <thead className="border-b border-border text-text-muted">
           <tr>
-            <th className="py-1.5 pr-3">Instance</th>
-            <th className="py-1.5 pr-3">Status</th>
-            <th className="py-1.5 pr-3">Mode</th>
-            <th className="py-1.5 pr-3">Toggles</th>
+            <th className="py-1.5 pr-3">Instance</th><th className="py-1.5 pr-3">Status</th>
+            <th className="py-1.5 pr-3">Mode</th><th className="py-1.5 pr-3">Toggles</th>
             <th className="py-1.5 text-right">Actions</th>
           </tr>
         </thead>

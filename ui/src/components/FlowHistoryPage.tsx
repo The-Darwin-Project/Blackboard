@@ -8,18 +8,11 @@
  * WIP tab: time-series flow health visualizations.
  */
 import { useState } from 'react';
-import { useFlowHistory } from '../hooks/useFlowHistory';
+import { FLOW_TIME_RANGES, useFlowHistory } from '../hooks/useFlowHistory';
 import TpmUsagePanel from './TpmUsagePanel';
 import SparkCard from './ui/SparkCard';
 import TimeRangePicker from './ui/TimeRangePicker';
 import { EmptyState, ErrorState, LoadingSkeleton } from './ui/EmptyErrorState';
-
-export const FLOW_TIME_RANGES = [
-  { label: '1h', seconds: 3600 },
-  { label: '6h', seconds: 21600 },
-  { label: '24h', seconds: 86400 },
-  { label: '7d', seconds: 604800 },
-] as const;
 
 export default function FlowHistoryPage() {
   const [rangeIdx, setRangeIdx] = useState(0);

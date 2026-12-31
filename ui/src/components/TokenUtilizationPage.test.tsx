@@ -17,7 +17,10 @@ vi.mock('recharts', async (importOriginal) => {
   };
 });
 
-vi.mock('../hooks/useFlowHistory', () => ({ useFlowHistory: vi.fn() }));
+vi.mock('../hooks/useFlowHistory', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../hooks/useFlowHistory')>()),
+  useFlowHistory: vi.fn(),
+}));
 import { useFlowHistory } from '../hooks/useFlowHistory';
 
 const mockUseWorkspaceScope = vi.fn();

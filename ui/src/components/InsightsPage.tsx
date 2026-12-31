@@ -32,6 +32,8 @@ export default function InsightsPage() {
   const [exportOpen, setExportOpen] = useState(false);
   const [confirmBulkDelete, setConfirmBulkDelete] = useState(false);
   const exportRef = useRef<HTMLDivElement>(null);
+  const deletingRef = useRef(false);
+  const bulkDeletingRef = useRef(false);
 
   useDismissOnOutsideOrEscape(exportOpen, exportRef, () => setExportOpen(false));
 
@@ -71,10 +73,13 @@ export default function InsightsPage() {
   }, []);
 
   const handleDelete = useCallback((name: string) => {
+    if (deletingRef.current || deleteMutation.isPending) return;
+    deletingRef.current = true;
     setActionError(null);
     deleteMutation.mutate(name, {
       onSuccess: () => setSelected(prev => { const n = new Set(prev); n.delete(name); return n; }),
       onError: () => setActionError(`Delete of '${name}' failed. Please try again.`),
+      onSettled: () => { deletingRef.current = false; },
     });
   }, [deleteMutation]);
 
@@ -102,11 +107,14 @@ export default function InsightsPage() {
   }, [selected]);
 
   const confirmBulkDeleteAction = useCallback(() => {
+    if (bulkDeletingRef.current || bulkDeleteMutation.isPending) return;
     const names = [...selected];
     if (!names.length) { setConfirmBulkDelete(false); return; }
+    bulkDeletingRef.current = true;
     bulkDeleteMutation.mutate(names, {
       onSuccess: () => { setSelected(new Set()); setConfirmBulkDelete(false); },
       onError: () => { setActionError('Bulk delete failed. Please try again.'); setConfirmBulkDelete(false); },
+      onSettled: () => { bulkDeletingRef.current = false; },
     });
   }, [selected, bulkDeleteMutation]);
 
@@ -335,7 +343,7 @@ export default function InsightsPage() {
         tone="danger"
         busy={bulkDeleteMutation.isPending}
         onConfirm={confirmBulkDeleteAction}
-        onCancel={() => { if (!bulkDeleteMutation.isPending) setConfirmBulkDelete(false); }}
+        onCancel={() => { if (!bulkDeleteMutation.isPending && !bulkDeletingRef.current) setConfirmBulkDelete(false); }}
       />
     </div>
   );

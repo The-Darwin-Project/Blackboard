@@ -68,8 +68,8 @@ describe('eventMenuItems', () => {
   const buildEventMenu = eventMenuItems as unknown as (
     evt: { id: string; status: string; source: string; evidence?: unknown; approval_requested_sha?: string | null },
     selectEvent: (id: string) => void,
-    onClosed?: () => void,
-    onError?: (err: unknown) => void,
+    onRequestClose?: (eventId: string) => void,
+    options?: { disableMutating?: boolean },
   ) => ReturnType<typeof eventMenuItems>;
 
   it('includes MR link when source is headhunter with gitlab_context', () => {
@@ -153,7 +153,7 @@ describe('eventMenuItems', () => {
     const closeSpy = vi.spyOn(apiClient, 'closeEvent');
     const onRequestClose = vi.fn();
     const evt = { id: 'evt-fc-2', status: 'active', source: 'chat' };
-    const items = eventMenuItems(evt, vi.fn(), undefined, undefined, onRequestClose);
+    const items = eventMenuItems(evt, vi.fn(), onRequestClose);
     const stopItem = items.find(i => i.id === 'stop');
     expect(stopItem).toBeDefined();
     expect(stopItem?.disabled).toBeFalsy();
@@ -162,7 +162,7 @@ describe('eventMenuItems', () => {
     expect(closeSpy).not.toHaveBeenCalled();
 
     onRequestClose.mockClear();
-    const disabledItems = eventMenuItems(evt, vi.fn(), undefined, undefined, onRequestClose, { disableMutating: true });
+    const disabledItems = eventMenuItems(evt, vi.fn(), onRequestClose, { disableMutating: true });
     const disabledStop = disabledItems.find(i => i.id === 'stop');
     expect(disabledStop?.disabled).toBe(true);
     disabledStop?.onClick();

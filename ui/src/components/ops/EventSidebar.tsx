@@ -352,7 +352,7 @@ export default function EventSidebar() {
     setCtxMenu({
       x: e.clientX,
       y: e.clientY,
-      items: eventMenuItems(evt, selectEvent, invalidateAll, undefined, requestCloseEvent, { disableMutating: isDemoMode }),
+      items: eventMenuItems(evt, selectEvent, requestCloseEvent, { disableMutating: isDemoMode }),
     });
   };
 
@@ -585,6 +585,7 @@ export default function EventSidebar() {
               isError={hhError}
               forceCollapsed={!!selectedEventId}
               activeCtxKey={ctxMenu?.hhTargetKey ?? null}
+              disableMutating={isDemoMode}
               onOpenContextMenu={setCtxMenu}
               onClearContextMenu={clearHhCtxMenu}
             />

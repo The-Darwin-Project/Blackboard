@@ -1,11 +1,11 @@
 // BlackBoard/ui/src/components/EventHistory.tsx
 // @ai-rules:
 // 1. [Pattern]: Two-state layout. No selection: full table/grid. Selection: compact card strip + full-width report.
-// 2. [Pattern]: Primary /reports and /reports/:eventId view (legacy ReportsPage retired).
-// 3. [Pattern]: URL state via useSearchParams + useParams for shareable filter & report links.
+// 2. [Pattern]: Primary /reports and /reports?id=<eventId> view (legacy ReportsPage retired; no /reports/:eventId path param to avoid FastAPI API collision).
+// 3. [Pattern]: URL state via useSearchParams for shareable filter & report links.
 // 4. [Pattern]: CompactCardStrip auto-scrolls selected card into view. Horizontal scroll for navigation.
 import { useState, useMemo, useCallback, useEffect, useRef } from 'react';
-import { useParams, useSearchParams, useNavigate } from 'react-router-dom';
+import { useSearchParams } from 'react-router-dom';
 import { useQuery } from '@tanstack/react-query';
 import { getReport } from '../api/client';
 import { useReportSearch } from '../hooks/useReportSearch';
@@ -25,8 +25,6 @@ type ViewMode = 'table' | 'grid';
 type TimeRange = '1h' | '6h' | '24h' | '7d' | '30d';
 
 export default function EventHistory() {
-  const { eventId: routeEventId } = useParams<{ eventId?: string }>();
-  const navigate = useNavigate();
   const [searchParams, setSearchParams] = useSearchParams();
   const { queryScopeKey } = useWorkspaceScope();
 
@@ -44,7 +42,7 @@ export default function EventHistory() {
   const [source, setSource] = useState(() => searchParams.get('source') || '');
   const [searchQuery, setSearchQuery] = useState(() => searchParams.get('q') || '');
   const debouncedQuery = useDebouncedValue(searchQuery, 300);
-  const selectedId = routeEventId ?? searchParams.get('id');
+  const selectedId = searchParams.get('id');
 
   useEffect(() => {
     try {
@@ -102,13 +100,12 @@ export default function EventHistory() {
 
   const syncParams = useCallback(() => {
     const p = buildFilterParams();
-    // Omit ?id= when routeEventId is active so URLs never contradict (/reports/evt-a?id=evt-b).
-    if (!routeEventId && selectedId) p.id = selectedId;
+    if (selectedId) p.id = selectedId;
     const nextSearch = new URLSearchParams(p).toString();
     if (nextSearch !== searchParams.toString()) {
       setSearchParams(p, { replace: true });
     }
-  }, [buildFilterParams, routeEventId, selectedId, searchParams, setSearchParams]);
+  }, [buildFilterParams, selectedId, searchParams, setSearchParams]);
 
   useEffect(syncParams, [syncParams]);
 
@@ -117,23 +114,14 @@ export default function EventHistory() {
       window.dispatchEvent(new CustomEvent('darwin:collapseSidebar'));
     }
     const p = buildFilterParams();
-    if (routeEventId) {
-      const nextSearch = new URLSearchParams(p).toString();
-      navigate(
-        { pathname: `/reports/${encodeURIComponent(id)}`, search: nextSearch ? `?${nextSearch}` : '' },
-        { replace: true },
-      );
-      return;
-    }
     p.id = id;
     setSearchParams(p, { replace: true });
-  }, [selectedId, buildFilterParams, routeEventId, navigate, setSearchParams]);
+  }, [selectedId, buildFilterParams, setSearchParams]);
 
   const onClose = useCallback(() => {
     window.dispatchEvent(new CustomEvent('darwin:expandSidebar'));
-    const nextSearch = new URLSearchParams(buildFilterParams()).toString();
-    navigate({ pathname: '/reports', search: nextSearch ? `?${nextSearch}` : '' }, { replace: true });
-  }, [buildFilterParams, navigate]);
+    setSearchParams(buildFilterParams(), { replace: true });
+  }, [buildFilterParams, setSearchParams]);
 
   const {
     data: selectedReport,
@@ -186,7 +174,7 @@ export default function EventHistory() {
 
             {/* Report detail -- full width, full remaining height */}
             <div className="flex-1 flex flex-col overflow-hidden">
-              {reportError ? (
+              {reportError && !selectedReport ? (
                 <div className="p-6">
                   <ErrorState
                     message="Failed to load report."
@@ -199,6 +187,18 @@ export default function EventHistory() {
                 </div>
               ) : (
                 <>
+                  {reportError && (
+                    <div role="alert" className="mx-6 mt-4 flex items-center justify-between gap-2 rounded-lg border border-red-500/40 bg-red-950/30 px-3 py-2 text-xs text-red-200">
+                      <span>Failed to refresh report. Showing last loaded report.</span>
+                      <button
+                        type="button"
+                        onClick={() => void refetchReport()}
+                        className="text-red-100 underline hover:text-white cursor-pointer"
+                      >
+                        Retry
+                      </button>
+                    </div>
+                  )}
                   <ReportContent report={selectedReport} />
                   <ReportToolbar markdown={selectedReport.markdown} eventId={selectedReport.event_id} />
                 </>
@@ -209,11 +209,23 @@ export default function EventHistory() {
           <>
             {/* Expanded: full table or grid */}
             <div className="flex-1 flex flex-col overflow-hidden">
+              {isError && data && (
+                <div role="alert" className="mx-4 mt-4 flex items-center justify-between gap-2 rounded-lg border border-red-500/40 bg-red-950/30 px-3 py-2 text-xs text-red-200">
+                  <span>Failed to refresh events. Showing last loaded results.</span>
+                  <button
+                    type="button"
+                    onClick={() => void refetch()}
+                    className="text-red-100 underline hover:text-white cursor-pointer"
+                  >
+                    Retry
+                  </button>
+                </div>
+              )}
               {isLoading ? (
                 <div className="p-4">
                   <LoadingSkeleton rows={6} heightClass="h-12" label="Loading events…" />
                 </div>
-              ) : isError ? (
+              ) : isError && !data ? (
                 <div className="p-4">
                   <ErrorState
                     message="Failed to load events."

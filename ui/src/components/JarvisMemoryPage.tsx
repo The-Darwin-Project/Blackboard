@@ -159,8 +159,10 @@ export default function JarvisMemoryPage() {
     }
   }, [queryClient]));
 
-  const isLoading = reportsLoading || proposalsLoading;
-  const hasError = reportsError || proposalsError;
+  const reportsRelevant = filter !== 'proposals';
+  const proposalsRelevant = filter !== 'handoff';
+  const showReportsLoading = reportsRelevant && reportsLoading && !reports;
+  const showProposalsLoading = proposalsRelevant && proposalsLoading && !proposals;
   const reportCount = reports?.length ?? 0;
   const proposalCount = proposals?.length ?? 0;
   const totalCount = reportCount + proposalCount;
@@ -176,13 +178,41 @@ export default function JarvisMemoryPage() {
     | { type: 'proposal'; ts: number; data: EnhancementProposal };
 
   const timeline: TimelineEntry[] = [];
-  if (filter !== 'proposals' && reports) {
+  if (reportsRelevant && reports) {
     for (const r of reports) timeline.push({ type: 'handoff', ts: r.timestamp, data: r });
   }
-  if (filter !== 'handoff' && proposals) {
+  if (proposalsRelevant && proposals) {
     for (const p of proposals) timeline.push({ type: 'proposal', ts: p.timestamp, data: p });
   }
   timeline.sort((a, b) => b.ts - a.ts);
+
+  const reportsBlockingError = reportsRelevant && reportsError && !reports;
+  const proposalsBlockingError = proposalsRelevant && proposalsError && !proposals;
+  const fullBlockingError = (reportsRelevant && proposalsRelevant)
+    ? (reportsBlockingError && proposalsBlockingError)
+    : (reportsBlockingError || proposalsBlockingError);
+
+  const errorBanners: Array<{ key: string; message: string; onRetry: () => void }> = [];
+  if (!fullBlockingError && reportsRelevant && reportsError) {
+    errorBanners.push({
+      key: 'handoff',
+      message: reports
+        ? 'Failed to refresh handoff reports. Showing last loaded entries.'
+        : 'Failed to load handoff reports.',
+      onRetry: () => void refetchReports(),
+    });
+  }
+  if (!fullBlockingError && proposalsRelevant && proposalsError) {
+    errorBanners.push({
+      key: 'proposals',
+      message: proposals
+        ? 'Failed to refresh proposals. Showing last loaded entries.'
+        : 'Failed to load proposals.',
+      onRetry: () => void refetchProposals(),
+    });
+  }
+
+  const isLoading = (showReportsLoading || showProposalsLoading) && timeline.length === 0 && errorBanners.length === 0;
 
   const errorDetail = reportsErrObj instanceof Error
     ? reportsErrObj.message
@@ -219,30 +249,48 @@ export default function JarvisMemoryPage() {
       <TabPanel id={filter} idPrefix="jarvis-memory" className="flex-1 overflow-y-auto px-4 py-3 space-y-3">
         {isLoading ? (
           <LoadingSkeleton rows={4} label="Loading JARVIS memory…" />
-        ) : hasError ? (
+        ) : fullBlockingError ? (
           <ErrorState
             message="Failed to load JARVIS memory."
             detail={errorDetail}
             onRetry={() => {
-              if (reportsError) refetchReports();
-              if (proposalsError) refetchProposals();
+              if (reportsRelevant && reportsError) refetchReports();
+              if (proposalsRelevant && proposalsError) refetchProposals();
             }}
           />
-        ) : timeline.length === 0 ? (
-          <EmptyState
-            message="No JARVIS memory entries yet. Handoff reports appear after JARVIS session rotations; proposals appear when JARVIS identifies feature gaps."
-            isFiltered={filter !== 'all' && totalCount > 0}
-            filterHint={`No ${filter === 'handoff' ? 'handoff reports' : 'proposals'} recorded yet.`}
-            onClearFilter={() => setFilter('all')}
-          />
         ) : (
-          timeline.map((entry, i) => (
-            <div key={`${entry.type}-${entry.ts}-${i}`}>
-              {entry.type === 'handoff'
-                ? <HandoffCard report={entry.data as HandoffReport} />
-                : <ProposalCard proposal={entry.data as EnhancementProposal} onDismiss={handleRequestDismiss} busy={dismissMutation.isPending} />}
-            </div>
-          ))
+          <>
+            {errorBanners.map((b) => (
+              <div key={b.key} role="alert" className="flex items-center justify-between gap-2 rounded-lg border border-red-500/40 bg-red-950/30 px-3 py-2 text-xs text-red-200">
+                <span>{b.message}</span>
+                <button
+                  type="button"
+                  onClick={b.onRetry}
+                  className="text-red-100 underline hover:text-white cursor-pointer"
+                >
+                  Retry
+                </button>
+              </div>
+            ))}
+            {timeline.length === 0 ? (
+              errorBanners.length === 0 && (
+                <EmptyState
+                  message="No JARVIS memory entries yet. Handoff reports appear after JARVIS session rotations; proposals appear when JARVIS identifies feature gaps."
+                  isFiltered={filter !== 'all' && totalCount > 0}
+                  filterHint={`No ${filter === 'handoff' ? 'handoff reports' : 'proposals'} recorded yet.`}
+                  onClearFilter={() => setFilter('all')}
+                />
+              )
+            ) : (
+              timeline.map((entry, i) => (
+                <div key={`${entry.type}-${entry.ts}-${i}`}>
+                  {entry.type === 'handoff'
+                    ? <HandoffCard report={entry.data as HandoffReport} />
+                    : <ProposalCard proposal={entry.data as EnhancementProposal} onDismiss={handleRequestDismiss} busy={dismissMutation.isPending} />}
+                </div>
+              ))
+            )}
+          </>
         )}
       </TabPanel>
 

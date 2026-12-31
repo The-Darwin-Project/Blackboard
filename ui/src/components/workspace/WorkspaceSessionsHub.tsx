@@ -231,7 +231,7 @@ export default function WorkspaceSessionsHub({
     setCtxMenu({
       x: e.clientX,
       y: e.clientY,
-      items: eventMenuItems(evt, handleSelect, invalidateAll, undefined, (id) => {
+      items: eventMenuItems(evt, handleSelect, (id) => {
         setCloseError(null);
         setCloseEventId(id);
       }),

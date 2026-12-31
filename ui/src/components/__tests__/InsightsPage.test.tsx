@@ -113,6 +113,18 @@ describe('InsightsPage', () => {
     expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
   });
 
+  it('blocks synchronous double-submit on bulk delete confirm', () => {
+    render(<InsightsPage />);
+    fireEvent.click(screen.getByLabelText('Select api_latency'));
+    fireEvent.click(screen.getByRole('button', { name: 'Delete (1)' }));
+    const dialogButtons = screen.getAllByRole('button', { name: 'Delete (1)' });
+    const confirmBtn = dialogButtons[dialogButtons.length - 1];
+    fireEvent.click(confirmBtn);
+    fireEvent.click(confirmBtn);
+
+    expect(mockBulkDeleteMutate).toHaveBeenCalledTimes(1);
+  });
+
   it('guards Cancel and Escape while bulk delete is pending', () => {
     mockBulkState.isPending = true;
     render(<InsightsPage />);

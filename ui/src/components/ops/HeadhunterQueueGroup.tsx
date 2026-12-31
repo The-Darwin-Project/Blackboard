@@ -54,6 +54,7 @@ export interface HeadhunterQueueGroupProps {
   isError: boolean;
   forceCollapsed: boolean;
   activeCtxKey: string | number | null;
+  disableMutating?: boolean;
   onOpenContextMenu: (menu: { x: number; y: number; items: ContextMenuItem[]; hhTargetKey: string | number }) => void;
   onClearContextMenu: () => void;
 }
@@ -63,6 +64,7 @@ export default function HeadhunterQueueGroup({
   isError,
   forceCollapsed,
   activeCtxKey,
+  disableMutating = false,
   onOpenContextMenu,
   onClearContextMenu,
 }: HeadhunterQueueGroupProps) {
@@ -144,10 +146,10 @@ export default function HeadhunterQueueGroup({
   });
 
   const hhMenuHandlers: HeadhunterMenuHandlers = {
-    promote: (payload: HeadhunterItemActionTarget) => hhItemAction.mutate({ action: 'promote', payload }),
-    dismiss: (payload: HeadhunterItemActionTarget) => hhItemAction.mutate({ action: 'dismiss', payload }),
-    requeue: (payload: HeadhunterItemActionTarget) => hhItemAction.mutate({ action: 'requeue', payload }),
-    disabled: hhItemAction.isPending,
+    promote: (payload: HeadhunterItemActionTarget) => { if (!disableMutating) hhItemAction.mutate({ action: 'promote', payload }); },
+    dismiss: (payload: HeadhunterItemActionTarget) => { if (!disableMutating) hhItemAction.mutate({ action: 'dismiss', payload }); },
+    requeue: (payload: HeadhunterItemActionTarget) => { if (!disableMutating) hhItemAction.mutate({ action: 'requeue', payload }); },
+    disabled: disableMutating || hhItemAction.isPending,
   };
 
   return (
@@ -226,9 +228,9 @@ export default function HeadhunterQueueGroup({
                 </span>
                 <button
                   type="button"
-                  onClick={() => resetHhBreaker.mutate(plat)}
-                  disabled={resetHhBreaker.isPending}
-                  className="px-1.5 py-0.5 rounded bg-bg-tertiary hover:bg-bg-primary text-text-secondary text-[10px]"
+                  onClick={() => { if (!disableMutating) resetHhBreaker.mutate(plat); }}
+                  disabled={disableMutating || resetHhBreaker.isPending}
+                  className="px-1.5 py-0.5 rounded bg-bg-tertiary hover:bg-bg-primary text-text-secondary text-[10px] disabled:opacity-40 disabled:cursor-not-allowed"
                 >
                   Reset
                 </button>
@@ -238,9 +240,9 @@ export default function HeadhunterQueueGroup({
           <div className="flex justify-end">
             <button
               type="button"
-              onClick={() => triggerHhPoll.mutate()}
-              disabled={triggerHhPoll.isPending}
-              className="px-1.5 py-0.5 rounded bg-bg-tertiary hover:bg-bg-primary text-text-secondary text-[10px]"
+              onClick={() => { if (!disableMutating) triggerHhPoll.mutate(); }}
+              disabled={disableMutating || triggerHhPoll.isPending}
+              className="px-1.5 py-0.5 rounded bg-bg-tertiary hover:bg-bg-primary text-text-secondary text-[10px] disabled:opacity-40 disabled:cursor-not-allowed"
             >
               Poll Now
             </button>

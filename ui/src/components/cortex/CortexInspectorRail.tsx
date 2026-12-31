@@ -6,7 +6,7 @@
 import { memo, useContext, useEffect, useRef, useState, useSyncExternalStore, type FC, type KeyboardEvent, type RefObject } from 'react';
 import { Activity, ChevronLeft, ChevronRight, Layers, Search } from 'lucide-react';
 import { useResizablePanel } from '../../hooks/useResizablePanel';
-import { OverlayDepthContext, pushOverlayEscape } from '../../utils/overlayStack';
+import { OverlayDepthContext, getFocusableElements, isTopOverlay, pushOverlayEscape } from '../../utils/overlayStack';
 import Tabs, { TabPanel, type TabItem } from '../ui/Tabs';
 import CortexLiveFeed from './CortexLiveFeed';
 import EventDrillDown from './EventDrillDown';
@@ -124,7 +124,7 @@ const CortexInspectorRail: FC<CortexInspectorRailProps> = ({
   glowingIds,
 }) => {
   const depth = useContext(OverlayDepthContext);
-  const { size: width, isResizing, startResize, panelRef } = useResizablePanel<HTMLElement>({
+  const { size: width, maxSize, setSize, isResizing, startResize, panelRef } = useResizablePanel<HTMLElement>({
     direction: 'horizontal',
     anchor: 'right',
     defaultSize: 384,
@@ -135,8 +135,6 @@ const CortexInspectorRail: FC<CortexInspectorRailProps> = ({
     enabled: open,
   });
   const isOverlay = useIsNarrowContainer(panelRef);
-  const [kbdWidth, setKbdWidth] = useState<number | null>(null);
-  const clampedWidth = Math.min(MAX_RAIL_WIDTH, Math.max(MIN_RAIL_WIDTH, kbdWidth ?? width));
 
   const triggerRef = useRef<HTMLButtonElement>(null);
   const wasOverlayOpenRef = useRef(false);
@@ -160,16 +158,31 @@ const CortexInspectorRail: FC<CortexInspectorRailProps> = ({
 
   useEffect(() => {
     if (!open || !isOverlay) return;
-    return pushOverlayEscape(() => onToggleOpenRef.current(), depth + 0.5);
-  }, [open, isOverlay, depth]);
+    const panel = panelRef.current;
+    const popEscape = pushOverlayEscape(() => onToggleOpenRef.current(), depth + 0.5);
+    if (panel && isTopOverlay(popEscape.token) && !panel.contains(document.activeElement)) {
+      (triggerRef.current ?? getFocusableElements(panel)[0] ?? panel).focus();
+    }
+    const onTab = (e: globalThis.KeyboardEvent) => {
+      if (e.key !== 'Tab' || !panelRef.current || !isTopOverlay(popEscape.token)) return;
+      const nodes = getFocusableElements(panelRef.current);
+      if (nodes.length === 0) { e.preventDefault(); panelRef.current.focus(); return; }
+      const [first, last, active] = [nodes[0], nodes[nodes.length - 1], document.activeElement];
+      if (e.shiftKey && (active === first || !panelRef.current.contains(active))) { e.preventDefault(); last.focus(); }
+      else if (!e.shiftKey && (active === last || !panelRef.current.contains(active))) { e.preventDefault(); first.focus(); }
+    };
+    window.addEventListener('keydown', onTab, true);
+    return () => {
+      popEscape();
+      window.removeEventListener('keydown', onTab, true);
+    };
+  }, [open, isOverlay, depth, panelRef]);
 
   const handleSeparatorKeyDown = (e: KeyboardEvent<HTMLDivElement>) => {
     if (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight') return;
     e.preventDefault();
     const delta = e.key === 'ArrowLeft' ? KBD_RESIZE_STEP : -KBD_RESIZE_STEP;
-    const next = Math.min(MAX_RAIL_WIDTH, Math.max(MIN_RAIL_WIDTH, Math.round(clampedWidth + delta)));
-    setKbdWidth(next);
-    try { localStorage.setItem(RAIL_STORAGE_KEY, String(next)); } catch { /* quota */ }
+    setSize(Math.round(width + delta));
   };
 
   const asideClass = open
@@ -194,7 +207,7 @@ const CortexInspectorRail: FC<CortexInspectorRailProps> = ({
         aria-modal={open && isOverlay ? true : undefined}
         aria-label={open && isOverlay ? 'Cortex Inspector Rail' : undefined}
         className={asideClass}
-        style={open ? { width: isOverlay ? 'min(384px, calc(100vw - 2rem))' : clampedWidth } : undefined}
+        style={open ? { width: isOverlay ? 'min(384px, calc(100vw - 2rem))' : width } : undefined}
       >
         {open && !isOverlay && (
           <div
@@ -203,9 +216,9 @@ const CortexInspectorRail: FC<CortexInspectorRailProps> = ({
             aria-orientation="vertical"
             aria-label="Resize Cortex inspector rail"
             aria-valuemin={MIN_RAIL_WIDTH}
-            aria-valuemax={MAX_RAIL_WIDTH}
-            aria-valuenow={Math.round(clampedWidth)}
-            onMouseDown={(e) => { setKbdWidth(null); startResize(e); }}
+            aria-valuemax={maxSize}
+            aria-valuenow={Math.round(width)}
+            onMouseDown={startResize}
             onKeyDown={handleSeparatorKeyDown}
             className={`absolute left-0 top-0 bottom-0 w-1.5 cursor-col-resize z-10 transition-colors focus:outline-none focus-visible:bg-accent/60 ${
               isResizing ? 'bg-accent/60' : 'hover:bg-accent/30'

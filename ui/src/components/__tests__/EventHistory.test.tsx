@@ -1,6 +1,6 @@
 // BlackBoard/ui/src/components/__tests__/EventHistory.test.tsx
 // @ai-rules:
-// 1. [Constraint]: Tests route/query sync (/reports/:eventId <-> /reports), error/Retry, scopedKey isolation, clearFilters, and storage/color guards.
+// 1. [Constraint]: Tests query-param sync (/reports?id=<id> <-> /reports), cached refetch error banners, scopedKey isolation, clearFilters, and storage/color guards.
 import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { MemoryRouter, Route, Routes, useLocation, useNavigate } from 'react-router-dom';
@@ -60,7 +60,7 @@ function LocationProbe() {
   return (
     <div>
       <div data-testid="location">{`${loc.pathname}${loc.search}`}</div>
-      <button type="button" onClick={() => navigate('/reports/evt-b')}>Go evt-b</button>
+      <button type="button" onClick={() => navigate('/reports?id=evt-b')}>Go evt-b</button>
       <button type="button" onClick={() => navigate('/reports')}>Go list</button>
     </div>
   );
@@ -74,7 +74,6 @@ function renderHistory(initialEntries: string[] = ['/reports'], qc?: QueryClient
         <LocationProbe />
         <Routes>
           <Route path="/reports" element={<EventHistory />} />
-          <Route path="/reports/:eventId" element={<EventHistory />} />
         </Routes>
       </MemoryRouter>
     </QueryClientProvider>,
@@ -104,28 +103,28 @@ describe('EventHistory', () => {
     vi.restoreAllMocks();
   });
 
-  it('syncs /reports/evt-a -> /reports/evt-b -> /reports without contradictory ?id=', async () => {
-    renderHistory(['/reports/evt-a?id=evt-stale&service=svc-evt-a']);
+  it('syncs /reports?id=evt-a -> /reports?id=evt-b -> /reports while preserving filters', async () => {
+    renderHistory(['/reports?id=evt-a&service=svc-evt-a']);
 
     await waitFor(() => {
       expect(screen.getByTestId('report-content').textContent).toContain('evt-a');
     });
-    expect(screen.getByTestId('location').textContent).toBe('/reports/evt-a?service=svc-evt-a');
+    expect(screen.getByTestId('location').textContent).toBe('/reports?service=svc-evt-a&id=evt-a');
 
-    // Selecting another card while routeEventId is active navigates to /reports/:id and omits ?id=.
+    // Selecting another card updates ?id= while preserving filter params.
     fireEvent.click(screen.getByRole('button', { name: /svc-evt-b/ }));
     await waitFor(() => {
       expect(screen.getByTestId('report-content').textContent).toContain('evt-b');
     });
-    expect(screen.getByTestId('location').textContent).toBe('/reports/evt-b?service=svc-evt-a');
+    expect(screen.getByTestId('location').textContent).toBe('/reports?service=svc-evt-a&id=evt-b');
 
-    // External route transition updates selected report without adding ?id=.
+    // External navigation updates selected report via ?id=.
     fireEvent.click(screen.getByRole('button', { name: 'Go evt-b' }));
     await waitFor(() => {
-      expect(screen.getByTestId('location').textContent).toBe('/reports/evt-b?service=svc-evt-a');
+      expect(screen.getByTestId('location').textContent).toBe('/reports?service=svc-evt-a&id=evt-b');
     });
 
-    // Closing detail navigates cleanly to /reports without ?id= or competing setSearchParams.
+    // Closing detail clears ?id= while preserving filter params.
     fireEvent.click(screen.getByRole('button', { name: 'Back to full list' }));
     await waitFor(() => {
       expect(screen.getByTestId('location').textContent).toBe('/reports?service=svc-evt-a');
@@ -137,6 +136,31 @@ describe('EventHistory', () => {
     await waitFor(() => {
       expect(screen.queryByTestId('report-content')).not.toBeInTheDocument();
     });
+  });
+
+  it('keeps cached report and list visible with non-blocking refresh banner on refetch error', async () => {
+    const { client } = renderHistory(['/reports?id=evt-a']);
+    await waitFor(() => {
+      expect(screen.getByTestId('report-content').textContent).toContain('evt-a');
+    });
+
+    mockGetReport.mockRejectedValueOnce(new Error('refetch down'));
+    await client.refetchQueries({ queryKey: ['report', 'evt-a', 'team:alpha'] });
+    await waitFor(() => {
+      expect(screen.getByRole('alert').textContent).toContain('Failed to refresh report.');
+    });
+    expect(screen.getByTestId('report-content').textContent).toContain('evt-a');
+
+    fireEvent.click(screen.getByRole('button', { name: 'Back to full list' }));
+    await waitFor(() => {
+      expect(within(screen.getByRole('table')).getByText('svc-evt-a')).toBeInTheDocument();
+    });
+    mockSearchReports.mockRejectedValueOnce(new Error('list refetch down'));
+    await client.refetchQueries({ predicate: (q) => q.queryKey[0] === 'reportSearch' });
+    await waitFor(() => {
+      expect(screen.getByRole('alert').textContent).toContain('Failed to refresh events.');
+    });
+    expect(within(screen.getByRole('table')).getByText('svc-evt-a')).toBeInTheDocument();
   });
 
   it('renders list error state with Retry and report detail error state with Retry', async () => {
@@ -169,7 +193,7 @@ describe('EventHistory', () => {
 
   it('isolates cached report and search queries via scopedKey when queryScopeKey changes', async () => {
     const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-    const { rerender } = renderHistory(['/reports/evt-a'], qc);
+    const { rerender } = renderHistory(['/reports?id=evt-a'], qc);
 
     await waitFor(() => {
       expect(mockGetReport).toHaveBeenCalledTimes(1);
@@ -178,11 +202,10 @@ describe('EventHistory', () => {
     mockUseWorkspaceScope.mockReturnValue({ queryScopeKey: 'team:beta' });
     rerender(
       <QueryClientProvider client={qc}>
-        <MemoryRouter initialEntries={['/reports/evt-a']}>
+        <MemoryRouter initialEntries={['/reports?id=evt-a']}>
           <LocationProbe />
           <Routes>
             <Route path="/reports" element={<EventHistory />} />
-            <Route path="/reports/:eventId" element={<EventHistory />} />
           </Routes>
         </MemoryRouter>
       </QueryClientProvider>,

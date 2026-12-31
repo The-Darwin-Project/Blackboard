@@ -43,7 +43,7 @@ _static_dir = Path(__file__).parent.parent.parent / "ui" / "dist"
 
 
 def _serve_spa():
-    """Serve SPA index.html so React Router can render the ReportsPage."""
+    """Serve SPA index.html so React Router can render EventHistory."""
     index = _static_dir / "index.html"
     if index.exists():
         return FileResponse(index, media_type="text/html")

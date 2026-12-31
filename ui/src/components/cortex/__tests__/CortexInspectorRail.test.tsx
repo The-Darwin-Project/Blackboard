@@ -1,6 +1,6 @@
 // BlackBoard/ui/src/components/cortex/__tests__/CortexInspectorRail.test.tsx
 // @ai-rules:
-// 1. [Constraint]: <= 100L; verifies narrow-viewport overlay dialog, Escape close, focus restore, and keyboard separator resize.
+// 1. [Constraint]: Verifies narrow-viewport overlay dialog, Escape close, focus trap, and keyboard/drag separator resize.
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { render, screen, fireEvent, cleanup } from '@testing-library/react';
 import CortexInspectorRail from '../CortexInspectorRail';
@@ -70,5 +70,86 @@ describe('CortexInspectorRail overlay & keyboard controls', () => {
     expect(sep.getAttribute('aria-valuenow')).toBe('536');
     fireEvent.keyDown(sep, { key: 'ArrowLeft' });
     expect(sep.getAttribute('aria-valuenow')).toBe('560');
+  });
+
+  it('caps keyboard resize at 45% viewport width below 1245px and reflects aria-valuemax', () => {
+    Object.defineProperty(window, 'innerWidth', { configurable: true, value: 1000 });
+    localStorage.setItem('darwin:cortexInspectorWidth', '440');
+    render(<CortexInspectorRail {...baseProps()} />);
+
+    const sep = screen.getByRole('separator', { name: /Resize Cortex inspector rail/i });
+    expect(sep.getAttribute('aria-valuemax')).toBe('450');
+    expect(sep.getAttribute('aria-valuenow')).toBe('440');
+
+    fireEvent.keyDown(sep, { key: 'ArrowLeft' });
+    expect(sep.getAttribute('aria-valuenow')).toBe('450');
+    expect(localStorage.getItem('darwin:cortexInspectorWidth')).toBe('450');
+    expect(screen.getByRole('complementary').style.width).toBe('450px');
+  });
+
+  it('does not snap back on mousedown after keyboard resize', () => {
+    Object.defineProperty(window, 'innerWidth', { configurable: true, value: 1440 });
+    render(<CortexInspectorRail {...baseProps()} />);
+
+    const sep = screen.getByRole('separator', { name: /Resize Cortex inspector rail/i });
+    expect(sep.getAttribute('aria-valuenow')).toBe('384');
+
+    fireEvent.keyDown(sep, { key: 'ArrowLeft' });
+    expect(sep.getAttribute('aria-valuenow')).toBe('408');
+
+    fireEvent.mouseDown(sep, { clientX: 1032 });
+    expect(sep.getAttribute('aria-valuenow')).toBe('408');
+    fireEvent.mouseUp(document);
+  });
+
+  it('preserves keyboard-resized width across collapse and expand', () => {
+    Object.defineProperty(window, 'innerWidth', { configurable: true, value: 1440 });
+    const { rerender } = render(<CortexInspectorRail {...baseProps({ open: true })} />);
+
+    const sep = screen.getByRole('separator', { name: /Resize Cortex inspector rail/i });
+    fireEvent.keyDown(sep, { key: 'ArrowLeft' });
+    fireEvent.keyDown(sep, { key: 'ArrowLeft' });
+    expect(sep.getAttribute('aria-valuenow')).toBe('432');
+    expect(localStorage.getItem('darwin:cortexInspectorWidth')).toBe('432');
+
+    rerender(<CortexInspectorRail {...baseProps({ open: false })} />);
+    expect(screen.queryByRole('separator', { name: /Resize Cortex inspector rail/i })).toBeNull();
+
+    rerender(<CortexInspectorRail {...baseProps({ open: true })} />);
+    expect(screen.getByRole('separator', { name: /Resize Cortex inspector rail/i }).getAttribute('aria-valuenow')).toBe('432');
+    expect(screen.getByRole('complementary').style.width).toBe('432px');
+    expect(localStorage.getItem('darwin:cortexInspectorWidth')).toBe('432');
+  });
+
+  it('moves focus inside overlay on open and traps Tab / Shift+Tab', () => {
+    Object.defineProperty(window, 'innerWidth', { configurable: true, value: 800 });
+    const { rerender } = render(
+      <div>
+        <button type="button">Outside trigger</button>
+        <CortexInspectorRail {...baseProps({ open: false })} />
+      </div>,
+    );
+    screen.getByRole('button', { name: 'Outside trigger' }).focus();
+
+    rerender(
+      <div>
+        <button type="button">Outside trigger</button>
+        <CortexInspectorRail {...baseProps({ open: true })} />
+      </div>,
+    );
+
+    const dialog = screen.getByRole('dialog');
+    const closeBtn = screen.getByRole('button', { name: /Collapse Cortex rail/i });
+    expect(dialog.contains(closeBtn)).toBe(true);
+    expect(document.activeElement).toBe(closeBtn);
+
+    const tabpanel = screen.getByRole('tabpanel');
+    tabpanel.focus();
+    fireEvent.keyDown(window, { key: 'Tab' });
+    expect(document.activeElement).toBe(closeBtn);
+
+    closeBtn.focus();
+    fireEvent.keyDown(window, { key: 'Tab', shiftKey: true });
+    expect(document.activeElement).toBe(tabpanel);
   });
 });

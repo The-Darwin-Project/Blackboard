@@ -110,46 +110,60 @@ export default function ShiftsPage() {
       {/* Calendar Grid */}
       {isLoading ? (
         <LoadingSkeleton rows={2} heightClass="h-24" label="Loading shifts…" />
-      ) : isError ? (
+      ) : isError && !shifts ? (
         <ErrorState message="Failed to load shifts." onRetry={() => void refetch()} />
       ) : (
-        <div className="overflow-x-auto">
-          <div className="min-w-[640px]">
-            {/* Day headers */}
-            <div className="grid grid-cols-7 gap-2 mb-1">
-              {weekDates.map((d, i) => (
-                <div key={i} className="text-center">
-                  <div className="text-[10px] text-text-muted">{dayNames[i]}</div>
-                  <div className={`text-xs font-medium ${d.toISOString().slice(0, 10) === todayStr ? 'text-accent' : 'text-text-secondary'}`}>
-                    {d.getUTCDate()}
-                  </div>
-                </div>
-              ))}
+        <div className="space-y-3">
+          {isError && shifts && (
+            <div role="alert" className="flex items-center justify-between gap-2 rounded-lg border border-red-500/40 bg-red-950/30 px-3 py-2 text-xs text-red-200">
+              <span>Failed to refresh shifts. Showing last loaded calendar.</span>
+              <button
+                type="button"
+                onClick={() => void refetch()}
+                className="text-red-100 underline hover:text-white cursor-pointer"
+              >
+                Retry
+              </button>
             </div>
-            {/* Morning row */}
-            <div className="grid grid-cols-7 gap-2 mb-2">
-              {weekDates.map((d) => {
-                const dateStr = d.toISOString().slice(0, 10);
-                const shift = shiftMap[`${dateStr}:morning`];
-                return <ShiftCard key={`m-${dateStr}`} dateStr={dateStr} window="morning" shift={shift}
-                  onClick={() => setSelectedShift({ date: dateStr, window: 'morning' })}
-                  isSelected={selectedShift?.date === dateStr && selectedShift?.window === 'morning'} />;
-              })}
-            </div>
-            {/* Evening row */}
-            <div className="grid grid-cols-7 gap-2">
-              {weekDates.map((d) => {
-                const dateStr = d.toISOString().slice(0, 10);
-                const shift = shiftMap[`${dateStr}:evening`];
-                return <ShiftCard key={`e-${dateStr}`} dateStr={dateStr} window="evening" shift={shift}
-                  onClick={() => setSelectedShift({ date: dateStr, window: 'evening' })}
-                  isSelected={selectedShift?.date === dateStr && selectedShift?.window === 'evening'} />;
-              })}
-            </div>
-          </div>
-          {(shifts?.length ?? 0) === 0 && (
-            <EmptyState message="No shift reports recorded for this week." className="mt-3" />
           )}
+          <div className="overflow-x-auto">
+            <div className="min-w-[640px]">
+              {/* Day headers */}
+              <div className="grid grid-cols-7 gap-2 mb-1">
+                {weekDates.map((d, i) => (
+                  <div key={i} className="text-center">
+                    <div className="text-[10px] text-text-muted">{dayNames[i]}</div>
+                    <div className={`text-xs font-medium ${d.toISOString().slice(0, 10) === todayStr ? 'text-accent' : 'text-text-secondary'}`}>
+                      {d.getUTCDate()}
+                    </div>
+                  </div>
+                ))}
+              </div>
+              {/* Morning row */}
+              <div className="grid grid-cols-7 gap-2 mb-2">
+                {weekDates.map((d) => {
+                  const dateStr = d.toISOString().slice(0, 10);
+                  const shift = shiftMap[`${dateStr}:morning`];
+                  return <ShiftCard key={`m-${dateStr}`} dateStr={dateStr} window="morning" shift={shift}
+                    onClick={() => setSelectedShift({ date: dateStr, window: 'morning' })}
+                    isSelected={selectedShift?.date === dateStr && selectedShift?.window === 'morning'} />;
+                })}
+              </div>
+              {/* Evening row */}
+              <div className="grid grid-cols-7 gap-2">
+                {weekDates.map((d) => {
+                  const dateStr = d.toISOString().slice(0, 10);
+                  const shift = shiftMap[`${dateStr}:evening`];
+                  return <ShiftCard key={`e-${dateStr}`} dateStr={dateStr} window="evening" shift={shift}
+                    onClick={() => setSelectedShift({ date: dateStr, window: 'evening' })}
+                    isSelected={selectedShift?.date === dateStr && selectedShift?.window === 'evening'} />;
+                })}
+              </div>
+            </div>
+            {(shifts?.length ?? 0) === 0 && (
+              <EmptyState message="No shift reports recorded for this week." className="mt-3" />
+            )}
+          </div>
         </div>
       )}
 

@@ -4,7 +4,7 @@
 //    T-14b (?tab= URL sync), and T-14c (View in Cortex card deep-links with stopPropagation).
 // 2. [Constraint]: testSetup.ts only provides toBeInTheDocument/toBeDisabled/toHaveValue -- use
 //    getAttribute('href') rather than toHaveAttribute. Always clear localStorage in beforeEach/afterEach.
-import { render, screen, fireEvent, waitFor } from '@testing-library/react';
+import { render, screen, fireEvent, waitFor, act } from '@testing-library/react';
 import { MemoryRouter, Routes, Route, useLocation } from 'react-router-dom';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
@@ -367,9 +367,8 @@ describe('MemoryPage Navigation Bridge & Card Deep-Links (T-14a / T-14b / T-14c)
   });
 
   describe('Delete dialogs & create error reset guards', () => {
-    it('LessonsView: Cancel resets error, busy Cancel is ignored, create Cancel calls reset', () => {
+    it('LessonsView: Cancel resets failed delete error, busy Cancel is ignored, create Cancel calls reset', () => {
       const qc = createQueryClient();
-      deleteLessonMock.isError = true;
       createLessonMock.isError = true;
       const { rerender } = render(
         <QueryClientProvider client={qc}><MemoryRouter><LessonsView /></MemoryRouter></QueryClientProvider>,
@@ -381,10 +380,15 @@ describe('MemoryPage Navigation Bridge & Card Deep-Links (T-14a / T-14b / T-14c)
       expect(createLessonMock.reset).toHaveBeenCalledTimes(1);
 
       fireEvent.click(screen.getByRole('button', { name: /Delete lesson/i }));
+      deleteLessonMock.reset.mockClear();
+      deleteLessonMock.isError = true;
+      rerender(<QueryClientProvider client={qc}><MemoryRouter><LessonsView /></MemoryRouter></QueryClientProvider>);
+      expect(screen.getByRole('alert').textContent).toMatch(/Failed to delete lesson/i);
       fireEvent.click(screen.getByRole('button', { name: 'Cancel' }));
-      expect(deleteLessonMock.reset).toHaveBeenCalled();
+      expect(deleteLessonMock.reset).toHaveBeenCalledTimes(1);
       expect(screen.queryByRole('dialog')).toBeNull();
 
+      deleteLessonMock.isError = false;
       deleteLessonMock.isPending = true;
       rerender(<QueryClientProvider client={qc}><MemoryRouter><LessonsView /></MemoryRouter></QueryClientProvider>);
       fireEvent.click(screen.getByRole('button', { name: /Delete lesson/i }));
@@ -392,16 +396,34 @@ describe('MemoryPage Navigation Bridge & Card Deep-Links (T-14a / T-14b / T-14c)
       expect(screen.getByRole('dialog')).toBeTruthy();
     });
 
-    it('LessonsView & KnowledgeView: confirm guards double-click and clears on matching onSuccess', () => {
+    it('LessonsView & KnowledgeView: confirm guards double-click and clears only on matching onSuccess', () => {
       const qc = createQueryClient();
+      activeLessons = [
+        mockLessons[0],
+        {
+          id: 'les-uuid-100',
+          payload: { ...mockLessons[0].payload, lesson_id: 'les-uuid-100', title: 'Second lesson item' },
+        },
+      ];
       const { unmount } = render(
         <QueryClientProvider client={qc}><MemoryRouter><LessonsView /></MemoryRouter></QueryClientProvider>,
       );
-      fireEvent.click(screen.getByRole('button', { name: /Delete lesson/i }));
+      fireEvent.click(screen.getByRole('button', { name: /Delete lesson Check cluster DNS/i }));
       const lConfirm = screen.getByRole('button', { name: 'Delete' });
       fireEvent.click(lConfirm);
       fireEvent.click(lConfirm);
       expect(deleteLessonMock.mutate).toHaveBeenCalledTimes(1);
+      const firstLessonOpts = deleteLessonMock.mutate.mock.calls[0][1] as { onSuccess: () => void; onSettled: () => void };
+      act(() => {
+        firstLessonOpts.onSuccess();
+        firstLessonOpts.onSettled();
+      });
+      expect(screen.queryByRole('dialog')).toBeNull();
+
+      fireEvent.click(screen.getByRole('button', { name: /Delete lesson Second lesson item/i }));
+      expect(screen.getByRole('dialog')).toBeTruthy();
+      act(() => { firstLessonOpts.onSuccess(); });
+      expect(screen.getByRole('dialog')).toBeTruthy();
       unmount();
 
       render(<QueryClientProvider client={qc}><MemoryRouter><KnowledgeView /></MemoryRouter></QueryClientProvider>);
@@ -410,6 +432,12 @@ describe('MemoryPage Navigation Bridge & Card Deep-Links (T-14a / T-14b / T-14c)
       fireEvent.click(kConfirm);
       fireEvent.click(kConfirm);
       expect(deleteKnowledgeMock.mutate).toHaveBeenCalledTimes(1);
+      const factOpts = deleteKnowledgeMock.mutate.mock.calls[0][1] as { onSuccess: () => void; onSettled: () => void };
+      act(() => {
+        factOpts.onSuccess();
+        factOpts.onSettled();
+      });
+      expect(screen.queryByRole('dialog')).toBeNull();
     });
   });
 });

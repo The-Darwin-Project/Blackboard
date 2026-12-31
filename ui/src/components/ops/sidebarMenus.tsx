@@ -86,8 +86,6 @@ export function agentMenuItems(
 export function eventMenuItems(
   evt: { id: string; status: string; source: string; subject_type?: string; evidence?: unknown; approval_requested_sha?: string | null; pending_approval?: PendingApproval | null },
   selectEvent: (id: string) => void,
-  _onClosed?: () => void,
-  _onError?: (err: unknown) => void,
   onRequestClose?: (eventId: string) => void,
   options?: { disableMutating?: boolean },
 ): ContextMenuItem[] {
@@ -202,15 +200,15 @@ export function hhMenuItems(todo: HeadhunterTodo, handlers?: HeadhunterMenuHandl
     items.push({ id: 'sep2', label: '', icon: null, separator: true, onClick: () => {} });
     if (handlers.promote) {
       const fn = handlers.promote;
-      items.push({ id: 'promote', label: 'Promote', icon: <ArrowUpCircle size={18} />, color: '#22c55e', disabled, onClick: () => fn(target) });
+      items.push({ id: 'promote', label: 'Promote', icon: <ArrowUpCircle size={18} />, color: '#22c55e', disabled, onClick: () => { if (!disabled) fn(target); } });
     }
     if (handlers.requeue) {
       const fn = handlers.requeue;
-      items.push({ id: 'requeue', label: 'Requeue', icon: <RotateCcw size={18} />, color: '#6366f1', disabled, onClick: () => fn(target) });
+      items.push({ id: 'requeue', label: 'Requeue', icon: <RotateCcw size={18} />, color: '#6366f1', disabled, onClick: () => { if (!disabled) fn(target); } });
     }
     if (handlers.dismiss) {
       const fn = handlers.dismiss;
-      items.push({ id: 'dismiss', label: 'Dismiss', icon: <XCircle size={18} />, danger: true, disabled, onClick: () => fn(target) });
+      items.push({ id: 'dismiss', label: 'Dismiss', icon: <XCircle size={18} />, danger: true, disabled, onClick: () => { if (!disabled) fn(target); } });
     }
   }
 

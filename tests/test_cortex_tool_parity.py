@@ -14,22 +14,32 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 CORTEX_CONSTANTS = REPO_ROOT / "ui" / "src" / "components" / "cortex" / "cortex-constants.ts"
 
 
+_TS_COMMENT_RE = re.compile(
+    r"""('(?:\\.|[^'\\])*'|"(?:\\.|[^"\\])*"|`(?:\\.|[^`\\])*`)|//[^\n]*|/\*[\s\S]*?\*/"""
+)
+
+
+def _strip_ts_comments(ts_source: str) -> str:
+    return _TS_COMMENT_RE.sub(lambda m: m.group(1) if m.group(1) is not None else " ", ts_source)
+
+
 def _extract_tool_groups(ts_source: str) -> list[str]:
+    cleaned = _strip_ts_comments(ts_source)
     marker = "export const TOOL_GROUPS"
-    start = ts_source.index(marker)
-    brace_open = ts_source.index("{", start)
+    start = cleaned.index(marker)
+    brace_open = cleaned.index("{", start)
     depth = 0
     brace_close = -1
-    for idx in range(brace_open, len(ts_source)):
-        if ts_source[idx] == "{":
+    for idx in range(brace_open, len(cleaned)):
+        if cleaned[idx] == "{":
             depth += 1
-        elif ts_source[idx] == "}":
+        elif cleaned[idx] == "}":
             depth -= 1
             if depth == 0:
                 brace_close = idx
                 break
     assert brace_close != -1, "Unterminated TOOL_GROUPS object in cortex-constants.ts"
-    block = ts_source[brace_open + 1 : brace_close]
+    block = cleaned[brace_open + 1 : brace_close]
     tools: list[str] = []
     for array_match in re.finditer(r"\[([^\]]*)\]", block):
         tools.extend(re.findall(r"'([^']+)'", array_match.group(1)))
@@ -51,3 +61,17 @@ def test_cortex_tool_groups_match_brain_tool_schemas():
     assert not missing and not extra, (
         f"TOOL_GROUPS out of sync with BRAIN_TOOL_SCHEMAS (missing={sorted(missing)}, extra={sorted(extra)})"
     )
+
+
+def test_extract_tool_groups_ignores_comments():
+    sample = """
+    // export const TOOL_GROUPS = { bad: ['nope'] };
+    export const TOOL_GROUPS = {
+      groupA: [
+        'real_tool',
+        // 'line_commented_tool',
+        /* 'block_commented_tool', */
+      ],
+    };
+    """
+    assert _extract_tool_groups(sample) == ["real_tool"]

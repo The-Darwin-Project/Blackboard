@@ -42,30 +42,27 @@ function renderPage() {
 describe('JarvisMemoryPage', () => {
   beforeEach(() => {
     localStorage.clear();
-    mockGetHandoffs.mockReset();
-    mockGetProposals.mockReset();
-    mockDismissProposals.mockReset();
+    mockGetHandoffs.mockReset(); mockGetProposals.mockReset(); mockDismissProposals.mockReset();
   });
+  afterEach(() => { cleanup(); localStorage.clear(); vi.clearAllMocks(); });
 
-  afterEach(() => {
-    cleanup();
-    localStorage.clear();
-    vi.clearAllMocks();
-  });
-
-  it('renders error state on query failure and retries successfully with scoped query keys', async () => {
+  it('isolates failing source from healthy source and preserves cached data on refetch error', async () => {
     mockGetHandoffs.mockRejectedValueOnce(new Error('handoff down'));
     mockGetProposals.mockResolvedValue([PROPOSAL]);
     const { qc } = renderPage();
-
-    await screen.findByText(/Failed to load JARVIS memory/i);
-    mockGetHandoffs.mockResolvedValueOnce([]);
-    fireEvent.click(screen.getByRole('button', { name: /Retry/i }));
-
     await screen.findByText('Improve retry guidance');
+    expect(screen.getByRole('alert').textContent).toContain('Failed to load handoff reports.');
+    mockGetHandoffs.mockResolvedValueOnce([{ timestamp: 1700000200, report: 'Recovered handoff' }]);
+    fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
+    await screen.findByText('Recovered handoff');
+    expect(screen.getByText('Improve retry guidance')).toBeTruthy();
     const keys = qc.getQueryCache().getAll().map(q => q.queryKey);
     expect(keys).toContainEqual(['jarvis-handoff-reports', 'team:alpha']);
     expect(keys).toContainEqual(['jarvis-proposals', 'team:alpha']);
+    mockGetHandoffs.mockRejectedValueOnce(new Error('refetch down'));
+    await qc.refetchQueries({ queryKey: ['jarvis-handoff-reports', 'team:alpha'] });
+    await waitFor(() => expect(screen.getByRole('alert').textContent).toContain('Failed to refresh handoff reports.'));
+    expect(screen.getByText('Recovered handoff')).toBeTruthy();
   });
 
   it('handles duplicate-timestamp entries safely and guards dismiss Cancel/Confirm', async () => {

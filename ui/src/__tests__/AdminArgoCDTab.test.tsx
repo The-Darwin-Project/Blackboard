@@ -663,4 +663,44 @@ describe('AdminArgoCDTab platform admin CRUD, test connection & G1 secret pointe
     resolveTest?.(jsonResp({ ok: true, latency_ms: 9, app_count: 1, error: null }));
     await waitFor(() => expect(screen.getByRole('status').textContent).toMatch(/cnv-eng-gitops: OK/i));
   });
+
+  it('shows inline error inside delete ConfirmDialog when another save is in progress', async () => {
+    let resolvePatch: ((v: Response) => void) | undefined;
+    const fetchMock = stubAdminFetch(platformAdminMe, (url, opts) => {
+      if (url === '/api/admin/argocd-instances/openshift-gitops' && opts?.method === 'PATCH') {
+        return new Promise<Response>(res => { resolvePatch = res; });
+      }
+      if (url === '/api/admin/argocd-instances/cnv-eng-gitops' && opts?.method === 'DELETE') {
+        return jsonResp({ status: 'deleted', deleted: 'cnv-eng-gitops' });
+      }
+      return jsonResp(SAMPLE_INSTANCES);
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    await openArgoCDTab();
+    await waitFor(() => expect(screen.getByText('openshift-gitops')).toBeTruthy());
+
+    fireEvent.click(screen.getByRole('button', { name: 'Edit openshift-gitops' }));
+    const form = document.querySelector('form') as HTMLFormElement;
+    expect(form).not.toBeNull();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Delete cnv-eng-gitops' }));
+    const dialog = await screen.findByRole('dialog');
+
+    fireEvent.click(within(form).getByRole('button', { name: /^save$/i }));
+    await waitFor(() => expect(resolvePatch).toBeDefined());
+
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Confirm Delete' }));
+    await waitFor(() => {
+      expect(within(dialog).getByRole('alert').textContent).toMatch(/in progress/i);
+    });
+    expect(screen.getByRole('dialog')).toBeTruthy();
+    const deleteCalls = fetchMock.mock.calls.filter(
+      ([u, o]) => String(u) === '/api/admin/argocd-instances/cnv-eng-gitops' && (o as RequestInit | undefined)?.method === 'DELETE',
+    );
+    expect(deleteCalls).toHaveLength(0);
+
+    resolvePatch?.(jsonResp(SAMPLE_INSTANCES[0]));
+    await waitFor(() => expect(document.body.contains(form)).toBe(false));
+  });
 });

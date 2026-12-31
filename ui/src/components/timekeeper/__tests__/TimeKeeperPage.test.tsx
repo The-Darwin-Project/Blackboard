@@ -67,7 +67,7 @@ describe('TimeKeeperPage', () => {
 
   it('renders loading skeleton and error Retry flow', () => {
     mockUseSchedules.mockReturnValueOnce({
-      data: [],
+      data: undefined,
       isLoading: true,
       isError: false,
       refetch: vi.fn(),
@@ -77,13 +77,28 @@ describe('TimeKeeperPage', () => {
 
     const refetch = vi.fn();
     mockUseSchedules.mockReturnValue({
-      data: [],
+      data: undefined,
       isLoading: false,
       isError: true,
       refetch,
     });
     rerender(<TimeKeeperPage />);
     expect(screen.getByRole('alert').textContent).toContain('Failed to load schedules.');
+    fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
+    expect(refetch).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps cached schedules visible with non-blocking refresh banner on background refetch error', () => {
+    const refetch = vi.fn();
+    mockUseSchedules.mockReturnValue({
+      data: [scheduleFixture],
+      isLoading: false,
+      isError: true,
+      refetch,
+    });
+    render(<TimeKeeperPage />);
+    expect(screen.getByText('Nightly Check')).toBeInTheDocument();
+    expect(screen.getByRole('alert').textContent).toContain('Failed to refresh schedules.');
     fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
     expect(refetch).toHaveBeenCalledTimes(1);
   });

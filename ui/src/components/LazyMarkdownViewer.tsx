@@ -44,6 +44,7 @@ function ViewerErrorAlert({ label, onRetry, onClose }: { label: string; onRetry:
     <div role="alert" style={{ zIndex: 1100 + depth * 20 }} className="fixed top-12 right-4 z-[1100] flex items-center gap-2 rounded-lg border border-rose-500/40 bg-rose-950/90 px-3 py-2 text-xs text-rose-200 shadow-lg">
       <span>{label}</span>
       <button type="button" onClick={onRetry} className="rounded border border-rose-400/40 px-1.5 py-0.5 hover:text-white transition-colors cursor-pointer">Retry</button>
+      <button type="button" onClick={() => window.location.reload()} className="rounded border border-rose-400/40 px-1.5 py-0.5 hover:text-white transition-colors cursor-pointer">Reload page</button>
       <button type="button" onClick={onClose} className="rounded border border-border bg-bg-tertiary px-1.5 py-0.5 text-text-secondary hover:text-text-primary transition-colors cursor-pointer">Close</button>
     </div>
   );
@@ -63,15 +64,22 @@ export default function LazyMarkdownViewer({
   errorLabel = 'Failed to load viewer.',
   loadingLabel = 'Loading viewer…',
 }: LazyMarkdownViewerProps) {
+  const docKey = String(resetKey ?? filename);
+  const [prevKey, setPrevKey] = useState(docKey);
   const [retryCount, setRetryCount] = useState(0);
   const [Viewer, setViewer] = useState<LazyExoticComponent<ViewerComponent>>(() => getLazyMarkdownViewer());
+  if (docKey !== prevKey) {
+    setPrevKey(docKey);
+    setViewer(() => getLazyMarkdownViewer());
+    setRetryCount((n) => n + 1);
+  }
   const handleRetry = () => {
     setViewer(() => getLazyMarkdownViewer());
     setRetryCount((n) => n + 1);
   };
   return (
     <ErrorBoundary
-      resetKey={`${String(resetKey ?? filename)}:${retryCount}`}
+      resetKey={`${docKey}:${retryCount}`}
       fallback={<ViewerErrorAlert label={errorLabel} onRetry={handleRetry} onClose={onClose} />}
     >
       <Suspense fallback={<ViewerLoadingPill label={loadingLabel} onClose={onClose} />}>

@@ -2,22 +2,20 @@
 // @ai-rules:
 // 1. [Constraint]: <= 100L; generic resize hook used by EventSidebar, EventChatPanel, ActivityPanel, ChatInput, CortexInspectorRail, Workspace*.
 // 2. [Constraint]: panelRef generic — consumers pass element type (HTMLDivElement, HTMLFormElement).
-// 3. [Pattern]: maxViewportRatio clamps effectiveMax on mount and resize (including below min so width never overflows viewport).
+// 3. [Pattern]: maxViewportRatio clamps effectiveMax; rawSize stays in [min, max] and persists only on explicit drag/setSize.
 import { useState, useEffect, useCallback, useRef, type RefObject } from 'react';
 
 export interface UseResizablePanelOptions {
   direction: 'horizontal' | 'vertical';
   anchor?: 'left' | 'right';
-  min: number;
-  max: number;
-  defaultSize: number;
-  storageKey?: string;
-  enabled?: boolean;
-  maxViewportRatio?: number;
+  min: number; max: number; defaultSize: number;
+  storageKey?: string; enabled?: boolean; maxViewportRatio?: number;
 }
 
 export interface UseResizablePanelReturn<T extends HTMLElement> {
   size: number;
+  maxSize: number;
+  setSize: (next: number) => void;
   isResizing: boolean;
   startResize: (e: React.MouseEvent) => void;
   panelRef: RefObject<T | null>;
@@ -29,14 +27,17 @@ function getEffectiveMax(max: number, ratio: number | undefined, viewportWidth: 
 function clampSize(value: number, min: number, effectiveMax: number): number {
   return effectiveMax < min ? effectiveMax : Math.min(effectiveMax, Math.max(min, value));
 }
-function readInitialSize(storageKey: string | undefined, defaultSize: number, min: number, effectiveMax: number): number {
-  const fallback = clampSize(defaultSize, min, effectiveMax);
+function readInitialSize(storageKey: string | undefined, defaultSize: number, min: number, max: number): number {
+  const fallback = clampSize(defaultSize, min, max);
   if (!storageKey) return fallback;
   try {
     const raw = localStorage.getItem(storageKey);
     const parsed = raw ? Number.parseInt(raw, 10) : Number.NaN;
-    return Number.isFinite(parsed) ? clampSize(parsed, min, effectiveMax) : fallback;
+    return Number.isFinite(parsed) ? clampSize(parsed, min, max) : fallback;
   } catch { return fallback; }
+}
+function persistSize(storageKey: string | undefined, value: number): void {
+  if (storageKey) { try { localStorage.setItem(storageKey, String(value)); } catch { /* ignore */ } }
 }
 
 export function useResizablePanel<T extends HTMLElement = HTMLDivElement>(options: UseResizablePanelOptions): UseResizablePanelReturn<T> {
@@ -44,7 +45,7 @@ export function useResizablePanel<T extends HTMLElement = HTMLDivElement>(option
   const [viewportWidth, setViewportWidth] = useState(() => (typeof window !== 'undefined' ? window.innerWidth : Number.POSITIVE_INFINITY));
   const effectiveMax = getEffectiveMax(max, maxViewportRatio, viewportWidth);
 
-  const [size, setSize] = useState(() => readInitialSize(storageKey, defaultSize, min, effectiveMax));
+  const [rawSize, setRawSize] = useState(() => readInitialSize(storageKey, defaultSize, min, max));
   const [isResizing, setIsResizing] = useState(false);
   const panelRef = useRef<T>(null);
 
@@ -57,10 +58,11 @@ export function useResizablePanel<T extends HTMLElement = HTMLDivElement>(option
     return () => window.removeEventListener('resize', onResize);
   }, [maxViewportRatio]);
 
-  useEffect(() => {
-    if (!storageKey || !enabled) return;
-    try { localStorage.setItem(storageKey, String(size)); } catch { /* ignore */ }
-  }, [size, storageKey, enabled]);
+  const setSize = useCallback((next: number) => {
+    const clamped = clampSize(next, min, effectiveMax);
+    setRawSize(clamped);
+    persistSize(storageKey, clamped);
+  }, [min, effectiveMax, storageKey]);
 
   const startResize = useCallback((e: React.MouseEvent) => {
     if (!enabled) return;
@@ -77,7 +79,7 @@ export function useResizablePanel<T extends HTMLElement = HTMLDivElement>(option
       const raw = direction === 'horizontal'
         ? (anchor === 'right' ? rect.right - e.clientX : e.clientX - rect.left)
         : rect.bottom - e.clientY;
-      setSize(clampSize(raw, min, effectiveMax));
+      setSize(raw);
     };
     const onUp = () => setIsResizing(false);
     document.addEventListener('mousemove', onMove);
@@ -92,7 +94,7 @@ export function useResizablePanel<T extends HTMLElement = HTMLDivElement>(option
       document.body.style.cursor = '';
       document.body.style.userSelect = '';
     };
-  }, [isResizing, enabled, direction, anchor, min, effectiveMax]);
+  }, [isResizing, enabled, direction, anchor, setSize]);
 
-  return { size: clampSize(size, min, effectiveMax), isResizing, startResize, panelRef };
+  return { size: clampSize(rawSize, min, effectiveMax), maxSize: effectiveMax, setSize, isResizing, startResize, panelRef };
 }

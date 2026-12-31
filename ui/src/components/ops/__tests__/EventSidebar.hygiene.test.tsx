@@ -119,7 +119,7 @@ describe('EventSidebar PR3 slice 2 hygiene', () => {
 
       localStorage.setItem('darwin:sidebarWidth', '800');
       const res = renderSidebar();
-      expect(parseInt((res.container.firstElementChild as HTMLElement).style.width, 10)).toBeLessThanOrEqual(409);
+      expect(parseInt((res.container.firstElementChild as HTMLElement).style.width, 10)).toBe(Math.floor(1024 * 0.4));
     } finally {
       Object.defineProperty(window, 'innerWidth', { configurable: true, value: origWidth });
     }
@@ -145,6 +145,61 @@ describe('EventSidebar PR3 slice 2 hygiene', () => {
     renderSidebar();
     expect(screen.queryByText('Demo')).toBeNull();
     expect(screen.queryByText('inventory-api')).toBeNull();
+  });
+
+  it('disables Force Close, Kargo Create Event, and Headhunter mutating actions in demo mode', () => {
+    const closeSpy = vi.spyOn(apiClient, 'closeEvent');
+    const hhMutate = vi.fn();
+    const hhReset = vi.fn();
+    const hhPoll = vi.fn();
+    vi.mocked(useActiveEvents).mockReturnValue({ data: [] } as never);
+    vi.mocked(useHeadhunterStatus).mockReturnValue({
+      data: { platforms: { gitlab: { breaker: { state: 'open' } }, github: { breaker: { state: 'closed' } } } },
+    } as never);
+    vi.mocked(useHeadhunterItemAction).mockReturnValue({ mutate: hhMutate, isPending: false } as never);
+    vi.mocked(useResetHeadhunterBreaker).mockReturnValue({ mutate: hhReset, isPending: false } as never);
+    vi.mocked(useTriggerHeadhunterPoll).mockReturnValue({ mutate: hhPoll, isPending: false } as never);
+    const stage: KargoStageStatus = {
+      project: 'cnv', stage: 'stage-1', promotion: 'p1', phase: 'Failed',
+      message: '', failed_step: 'verify', service: 'svc', mr_url: '',
+    };
+    window.history.pushState({}, '', '/?demo=1');
+    setupOps({ kargoStages: [stage] });
+    renderSidebar();
+
+    // Force Close disabled on demo event
+    fireEvent.contextMenu(screen.getByText('inventory-api'));
+    const forceCloseBtn = screen.getByRole('menuitem', { name: 'Force Close' }) as HTMLButtonElement;
+    expect(forceCloseBtn.disabled).toBe(true);
+    fireEvent.click(forceCloseBtn);
+    expect(closeSpy).not.toHaveBeenCalled();
+    expect(screen.queryByRole('dialog', { name: 'Force Close Event' })).toBeNull();
+
+    // Kargo Create Event disabled in demo mode
+    fireEvent.contextMenu(screen.getByText('stage-1'));
+    const createEvtBtn = screen.getByRole('menuitem', { name: 'Create Event' }) as HTMLButtonElement;
+    expect(createEvtBtn.disabled).toBe(true);
+    fireEvent.click(createEvtBtn);
+    expect(sendMock).not.toHaveBeenCalled();
+
+    // Headhunter inline breaker Reset & Poll Now disabled
+    const resetBtn = screen.getByRole('button', { name: 'Reset' }) as HTMLButtonElement;
+    const pollBtn = screen.getByRole('button', { name: 'Poll Now' }) as HTMLButtonElement;
+    expect(resetBtn.disabled).toBe(true);
+    expect(pollBtn.disabled).toBe(true);
+    fireEvent.click(resetBtn);
+    fireEvent.click(pollBtn);
+    expect(hhReset).not.toHaveBeenCalled();
+    expect(hhPoll).not.toHaveBeenCalled();
+
+    // Headhunter context menu mutating items disabled
+    fireEvent.contextMenu(screen.getByText('!297 Submodule Update: cnv-operator'));
+    for (const label of ['Promote', 'Requeue', 'Dismiss']) {
+      const btn = screen.getByRole('menuitem', { name: label }) as HTMLButtonElement;
+      expect(btn.disabled).toBe(true);
+      fireEvent.click(btn);
+    }
+    expect(hhMutate).not.toHaveBeenCalled();
   });
 
   it('handles Force Close Cancel, Confirm, reject, and busy Cancel guard without native dialogs', async () => {

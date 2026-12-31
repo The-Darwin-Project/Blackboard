@@ -7,7 +7,7 @@
 import { useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
 import { getLlmTelemetry, getTokenRollup } from '../api/client';
-import { useFlowHistory } from '../hooks/useFlowHistory';
+import { FLOW_TIME_RANGES, useFlowHistory } from '../hooks/useFlowHistory';
 import { useWorkspaceScope } from '../contexts/WorkspaceScopeContext';
 import { scopedKey } from '../utils/workspaceScope';
 import { formatTokenCount } from '../utils/formatTokens';
@@ -15,7 +15,6 @@ import type { HourlyTokenRollupResponse, LlmTelemetryBreakdown } from '../api/ty
 import SparkCard from './ui/SparkCard';
 import TimeRangePicker from './ui/TimeRangePicker';
 import { EmptyState, ErrorState, LoadingSkeleton } from './ui/EmptyErrorState';
-import { FLOW_TIME_RANGES } from './FlowHistoryPage';
 
 const formatCalls = (v: number): string => String(Math.round(v));
 
