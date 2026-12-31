@@ -4,12 +4,14 @@
 // 2. [Contract]: Verifies active stream badge rendering and onOpenStream floating window triggers.
 // 3. [Pattern]: PlanProgress is mocked as a probe exposing the activeAgentRoles it receives; usePlanState/canonicalRole are REAL
 //    (they live in hooks/usePlanState.ts and utils/planState.ts), so role normalization is exercised end to end.
-import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { render, screen, fireEvent, within } from '@testing-library/react';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { render, screen, fireEvent, within, waitFor } from '@testing-library/react';
 import WorkspaceInspector from '../WorkspaceInspector';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import * as OpsStateContext from '../../../contexts/OpsStateContext';
 import * as ActiveStreamsContextModule from '../../../contexts/activeStreamsStore';
+import * as WorkspaceScopeContext from '../../../contexts/WorkspaceScopeContext';
+import * as clientApi from '../../../api/client';
 import * as queueHook from '../../../hooks/useQueue';
 import { DOMAIN_COLORS } from '../../../constants/colors';
 
@@ -67,6 +69,7 @@ describe('WorkspaceInspector (T-8 & Tabs)', () => {
 
   beforeEach(() => {
     vi.clearAllMocks();
+    localStorage.clear();
     queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
 
     vi.spyOn(queueHook, 'useEventDocument').mockReturnValue({
@@ -732,6 +735,256 @@ describe('WorkspaceInspector (T-8 & Tabs)', () => {
       expect(screen.getByText('Jira Issue')).toBeInTheDocument();
       expect(screen.getByRole('button', { name: 'PROJ-123' })).toBeInTheDocument();
       expect(screen.queryByRole('button', { name: /rename event/i })).not.toBeInTheDocument();
+    });
+  });
+
+  afterEach(() => {
+    localStorage.clear();
+  });
+
+  describe('VMER-3332 hygiene: gutter, read-only guard, blur error persistence, Escape containment', () => {
+    it('reserves a pl-1.5 gutter on the inspector root for the left w-1.5 resize handle', () => {
+      const { container } = render(
+        <QueryClientProvider client={queryClient}>
+          <WorkspaceInspector isOpen onClose={vi.fn()} selectedEventId="evt-123" />
+        </QueryClientProvider>,
+      );
+      const aside = container.querySelector('aside');
+      expect(aside?.classList.contains('pl-1.5')).toBe(true);
+    });
+
+    it('blocks title rename when isReadOnlyGlobal is true', () => {
+      vi.spyOn(queueHook, 'useEventDocument').mockReturnValue({
+        data: {
+          id: 'evt-123',
+          service: 'order-service',
+          status: 'active',
+          source: 'chat',
+          conversation: [],
+        },
+        isLoading: false,
+        isError: false,
+      } as never);
+      vi.spyOn(WorkspaceScopeContext, 'useWorkspaceScope').mockReturnValue({
+        iamEnabled: true,
+        isPlatformAdmin: false,
+        scope: 'global',
+        teamSlug: null,
+        scopeKey: 'global',
+        queryScopeKey: 'global',
+        isReadOnlyGlobal: true,
+        availableTeams: [],
+        setScopeSelection: vi.fn(),
+      });
+      render(
+        <QueryClientProvider client={queryClient}>
+          <WorkspaceInspector isOpen onClose={vi.fn()} selectedEventId="evt-123" />
+        </QueryClientProvider>,
+      );
+      const renameBtn = screen.getByRole('button', { name: 'Rename Event' });
+      expect(renameBtn).toBeDisabled();
+      expect(renameBtn.getAttribute('title')).toBe('Read-Only Global Fleet view');
+      fireEvent.click(screen.getByText('Untitled Event'));
+      expect(screen.queryByRole('textbox', { name: 'Edit Event Title' })).not.toBeInTheDocument();
+    });
+
+    it('keeps inline rename open with alert visible on blur after a rename error', async () => {
+      vi.spyOn(queueHook, 'useEventDocument').mockReturnValue({
+        data: {
+          id: 'evt-123',
+          service: 'order-service',
+          status: 'active',
+          source: 'chat',
+          conversation: [],
+        },
+        isLoading: false,
+        isError: false,
+      } as never);
+      vi.spyOn(WorkspaceScopeContext, 'useWorkspaceScope').mockReturnValue({
+        iamEnabled: false,
+        isPlatformAdmin: false,
+        scope: 'private',
+        teamSlug: null,
+        scopeKey: 'private',
+        queryScopeKey: undefined,
+        isReadOnlyGlobal: false,
+        availableTeams: [],
+        setScopeSelection: vi.fn(),
+      });
+      vi.spyOn(clientApi, 'updateEventTitle').mockRejectedValueOnce(new Error('network error'));
+      vi.spyOn(console, 'error').mockImplementation(() => {});
+      render(
+        <QueryClientProvider client={queryClient}>
+          <WorkspaceInspector isOpen onClose={vi.fn()} selectedEventId="evt-123" />
+        </QueryClientProvider>,
+      );
+      fireEvent.click(screen.getByRole('button', { name: 'Rename Event' }));
+      const input = screen.getByRole('textbox', { name: 'Edit Event Title' });
+      fireEvent.change(input, { target: { value: 'New Title' } });
+      fireEvent.keyDown(input, { key: 'Enter' });
+
+      await waitFor(() => {
+        expect(screen.getByRole('alert').textContent).toBe('Failed to rename');
+      });
+      fireEvent.blur(input);
+      expect(screen.getByRole('textbox', { name: 'Edit Event Title' })).toBeInTheDocument();
+      expect(screen.getByRole('alert').textContent).toBe('Failed to rename');
+    });
+
+    it('contains Escape inside FloatingWindow so parent window listeners do not deselect the session', () => {
+      vi.spyOn(ActiveStreamsContextModule, 'useActiveStreamsSafe').mockReturnValue({
+        activeStreams: {
+          'developer:evt-123': { actor: 'developer', eventId: 'evt-123', isActive: true, messages: ['stream line'] },
+        },
+      } as never);
+      const bubbleListener = vi.fn();
+      window.addEventListener('keydown', bubbleListener);
+      try {
+        render(
+          <QueryClientProvider client={queryClient}>
+            <WorkspaceInspector isOpen onClose={vi.fn()} selectedEventId="evt-123" />
+          </QueryClientProvider>,
+        );
+        fireEvent.click(screen.getByTestId('mock-stream-trigger'));
+        expect(screen.getByTestId('floating-window')).toBeInTheDocument();
+
+        fireEvent.keyDown(window, { key: 'Escape' });
+        expect(screen.queryByTestId('floating-window')).not.toBeInTheDocument();
+        expect(bubbleListener).not.toHaveBeenCalled();
+      } finally {
+        window.removeEventListener('keydown', bubbleListener);
+      }
+    });
+
+    it('clears FloatingWindow across evt-1 -> evt-2 -> evt-1 so it does not resurrect', () => {
+      const { rerender } = render(
+        <QueryClientProvider client={queryClient}>
+          <WorkspaceInspector isOpen onClose={vi.fn()} selectedEventId="evt-123" />
+        </QueryClientProvider>,
+      );
+      fireEvent.click(screen.getByTestId('mock-stream-trigger'));
+      expect(screen.getByTestId('floating-window')).toBeInTheDocument();
+
+      rerender(
+        <QueryClientProvider client={queryClient}>
+          <WorkspaceInspector isOpen onClose={vi.fn()} selectedEventId="evt-456" />
+        </QueryClientProvider>,
+      );
+      expect(screen.queryByTestId('floating-window')).not.toBeInTheDocument();
+
+      rerender(
+        <QueryClientProvider client={queryClient}>
+          <WorkspaceInspector isOpen onClose={vi.fn()} selectedEventId="evt-123" />
+        </QueryClientProvider>,
+      );
+      expect(screen.queryByTestId('floating-window')).not.toBeInTheDocument();
+    });
+
+    it('closes inline title editor immediately when isReadOnlyGlobal flips true mid-edit', () => {
+      vi.spyOn(queueHook, 'useEventDocument').mockReturnValue({
+        data: {
+          id: 'evt-123',
+          service: 'order-service',
+          status: 'active',
+          source: 'chat',
+          conversation: [],
+        },
+        isLoading: false,
+        isError: false,
+      } as never);
+      const scopeSpy = vi.spyOn(WorkspaceScopeContext, 'useWorkspaceScope').mockReturnValue({
+        iamEnabled: false,
+        isPlatformAdmin: false,
+        scope: 'private',
+        teamSlug: null,
+        scopeKey: 'private',
+        queryScopeKey: undefined,
+        isReadOnlyGlobal: false,
+        availableTeams: [],
+        setScopeSelection: vi.fn(),
+      });
+      const { rerender } = render(
+        <QueryClientProvider client={queryClient}>
+          <WorkspaceInspector isOpen onClose={vi.fn()} selectedEventId="evt-123" />
+        </QueryClientProvider>,
+      );
+      fireEvent.click(screen.getByRole('button', { name: 'Rename Event' }));
+      expect(screen.getByRole('textbox', { name: 'Edit Event Title' })).toBeInTheDocument();
+
+      scopeSpy.mockReturnValue({
+        iamEnabled: true,
+        isPlatformAdmin: false,
+        scope: 'global',
+        teamSlug: null,
+        scopeKey: 'global',
+        queryScopeKey: 'global',
+        isReadOnlyGlobal: true,
+        availableTeams: [],
+        setScopeSelection: vi.fn(),
+      });
+      rerender(
+        <QueryClientProvider client={queryClient}>
+          <WorkspaceInspector isOpen onClose={vi.fn()} selectedEventId="evt-123" />
+        </QueryClientProvider>,
+      );
+      expect(screen.queryByRole('textbox', { name: 'Edit Event Title' })).not.toBeInTheDocument();
+    });
+
+    it('resets inline rename state, draft, and error when switching selectedEventId', async () => {
+      vi.spyOn(queueHook, 'useEventDocument').mockReturnValue({
+        data: {
+          id: 'evt-123',
+          service: 'order-service',
+          status: 'active',
+          source: 'chat',
+          conversation: [],
+        },
+        isLoading: false,
+        isError: false,
+      } as never);
+      vi.spyOn(WorkspaceScopeContext, 'useWorkspaceScope').mockReturnValue({
+        iamEnabled: false,
+        isPlatformAdmin: false,
+        scope: 'private',
+        teamSlug: null,
+        scopeKey: 'private',
+        queryScopeKey: undefined,
+        isReadOnlyGlobal: false,
+        availableTeams: [],
+        setScopeSelection: vi.fn(),
+      });
+      vi.spyOn(clientApi, 'updateEventTitle').mockRejectedValueOnce(new Error('network error'));
+      vi.spyOn(console, 'error').mockImplementation(() => {});
+
+      const { rerender } = render(
+        <QueryClientProvider client={queryClient}>
+          <WorkspaceInspector isOpen onClose={vi.fn()} selectedEventId="evt-123" />
+        </QueryClientProvider>,
+      );
+
+      fireEvent.click(screen.getByRole('button', { name: 'Rename Event' }));
+      const input = screen.getByRole('textbox', { name: 'Edit Event Title' });
+      fireEvent.change(input, { target: { value: 'Stale Draft' } });
+      fireEvent.keyDown(input, { key: 'Enter' });
+
+      await waitFor(() => {
+        expect(screen.getByRole('alert').textContent).toBe('Failed to rename');
+      });
+
+      rerender(
+        <QueryClientProvider client={queryClient}>
+          <WorkspaceInspector isOpen onClose={vi.fn()} selectedEventId="evt-456" />
+        </QueryClientProvider>,
+      );
+
+      expect(screen.queryByRole('textbox', { name: 'Edit Event Title' })).not.toBeInTheDocument();
+      expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+
+      // Re-opening rename must not leak the previous draft or error
+      fireEvent.click(screen.getByRole('button', { name: 'Rename Event' }));
+      const nextInput = screen.getByRole('textbox', { name: 'Edit Event Title' }) as HTMLInputElement;
+      expect(nextInput.value).toBe('');
+      expect(screen.queryByRole('alert')).not.toBeInTheDocument();
     });
   });
 });

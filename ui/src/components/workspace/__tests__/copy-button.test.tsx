@@ -342,4 +342,18 @@ describe('CopyButton', () => {
     });
     expect(button.getAttribute('aria-label')).toBe('Copy Event ID');
   });
+
+  it('14e. switching A -> B -> A within 2s does not stick on Copied', async () => {
+    const { rerender } = render(<CopyButton text="evt-a" label="Copy Event ID" />);
+    const button = screen.getByRole('button');
+    await act(async () => {
+      fireEvent.click(button);
+      await Promise.resolve();
+    });
+    expect(button.getAttribute('aria-label')).toBe('Copied Event ID');
+
+    rerender(<CopyButton text="evt-b" label="Copy Event ID" />);
+    rerender(<CopyButton text="evt-a" label="Copy Event ID" />);
+    expect(button.getAttribute('aria-label')).toBe('Copy Event ID');
+  });
 });

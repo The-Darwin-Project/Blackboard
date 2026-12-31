@@ -188,13 +188,15 @@ export function ConversationFeed({ eventId, onInvalidateActive, onClose, onOpenC
 
   useWSMessage((msg) => {
     if (msg.type === 'brain_thinking') {
-      setBrainThinking({
-        eventId: msg.event_id as string,
-        text: (msg.is_thought) ? '' : (msg.accumulated as string),
-        isThought: (msg.is_thought as boolean) || false,
-      });
+      if (typeof msg.event_id === 'string' && msg.event_id === eventId) {
+        const isThought = Boolean(msg.is_thought);
+        const text = isThought ? '' : (typeof msg.accumulated === 'string' ? msg.accumulated : '');
+        setBrainThinking({ eventId: msg.event_id, text, isThought });
+      }
     } else if (msg.type === 'brain_thinking_done') {
-      setBrainThinking(null);
+      if (typeof msg.event_id === 'string' && msg.event_id === eventId) {
+        setBrainThinking(null);
+      }
     } else if (msg.type === 'message_status') {
       if (msg.event_id) {
         const turns = msg.turns as number[] | 'all';
@@ -347,6 +349,7 @@ export function ConversationFeed({ eventId, onInvalidateActive, onClose, onOpenC
                   setEnforcingCasual(true);
                   enforceCasualDomain(selectedEvent.id)
                     .then(() => handleStatusChange())
+                    .catch((err: unknown) => dispatchOpsError(err, selectedEvent.id))
                     .finally(() => setEnforcingCasual(false));
                 }
               }}
@@ -359,11 +362,11 @@ export function ConversationFeed({ eventId, onInvalidateActive, onClose, onOpenC
             const ev = selectedEvent.event?.evidence;
             if (!ev || typeof ev === 'string') return null;
             const domain = ev.brain_domain || ev.domain || 'disorder';
-            const dc = DOMAIN_COLORS[domain as keyof typeof DOMAIN_COLORS] || DOMAIN_COLORS.disorder;
+            const dc = Object.hasOwn(DOMAIN_COLORS, domain) ? DOMAIN_COLORS[domain as keyof typeof DOMAIN_COLORS] : DOMAIN_COLORS.disorder;
             const severity = ev.brain_severity || ev.severity || 'info';
-            const sc = SEVERITY_COLORS[severity] || SEVERITY_COLORS.info;
+            const sc = Object.hasOwn(SEVERITY_COLORS, severity) ? SEVERITY_COLORS[severity] : SEVERITY_COLORS.info;
             const phase = selectedEvent.brain_phase || null;
-            const pc = phase ? (PHASE_COLORS[phase] || PHASE_COLORS.triage) : null;
+            const pc = phase ? (Object.hasOwn(PHASE_COLORS, phase) ? PHASE_COLORS[phase] : PHASE_COLORS.triage) : null;
             return (
               <>
                 <span style={{ fontSize: 11, padding: '2px 8px', borderRadius: 8, fontWeight: 600, background: dc.bg, color: dc.text, border: `1px solid ${dc.border}30` }}>{domain}</span>

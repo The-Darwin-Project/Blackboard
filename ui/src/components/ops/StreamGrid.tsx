@@ -108,12 +108,17 @@ export default function StreamGrid() {
   const prevModeRef = useRef<LayoutMode>(currentMode);
 
   useEffect(() => {
-    if (prevModeRef.current !== currentMode) {
+    if (prevModeRef.current === currentMode) return;
+    prevModeRef.current = currentMode;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const rafId = requestAnimationFrame(() => {
       setFadeIn(false);
-      const timer = setTimeout(() => setFadeIn(true), 50);
-      prevModeRef.current = currentMode;
-      return () => clearTimeout(timer);
-    }
+      timer = setTimeout(() => setFadeIn(true), 50);
+    });
+    return () => {
+      cancelAnimationFrame(rafId);
+      if (timer !== undefined) clearTimeout(timer);
+    };
   }, [currentMode]);
 
   const fadeStyle = { opacity: fadeIn ? 1 : 0, transition: 'opacity 0.15s ease' } as const;
@@ -129,8 +134,17 @@ export default function StreamGrid() {
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape' && hotspotTileId) {
+        if (e.isComposing) return;
         const active = document.activeElement;
-        if (active && (active.tagName === 'INPUT' || active.tagName === 'TEXTAREA')) return;
+        if (
+          active && (
+            active.tagName === 'INPUT'
+            || active.tagName === 'TEXTAREA'
+            || active.tagName === 'SELECT'
+            || (active as HTMLElement).isContentEditable
+          )
+        ) return;
+        e.stopPropagation();
         setHotspot(null);
       }
     };

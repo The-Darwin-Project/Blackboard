@@ -52,34 +52,56 @@ export function useRecentPulses() {
 
 export function usePulseStream() {
   const { queryScopeKey } = useWorkspaceScope();
-  const [batches, setBatches] = useState<PulseBatch[]>([]);
+  const [state, setState] = useState<{ scope: string | undefined; batches: PulseBatch[] }>({
+    scope: queryScopeKey,
+    batches: [],
+  });
+  const [prevScope, setPrevScope] = useState(queryScopeKey);
+  if (prevScope !== queryScopeKey) {
+    setPrevScope(queryScopeKey);
+    setState({ scope: queryScopeKey, batches: [] });
+  }
   const seenIds = useRef<Set<string>>(new Set());
+  const backfillGenRef = useRef(0);
+  const activeScopeRef = useRef<string | undefined>(queryScopeKey);
+
+  const recordId = useCallback((id: string): boolean => {
+    if (seenIds.current.has(id)) return false;
+    seenIds.current.add(id);
+    if (seenIds.current.size > 500) {
+      seenIds.current = new Set([...seenIds.current].slice(-300));
+    }
+    return true;
+  }, []);
 
   const backfill = useCallback(() => {
+    const reqScope = queryScopeKey;
+    const reqGen = backfillGenRef.current;
     getCortexActivity().then(recent => {
+      if (reqGen !== backfillGenRef.current || activeScopeRef.current !== reqScope) return;
       if (recent.length === 0) return;
-      setBatches(prev => {
-        const merged = [...prev];
-        for (const b of recent) {
-          const id = b._stream_id || `${b.event_id}:${b.timestamp}`;
-          if (!seenIds.current.has(id)) {
-            seenIds.current.add(id);
-            merged.push(b);
-          }
-        }
-        if (seenIds.current.size > 500) {
-          const entries = [...seenIds.current];
-          seenIds.current = new Set(entries.slice(-300));
-        }
-        return merged.slice(-200);
+      const fresh: PulseBatch[] = [];
+      for (const b of recent) {
+        const id = b._stream_id || `${b.event_id}:${b.timestamp}`;
+        if (recordId(id)) fresh.push(b);
+      }
+      if (fresh.length === 0) return;
+      setState(prev => {
+        const base = prev.scope === reqScope ? prev.batches : [];
+        return { scope: reqScope, batches: [...base, ...fresh].slice(-200) };
       });
     }).catch(() => {});
-  }, []);
+  }, [queryScopeKey, recordId]);
 
   // Backfill on mount and scope switch
   useEffect(() => {
+    activeScopeRef.current = queryScopeKey;
+    backfillGenRef.current += 1;
     seenIds.current.clear();
     backfill();
+    return () => {
+      backfillGenRef.current += 1;
+    };
   }, [backfill, queryScopeKey]);
 
   // Backfill on WS reconnect
@@ -89,13 +111,15 @@ export function usePulseStream() {
     if (msg.type === 'pulse_batch' && msg.batch) {
       const batch = msg.batch as PulseBatch;
       const id = batch._stream_id || `${batch.event_id}:${batch.timestamp}`;
-      if (seenIds.current.has(id)) return;
-      seenIds.current.add(id);
-      setBatches(prev => [...prev.slice(-200), batch]);
+      if (!recordId(id)) return;
+      setState(prev => ({
+        scope: queryScopeKey,
+        batches: [...(prev.scope === queryScopeKey ? prev.batches : []).slice(-199), batch],
+      }));
     }
-  }, []));
+  }, [queryScopeKey, recordId]));
 
-  return batches;
+  return state.scope === queryScopeKey ? state.batches : [];
 }
 
 export function useCortexThinking() {
@@ -125,7 +149,42 @@ export function useCortexShadow() {
 /** Track which neurons were recently pulsed for glow animation */
 export function usePulseGlow() {
   const glowMapRef = useRef<Map<string, number>>(new Map());
+  const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [glowTick, setGlowTick] = useState(0);
+
+  const scheduleNextExpiryRef = useRef<() => void>(() => {});
+  useEffect(() => {
+    scheduleNextExpiryRef.current = () => {
+      if (timerRef.current !== null) {
+        clearTimeout(timerRef.current);
+        timerRef.current = null;
+      }
+      const now = Date.now();
+      let minTs = Infinity;
+      for (const [id, ts] of glowMapRef.current) {
+        if (now - ts >= 2000) {
+          glowMapRef.current.delete(id);
+        } else if (ts < minTs) {
+          minTs = ts;
+        }
+      }
+      if (minTs !== Infinity) {
+        const delay = Math.max(0, minTs + 2000 - now);
+        timerRef.current = setTimeout(() => {
+          timerRef.current = null;
+          setGlowTick(t => t + 1);
+          scheduleNextExpiryRef.current();
+        }, delay);
+      }
+    };
+  }, []);
+
+  useEffect(() => () => {
+    if (timerRef.current !== null) {
+      clearTimeout(timerRef.current);
+      timerRef.current = null;
+    }
+  }, []);
 
   useWSMessage(useCallback((msg) => {
     if (msg.type === 'pulse_batch' && msg.batch) {
@@ -135,6 +194,7 @@ export function usePulseGlow() {
         glowMapRef.current.set(p.neuron_id, now);
       }
       setGlowTick(t => t + 1);
+      scheduleNextExpiryRef.current();
     }
   }, []));
 

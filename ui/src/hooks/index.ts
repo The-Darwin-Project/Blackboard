@@ -13,7 +13,6 @@ export { useObservations } from './useObservations';
 export { useActiveEvents, useClosedEvents, useEventDocument, useQueueInvalidation, useWaitingApprovalEvents } from './useQueue';
 export { useResizablePanel } from './useResizablePanel';
 export { useService, useTopology } from './useTopology';
-export { useWebSocket } from './useWebSocket';
 export {
   useIamMe, useInboxCount, useIamInbox, useIamTeams, useTeamMembers,
   useIamBindings, useIamUsers, useIamHealth, useIamAudit, useIamInvalidation,

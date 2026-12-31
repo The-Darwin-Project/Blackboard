@@ -4,13 +4,14 @@ import type { ScheduleItem } from '../../api/client';
 
 interface Props {
   schedules: ScheduleItem[];
+  nowMs: number;
   onEdit: (sched: ScheduleItem) => void;
   onToggle: (id: string) => void;
   onDelete: (id: string) => void;
 }
 
-function formatNextFire(fireAt: number): string {
-  const diff = fireAt - Date.now() / 1000;
+function formatNextFire(fireAt: number, nowMs: number): string {
+  const diff = fireAt - nowMs / 1000;
   if (diff < 0) return 'Overdue';
   if (diff < 3600) return `In ${Math.round(diff / 60)}m`;
   if (diff < 86400) return `In ${Math.round(diff / 3600)}h`;
@@ -23,7 +24,7 @@ function formatNextFire(fireAt: number): string {
   });
 }
 
-export default function ScheduleList({ schedules, onEdit, onToggle, onDelete }: Props) {
+export default function ScheduleList({ schedules, nowMs, onEdit, onToggle, onDelete }: Props) {
   if (schedules.length === 0) {
     return (
       <div className="text-center text-text-secondary py-12">
@@ -33,9 +34,9 @@ export default function ScheduleList({ schedules, onEdit, onToggle, onDelete }: 
   }
 
   return (
-    <div className="overflow-x-auto">
+    <div className="h-full overflow-auto">
       <table className="w-full text-sm">
-        <thead>
+        <thead className="sticky top-0 bg-bg-secondary z-10">
           <tr className="text-text-secondary text-xs border-b border-border">
             <th className="text-left py-2 px-3 w-8"></th>
             <th className="text-left py-2 px-3">Name</th>
@@ -48,7 +49,7 @@ export default function ScheduleList({ schedules, onEdit, onToggle, onDelete }: 
         </thead>
         <tbody>
           {schedules.map((s) => {
-            const isPending = s.enabled && s.fire_at - Date.now() / 1000 < 14400;
+            const isPending = s.enabled && s.fire_at - nowMs / 1000 < 14400;
             return (
               <tr
                 key={s.id}
@@ -76,7 +77,7 @@ export default function ScheduleList({ schedules, onEdit, onToggle, onDelete }: 
                 <td className="py-2 px-3 text-text-secondary">{s.service || 'general'}</td>
                 <td className="py-2 px-3">
                   <span className={`text-xs font-mono ${isPending ? 'text-amber-400' : 'text-text-secondary'}`}>
-                    {s.enabled ? formatNextFire(s.fire_at) : '—'}
+                    {s.enabled ? formatNextFire(s.fire_at, nowMs) : '—'}
                   </span>
                 </td>
                 <td className="py-2 px-3">

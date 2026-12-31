@@ -1,13 +1,14 @@
 // BlackBoard/ui/src/hooks/useCortexData.test.tsx
-import { renderHook, waitFor } from '@testing-library/react';
+import { renderHook, waitFor, act } from '@testing-library/react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import * as cortexHooks from './useCortexData';
-import { useCortexStatus, useCognitiveTopology } from './useCortexData';
+import { useCortexStatus, useCognitiveTopology, usePulseStream, usePulseGlow } from './useCortexData';
 import { setTokenGetter, setOnUnauthorized } from '../api/client';
 import React from 'react';
 
 const mockScope = { queryScopeKey: 'team:alpha', scopeKey: 'team:alpha', teamSlug: 'alpha' };
+const wsState: { handlers: Array<(msg: Record<string, unknown>) => void> } = { handlers: [] };
 
 vi.mock('../contexts/WorkspaceScopeContext', () => ({
   useWorkspaceScope: () => ({
@@ -27,7 +28,14 @@ vi.mock('../contexts/WorkspaceScopeContext', () => ({
 vi.mock('../contexts/WebSocketContext', () => ({
   useWSConnection: () => ({ connected: true, send: vi.fn() }),
   useWSReconnect: () => {},
-  useWSMessage: () => {},
+  useWSMessage: (handler: (msg: Record<string, unknown>) => void) => {
+    React.useEffect(() => {
+      wsState.handlers.push(handler);
+      return () => {
+        wsState.handlers = wsState.handlers.filter((h) => h !== handler);
+      };
+    }, [handler]);
+  },
 }));
 
 const createWrapper = () => {
@@ -44,6 +52,7 @@ const createWrapper = () => {
 describe('hooks/useCortexData', () => {
   beforeEach(() => {
     localStorage.clear();
+    wsState.handlers = [];
     mockScope.queryScopeKey = 'team:alpha';
     mockScope.scopeKey = 'team:alpha';
     mockScope.teamSlug = 'alpha';
@@ -190,6 +199,138 @@ describe('hooks/useCortexData', () => {
       rerender({ includeEvents: true });
       await waitFor(() => expect(result.current.data).toBeUndefined());
       expect(result.current.isPlaceholderData).toBe(false);
+    });
+  });
+
+  describe('usePulseStream scope reset', () => {
+    it('resets batches on queryScopeKey change and ignores stale in-flight backfill resolved after beta', async () => {
+      let resolveAlpha!: (res: Response) => void;
+      let resolveBeta!: (res: Response) => void;
+      vi.spyOn(globalThis, 'fetch')
+        .mockImplementationOnce(() => new Promise<Response>((resolve) => { resolveAlpha = resolve; }))
+        .mockImplementationOnce(() => new Promise<Response>((resolve) => { resolveBeta = resolve; }));
+
+      const { result, rerender } = renderHook(() => usePulseStream(), { wrapper: createWrapper() });
+
+      // Emit a live batch in alpha scope
+      act(() => {
+        wsState.handlers.forEach((h) => h({
+          type: 'pulse_batch',
+          batch: { _stream_id: 'a-1', event_id: 'evt-a', timestamp: 1, pulses: [] },
+        }));
+      });
+      expect(result.current).toHaveLength(1);
+
+      // Switch to beta scope -> batches immediately reset to []
+      mockScope.queryScopeKey = 'team:beta';
+      mockScope.scopeKey = 'team:beta';
+      mockScope.teamSlug = 'beta';
+      rerender();
+      expect(result.current).toEqual([]);
+
+      // Resolve beta FIRST
+      await act(async () => {
+        resolveBeta(new Response(JSON.stringify({
+          batches: [{ _stream_id: 'beta-1', event_id: 'evt-b', timestamp: 3, pulses: [] }],
+          count: 1,
+        }), { status: 200, headers: { 'Content-Type': 'application/json' } }));
+        await new Promise((r) => setTimeout(r, 0));
+      });
+      await waitFor(() => expect(result.current).toHaveLength(1));
+      expect(result.current[0]._stream_id).toBe('beta-1');
+
+      // Late alpha backfill must be ignored and beta-1 must stay intact
+      await act(async () => {
+        resolveAlpha(new Response(JSON.stringify({
+          batches: [{ _stream_id: 'stale-a', event_id: 'evt-a', timestamp: 2, pulses: [] }],
+          count: 1,
+        }), { status: 200, headers: { 'Content-Type': 'application/json' } }));
+        await new Promise((r) => setTimeout(r, 0));
+      });
+      expect(result.current).toHaveLength(1);
+      expect(result.current[0]._stream_id).toBe('beta-1');
+    });
+
+    it('StrictMode double-invoke backfill keeps batches intact and A->B->A does not resurrect stale A', async () => {
+      let fetchIdx = 0;
+      const resolvers: Array<(res: Response) => void> = [];
+      vi.spyOn(globalThis, 'fetch').mockImplementation(() => {
+        fetchIdx += 1;
+        return new Promise<Response>((resolve) => { resolvers.push(resolve); });
+      });
+
+      const { result, rerender } = renderHook(() => usePulseStream(), { wrapper: createWrapper(), reactStrictMode: true });
+      await waitFor(() => expect(fetchIdx).toBeGreaterThanOrEqual(2));
+
+      // Emit a batch in alpha, switch to beta, then switch back to alpha -> stale alpha must not resurrect
+      act(() => {
+        wsState.handlers.forEach((h) => h({
+          type: 'pulse_batch',
+          batch: { _stream_id: 'a-old', event_id: 'evt-a', timestamp: 1, pulses: [] },
+        }));
+      });
+      expect(result.current.map((b) => b._stream_id)).toEqual(['a-old']);
+
+      mockScope.queryScopeKey = 'team:beta';
+      mockScope.scopeKey = 'team:beta';
+      mockScope.teamSlug = 'beta';
+      rerender();
+      expect(result.current).toEqual([]);
+
+      mockScope.queryScopeKey = 'team:alpha';
+      mockScope.scopeKey = 'team:alpha';
+      mockScope.teamSlug = 'alpha';
+      rerender();
+      expect(result.current).toEqual([]);
+
+      // Latest backfill resolves and populates cleanly in StrictMode
+      await act(async () => {
+        resolvers[resolvers.length - 1](new Response(JSON.stringify({
+          batches: [{ _stream_id: 'a-fresh', event_id: 'evt-a', timestamp: 10, pulses: [] }],
+          count: 1,
+        }), { status: 200, headers: { 'Content-Type': 'application/json' } }));
+        await new Promise((r) => setTimeout(r, 0));
+      });
+      await waitFor(() => expect(result.current.map((b) => b._stream_id)).toEqual(['a-fresh']));
+    });
+  });
+
+  describe('usePulseGlow expiry', () => {
+    it('marks neuron glowing on pulse_batch, expires after 2000ms by incrementing glowTick, and clears timer on unmount', () => {
+      vi.useFakeTimers();
+      try {
+        const { result, unmount } = renderHook(() => usePulseGlow(), { wrapper: createWrapper() });
+        expect(result.current.isGlowing('tool:search')).toBe(false);
+        expect(result.current.glowTick).toBe(0);
+
+        act(() => {
+          wsState.handlers.forEach((h) => h({
+            type: 'pulse_batch',
+            batch: { event_id: 'evt-1', timestamp: 1, pulses: [{ neuron_id: 'tool:search', neuron_type: 'tool' }] },
+          }));
+        });
+        expect(result.current.isGlowing('tool:search')).toBe(true);
+        expect(result.current.glowTick).toBe(1);
+
+        act(() => {
+          vi.advanceTimersByTime(2000);
+        });
+        expect(result.current.isGlowing('tool:search')).toBe(false);
+        expect(result.current.glowTick).toBe(2);
+
+        // Emit again and unmount before expiry — no pending timer should fire
+        act(() => {
+          wsState.handlers.forEach((h) => h({
+            type: 'pulse_batch',
+            batch: { event_id: 'evt-2', timestamp: 2, pulses: [{ neuron_id: 'tool:search', neuron_type: 'tool' }] },
+          }));
+        });
+        expect(vi.getTimerCount()).toBe(1);
+        unmount();
+        expect(vi.getTimerCount()).toBe(0);
+      } finally {
+        vi.useRealTimers();
+      }
     });
   });
 

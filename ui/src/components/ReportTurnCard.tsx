@@ -1,9 +1,9 @@
 // BlackBoard/ui/src/components/ReportTurnCard.tsx
 // @ai-rules:
 // 1. [Pattern]: Agent-colored left border using ACTOR_COLORS. Matches TurnBubble visual language.
-// 2. [Pattern]: MarkdownPreview for body content -- supports tables, code blocks, mermaid.
+// 2. [Pattern]: SafeMarkdownPreview for body content -- supports tables, code blocks, mermaid.
 // 3. [Constraint]: Read-only display. No approve/reject/feedback buttons (reports are closed events).
-import MarkdownPreview from '@uiw/react-markdown-preview';
+import SafeMarkdownPreview from './ui/SafeMarkdownPreview';
 import { getCodeString } from 'rehype-rewrite';
 import MermaidBlock from './MermaidBlock';
 import { ACTOR_COLORS, ACTOR_LABELS } from '../constants/colors';
@@ -66,7 +66,7 @@ export default function ReportTurnCard({ turn }: { turn: ParsedTurn }) {
 
       {/* Turn body -- rendered as markdown */}
       {turn.body && (
-        <MarkdownPreview
+        <SafeMarkdownPreview
           source={turn.body}
           style={{
             background: 'transparent',

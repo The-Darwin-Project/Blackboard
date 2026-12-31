@@ -19,7 +19,15 @@ describe('InlineMarkdownViewer XSS hardening (T-14, S-2)', () => {
       <InlineMarkdownViewer content={'<img src=x onerror="alert(1)">'} />,
     );
     expect(container.querySelectorAll('img[onerror]')).toHaveLength(0);
-    expect(container.querySelectorAll('img')).toHaveLength(0);
+    expect(container.querySelectorAll('img[onload]')).toHaveLength(0);
+    Array.from(container.querySelectorAll('img')).forEach((img) => {
+      const eventAttrs = Array.from(img.attributes).filter((a) =>
+        a.name.toLowerCase().startsWith('on'),
+      );
+      expect(eventAttrs).toHaveLength(0);
+      const src = stripControlAndWhitespace(img.getAttribute('src') ?? '');
+      expect(src.startsWith('javascript:')).toBe(false);
+    });
   });
 
   it('blocks raw <script> tags', () => {

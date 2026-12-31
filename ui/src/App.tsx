@@ -33,33 +33,24 @@ import MemoryPage from './components/memory/MemoryPage';
 import ShiftsPage from './components/ShiftsPage';
 import JarvisMemoryPage from './components/JarvisMemoryPage';
 import CortexPage from './components/cortex/CortexPage';
-import { lazy, Suspense, Component, useEffect, useLayoutEffect, useRef, type ReactNode } from 'react';
+import { lazy, Suspense, useEffect, useLayoutEffect, useRef } from 'react';
 import FlowHistoryPage from './components/FlowHistoryPage';
 import TokenUtilizationPage from './components/TokenUtilizationPage';
 import AdminPage from './components/admin/AdminPage';
 import ErrorBoundary from './components/ErrorBoundary';
 
-const CortexDevPage = lazy(() => import('./components/cortex/CortexDevPage'));
+const CortexDevPage = import.meta.env.DEV ? lazy(() => import('./components/cortex/CortexDevPage')) : null;
 const WorkspaceLayout = lazy(() => import('./components/workspace/WorkspaceLayout'));
 
-function WorkspaceLoading() {
+function RouteLoading({ label }: { label: string }) {
   return (
-    <div className="h-screen bg-bg-primary flex items-center justify-center text-text-muted text-sm">
-      Loading Workspace...
+    <div className="h-screen bg-bg-void flex items-center justify-center text-text-muted text-sm">
+      {label}
     </div>
   );
 }
 
-class WipErrorBoundary extends Component<{children: ReactNode}, {hasError: boolean}> {
-  state = { hasError: false };
-  static getDerivedStateFromError() { return { hasError: true }; }
-  render() {
-    if (this.state.hasError) {
-      return <div className="p-4 text-text-muted">WIP tab encountered an error. Try refreshing.</div>;
-    }
-    return this.props.children;
-  }
-}
+const WIP_FALLBACK = <div className="p-4 text-text-muted">WIP tab encountered an error. Try refreshing.</div>;
 
 const queryClient = new QueryClient({
   defaultOptions: {
@@ -83,7 +74,7 @@ function WorkspaceRoute() {
         </div>
       }
     >
-      <Suspense fallback={<WorkspaceLoading />}>
+      <Suspense fallback={<RouteLoading label="Loading Workspace..." />}>
         <WorkspaceLayout />
       </Suspense>
     </ErrorBoundary>
@@ -145,14 +136,7 @@ function AuthGate() {
   }, [shouldFetchIam, isIamLoading, iamMe, showProxyAuthGate, showDexMissingEmail, showOnboardingWizard, location.pathname, navigate]);
 
   if (isLoading || (shouldFetchIam && isIamLoading)) {
-    return (
-      <div style={{
-        display: 'flex', alignItems: 'center', justifyContent: 'center',
-        height: '100vh', background: '#030712', color: '#64748b',
-      }}>
-        Loading...
-      </div>
-    );
+    return <RouteLoading label="Loading..." />;
   }
 
   if (authConfig?.enabled && !isAuthenticated) {
@@ -220,14 +204,14 @@ function AuthGate() {
                 <Route path="incidents" element={<IncidentsPage />} />
                 <Route path="insights" element={<InsightsPage />} />
                 <Route path="wip" element={
-                  <WipErrorBoundary>
+                  <ErrorBoundary resetKey="wip" fallback={WIP_FALLBACK}>
                     <FlowHistoryPage />
-                  </WipErrorBoundary>
+                  </ErrorBoundary>
                 } />
                 <Route path="flow/tokens" element={
-                  <WipErrorBoundary>
+                  <ErrorBoundary resetKey="flow/tokens" fallback={WIP_FALLBACK}>
                     <TokenUtilizationPage />
-                  </WipErrorBoundary>
+                  </ErrorBoundary>
                 } />
                 <Route path="guide" element={<GuidePage />} />
                 <Route path="timekeeper" element={<TimeKeeperPage />} />
@@ -253,7 +237,13 @@ function App() {
         <AuthProvider>
           <Routes>
             <Route path="/callback" element={<AuthCallbackHandler />} />
-            <Route path="/cortex-dev" element={<Suspense fallback={<div>Loading...</div>}><CortexDevPage /></Suspense>} />
+            {CortexDevPage && (
+              <Route path="/cortex-dev" element={
+                <Suspense fallback={<RouteLoading label="Loading Cortex Dev..." />}>
+                  <CortexDevPage />
+                </Suspense>
+              } />
+            )}
             <Route path="*" element={<AuthGate />} />
           </Routes>
         </AuthProvider>
@@ -266,14 +256,7 @@ function AuthCallbackHandler() {
   const { isLoading, postLoginRedirect } = useAuth();
 
   if (isLoading) {
-    return (
-      <div style={{
-        display: 'flex', alignItems: 'center', justifyContent: 'center',
-        height: '100vh', background: '#030712', color: '#64748b',
-      }}>
-        Completing login...
-      </div>
-    );
+    return <RouteLoading label="Completing login..." />;
   }
 
   return <Navigate to={postLoginRedirect} replace />;

@@ -911,4 +911,39 @@ describe('BrainCore GPU hygiene, lifecycle safety, and RAF throttling', () => {
     window.dispatchEvent(new Event('focus'));
     expect(raf.pending.size).toBeGreaterThan(0);
   });
+
+  it('responds to live prefers-reduced-motion media query change events and detaches on unmount', async () => {
+    const listenersMap = new Set<(e: MediaQueryListEvent) => void>();
+    const origMatchMedia = window.matchMedia;
+    Object.defineProperty(window, 'matchMedia', {
+      configurable: true,
+      writable: true,
+      value: vi.fn(() => ({
+        matches: false,
+        media: '(prefers-reduced-motion: reduce)',
+        addEventListener: (_: string, cb: (e: MediaQueryListEvent) => void) => listenersMap.add(cb),
+        removeEventListener: (_: string, cb: (e: MediaQueryListEvent) => void) => listenersMap.delete(cb),
+      })),
+    });
+    try {
+      const ctx = await mountAndAwaitModel();
+      expect(listenersMap.size).toBe(1);
+      expect(raf.pending.size).toBeGreaterThan(0);
+
+      for (const cb of listenersMap) cb({ matches: true } as MediaQueryListEvent);
+      expect(raf.pending.size).toBe(0);
+
+      for (const cb of listenersMap) cb({ matches: false } as MediaQueryListEvent);
+      expect(raf.pending.size).toBeGreaterThan(0);
+
+      ctx.unmount();
+      expect(listenersMap.size).toBe(0);
+    } finally {
+      Object.defineProperty(window, 'matchMedia', {
+        configurable: true,
+        writable: true,
+        value: origMatchMedia,
+      });
+    }
+  });
 });

@@ -32,14 +32,33 @@ export function useDeferCountdown(
     [enabled, deferUntil, deferStartedAt, conversation],
   );
 
+  const timelineKey = timeline ? `${timeline.defer_until}:${timeline.defer_started_at}` : null;
+  const deferUntilTs = timeline?.defer_until ?? null;
   const [nowSec, setNowSec] = useState(() => Date.now() / 1000);
 
   useEffect(() => {
-    if (!timeline) return;
-    setNowSec(Date.now() / 1000);
-    const id = window.setInterval(() => setNowSec(Date.now() / 1000), 1000);
-    return () => window.clearInterval(id);
-  }, [timeline?.defer_until, timeline?.defer_started_at]);
+    if (!timelineKey || deferUntilTs === null) return;
+    let intervalId: number | null = null;
+    const stopInterval = () => {
+      if (intervalId !== null) {
+        window.clearInterval(intervalId);
+        intervalId = null;
+      }
+    };
+    const tick = () => {
+      const now = Date.now() / 1000;
+      setNowSec(now);
+      if (now >= deferUntilTs) stopInterval();
+    };
+    const immediateId = window.setTimeout(tick, 0);
+    if (Date.now() / 1000 < deferUntilTs) {
+      intervalId = window.setInterval(tick, 1000);
+    }
+    return () => {
+      window.clearTimeout(immediateId);
+      stopInterval();
+    };
+  }, [timelineKey, deferUntilTs]);
 
   return useMemo(() => {
     if (!timeline) {

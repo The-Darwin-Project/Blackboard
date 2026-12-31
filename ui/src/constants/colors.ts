@@ -109,13 +109,7 @@ export const DOMAIN_NEURON_COLORS: Record<string, string> = {
 };
 
 export const AGENT_NEURON_COLORS: Record<string, string> = {
-  architect: '#3b82f6', // blue
-  sysadmin:  '#22c55e', // green
-  developer: '#f59e0b', // amber
-  qe:        '#fb7185', // rose (matches ACTOR_COLORS.qe)
-  security_analyst: '#ef4444', // red
-  code_reviewer: '#f97316', // orange
-  explorer:  '#06b6d4', // cyan (reclaimed from deprecated flash)
+  ...ACTOR_COLORS,
 };
 
 /** Brain skill tag_type colors for the Cortex skill ring (ring 2, r=460) */

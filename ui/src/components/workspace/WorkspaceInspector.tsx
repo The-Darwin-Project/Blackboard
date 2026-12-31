@@ -13,7 +13,7 @@
  * Collapsible & resizable right sidebar for Agent Workspace.
  * Hosts Plan execution, Diff viewer, Swarm topology, Live Logs tabs, and Session Telemetry.
  */
-import { useState, useMemo, useEffect } from 'react';
+import { useState, useMemo } from 'react';
 import { ListTodo, GitCompare, Users, Terminal, X, ChevronDown, ChevronRight, Zap, Pencil } from 'lucide-react';
 import { useResizablePanel } from '../../hooks/useResizablePanel';
 import { useEventDocument } from '../../hooks/useQueue';
@@ -104,6 +104,18 @@ export default function WorkspaceInspector({ isOpen, onClose, selectedEventId }:
   const [activeTab, setActiveTab] = useState<TabType>('plan');
   const [isOverviewOpen, setIsOverviewOpen] = useState(true);
   const [floatingTarget, setFloatingTarget] = useState<{ agentName: string; eventId: string } | null>(null);
+  const [isEditingTitle, setIsEditingTitle] = useState(false);
+  const [draftTitle, setDraftTitle] = useState('');
+  const [isSubmittingTitle, setIsSubmittingTitle] = useState(false);
+  const [titleError, setTitleError] = useState<string | null>(null);
+  const [prevEventId, setPrevEventId] = useState<string | null>(selectedEventId);
+  if (prevEventId !== selectedEventId) {
+    setPrevEventId(selectedEventId);
+    if (floatingTarget !== null) setFloatingTarget(null);
+    if (isEditingTitle) setIsEditingTitle(false);
+    if (draftTitle !== '') setDraftTitle('');
+    if (titleError !== null) setTitleError(null);
+  }
 
   const { size: width, isResizing, startResize, panelRef } = useResizablePanel({
     direction: 'horizontal', anchor: 'right', min: 300, max: 700, defaultSize: 420,
@@ -115,6 +127,14 @@ export default function WorkspaceInspector({ isOpen, onClose, selectedEventId }:
   const { activeStreams } = useActiveStreamsSafe();
 
   const { data: eventDoc } = useEventDocument(selectedEventId);
+  const eventDocId = eventDoc?.id ?? null;
+  const [prevEventDocId, setPrevEventDocId] = useState<string | null>(eventDocId);
+  if (prevEventDocId !== eventDocId) {
+    setPrevEventDocId(eventDocId);
+    if (isEditingTitle) setIsEditingTitle(false);
+    if (draftTitle !== '') setDraftTitle('');
+    if (titleError !== null) setTitleError(null);
+  }
   const rawConversation = eventDoc?.conversation as ConversationTurn[] | undefined;
   const conversation = useMemo<ConversationTurn[]>(() => rawConversation ?? [], [rawConversation]);
   const diffs = useMemo(() => extractDiffsFromConversation(conversation), [conversation]);
@@ -125,18 +145,19 @@ export default function WorkspaceInspector({ isOpen, onClose, selectedEventId }:
   const domainColor = Object.hasOwn(DOMAIN_COLORS, brainDomain)
     ? DOMAIN_COLORS[brainDomain as keyof typeof DOMAIN_COLORS]
     : DOMAIN_COLORS.casual;
-  const statusColor = STATUS_COLORS[eventDoc?.status || 'active'] || { bg: '#1e293b', text: '#94a3b8' };
+  const statusKey = eventDoc?.status || 'active';
+  const statusColor = Object.hasOwn(STATUS_COLORS, statusKey)
+    ? STATUS_COLORS[statusKey]
+    : { bg: '#1e293b', text: '#94a3b8' };
   const jiraContext = eventEvidence?.jira_context;
   const jiraKey = jiraContext?.issue_key || null;
   const safeJiraUrl = safeHttpUrl(jiraContext?.issue_url);
   const userTrigger = eventEvidence?.triggered_by || eventDoc?.created_by_email;
 
-  // Auto-close floating stream window if selected event changes or closes
-  useEffect(() => {
-    if (floatingTarget && floatingTarget.eventId !== selectedEventId) {
-      setFloatingTarget(null);
-    }
-  }, [selectedEventId, floatingTarget]);
+  // Derive active floating window target so event switches hide stale streams without setState-in-effect
+  const effectiveFloatingTarget = floatingTarget && floatingTarget.eventId === selectedEventId
+    ? floatingTarget
+    : null;
 
   // Compute active agent roles for selectedEventId
   const activeAgentRoles = useMemo(() => {
@@ -169,11 +190,11 @@ export default function WorkspaceInspector({ isOpen, onClose, selectedEventId }:
     return roles;
   }, [selectedEventId, activeStreams, opsControl?.agents, opsControl?.registeredAgents]);
 
-  // Resolve messages for floatingTarget (case-insensitive stream key matching)
+  // Resolve messages for effectiveFloatingTarget (case-insensitive stream key matching)
   const floatingMessages = useMemo(() => {
-    if (!floatingTarget || !activeStreams) return EMPTY_MESSAGES;
-    const targetAgent = canonicalRole(floatingTarget.agentName);
-    const targetEvent = (floatingTarget.eventId || '').toLowerCase();
+    if (!effectiveFloatingTarget || !activeStreams) return EMPTY_MESSAGES;
+    const targetAgent = canonicalRole(effectiveFloatingTarget.agentName);
+    const targetEvent = (effectiveFloatingTarget.eventId || '').toLowerCase();
 
     const stream = Object.values(activeStreams).find((s) =>
       !!s &&
@@ -182,20 +203,10 @@ export default function WorkspaceInspector({ isOpen, onClose, selectedEventId }:
     );
 
     return stream?.messages ?? EMPTY_MESSAGES;
-  }, [floatingTarget, activeStreams]);
+  }, [effectiveFloatingTarget, activeStreams]);
 
-  const [isEditingTitle, setIsEditingTitle] = useState(false);
-  const [draftTitle, setDraftTitle] = useState('');
-  const [isSubmittingTitle, setIsSubmittingTitle] = useState(false);
-  const [titleError, setTitleError] = useState<string | null>(null);
-
-  const canRename = Boolean(eventDoc?.id) && (eventDoc?.source === 'chat' || eventDoc?.source === 'slack') && !isReadOnlyGlobal;
-
-  useEffect(() => {
-    setIsEditingTitle(false);
-    setDraftTitle('');
-    setTitleError(null);
-  }, [selectedEventId, eventDoc?.id]);
+  const isRenameableSource = Boolean(eventDoc?.id) && (eventDoc?.source === 'chat' || eventDoc?.source === 'slack');
+  const canRename = isRenameableSource && !isReadOnlyGlobal;
 
   const startEditingTitle = () => {
     if (!canRename) return;
@@ -205,6 +216,7 @@ export default function WorkspaceInspector({ isOpen, onClose, selectedEventId }:
   };
 
   const handleTitleKeyDown = async (e: React.KeyboardEvent<HTMLInputElement>) => {
+    if (isReadOnlyGlobal) return;
     if (e.key === 'Enter') {
       e.preventDefault();
       if (isSubmittingTitle) return;
@@ -240,7 +252,7 @@ export default function WorkspaceInspector({ isOpen, onClose, selectedEventId }:
   if (!isOpen) return null;
 
   return (
-    <aside ref={panelRef} className="flex-shrink-0 bg-bg-secondary border-l border-border h-full flex flex-col relative" style={{ width }}>
+    <aside ref={panelRef} className="flex-shrink-0 bg-bg-secondary border-l border-border h-full flex flex-col relative pl-1.5" style={{ width }}>
       <div className="absolute top-0 left-0 w-1.5 h-full cursor-col-resize group" onMouseDown={startResize}>
         <div className={`w-px h-full mx-auto transition-colors ${isResizing ? 'bg-accent' : 'bg-transparent group-hover:bg-accent/40'}`} />
       </div>
@@ -349,8 +361,7 @@ export default function WorkspaceInspector({ isOpen, onClose, selectedEventId }:
                     onChange={(e) => setDraftTitle(e.target.value)}
                     onKeyDown={handleTitleKeyDown}
                     onBlur={() => {
-                      if (!isSubmittingTitle) {
-                        setTitleError(null);
+                      if (!isSubmittingTitle && !titleError) {
                         setIsEditingTitle(false);
                       }
                     }}
@@ -364,8 +375,14 @@ export default function WorkspaceInspector({ isOpen, onClose, selectedEventId }:
                 <div className="flex items-center justify-between gap-1.5 bg-bg-tertiary/40 px-2 py-1 rounded border border-border/50">
                   <span
                     onClick={canRename ? startEditingTitle : undefined}
-                    className={`text-text-primary font-medium truncate text-[11px] ${canRename ? 'cursor-pointer hover:underline' : ''}`}
-                    title={eventDoc.title ? (canRename ? `${eventDoc.title} (Click to rename)` : eventDoc.title) : (canRename ? 'Click to add title' : undefined)}
+                    className={`text-text-primary font-medium truncate text-[11px] ${
+                      canRename ? 'cursor-pointer hover:underline' : 'cursor-default'
+                    }`}
+                    title={isReadOnlyGlobal && isRenameableSource
+                      ? 'Read-Only Global Fleet view'
+                      : (eventDoc.title
+                        ? (canRename ? `${eventDoc.title} (Click to rename)` : eventDoc.title)
+                        : (canRename ? 'Click to add title' : undefined))}
                   >
                     {eventDoc.title || 'Untitled Event'}
                   </span>
@@ -375,12 +392,13 @@ export default function WorkspaceInspector({ isOpen, onClose, selectedEventId }:
                         {eventDoc.title_source}
                       </span>
                     )}
-                    {canRename && (
+                    {isRenameableSource && (
                       <button
                         onClick={startEditingTitle}
-                        className="p-0.5 text-text-muted hover:text-text-secondary rounded hover:bg-bg-secondary transition-colors"
+                        disabled={isReadOnlyGlobal}
+                        className="p-0.5 text-text-muted hover:text-text-secondary rounded hover:bg-bg-secondary transition-colors disabled:opacity-40 disabled:cursor-not-allowed"
                         aria-label="Rename Event"
-                        title="Rename Event"
+                        title={isReadOnlyGlobal ? 'Read-Only Global Fleet view' : 'Rename Event'}
                       >
                         <Pencil size={10} />
                       </button>
@@ -472,10 +490,11 @@ export default function WorkspaceInspector({ isOpen, onClose, selectedEventId }:
       </div>
 
       {/* Hoisted Floating Window for live agent stream */}
-      {floatingTarget && (
+      {effectiveFloatingTarget && (
         <FloatingWindow
-          agentName={floatingTarget.agentName}
-          eventId={floatingTarget.eventId}
+          key={`${effectiveFloatingTarget.agentName}:${effectiveFloatingTarget.eventId}`}
+          agentName={effectiveFloatingTarget.agentName}
+          eventId={effectiveFloatingTarget.eventId}
           messages={floatingMessages}
           onClose={() => setFloatingTarget(null)}
         />

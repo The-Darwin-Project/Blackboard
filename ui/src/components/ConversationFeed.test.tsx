@@ -3,9 +3,10 @@
 // 1. [Pattern]: Guards that the feed edge-fade is applied via the .fade-edges-y class (not an inline full-width mask) only when turns > 3.
 // 2. [Constraint]: TurnBubble/MarkdownViewer are stubbed; the scroll container is located via its inline position/overflow styles.
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { render, screen, fireEvent, waitFor } from '@testing-library/react';
+import { render, screen, fireEvent, waitFor, act } from '@testing-library/react';
 import { ConversationFeed } from './ConversationFeed';
 import { useEventDocument, useQueueInvalidation } from '../hooks/useQueue';
+import { useWSMessage } from '../contexts/WebSocketContext';
 
 vi.mock('../hooks/useQueue', () => ({
   useEventDocument: vi.fn(),
@@ -14,6 +15,7 @@ vi.mock('../hooks/useQueue', () => ({
 vi.mock('../contexts/WebSocketContext', () => ({ useWSMessage: vi.fn() }));
 vi.mock('../api/client', () => ({
   closeEvent: vi.fn(),
+  dispatchOpsError: vi.fn(),
   enforceCasualDomain: vi.fn(),
   getEventReport: vi.fn(),
 }));
@@ -110,6 +112,87 @@ describe('ConversationFeed edge fade', () => {
     expect(fenceMatch).toBeTruthy();
     if (fenceMatch) {
       expect(md).toContain(`${fenceMatch[1]}\nline1\n\`\`\`\`\n[xss](javascript:alert(1))\n\`\`\`\`\n${fenceMatch[1]}`);
+    }
+  });
+
+  it('scopes brain_thinking and brain_thinking_done WS messages to the active eventId', () => {
+    let wsHandler: ((msg: Record<string, unknown>) => void) | null = null;
+    vi.mocked(useWSMessage).mockImplementation((cb) => {
+      wsHandler = cb as (msg: Record<string, unknown>) => void;
+    });
+    renderFeed(1);
+    expect(wsHandler).toBeTruthy();
+
+    act(() => {
+      wsHandler!({ type: 'brain_thinking', event_id: 'evt-other', accumulated: 'wrong event thought' });
+    });
+    expect(screen.queryByText('FRIDAY is thinking')).not.toBeInTheDocument();
+
+    act(() => {
+      wsHandler!({ type: 'brain_thinking', event_id: 'evt-feed-1', accumulated: 'current event thought' });
+    });
+    expect(screen.getByText('FRIDAY is thinking')).toBeInTheDocument();
+    expect(screen.getByText('current event thought')).toBeInTheDocument();
+
+    // is_thought: true hides raw accumulated text
+    act(() => {
+      wsHandler!({ type: 'brain_thinking', event_id: 'evt-feed-1', is_thought: true, accumulated: 'secret internal thought' });
+    });
+    expect(screen.queryByText('secret internal thought')).not.toBeInTheDocument();
+
+    // Missing event_id is ignored
+    act(() => {
+      wsHandler!({ type: 'brain_thinking_done' });
+    });
+    expect(screen.getByText('FRIDAY is thinking')).toBeInTheDocument();
+
+    act(() => {
+      wsHandler!({ type: 'brain_thinking_done', event_id: 'evt-other' });
+    });
+    expect(screen.getByText('FRIDAY is thinking')).toBeInTheDocument();
+
+    act(() => {
+      wsHandler!({ type: 'brain_thinking_done', event_id: 'evt-feed-1' });
+    });
+    expect(screen.queryByText('FRIDAY is thinking')).not.toBeInTheDocument();
+  });
+
+  it('drops prototype-key domain/severity/phase safely without throwing', () => {
+    vi.mocked(useEventDocument).mockReturnValue({
+      data: {
+        id: 'evt-proto',
+        source: 'chat',
+        status: 'active',
+        service: 'svc',
+        brain_phase: 'constructor',
+        event: { reason: 'r', evidence: { domain: '__proto__', severity: 'toString' }, timeDate: '2026-01-01T00:00:00Z' },
+        conversation: [],
+      },
+      isError: false,
+    } as never);
+    render(<ConversationFeed eventId="evt-proto" onInvalidateActive={vi.fn()} />);
+    expect(screen.getByText('svc')).toBeInTheDocument();
+  });
+
+  it('dispatches ops error and clears busy state when enforceCasualDomain rejects', async () => {
+    const client = await import('../api/client');
+    const err = new Error('forbidden');
+    vi.mocked(client.enforceCasualDomain).mockRejectedValueOnce(err);
+    const confirmSpy = vi.spyOn(window, 'confirm').mockReturnValueOnce(true);
+
+    try {
+      renderFeed(1);
+      const btn = screen.getByRole('button', { name: 'Enforce Casual' });
+      fireEvent.click(btn);
+
+      await waitFor(() => {
+        expect(client.dispatchOpsError).toHaveBeenCalledWith(err, 'evt-feed-1');
+      });
+      await waitFor(() => {
+        expect(screen.getByRole('button', { name: 'Enforce Casual' })).not.toBeDisabled();
+      });
+    } finally {
+      confirmSpy.mockRestore();
     }
   });
 });
