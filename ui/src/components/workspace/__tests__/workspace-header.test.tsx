@@ -210,5 +210,36 @@ describe('WorkspaceHeader (T-7, T-8, T-10)', () => {
       await act(async () => { resolveReport({ event_id: 'evt-100', markdown: '# Stale' }); await Promise.resolve(); });
       expect(screen.queryByTestId('mock-markdown-viewer')).not.toBeInTheDocument();
     });
+
+    it('cancels pending View Report on Escape, re-enables menu item, and discards late resolution', async () => {
+      let resolveReport!: (v: { event_id: string; markdown: string }) => void;
+      vi.spyOn(api, 'getEventReport').mockImplementation(() => new Promise((r) => { resolveReport = r; }));
+      renderHeader();
+
+      fireEvent.click(screen.getByRole('button', { name: 'Session actions' }));
+      fireEvent.click(screen.getByRole('menuitem', { name: 'View Report' }));
+      fireEvent.click(screen.getByRole('button', { name: 'Session actions' }));
+      expect(screen.getByRole('menuitem', { name: /Loading report/i })).toBeDisabled();
+
+      fireEvent.keyDown(window, { key: 'Escape' });
+      expect(screen.getByRole('menuitem', { name: 'View Report' })).not.toBeDisabled();
+      fireEvent.keyDown(window, { key: 'Escape' });
+      expect(screen.queryByRole('menu')).not.toBeInTheDocument();
+
+      await act(async () => { resolveReport({ event_id: 'evt-100', markdown: '# Cancelled' }); await Promise.resolve(); });
+      expect(screen.queryByTestId('mock-markdown-viewer')).not.toBeInTheDocument();
+    });
+
+    it('restores focus to Session actions button when Force Close ConfirmDialog closes', async () => {
+      renderHeader();
+      const trigger = screen.getByRole('button', { name: 'Session actions' });
+      fireEvent.click(trigger);
+      fireEvent.click(screen.getByRole('menuitem', { name: 'Force Close' }));
+      expect(screen.getByRole('dialog')).toBeInTheDocument();
+
+      fireEvent.click(screen.getByRole('button', { name: 'Cancel' }));
+      await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
+      expect(document.activeElement).toBe(trigger);
+    });
   });
 });

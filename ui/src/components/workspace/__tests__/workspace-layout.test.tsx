@@ -196,4 +196,20 @@ describe('WorkspaceLayout (T-2, T-3, T-4, T-14, T-15)', () => {
     fireEvent.keyDown(window, { key: 'Escape' });
     expect(mockDeselectEvent).toHaveBeenCalled();
   });
+
+  it('Escape still deselects when the only overlay entry declines via shouldHandle', () => {
+    renderLayout('/workspace/evt-param-999');
+    mockDeselectEvent.mockClear();
+    const onOverlayEscape = vi.fn();
+    const pop = pushOverlayEscape(onOverlayEscape, 1, () => false);
+    try {
+      fireEvent.keyDown(window, { key: 'Escape' });
+      expect(onOverlayEscape).not.toHaveBeenCalled();
+      expect(mockDeselectEvent).toHaveBeenCalled();
+      expect(screen.getByTestId('location').textContent).toBe('/workspace');
+      expect(screen.getByTestId('location').getAttribute('data-nav-type')).toBe('REPLACE');
+    } finally {
+      pop();
+    }
+  });
 });

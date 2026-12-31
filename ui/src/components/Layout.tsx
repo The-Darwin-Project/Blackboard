@@ -3,7 +3,7 @@
 // 1. [Pattern]: Operations Center shell -- 5-pillar header + account/utility controls, persistent sidebar, Outlet, bottom bar, Cmd/Ctrl+K palette.
 // 2. [Pattern]: Conditional EventChatPanel between sidebar and Outlet when selectedEventId is set.
 // 3. [Pattern]: Auto-collapse sidebar coordination via darwin:collapseSidebar/expandSidebar custom events.
-// 4. [Pattern]: Escape deselect yields when any LIFO overlay is open (getTopOverlayDepth() >= 0). Navigation uses 5-pillar Header + Cmd/Ctrl+K CommandPalette (Alt+[, Alt+], Alt+` remain active).
+// 4. [Pattern]: Escape deselect yields when any active LIFO overlay handles the event (hasActiveOverlayFor(e)). Navigation uses 5-pillar Header + Cmd/Ctrl+K CommandPalette (Alt+[, Alt+], Alt+` remain active).
 // 5. [Pattern]: min-width: 400px guard on main content prevents crush when sidebar + chat panel open.
 // 6. [Gotcha]: darwin:selectEvent custom event listener bridges WaitingBell -> OpsStateContext.selectEvent.
 // 7. [Pattern]: EventChatPanel wrapped in ErrorBoundary -- it renders evidence-driven cards (e.g. CiContextCard) whose shape isn't runtime-validated, so a render throw must not take down the whole shell.
@@ -26,7 +26,7 @@ import ErrorBoundary from './ErrorBoundary';
 import CommandPalette from './ui/CommandPalette';
 import ConnectionDegradedBanner from './ui/ConnectionDegradedBanner';
 import { OPS_BASE_TABS } from '../constants/navigation';
-import { getTopOverlayDepth } from '../utils/overlayStack';
+import { hasActiveOverlayFor } from '../utils/overlayStack';
 
 export default function Layout() {
   const location = useLocation();
@@ -71,7 +71,7 @@ export default function Layout() {
       );
 
       if (e.key === 'Escape' && !e.altKey && !inTextControl && selectedEventId) {
-        if (getTopOverlayDepth() >= 0) return;
+        if (hasActiveOverlayFor(e)) return;
         e.preventDefault();
         deselectEvent();
         return;

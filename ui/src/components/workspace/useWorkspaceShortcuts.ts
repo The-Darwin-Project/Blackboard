@@ -6,7 +6,7 @@
  * Keyboard shortcuts hook for Agent Workspace (Cmd+B, Cmd+J, Escape).
  */
 import { useEffect } from 'react';
-import { getTopOverlayDepth } from '../../utils/overlayStack';
+import { hasActiveOverlayFor } from '../../utils/overlayStack';
 
 interface UseWorkspaceShortcutsOptions {
   selectedEventId: string | null;
@@ -36,7 +36,7 @@ export function useWorkspaceShortcuts({
       } else if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'j') {
         e.preventDefault();
         onToggleInspector();
-      } else if (e.key === 'Escape' && !inText && getTopOverlayDepth() < 0) {
+      } else if (e.key === 'Escape' && !inText && !hasActiveOverlayFor(e)) {
         if (selectedEventId) {
           e.preventDefault();
           onDeselectEvent();

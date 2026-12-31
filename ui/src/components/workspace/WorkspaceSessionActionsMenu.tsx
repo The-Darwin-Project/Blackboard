@@ -26,12 +26,12 @@ export default function WorkspaceSessionActionsMenu({ eventId, status, source, r
   const [confirmKind, setConfirmKind] = useState<'close' | 'casual' | null>(null);
   const [busy, setBusy] = useState(false);
   const [actionErr, setActionErr] = useState<string | null>(null);
-  const menuRef = useRef<HTMLDivElement>(null), listRef = useRef<HTMLDivElement>(null);
-  const mountedRef = useRef(true), busyRef = useRef(false), loadingRef = useRef(false), eventIdRef = useRef(eventId);
+  const menuRef = useRef<HTMLDivElement>(null), listRef = useRef<HTMLDivElement>(null), triggerRef = useRef<HTMLButtonElement>(null);
+  const mountedRef = useRef(true), busyRef = useRef(false), loadingRef = useRef(false), eventIdRef = useRef(eventId), reportSeqRef = useRef(0);
   useLayoutEffect(() => { eventIdRef.current = eventId; }, [eventId]);
   useEffect(() => { mountedRef.current = true; return () => { mountedRef.current = false; }; }, []);
   useEffect(() => { if (open) listRef.current?.querySelector<HTMLButtonElement>('[role="menuitem"]:not(:disabled)')?.focus(); }, [open]);
-  useEffect(() => (loadingReport ? pushOverlayEscape(() => setLoadingReport(false), 1) : undefined), [loadingReport]);
+  useEffect(() => (loadingReport ? pushOverlayEscape(() => { reportSeqRef.current += 1; loadingRef.current = false; setLoadingReport(false); }, 1) : undefined), [loadingReport]);
   useDismissOnOutsideOrEscape(open, menuRef, () => setOpen(false));
 
   const canClose = !readOnly && Boolean(status && status !== 'closed');
@@ -40,17 +40,15 @@ export default function WorkspaceSessionActionsMenu({ eventId, status, source, r
   const handleViewReport = async () => {
     setOpen(false);
     if (loadingRef.current) return;
-    const reqId = eventId;
+    const reqId = eventId, seq = ++reportSeqRef.current;
     loadingRef.current = true; setLoadingReport(true); setReportErr(null);
     try {
       const data = await getEventReport(reqId);
-      if (mountedRef.current && eventIdRef.current === reqId) setReport(data.markdown);
+      if (mountedRef.current && eventIdRef.current === reqId && reportSeqRef.current === seq) setReport(data.markdown);
     } catch (err) {
-      dispatchOpsError(err, reqId);
-      if (mountedRef.current && eventIdRef.current === reqId) setReportErr(err instanceof Error ? err.message : 'Failed to load report');
+      if (mountedRef.current && eventIdRef.current === reqId && reportSeqRef.current === seq) { dispatchOpsError(err, reqId); setReportErr(err instanceof Error ? err.message : 'Failed to load report'); }
     } finally {
-      loadingRef.current = false;
-      if (mountedRef.current && eventIdRef.current === reqId) setLoadingReport(false);
+      if (reportSeqRef.current === seq) { loadingRef.current = false; if (mountedRef.current && eventIdRef.current === reqId) setLoadingReport(false); }
     }
   };
 
@@ -73,12 +71,12 @@ export default function WorkspaceSessionActionsMenu({ eventId, status, source, r
     }
   };
 
-  const openConfirm = (kind: 'close' | 'casual') => { setOpen(false); setActionErr(null); setConfirmKind(kind); };
+  const openConfirm = (kind: 'close' | 'casual') => { setOpen(false); triggerRef.current?.focus(); setActionErr(null); setConfirmKind(kind); };
   const handleCopyId = () => { setOpen(false); try { void Promise.resolve(navigator.clipboard?.writeText(sanitizeClipboardText(eventId))).catch(() => {}); } catch { /* ignore */ } };
   const isClose = confirmKind === 'close';
   return (
     <div ref={menuRef} className="relative flex-shrink-0">
-      <button type="button" aria-label="Session actions" aria-haspopup="menu" aria-expanded={open} title="Session actions" onClick={() => setOpen((v) => !v)} className="p-1 rounded text-text-muted hover:text-text-primary hover:bg-bg-tertiary transition-colors"><MoreHorizontal size={14} /></button>
+      <button ref={triggerRef} type="button" aria-label="Session actions" aria-haspopup="menu" aria-expanded={open} title="Session actions" onClick={() => setOpen((v) => !v)} className="p-1 rounded text-text-muted hover:text-text-primary hover:bg-bg-tertiary transition-colors"><MoreHorizontal size={14} /></button>
       {open && (
         <div ref={listRef} role="menu" onKeyDown={handleMenuKeyDown} className="absolute left-0 top-full mt-1 w-48 rounded-lg border border-border bg-bg-secondary shadow-xl py-1 z-50">
           <button type="button" role="menuitem" onClick={handleCopyId} className={ITEM_CLS}><Copy size={13} /><span>Copy Event ID</span></button>

@@ -404,7 +404,7 @@ describe('ProfilePreferencesModal, Headers, AdminInboxTab & ActivityPanel T-16',
     let meShouldFail = true;
     vi.doMock('../contexts/AuthContext', () => ({
       useAuth: () => ({
-        user: { profile: { email: 'ada@redhat.com', name: 'Ada' } },
+        user: { profile: { email: 'ada@example.com', name: 'Ada' } },
         isAuthenticated: true, isLoading: false, isRenewing: false,
         authConfig: { enabled: true }, iamEnabled: true, trustedProxyEnabled: false,
         loginDisclaimer: '', postLoginRedirect: '/', login: vi.fn(), logout, getAccessToken: () => 'tok', renewToken: vi.fn(),

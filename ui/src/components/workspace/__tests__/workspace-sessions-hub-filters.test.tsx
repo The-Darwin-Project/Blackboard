@@ -18,7 +18,7 @@ const ACTIVE = [
     service: 'svc-old-hot',
     status: 'active',
     source: 'chat',
-    created_by_email: 'dev@redhat.com',
+    created_by_email: 'dev@example.com',
     evidence: { domain: 'casual', project: 'ProjB', display_text: 'Oldest but most active' },
     reason: '',
     turns: 12,
@@ -29,7 +29,7 @@ const ACTIVE = [
     service: 'svc-new-quiet',
     status: 'active',
     source: 'chat',
-    created_by_email: 'dev@redhat.com',
+    created_by_email: 'dev@example.com',
     evidence: { domain: 'casual', project: 'ProjA', display_text: 'Newest but quiet' },
     reason: '',
     turns: 2,
@@ -43,7 +43,7 @@ const CLOSED = [
     service: 'svc-closed',
     status: 'closed',
     source: 'chat',
-    created_by_email: 'dev@redhat.com',
+    created_by_email: 'dev@example.com',
     evidence: { domain: 'clear', project: 'ProjA', display_text: 'Done' },
     reason: '',
     turns: 4,
@@ -65,13 +65,13 @@ describe('WorkspaceSessionsHub filters, sorting, errors & settings', () => {
     vi.spyOn(queueHook, 'useWaitingApprovalEvents').mockReturnValue({ data: [], isLoading: false, isFetching: false, isError: false } as never);
     vi.spyOn(queueHook, 'useQueueInvalidation').mockReturnValue({ invalidateAll: vi.fn(), invalidateActive: vi.fn(), invalidateEvent: vi.fn(), invalidateClosed: vi.fn(), optimisticUpdateTurnStatus: vi.fn() } as never);
     vi.spyOn(OpsStateContext, 'useOpsControl').mockReturnValue({ selectedEventId: null, selectEvent: vi.fn(), deselectEvent: vi.fn() } as never);
-    vi.spyOn(AuthContext, 'useAuth').mockReturnValue({ user: { profile: { email: 'dev@redhat.com' } }, isAuthenticated: true, iamEnabled: true } as never);
+    vi.spyOn(AuthContext, 'useAuth').mockReturnValue({ user: { profile: { email: 'dev@example.com' } }, isAuthenticated: true, iamEnabled: true } as never);
     vi.spyOn(WorkspaceScopeContext, 'useWorkspaceScope').mockReturnValue({
       iamEnabled: true, isPlatformAdmin: false, scope: 'private', teamSlug: null,
       scopeKey: 'private', queryScopeKey: 'private', isReadOnlyGlobal: false, availableTeams: [], setScopeSelection: vi.fn(),
     });
     vi.spyOn(iamHook, 'useIamMe').mockReturnValue({
-      data: { iam_enabled: true, email: 'dev@redhat.com', display_name: 'Dev User', onboarding_completed_at: '2026-01-01', ai_governance_ack_at: '2026-01-01' },
+      data: { iam_enabled: true, email: 'dev@example.com', display_name: 'Dev User', onboarding_completed_at: '2026-01-01', ai_governance_ack_at: '2026-01-01' },
       isLoading: false, isError: false, refetch: vi.fn(),
     } as never);
   });
@@ -94,6 +94,9 @@ describe('WorkspaceSessionsHub filters, sorting, errors & settings', () => {
     expect(order()).toEqual(['evt-old-hot', 'evt-new-quiet']);
 
     fireEvent.click(screen.getByRole('button', { name: 'Oldest' }));
+    const oldestBtn = screen.getByRole('button', { name: 'Oldest' });
+    expect(oldestBtn.getAttribute('aria-pressed')).toBe('true');
+    expect(oldestBtn.className).toContain('bg-bg-primary');
     expect(order()).toEqual(['evt-old-hot', 'evt-new-quiet']);
 
     fireEvent.click(screen.getByRole('button', { name: 'Newest' }));

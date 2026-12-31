@@ -65,7 +65,7 @@ export default function WorkspaceHubFilterPopover({
             <div className="grid grid-cols-3 p-0.5 rounded-md bg-bg-tertiary/70 border border-border/50">
               <button type="button" aria-pressed={sortBy === 'newest'} onClick={() => onChangeSortBy('newest')} className={segBtn(sortBy === 'newest')}>Newest</button>
               <button type="button" aria-pressed={sortBy === 'most_active'} onClick={() => onChangeSortBy('most_active')} className={segBtn(sortBy === 'most_active')}>Most Active</button>
-              <button type="button" aria-pressed={sortBy === 'oldest'} onClick={() => onChangeSortBy('oldest')}>Oldest</button>
+              <button type="button" aria-pressed={sortBy === 'oldest'} onClick={() => onChangeSortBy('oldest')} className={segBtn(sortBy === 'oldest')}>Oldest</button>
             </div>
           </div>
 

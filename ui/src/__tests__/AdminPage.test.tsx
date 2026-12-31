@@ -456,7 +456,7 @@ describe('AdminPage CR-19 coverage', () => {
     vi.stubGlobal('fetch', vi.fn(async (url: string) => {
       if (url.startsWith('/api/iam/me')) {
         return jsonResp({
-          email: 'admin@redhat.com', iam_enabled: true, resolution: 'l1', iam_degraded: false,
+          email: 'admin@example.com', iam_enabled: true, resolution: 'l1', iam_degraded: false,
           break_glass_eligible: false, is_platform_admin: true, enforce_onboarding: false,
           team_memberships: [], managed_team_slugs: [],
         });
