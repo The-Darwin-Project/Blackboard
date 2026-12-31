@@ -1304,15 +1304,19 @@ class TestVmer3180Batch2SystemicWaveAndToolPriors:
         for field in (
             "summary",
             "description",
+            "type",
+            "priority",
             "status",
             "comments",
             "issue links",
             "subtasks",
+            "parent",
+            "components",
             "labels",
             "fixversions",
         ):
             assert field in fetch_low, f"fetch_jira_issue description missing field {field!r}"
-        for absent in ("priority", "linked prs", "child issues", "systemic"):
+        for absent in ("linked prs", "child issues", "systemic"):
             assert absent not in fetch_low, f"fetch_jira_issue description falsely claims {absent!r}"
         fetch_key_desc = by_name["fetch_jira_issue"]["input_schema"]["properties"]["issue_key"]["description"].lower()
         assert "tracked incident key" in fetch_key_desc and "sibling issue key" in fetch_key_desc

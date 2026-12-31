@@ -782,7 +782,7 @@ class HeadhunterJira:
         """Create Brain event for an approved Jira mission."""
         from ..models import EventEvidence
 
-        fields = issue.get("fields", {})
+        fields = issue.get("fields") or {}
         key = issue.get("key", "?")
         summary = fields.get("summary", "")
         display_text = (
@@ -801,10 +801,10 @@ class HeadhunterJira:
                 "issue_key": key,
                 "issue_url": f"{self._jira_url}/browse/{key}",
                 "summary": summary,
-                "status": fields.get("status", {}).get("name", ""),
-                "priority": fields.get("priority", {}).get("name", ""),
-                "components": [c.get("name", "") for c in fields.get("components", [])],
-                "labels": fields.get("labels", []),
+                "status": (fields.get("status") or {}).get("name", ""),
+                "priority": (fields.get("priority") or {}).get("name", ""),
+                "components": [c.get("name", "") for c in (fields.get("components") or []) if isinstance(c, dict)],
+                "labels": fields.get("labels") or [],
                 "mission_label": mission_label,
             },
         )

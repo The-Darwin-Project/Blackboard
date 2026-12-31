@@ -324,6 +324,26 @@ class TestEventCreation:
         assert evidence.display_text == "Jira mission: CNV-85192 - Test VM boot"
         assert "(" not in evidence.display_text
 
+    @pytest.mark.asyncio
+    async def test_create_jira_event_null_fields(self, jira_head, stub_blackboard):
+        issue = {
+            "key": "CNV-85199",
+            "fields": {
+                "summary": "Issue with null metadata",
+                "status": None,
+                "priority": None,
+                "components": None,
+                "labels": None,
+            },
+        }
+        event_id = await jira_head.create_jira_event(issue, "---\nplan: test\n---")
+        assert event_id == "evt-jira-001"
+        ctx = stub_blackboard.create_event.call_args.kwargs["evidence"].jira_context
+        assert ctx["status"] == ""
+        assert ctx["priority"] == ""
+        assert ctx["components"] == []
+        assert ctx["labels"] == []
+
 
 # =========================================================================
 # Mission Label Resolution
