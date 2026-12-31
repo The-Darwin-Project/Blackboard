@@ -48,6 +48,7 @@ def _mock_blackboard():
     bb.get_event.return_value = None
     bb.get_service.return_value = None
     bb.get_escalation_flag.return_value = None
+    bb.get_incident_suppression = AsyncMock(return_value=None)
     bb.set_escalation_flag.return_value = None
     bb.clear_escalation_flag.return_value = 1
     bb.create_event.return_value = "evt-new"
@@ -837,3 +838,57 @@ async def test_t21_handle_failed_promotion_strips_xml():
     assert "[!call:" not in call_args["evidence"].display_text
     assert "[call:exec]" in call_args["evidence"].display_text
     assert "ghp_" not in call_args["evidence"].display_text
+
+
+# =========================================================================
+# PR-0: Incident suppression gate & defensive handling
+# =========================================================================
+
+@pytest.mark.asyncio
+async def test_gate_blocks_when_incident_suppression_set():
+    bb = _mock_blackboard()
+    bb.get_escalation_flag.return_value = None
+    bb.get_incident_suppression.return_value = "VMER-3254|evt-old|sync drift"
+    aligner = _make_aligner(bb)
+
+    result = await aligner._trigger_architect("svc-a", "high_cpu", "ArgoCD health: Healthy -> Degraded")
+
+    assert result == "suppressed_escalation"
+    bb.create_event.assert_not_called()
+    bb.get_incident_suppression.assert_awaited_once_with("svc-a", scope="health")
+
+
+@pytest.mark.asyncio
+async def test_gate_sync_scope_blocks_on_incident_suppression_without_get_service():
+    bb = _mock_blackboard()
+    bb.get_escalation_flag.return_value = None
+    bb.get_incident_suppression.return_value = "VMER-3254|evt-old|out of sync"
+    aligner = _make_aligner(bb)
+
+    result = await aligner._check_escalation_gate("openshift-gitops/argocd-app", "sync")
+
+    assert result is True
+    bb.get_incident_suppression.assert_awaited_once_with("openshift-gitops/argocd-app", scope="sync")
+    bb.get_service.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_gate_swallows_incident_suppression_exception():
+    bb = _mock_blackboard()
+    bb.get_escalation_flag.return_value = None
+    bb.get_incident_suppression.side_effect = RuntimeError("redis blip")
+    aligner = _make_aligner(bb)
+
+    assert await aligner._check_escalation_gate("svc-a", "sync") is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("non_active", ["", AsyncMock(), MagicMock(), True, 123, None])
+async def test_gate_treats_only_nonempty_str_suppression_as_active(non_active):
+    bb = _mock_blackboard()
+    bb.get_escalation_flag.return_value = None
+    bb.get_incident_suppression.return_value = non_active
+    aligner = _make_aligner(bb)
+
+    assert await aligner._check_escalation_gate("svc-a", "sync") is False
+

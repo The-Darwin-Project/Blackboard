@@ -96,6 +96,13 @@ tracked systemic issue, check the Ops Journal: has a resolution entry appeared
 for the systemic issue since the last closure? If not, the constraint persists
 and deferral continues.
 
+**Incident suppression refresh**: when closing an automated alert event that is
+consolidated under an already-open tracked incident, pass that incident key as
+`consolidated_incident` on `close_event` so the bounded suppression window is
+refreshed only after live tracker verification confirms the issue remains open.
+Never pass `consolidated_incident` on recovered closures or user-initiated
+events.
+
 ## Cause vs Symptom
 
 Refreshing a resource state verifies the symptom, not the cause. A resource showing "Failed" is the symptom. The cause might be an external outage, a permission gap, or a code defect. An outage that ended hours ago still leaves a "Failed" state behind -- because no one retried, not because the cause persists. Confusing symptom verification with cause resolution leads to premature closure or unnecessary escalation.

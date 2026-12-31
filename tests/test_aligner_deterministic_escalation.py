@@ -27,6 +27,7 @@ def _mock_blackboard():
     bb.get_event.return_value = None
     bb.get_service.return_value = None
     bb.get_escalation_flag.return_value = None
+    bb.get_incident_suppression = AsyncMock(return_value=None)
     bb.create_event.return_value = "evt-new"
     bb.drain_aligner_pending.return_value = []
     bb.count_aligner_pending.return_value = 0

@@ -29,6 +29,7 @@ def _mock_blackboard():
     bb.get_event.return_value = None
     bb.get_service.return_value = None
     bb.get_escalation_flag.return_value = None
+    bb.get_incident_suppression = AsyncMock(return_value=None)
     bb.create_event.return_value = "evt-new"
     bb.drain_aligner_pending.return_value = []
     bb.count_aligner_pending.return_value = 0
@@ -673,3 +674,56 @@ async def test_consolidated_suppressed_active_commits_all():
     bb.create_event.assert_not_called()
     assert bb.commit_aligner_signal.call_count == 5
     bb.restage_aligner_signal.assert_not_called()
+
+
+# =========================================================================
+# PR-0: Recovery clears incident suppression for health/kargo, NOT sync
+# =========================================================================
+
+@pytest.mark.asyncio
+async def test_sync_recovery_does_not_clear_incident_suppression():
+    """Real BlackboardState(fakeredis): sync flicker leaves incident suppression intact."""
+    import fakeredis.aioredis
+    from src.state.blackboard import BlackboardState
+
+    redis = fakeredis.aioredis.FakeRedis()
+    try:
+        bb = BlackboardState(redis)
+        bb.remove_aligner_pending = AsyncMock()
+        assert await bb.set_incident_suppression("argocd/app", "sync", "VMER-3254", event_id="evt-1") is True
+
+        aligner = _make_aligner(bb)
+        await aligner.handle_recovery("argocd/app", "", "sync")
+
+        assert await bb.get_incident_suppression("argocd/app", scope="sync") == "VMER-3254|evt-1|"
+        bb.remove_aligner_pending.assert_awaited_once_with("argocd/app|sync")
+    finally:
+        await redis.aclose()
+
+
+@pytest.mark.asyncio
+async def test_health_and_kargo_recovery_clear_incident_suppression_immediately():
+    """Real BlackboardState(fakeredis): health and kargo recovery clear suppression immediately."""
+    import fakeredis.aioredis
+    from src.state.blackboard import BlackboardState
+
+    redis = fakeredis.aioredis.FakeRedis()
+    try:
+        bb = BlackboardState(redis)
+        bb.remove_aligner_pending = AsyncMock()
+        bb.get_active_events = AsyncMock(return_value=[])
+        assert await bb.set_incident_suppression("svc-a", "health", "VMER-10", event_id="evt-h") is True
+        assert await bb.set_incident_suppression("stage@proj", "kargo", "VMER-11", event_id="evt-k") is True
+
+        aligner = _make_aligner(bb)
+        await aligner.handle_recovery("svc-a", "ArgoCD health recovered", "health")
+        assert await bb.get_incident_suppression("svc-a", scope="health") is None
+        assert await bb.get_incident_suppression("stage@proj", scope="kargo") == "VMER-11|evt-k|"
+
+        await aligner.handle_promotion_recovery(
+            service="stage@proj", project="proj", stage="stage", promotion="p1",
+        )
+        assert await bb.get_incident_suppression("stage@proj", scope="kargo") is None
+    finally:
+        await redis.aclose()
+

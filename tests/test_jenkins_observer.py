@@ -82,6 +82,7 @@ def _mock_blackboard():
     bb.get_active_events_with_status.return_value = {}
     bb.get_event.return_value = None
     bb.get_escalation_flag.return_value = None
+    bb.get_incident_suppression = AsyncMock(return_value=None)
     bb.clear_escalation_flag.return_value = 1
     bb.has_staged_escalation.return_value = False
     bb.create_event.return_value = "evt-jenkins01"
@@ -120,7 +121,7 @@ def _wire_flag_store(bb, flags):
     async def _get(service, scope="health"):
         return flags.get(service)
 
-    async def _clear(service, scope="health", expected_event_id=None):
+    async def _clear(service, scope="health", expected_event_id=None, clear_suppression=True):
         val = flags.get(service)
         if val is None:
             return 0
@@ -701,6 +702,7 @@ class TestT13ActiveEventDedup:
             "verify-cnv-4.23.z-build-tier1|4.23",
             scope="jenkins",
             expected_event_id="evt-closed-123",
+            clear_suppression=False,
         )
         bb.create_event.assert_called_once()
 
@@ -4297,6 +4299,7 @@ class TestLazyPruneEscalationFlag:
 
         bb.clear_escalation_flag.assert_awaited_once_with(
             _JOB_KEY, scope="jenkins", expected_event_id="evt-gone",
+            clear_suppression=False,
         )
         assert _JOB_KEY not in flags
 
@@ -4337,6 +4340,7 @@ class TestLazyPruneEscalationFlag:
 
         bb.clear_escalation_flag.assert_awaited_once_with(
             _JOB_KEY, scope="jenkins", expected_event_id="evt-closed",
+            clear_suppression=False,
         )
 
     @pytest.mark.parametrize("status", ["new", "active", "deferred", "waiting_approval"])
@@ -4381,6 +4385,7 @@ class TestLazyPruneEscalationFlag:
 
         bb.clear_escalation_flag.assert_awaited_once_with(
             _JOB_KEY, scope="jenkins", expected_event_id="evt-old",
+            clear_suppression=False,
         )
 
     async def test_cas_zero_because_flag_already_cleared_allows_creation(self):
@@ -4422,6 +4427,7 @@ class TestLazyPruneEscalationFlag:
 
         bb.clear_escalation_flag.assert_awaited_once_with(
             _JOB_KEY, scope="jenkins", expected_event_id="evt-corrupt",
+            clear_suppression=False,
         )
         bb.has_staged_escalation.assert_not_called()
 
@@ -4466,6 +4472,7 @@ class TestLazyPruneEscalationFlag:
         bb.get_event.assert_not_called()
         bb.clear_escalation_flag.assert_awaited_once_with(
             _JOB_KEY, scope="jenkins", expected_event_id=None,
+            clear_suppression=False,
         )
         assert _JOB_KEY not in flags
 
@@ -4481,6 +4488,7 @@ class TestLazyPruneEscalationFlag:
         bb.get_event.assert_awaited_once_with(" evt-ws ")
         bb.clear_escalation_flag.assert_awaited_once_with(
             _JOB_KEY, scope="jenkins", expected_event_id=" evt-ws ",
+            clear_suppression=False,
         )
         assert _JOB_KEY not in flags
 
@@ -4524,6 +4532,7 @@ class TestLazyPruneEscalationFlag:
         assert await obs._is_duplicate_or_escalated(_JOB_KEY) is True
         bb.clear_escalation_flag.assert_awaited_once_with(
             _JOB_KEY, scope="jenkins", expected_event_id="evt-old",
+            clear_suppression=False,
         )
 
 
@@ -4688,6 +4697,178 @@ class TestGroupFlagRecovery:
         outage = [("view-outage:V", {"result": "BOARD_RED", "view": "V", "job_name": "view-outage:V"})]
         await obs._process_candidates([flood, outage])
         assert seen == ["ci-gating-flood|4.23", "ci-gating-outage|V"]
+
+
+# =========================================================================
+# PR-0: Incident suppression in JenkinsObserver
+# =========================================================================
+
+class TestIncidentSuppressionJenkins:
+    """JenkinsObserver incident suppression gate, error propagation, and recovery clears."""
+
+    VIEW = "Gating Wrappers"
+
+    def _jobs(self, *results, version="4.23"):
+        return [
+            _make_job_result(
+                f"verify-cnv-{version}-lane{i}", build_number=10 + i,
+                result=r, color="red" if r == "FAILURE" else "blue",
+            )
+            for i, r in enumerate(results)
+        ]
+
+    async def test_is_duplicate_or_escalated_suppression_hit_without_stale_pruning(self):
+        obs, bb, _ = _flag_observer()
+        bb.get_escalation_flag.return_value = None
+        bb.get_incident_suppression = AsyncMock(return_value="VMER-2|evt-1|known flake")
+
+        assert await obs._is_duplicate_or_escalated(_JOB_KEY) is True
+        bb.get_incident_suppression.assert_awaited_once_with(_JOB_KEY, scope="jenkins")
+        bb.get_event.assert_not_called()
+        bb.has_staged_escalation.assert_not_called()
+        bb.clear_escalation_flag.assert_not_called()
+
+    @pytest.mark.parametrize("val", ["", AsyncMock(), MagicMock(), None])
+    async def test_is_duplicate_or_escalated_ignores_non_str_or_empty_suppression(self, val):
+        obs, bb, _ = _flag_observer()
+        bb.get_incident_suppression = AsyncMock(return_value=val)
+
+        assert await obs._is_duplicate_or_escalated(_JOB_KEY) is False
+
+    async def test_is_duplicate_or_escalated_propagates_suppression_redis_error(self):
+        obs, bb, _ = _flag_observer()
+        bb.get_incident_suppression = AsyncMock(side_effect=ConnectionError("redis down"))
+
+        with pytest.raises(ConnectionError, match="redis down"):
+            await obs._is_duplicate_or_escalated(_JOB_KEY)
+
+    async def test_clear_flag_if_present_clears_when_only_suppression_exists(self):
+        obs, bb, _ = _flag_observer()
+        bb.get_incident_suppression = AsyncMock(return_value="VMER-2|evt-1|reason")
+
+        await obs._clear_flag_if_present(_JOB_KEY, "job recovered")
+
+        bb.clear_escalation_flag.assert_awaited_once_with(_JOB_KEY, scope="jenkins")
+
+    async def test_clear_flag_if_present_noop_when_neither_present_or_dry_run(self):
+        obs, bb, _ = _flag_observer()
+        bb.get_incident_suppression = AsyncMock(return_value=None)
+        await obs._clear_flag_if_present(_JOB_KEY, "steady state")
+        bb.clear_escalation_flag.assert_not_called()
+
+        obs_dry, bb_dry, _ = _flag_observer(dry_run=True)
+        bb_dry.get_incident_suppression = AsyncMock(return_value="VMER-2|evt-1|reason")
+        await obs_dry._clear_flag_if_present(_JOB_KEY, "dry run")
+        bb_dry.clear_escalation_flag.assert_not_called()
+
+    async def test_clear_recovered_group_flags_clears_when_only_suppression_set(self):
+        obs, bb, _ = _flag_observer()
+        outage_key = f"ci-gating-outage|{self.VIEW}"
+        flood_key = "ci-gating-flood|4.23"
+
+        async def _supp(service, scope="health"):
+            if scope == "jenkins" and service in (outage_key, flood_key):
+                return "VMER-9|evt-g|group"
+            return None
+
+        bb.get_incident_suppression = AsyncMock(side_effect=_supp)
+        scanned = [(self.VIEW, self._jobs("SUCCESS", "SUCCESS", "SUCCESS"), [])]
+
+        await obs._clear_recovered_group_flags(scanned, all_views_ok=True)
+
+        bb.clear_escalation_flag.assert_any_await(outage_key, scope="jenkins")
+        bb.clear_escalation_flag.assert_any_await(flood_key, scope="jenkins")
+        bb.commit_jenkins_signal.assert_awaited_once_with(f"view-outage:{self.VIEW}")
+        bb.clear_jenkins_last_outage_fingerprint.assert_awaited_once_with(self.VIEW)
+
+    async def test_clear_recovered_group_flags_read_error_resilience(self, caplog):
+        obs, bb, flags = _flag_observer()
+        view_bad = "View Bad"
+        view_bad_supp = "View Bad Supp"
+        view_ok = "View Ok"
+        flags[f"ci-gating-outage|{view_ok}"] = "evt-ok|escalated"
+
+        async def _get_flag(service, scope="health"):
+            if service == f"ci-gating-outage|{view_bad}":
+                raise RuntimeError("redis read blip")
+            return flags.get(service)
+
+        async def _get_supp(service, scope="health"):
+            if service == f"ci-gating-outage|{view_bad_supp}":
+                raise ConnectionError("suppression read blip")
+            return None
+
+        bb.get_escalation_flag.side_effect = _get_flag
+        bb.get_incident_suppression = AsyncMock(side_effect=_get_supp)
+        scanned = [
+            (view_bad, self._jobs("SUCCESS", "SUCCESS", "SUCCESS"), []),
+            (view_bad_supp, self._jobs("SUCCESS", "SUCCESS", "SUCCESS"), []),
+            (view_ok, self._jobs("SUCCESS", "SUCCESS", "SUCCESS"), []),
+        ]
+
+        with caplog.at_level(logging.WARNING, logger="src.agents.jenkins_observer"):
+            await obs._clear_recovered_group_flags(scanned, all_views_ok=True)
+
+        assert f"ci-gating-outage|{view_ok}" not in flags
+        assert any(view_bad in r.getMessage() and "RuntimeError" in r.getMessage() for r in caplog.records)
+        assert any(view_bad_supp in r.getMessage() and "ConnectionError" in r.getMessage() for r in caplog.records)
+        assert not any("redis read blip" in r.getMessage() or "suppression read blip" in r.getMessage() for r in caplog.records)
+
+    async def test_malformed_empty_prefix_flag_prune_preserves_active_suppression(self):
+        import fakeredis.aioredis
+        from src.state.blackboard import BlackboardState
+
+        redis = fakeredis.aioredis.FakeRedis(decode_responses=False)
+        bb = BlackboardState(redis)
+        await bb.set_escalation_flag(_JOB_KEY, "", "corrupt", scope="jenkins")
+        await bb.set_incident_suppression(
+            _JOB_KEY, "jenkins", "VMER-42", event_id="evt-live", reason="active", ttl_s=3600,
+        )
+
+        # Direct BlackboardState contract: clear_suppression=False leaves suppression intact
+        assert await bb.clear_escalation_flag(
+            _JOB_KEY, scope="jenkins", expected_event_id=None, clear_suppression=False,
+        ) == 1
+        assert await bb.get_escalation_flag(_JOB_KEY, scope="jenkins") is None
+        assert await bb.get_incident_suppression(_JOB_KEY, scope="jenkins") == "VMER-42|evt-live|active"
+
+        # Observer prune path: malformed "|corrupt" passes clear_suppression=False
+        obs, mock_bb, flags = _flag_observer()
+        flags[_JOB_KEY] = "|corrupt"
+        assert await obs._is_duplicate_or_escalated(_JOB_KEY) is False
+        mock_bb.clear_escalation_flag.assert_awaited_once_with(
+            _JOB_KEY, scope="jenkins", expected_event_id=None, clear_suppression=False,
+        )
+        assert _JOB_KEY not in flags
+
+    async def test_poll_and_stage_success_clears_suppression_respecting_outage_and_dry_run(self):
+        # Healthy view: SUCCESS job clears its incident suppression immediately
+        obs, bb, _ = _flag_observer()
+        green_job = _make_job_result("verify-cnv-4.23.z-green", result="SUCCESS", color="blue")
+        green_key = "verify-cnv-4.23.z-green|4.23"
+        bb.get_incident_suppression = AsyncMock(
+            side_effect=lambda svc, scope="health": "VMER-3|evt-1|old" if svc == green_key else None,
+        )
+        obs._adapter.scan_view = AsyncMock(return_value=_make_view_scan_result([green_job]))
+        await obs._poll_and_stage()
+        bb.clear_escalation_flag.assert_any_await(green_key, scope="jenkins")
+
+        # In-outage view: per-job SUCCESS clear is skipped while board is red
+        obs_out, bb_out, _ = _flag_observer()
+        bb_out.get_incident_suppression = AsyncMock(return_value="VMER-4|evt-2|old")
+        outage_jobs = self._jobs("FAILURE", "FAILURE", "FAILURE", "FAILURE", "SUCCESS")
+        obs_out._adapter.scan_view = AsyncMock(return_value=_make_view_scan_result(outage_jobs))
+        await obs_out._poll_and_stage()
+        cleared_targets = [c.args[0] for c in bb_out.clear_escalation_flag.await_args_list]
+        assert not any(t.startswith("verify-cnv-4.23-lane4") for t in cleared_targets)
+
+        # Dry-run: SUCCESS job clear is skipped
+        obs_dry, bb_dry, _ = _flag_observer(dry_run=True)
+        bb_dry.get_incident_suppression = AsyncMock(return_value="VMER-5|evt-3|old")
+        obs_dry._adapter.scan_view = AsyncMock(return_value=_make_view_scan_result([green_job]))
+        await obs_dry._poll_and_stage()
+        bb_dry.clear_escalation_flag.assert_not_called()
+
 
 
 # =========================================================================

@@ -147,6 +147,7 @@ def _env_int(name: str, default: int, minimum: int = 1) -> int:
 
 
 from ..agents.llm import LLMStreamTimeoutError, LLMStreamTotalTimeoutError
+from ..utils.jira_context import is_valid_jira_key
 from ..utils.pii_redaction import redact_secrets_only
 from .nightwatcher_tools import (
     NightwatcherContext,
@@ -539,14 +540,39 @@ class NightwatcherObserver:
             await self.blackboard.commit_inflight(fresh_jsons)
         ctx.committed_event_ids |= fresh
 
+        # Map valid Jira issue keys to affected event IDs so TTL-bounded incident
+        # suppression is written BEFORE CAS-clearing the staged escalation flag.
+        issue_by_eid: dict[str, str] = {}
+        for inc in ctx.created_incidents:
+            key = inc.jira_issue_key or ""
+            if key and is_valid_jira_key(key):
+                for inc_eid in inc.affected_events:
+                    issue_by_eid[inc_eid] = key
+
         # Clear escalation flags for newly committed services (best-effort:
         # if clear fails, recovery or next escalation cycle will reset the flag)
-        for eid in fresh:
+        for eid in sorted(fresh):
             esc = ctx.escalations_by_id.get(eid)
             if esc and esc.service:
+                scope = esc.scope or "health"
+                issue_key = issue_by_eid.get(eid, "")
+                if issue_key:
+                    try:
+                        await self.blackboard.set_incident_suppression(
+                            esc.service,
+                            scope,
+                            issue_key,
+                            event_id=eid,
+                            reason=esc.summary or "",
+                        )
+                    except Exception:
+                        logger.warning(
+                            f"Failed to set incident suppression for {esc.service} "
+                            f"scope={scope} (eid={eid}, issue={issue_key}), best-effort",
+                        )
                 try:
                     await self.blackboard.clear_escalation_flag(
-                        esc.service, scope=esc.scope or "health",
+                        esc.service, scope=scope,
                         expected_event_id=eid,
                     )
                 except Exception:

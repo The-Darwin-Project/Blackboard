@@ -39,6 +39,7 @@ from typing import TYPE_CHECKING, Optional
 
 from ..models import ESCALATION_SCOPE_MAP
 from ..state.wip_meta import fetch_active_events_meta, is_automated_wip_event
+from ..utils.jira_context import is_valid_jira_key
 from ..utils.prompt_sanitize import sanitize_kargo_id, sanitize_untrusted_line
 
 # AIR GAP ENFORCEMENT: Only these imports allowed
@@ -360,10 +361,10 @@ class Aligner:
         await self.blackboard.remove_aligner_pending(key)
 
     async def _check_escalation_gate(self, service: str, scope: str) -> bool:
-        """Layer 3 escalation suppression gate — direct HGET, not get_service().
+        """Layer 3 escalation suppression gate — direct Redis reads, not get_service().
 
-        Returns True if an escalation flag exists for the given scope (= suppress event).
-        Uses direct get_escalation_flag() which works for both real service keys AND
+        Returns True if an escalation flag or active incident suppression exists for
+        the given scope (= suppress event). Works for both real service keys AND
         synthetic argocd_app keys (unlike get_service() which returns None for synthetics).
         """
         try:
@@ -373,6 +374,26 @@ class Aligner:
         if flag:
             flag_eid = flag.split('|')[0]
             logger.info(f"Escalation gate: suppressing {service} scope={scope} (pending {flag_eid})")
+            return True
+        try:
+            supp = await self.blackboard.get_incident_suppression(service, scope=scope)
+        except Exception as exc:
+            logger.warning(
+                "Incident suppression check failed for %s scope=%s: %s",
+                service, scope, type(exc).__name__,
+            )
+            supp = None
+        if isinstance(supp, str) and bool(supp):
+            raw_issue_key = supp.split("|", 1)[0]
+            issue_key = (
+                raw_issue_key
+                if is_valid_jira_key(raw_issue_key) and len(raw_issue_key) <= 64
+                else "<invalid>"
+            )
+            logger.info(
+                "Escalation gate: suppressing %s scope=%s (incident %s)",
+                service, scope, issue_key,
+            )
             return True
         return False
 

@@ -73,6 +73,7 @@ async def bb():
     redis = fakeredis.aioredis.FakeRedis()
     board = BlackboardState.__new__(BlackboardState)  # skip __init__ (Lua script registration)
     board.redis = redis
+    board.set_incident_suppression = AsyncMock(return_value=True)
     yield board
     await redis.aclose()
 
@@ -387,6 +388,8 @@ async def test_t4_handle_report_incident_tolerates_explicit_null_summary():
 
     bb = AsyncMock(spec=BlackboardState)
     bb.get_active_events.return_value = []
+    bb.get_incident_suppression = AsyncMock(return_value=None)
+    bb.set_incident_suppression = AsyncMock(return_value=True)
     bb.get_event.return_value = EventDocument(
         id="evt-null-sum", source="aligner", service="svc-a", subject_type="service",
         event=EventInput(reason="cpu", evidence=EventEvidence(
@@ -838,6 +841,7 @@ def _sweep_obs(escs, *, raise_in_cart=None, raise_in_analysis=None, created=None
     for name in ("commit_inflight", "restage_orphans", "requeue_inflight",
                  "persist_shift_report", "clear_escalation_flag", "count_pending_escalations"):
         setattr(bb, name, AsyncMock())
+    bb.set_incident_suppression = AsyncMock(return_value=True)
     obs._get_adapter = AsyncMock(return_value=AsyncMock())
 
     async def fake_analysis(*a, **kw):
@@ -962,6 +966,7 @@ def _batch_obs(n_leases, pending_after, *, adapter_responses=None):
     for name in ("commit_inflight", "restage_orphans", "requeue_inflight", "persist_shift_report",
                  "clear_escalation_flag"):
         setattr(bb, name, AsyncMock())
+    bb.set_incident_suppression = AsyncMock(return_value=True)
     adapter = AsyncMock()
     adapter.generate = AsyncMock(side_effect=adapter_responses or _scripted_batches(n_leases))
     obs._get_adapter = AsyncMock(return_value=adapter)
@@ -1120,6 +1125,7 @@ async def board(e2e_env):
     b = BlackboardState.__new__(BlackboardState)  # skip __init__ (Lua registration)
     b.redis = r
     b.clear_escalation_flag = AsyncMock()
+    b.set_incident_suppression = AsyncMock(return_value=True)
     yield b
     await r.aclose()
 
@@ -1491,6 +1497,7 @@ async def test_round2_commit_processed_is_incremental_and_idempotent():
     obs = make_observer()
     obs.blackboard.commit_inflight = AsyncMock()
     obs.blackboard.clear_escalation_flag = AsyncMock()
+    obs.blackboard.set_incident_suppression = AsyncMock(return_value=True)
     ctx = make_ctx(escs, created=[incident("evt-1")])
     assert await obs._commit_processed(ctx, raw, escs) == {"evt-1"}
     ctx.created_incidents.append(incident("evt-2", key="VMER-2"))
@@ -1498,6 +1505,7 @@ async def test_round2_commit_processed_is_incremental_and_idempotent():
     assert await obs._commit_processed(ctx, raw, escs) == {"evt-1", "evt-2"}   # no-op
     assert [c.args[0] for c in obs.blackboard.commit_inflight.call_args_list] == [[raw[0]], [raw[1]]]
     assert obs.blackboard.clear_escalation_flag.await_count == 2
+    assert obs.blackboard.set_incident_suppression.await_count == 2
     # a failed commit is NOT marked committed, so it is retried
     ctx2 = make_ctx(escs, created=[incident("evt-1")])
     obs.blackboard.commit_inflight = AsyncMock(side_effect=[ConnectionError("x"), None])
@@ -1506,6 +1514,84 @@ async def test_round2_commit_processed_is_incremental_and_idempotent():
     assert ctx2.committed_event_ids == set()
     await obs._commit_processed(ctx2, raw, escs)
     assert obs.blackboard.commit_inflight.await_count == 2
+
+
+@pytest.mark.asyncio
+async def test_commit_processed_sets_suppression_before_cas_clear():
+    """PR-0: valid Jira key writes incident suppression (with esc.summary or '') BEFORE CAS clear."""
+    order: list[str] = []
+    esc1 = make_escalation("evt-1", service="argocd/app-a", summary="sync drift")
+    esc1.scope = "sync"
+    esc2 = make_escalation("evt-2", service="svc-b", summary=None)
+    esc2.scope = "health"
+    escs = [esc1, esc2]
+    raw = [e.model_dump_json() for e in escs]
+    obs = make_observer()
+    obs.blackboard.commit_inflight = AsyncMock()
+
+    async def _set_supp(*args, **kwargs):
+        order.append(f"set:{args[0]}:{args[1]}:{args[2]}")
+        return True
+
+    async def _clear_flag(*args, **kwargs):
+        order.append(f"clear:{args[0]}:{kwargs.get('scope')}:{kwargs.get('expected_event_id')}")
+        return 1
+
+    obs.blackboard.set_incident_suppression = AsyncMock(side_effect=_set_supp)
+    obs.blackboard.clear_escalation_flag = AsyncMock(side_effect=_clear_flag)
+    ctx = make_ctx(escs, created=[
+        incident("evt-1", key="VMER-3254"),
+        incident("evt-2", key="VMER-3255"),
+    ])
+
+    await obs._commit_processed(ctx, raw, escs)
+
+    assert order.index("set:argocd/app-a:sync:VMER-3254") < order.index("clear:argocd/app-a:sync:evt-1")
+    assert order.index("set:svc-b:health:VMER-3255") < order.index("clear:svc-b:health:evt-2")
+    obs.blackboard.set_incident_suppression.assert_any_await(
+        "argocd/app-a", "sync", "VMER-3254", event_id="evt-1", reason="sync drift",
+    )
+    obs.blackboard.set_incident_suppression.assert_any_await(
+        "svc-b", "health", "VMER-3255", event_id="evt-2", reason="",
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("bad_key", ["", "   ", "not-a-key", "vmer-123"])
+async def test_commit_processed_skips_suppression_for_blank_or_invalid_key(bad_key):
+    esc = make_escalation("evt-1", service="argocd/app-a", summary="drift")
+    esc.scope = "sync"
+    obs = make_observer()
+    obs.blackboard.commit_inflight = AsyncMock()
+    obs.blackboard.set_incident_suppression = AsyncMock(return_value=True)
+    obs.blackboard.clear_escalation_flag = AsyncMock(return_value=1)
+    ctx = make_ctx([esc], created=[incident("evt-1", key=bad_key)])
+
+    await obs._commit_processed(ctx, [esc.model_dump_json()], [esc])
+
+    obs.blackboard.set_incident_suppression.assert_not_awaited()
+    obs.blackboard.clear_escalation_flag.assert_awaited_once_with(
+        "argocd/app-a", scope="sync", expected_event_id="evt-1",
+    )
+
+
+@pytest.mark.asyncio
+async def test_commit_processed_suppression_write_failure_is_non_fatal():
+    esc = make_escalation("evt-1", service="argocd/app-a", summary="drift")
+    esc.scope = "sync"
+    obs = make_observer()
+    obs.blackboard.commit_inflight = AsyncMock()
+    obs.blackboard.set_incident_suppression = AsyncMock(side_effect=RuntimeError("redis blip"))
+    obs.blackboard.clear_escalation_flag = AsyncMock(return_value=1)
+    ctx = make_ctx([esc], created=[incident("evt-1", key="VMER-3254")])
+
+    done = await obs._commit_processed(ctx, [esc.model_dump_json()], [esc])
+
+    assert done == {"evt-1"}
+    assert ctx.committed_event_ids == {"evt-1"}
+    obs.blackboard.clear_escalation_flag.assert_awaited_once_with(
+        "argocd/app-a", scope="sync", expected_event_id="evt-1",
+    )
 
 
 @pytest.mark.asyncio
@@ -1518,6 +1604,8 @@ async def test_probe_high3_report_incident_null_summary_both_branches(enabled):
     from src.models import EventDocument, EventEvidence, EventInput
     bb = AsyncMock(spec=BlackboardState)
     bb.get_active_events.return_value = []
+    bb.get_incident_suppression = AsyncMock(return_value=None)
+    bb.set_incident_suppression = AsyncMock(return_value=True)
     bb.get_event.return_value = EventDocument(
         id="evt-x", source="aligner", service="svc-a", subject_type="service",
         event=EventInput(reason="cpu", evidence=EventEvidence(display_text="cpu", source_type="aligner")))
@@ -2148,6 +2236,7 @@ def _degraded_three_event_obs(*, degraded: bool):
     bb.count_pending_escalations = AsyncMock(side_effect=[0, 0])
     for name in ("commit_inflight", "restage_orphans", "requeue_inflight", "persist_shift_report", "clear_escalation_flag"):
         setattr(bb, name, AsyncMock())
+    bb.set_incident_suppression = AsyncMock(return_value=True)
     if degraded:
         declare = [fc("declare_clusters", {"clusters": "not-a-list"})] * (MAX_DECLARE_RETRIES + 1)
     else:
@@ -2845,6 +2934,7 @@ async def test_settle_failed_batch_records_real_failed_cluster_count():
     obs.blackboard.restage_orphans = AsyncMock()
     obs.blackboard.persist_shift_report = AsyncMock()
     obs.blackboard.clear_escalation_flag = AsyncMock()
+    obs.blackboard.set_incident_suppression = AsyncMock(return_value=True)
     ctx = make_ctx(escs, created=[incident("evt-1", key="VMER-1")])
     ctx.declared_clusters = [
         {"events": ["evt-1"], "root_cause": "r1", "platform": "kargo", "services": ["s"]},
