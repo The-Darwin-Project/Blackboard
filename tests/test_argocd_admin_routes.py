@@ -281,19 +281,15 @@ class TestArgocdAdminCrudAndValidation:
                     )
                     assert r_bad.status_code == 422, f"Expected 422 for extra field {bad_extra}, got {r_bad.status_code}"
 
-                # SSRF and slug validation rejected
-                r_ssrf = await client.post(
-                    BASE_URL,
-                    headers=hdr_admin,
-                    json={"slug": "bad-ssrf", "server_url": "http://169.254.169.254", "secret_name": "s-1"},
-                )
-                assert r_ssrf.status_code in (400, 422)
-                r_slug = await client.post(
-                    BASE_URL,
-                    headers=hdr_admin,
-                    json={"slug": "BAD_SLUG", "secret_name": "s-1"},
-                )
-                assert r_slug.status_code in (400, 422)
+                # SSRF, slug, and trailing-newline validation rejected
+                for bad_payload in (
+                    {"slug": "bad-ssrf", "server_url": "http://169.254.169.254", "secret_name": "s-1"},
+                    {"slug": "BAD_SLUG", "secret_name": "s-1"},
+                    {"slug": "valid-slug\n", "secret_name": "s-1"},
+                    {"slug": "valid-slug", "secret_name": "valid-secret\n"},
+                ):
+                    r_invalid = await client.post(BASE_URL, headers=hdr_admin, json=bad_payload)
+                    assert r_invalid.status_code in (400, 422), f"Expected 400/422 for {bad_payload}, got {r_invalid.status_code}"
 
                 # Create with omitted server_url defaults server_url="" and returns 201
                 r_create = await client.post(
@@ -334,13 +330,19 @@ class TestArgocdAdminCrudAndValidation:
                     "last_error": "network_error",
                 }
 
-                # PATCH rejects extra fields with 422; unknown slug -> 404
+                # PATCH rejects extra fields and trailing newline secret_name with 422; unknown slug -> 404
                 r_patch_extra = await client.patch(
                     f"{BASE_URL}/alpha",
                     headers=hdr_admin,
                     json={"auth_token": "secret-leak"},
                 )
                 assert r_patch_extra.status_code == 422
+                r_patch_nl = await client.patch(
+                    f"{BASE_URL}/alpha",
+                    headers=hdr_admin,
+                    json={"secret_name": "valid-secret\n"},
+                )
+                assert r_patch_nl.status_code == 422
                 r_patch_404 = await client.patch(
                     f"{BASE_URL}/missing",
                     headers=hdr_admin,
@@ -375,11 +377,18 @@ class TestArgocdAdminCrudAndValidation:
                 assert r_test.json()["error"] == "auth_failed"
                 store.record_test_audit.assert_awaited_once_with("alpha", "admin@example.com", "auth_failed")
 
-                # DELETE unknown -> 404; DELETE existing -> 200 JSON (never 204)
+                # DELETE unknown -> 404; DELETE existing -> 200 JSON (never 204) + global cache invalidation
+                from src.iam.runtime import get_iam_cache
+                cache = get_iam_cache()
+                assert cache is not None
+                inv_spy = AsyncMock(wraps=cache.invalidate_global)
+                monkeypatch.setattr(cache, "invalidate_global", inv_spy)
                 assert (await client.delete(f"{BASE_URL}/missing", headers=hdr_admin)).status_code == 404
+                inv_spy.assert_not_awaited()
                 r_del = await client.delete(f"{BASE_URL}/alpha", headers=hdr_admin)
                 assert r_del.status_code == 200
                 assert isinstance(r_del.json(), dict)
+                inv_spy.assert_awaited_once()
                 assert mgr.reload.await_count == 3
         finally:
             app.dependency_overrides.clear()
@@ -634,6 +643,63 @@ class TestLifecycleObserversAndIamHook:
             assert await deps.get_argocd_store() is None
             assert await deps.get_argocd_manager() is None
             assert await deps.get_argocd_observer() is None
+
+    @pytest.mark.asyncio
+    async def test_h3_pool_none_starts_read_only_store_allowing_get_test_and_503_on_mutations(self, monkeypatch):
+        from src import dependencies as deps
+        from src import lifecycle_observers as lo
+        from src.iam import lifespan as iam_lifespan
+        from src.main import app
+
+        monkeypatch.setenv("ARGOCD_DEFAULT_SECRET_NAME", "darwin-argocd-creds")
+        monkeypatch.setenv("ARGOCD_SERVER", "https://argocd.example.com")
+        monkeypatch.setenv("IAM_ENABLED", "false")
+        monkeypatch.setattr(auth, "DEX_ENABLED", False)
+        monkeypatch.setattr(auth, "TRUSTED_PROXY_ENABLED", False)
+        reset_iam_runtime()
+        monkeypatch.setattr(iam_lifespan, "register_on_iam_healthy_callback", lambda _cb: None)
+
+        fake_client = AsyncMock()
+        fake_client.test_connection = AsyncMock(return_value={
+            "ok": True,
+            "latency_ms": 5.0,
+            "server_version": "v2.13.0",
+            "app_count": 4,
+            "auth_mode": "bearer",
+            "error": None,
+        })
+        fake_client.aclose = AsyncMock(return_value=None)
+        import src.routes.argocd_instances as route_mod
+        monkeypatch.setattr(route_mod, "K8sArgoCDSecretResolver", lambda *a, **kw: AsyncMock())
+        monkeypatch.setattr(route_mod, "ArgoCDRestClient", lambda *a, **kw: fake_client)
+
+        try:
+            mgr = await lo.start_argocd_manager(
+                blackboard=AsyncMock(),
+                aligner=AsyncMock(),
+                brain=MagicMock(agents={}, broadcast=AsyncMock()),
+                dashboard_adapter=MagicMock(),
+                argocd_enabled=False,
+            )
+            assert mgr is None
+            async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+                r_get = await client.get(BASE_URL)
+                assert r_get.status_code == 200
+                assert [item["slug"] for item in r_get.json()] == [PRIMARY_ARGOCD_SLUG]
+
+                r_test = await client.post(f"{BASE_URL}/{PRIMARY_ARGOCD_SLUG}/test")
+                assert r_test.status_code == 200
+                assert r_test.json()["ok"] is True
+
+                r_post = await client.post(BASE_URL, json={"slug": "new-inst", "secret_name": "new-sec"})
+                assert r_post.status_code == 503
+                r_patch = await client.patch(f"{BASE_URL}/{PRIMARY_ARGOCD_SLUG}", json={"display_name": "X"})
+                assert r_patch.status_code == 503
+                r_del = await client.delete(f"{BASE_URL}/{PRIMARY_ARGOCD_SLUG}")
+                assert r_del.status_code == 503
+        finally:
+            await lo.stop_argocd_manager(None)
+            reset_iam_runtime()
 
     @pytest.mark.asyncio
     async def test_lifecycle_invalid_argocd_server_warns_without_crashing(self, monkeypatch, caplog):

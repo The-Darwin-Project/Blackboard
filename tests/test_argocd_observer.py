@@ -1078,8 +1078,8 @@ async def test_post_restart_empty_relist_ignores_other_instance_and_redis_errors
 
 
 @pytest.mark.asyncio
-async def test_watch_loop_reconnects_without_relist_and_410_relists_with_callbacks(monkeypatch):
-    """_watch_loop skips _initial_sync when rv is set; on 410 relists with suppress_callbacks=False."""
+async def test_watch_loop_reconnects_with_relist_and_410_relists_with_callbacks(monkeypatch):
+    """_watch_loop relists on every reconnect with suppress_callbacks=False; 410 also relists."""
     from src.observers.argocd_client import ArgoCDResourceVersionExpiredError
 
     anomaly_cb = AsyncMock()
@@ -1105,7 +1105,9 @@ async def test_watch_loop_reconnects_without_relist_and_410_relists_with_callbac
             self.list_calls += 1
             if self.list_calls == 1:
                 return [healthy], "10"
-            return [degraded], "20"
+            if self.list_calls == 2:
+                return [degraded], "20"
+            return [degraded], "30"
 
         async def stream_applications(self, rv: str):
             self.stream_rvs.append(rv)
@@ -1134,15 +1136,15 @@ async def test_watch_loop_reconnects_without_relist_and_410_relists_with_callbac
     monkeypatch.setattr("src.observers.argocd.asyncio.sleep", _spy_sleep)
     await obs._watch_loop()
 
-    # Cold boot list (10) -> stream(10) yields rv=11 -> reconnect stream(11) WITHOUT relist -> 410 -> relist (20)
-    assert fake_client.list_calls == 2
-    assert fake_client.stream_rvs == ["10", "11", "20"]
+    # Cold boot list (10) -> stream(10) closes -> reconnect relist (20) -> stream(20) 410 -> relist (30)
+    assert fake_client.list_calls == 3
+    assert fake_client.stream_rvs == ["10", "20", "30"]
     assert sleep_calls == []
-    # 410 relist ran with suppress_callbacks=False so Healthy -> Degraded fired anomaly_callback!
+    # Reconnect relist ran with suppress_callbacks=False so Healthy -> Degraded fired anomaly_callback!
     anomaly_cb.assert_awaited_once()
     assert anomaly_cb.await_args.args[0] == _SVC_KEY
     assert anomaly_cb.await_args.args[1] == "argocd_health_degraded"
-    assert broadcast_cb.await_count >= 2
+    assert broadcast_cb.await_count >= 3
 
 
 @pytest.mark.asyncio
@@ -1182,7 +1184,7 @@ async def test_watch_loop_instant_eof_backs_off_and_long_stream_resets_delay(mon
     monkeypatch.setattr("src.observers.argocd.asyncio.sleep", _spy_sleep)
     await obs._watch_loop()
 
-    assert fake_client.list_calls == 1
+    assert fake_client.list_calls == 5
     assert sleep_calls == [1, 2, 4]
 
 
@@ -1193,7 +1195,7 @@ async def test_watch_loop_instant_eof_backs_off_and_long_stream_resets_delay(mon
 
 @pytest.mark.asyncio
 async def test_watch_loop_recovers_connected_on_http_200_reconnect(monkeypatch):
-    """on_stream_connected callback recovers status='connected' and clears last_error without relist."""
+    """on_stream_connected callback recovers status='connected' and clears last_error on reconnect."""
     bb = AsyncMock()
     bb.redis.smembers = AsyncMock(return_value=set())
     app = _make_application(resources=[_deployment_resource(health_status="Healthy")], resource_version="1")
@@ -1227,7 +1229,7 @@ async def test_watch_loop_recovers_connected_on_http_200_reconnect(monkeypatch):
 
     await obs._watch_loop()
 
-    assert client.list_calls == 1
+    assert client.list_calls == 2
     assert client.status_when_connected is not None
     assert client.status_when_connected.status == "connected"
     assert client.status_when_connected.last_error is None
@@ -1279,3 +1281,201 @@ async def test_watch_loop_recovers_connected_on_event_or_long_stream_without_hoo
     assert obs.get_runtime_status().status == "connected"
     assert obs.get_runtime_status().last_error is None
     assert obs.get_runtime_status().last_sync_ts is not None
+
+
+# =========================================================================
+# Test 14: Round-4 ai-review regressions (H1, M2, M10, M12, moved workload)
+# =========================================================================
+
+
+@pytest.mark.asyncio
+async def test_watch_loop_reconnect_relists_detects_missed_deletion_and_fires_callbacks(monkeypatch):
+    """H1: reconnect relists with suppress_callbacks=False, removes deleted app, and fires anomaly callback."""
+    anomaly_cb = AsyncMock()
+    bb = AsyncMock()
+    bb.redis.smembers = AsyncMock(return_value=set())
+
+    app_a_ok = _make_application(
+        name="app-a",
+        resources=[_deployment_resource(name="svc-a", health_status="Healthy")],
+        resource_version="1",
+    )
+    app_b_ok = _make_application(
+        name="app-b",
+        resources=[_deployment_resource(name="svc-b", health_status="Healthy")],
+        resource_version="1",
+    )
+    app_a_bad = _make_application(
+        name="app-a",
+        app_health="Degraded",
+        resources=[_deployment_resource(name="svc-a", health_status="Degraded")],
+        resource_version="2",
+    )
+
+    class _Client:
+        def __init__(self) -> None:
+            self.list_calls = 0
+
+        async def list_applications(self):
+            self.list_calls += 1
+            if self.list_calls == 1:
+                return [app_a_ok, app_b_ok], "10"
+            return [app_a_bad], "20"
+
+        async def stream_applications(self, rv: str):
+            if rv == "10":
+                raise RuntimeError("transient network drop")
+            obs._running = False
+            if False:
+                yield {}
+
+    obs = ArgoCDObserver(bb, anomaly_callback=anomaly_cb, client=_Client())
+    obs._running = True
+    monkeypatch.setattr("src.observers.argocd.asyncio.sleep", AsyncMock())
+
+    await obs._watch_loop()
+
+    assert f"{_SLUG}/app-a" in obs._application_states
+    assert f"{_SLUG}/app-b" not in obs._application_states
+    bb.remove_service.assert_any_await(f"{_SLUG}/test-namespace/svc-b")
+    anomaly_cb.assert_awaited_once()
+    assert anomaly_cb.await_args.args[0] == f"{_SLUG}/test-namespace/svc-a"
+    assert anomaly_cb.await_args.args[1] == "argocd_health_degraded"
+
+
+@pytest.mark.asyncio
+async def test_initial_sync_retains_services_for_listed_app_missing_health_or_raising():
+    """M2: listed app temporarily lacking health/sync or raising during processing retains its prior services."""
+    bb = AsyncMock()
+    bb.redis.smembers = AsyncMock(return_value=set())
+    app_ok = _make_application(
+        name="flaky-app",
+        resources=[_deployment_resource(name="flaky-svc", health_status="Healthy")],
+    )
+    app_no_health = _make_application(
+        name="flaky-app",
+        resources=[_deployment_resource(name="flaky-svc", health_status="Healthy")],
+    )
+    app_no_health["status"] = {}
+
+    app_raise = _make_application(
+        name="raise-app",
+        resources=[_deployment_resource(name="raise-svc", health_status="Healthy")],
+    )
+
+    client = AsyncMock()
+    client.list_applications = AsyncMock(return_value=([app_ok, app_raise], "1"))
+    obs = ArgoCDObserver(bb, client=client)
+    assert await obs._initial_sync(suppress_callbacks=True) is True
+
+    # Relist: flaky-app lacks health/sync (returns None), raise-app raises transient Redis error
+    orig_proc = obs._process_application
+
+    async def _flaky_proc(app: dict, suppress_callbacks: bool = False):
+        if (app.get("metadata") or {}).get("name") == "raise-app":
+            raise RuntimeError("transient redis error")
+        return await orig_proc(app, suppress_callbacks=suppress_callbacks)
+
+    obs._process_application = _flaky_proc  # type: ignore[method-assign]
+    client.list_applications = AsyncMock(return_value=([app_no_health, app_raise], "2"))
+    assert await obs._initial_sync(suppress_callbacks=False) is True
+
+    assert f"{_SLUG}/flaky-app" in obs._application_states
+    assert f"{_SLUG}/raise-app" in obs._application_states
+    bb.remove_service.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_initial_sync_moved_workload_not_deleted_when_app_a_replaced_by_app_b():
+    """Moved workload LOW: service moved from deleted app A to app B in the same relist is NOT deleted."""
+    bb = AsyncMock()
+    bb.redis.smembers = AsyncMock(return_value=set())
+    shared_workload = _deployment_resource(name="shared-svc", health_status="Healthy")
+    app_a = _make_application(name="app-a", resources=[shared_workload])
+    app_b = _make_application(name="app-b", resources=[shared_workload])
+
+    client = AsyncMock()
+    client.list_applications = AsyncMock(return_value=([app_a], "1"))
+    obs = ArgoCDObserver(bb, client=client)
+    assert await obs._initial_sync(suppress_callbacks=True) is True
+
+    client.list_applications = AsyncMock(return_value=([app_b], "2"))
+    assert await obs._initial_sync(suppress_callbacks=False) is True
+
+    assert f"{_SLUG}/app-a" not in obs._application_states
+    assert f"{_SLUG}/app-b" in obs._application_states
+    bb.remove_service.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_watch_loop_consecutive_410_backs_off_after_first_immediate_relist(monkeypatch):
+    """M10: 1st 410 relists immediately; consecutive 410s back off exponentially; event resets counter."""
+    from src.observers.argocd_client import ArgoCDResourceVersionExpiredError
+
+    bb = AsyncMock()
+    bb.redis.smembers = AsyncMock(return_value=set())
+    app = _make_application(resources=[_deployment_resource(health_status="Healthy")], resource_version="1")
+    sleep_calls: list[float] = []
+
+    class _Client:
+        def __init__(self) -> None:
+            self.stream_calls = 0
+
+        async def list_applications(self):
+            return [app], str(self.stream_calls + 1)
+
+        async def stream_applications(self, rv: str):
+            self.stream_calls += 1
+            if self.stream_calls in (1, 2, 3, 4):
+                raise ArgoCDResourceVersionExpiredError()
+            if self.stream_calls == 5:
+                yield {"type": "MODIFIED", "application": app}
+                return  # resets consecutive_410
+            if self.stream_calls == 6:
+                raise ArgoCDResourceVersionExpiredError()  # immediate relist again
+            obs._running = False
+            if False:
+                yield {}
+
+    async def _spy_sleep(delay: float) -> None:
+        sleep_calls.append(delay)
+
+    obs = ArgoCDObserver(bb, client=_Client())
+    obs._running = True
+    monkeypatch.setattr("src.observers.argocd.asyncio.sleep", _spy_sleep)
+
+    await obs._watch_loop()
+
+    # Call 1: immediate (no sleep); Calls 2,3,4: sleep 1, 2, 4; Call 5: event resets; Call 6: immediate
+    assert sleep_calls == [1, 2, 4]
+
+
+@pytest.mark.asyncio
+async def test_watch_loop_invokes_on_synced_callback_on_initial_and_reconnect_syncs(monkeypatch):
+    """M12: on_synced_callback runs after initial sync AND after reconnect syncs."""
+    bb = AsyncMock()
+    bb.redis.smembers = AsyncMock(return_value=set())
+    synced_cb = AsyncMock()
+
+    class _Client:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        async def list_applications(self):
+            self.calls += 1
+            return [], str(self.calls)
+
+        async def stream_applications(self, rv: str):
+            if self.calls == 1:
+                raise RuntimeError("drop")
+            obs._running = False
+            if False:
+                yield {}
+
+    obs = ArgoCDObserver(bb, client=_Client(), on_synced_callback=synced_cb)
+    obs._running = True
+    monkeypatch.setattr("src.observers.argocd.asyncio.sleep", AsyncMock())
+
+    await obs._watch_loop()
+
+    assert synced_cb.await_count == 2

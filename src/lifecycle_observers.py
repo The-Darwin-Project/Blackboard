@@ -83,7 +83,11 @@ async def start_argocd_manager(
 ) -> Optional[ArgoCDObserverManager]:
     """Initialize/seed ArgoCD store (always) and supervise ArgoCDObserverManager when enabled."""
     pool = get_iam_pool()
-    store = PostgresArgoCDInstanceStore(pool) if pool is not None else MemoryArgoCDInstanceStore()
+    if pool is not None:
+        store: Any = PostgresArgoCDInstanceStore(pool)
+    else:
+        store = MemoryArgoCDInstanceStore(read_only=True)
+        logger.info("ArgoCD store running in read-only memory mode (PostgreSQL/IAM disabled)")
     set_argocd_store(store)
 
     try:

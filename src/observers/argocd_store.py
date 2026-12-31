@@ -304,9 +304,16 @@ class PostgresArgoCDInstanceStore:
 class MemoryArgoCDInstanceStore:
     """In-memory fallback store used when IAM/PostgreSQL is disabled."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, read_only: bool = False) -> None:
         self._instances: dict[str, ArgoCDInstanceConfig] = {}
         self._seeded: bool = False
+        self._read_only: bool = read_only
+
+    def _ensure_writable(self) -> None:
+        if self._read_only:
+            raise IAMDatabaseUnavailableError(
+                "ArgoCD instance mutations require PostgreSQL persistence (enable IAM + Auth with DATABASE_URL)"
+            )
 
     async def list_instances(self) -> list[ArgoCDInstanceConfig]:
         return [self._instances[k].model_copy() for k in sorted(self._instances)]
@@ -319,6 +326,7 @@ class MemoryArgoCDInstanceStore:
         self, config: ArgoCDInstanceConfig, *, actor_email: str = "system"
     ) -> ArgoCDInstanceConfig:
         del actor_email
+        self._ensure_writable()
         if config.slug in self._instances:
             raise IAMError(f"ArgoCD instance already exists: {config.slug}")
         if len(self._instances) >= MAX_ARGOCD_INSTANCES:
@@ -332,6 +340,7 @@ class MemoryArgoCDInstanceStore:
         self, slug: str, patch: ArgoCDInstancePatch, *, actor_email: str = "system"
     ) -> ArgoCDInstanceConfig:
         del actor_email
+        self._ensure_writable()
         existing = self._instances.get(slug)
         if existing is None:
             raise IAMNotFoundError(f"ArgoCD instance not found: {slug}")
@@ -347,6 +356,7 @@ class MemoryArgoCDInstanceStore:
 
     async def delete_instance(self, slug: str, *, actor_email: str = "system") -> None:
         del actor_email
+        self._ensure_writable()
         if slug not in self._instances:
             raise IAMNotFoundError(f"ArgoCD instance not found: {slug}")
         del self._instances[slug]

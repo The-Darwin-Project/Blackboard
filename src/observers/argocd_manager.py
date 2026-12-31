@@ -15,13 +15,12 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
-import time
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Awaitable, Callable, Optional
 
 from src.iam.models import IAMDatabaseUnavailableError, IAMNotFoundError, PRIMARY_ARGOCD_SLUG
-from src.observers.argocd import ArgoCDObserver, _safe_error_reason
-from src.observers.argocd_client import ArgoCDResourceVersionExpiredError, ArgoCDRestClient
+from src.observers.argocd import ArgoCDObserver
+from src.observers.argocd_client import ArgoCDRestClient
 from src.observers.argocd_models import ArgoCDInstanceConfig, ArgoCDInstanceRuntimeStatus
 from src.observers.argocd_secrets import ArgoCDSecretResolverPort, K8sArgoCDSecretResolver
 from src.observers.argocd_store import (
@@ -123,7 +122,7 @@ class ArgoCDObserverManager:
                 except ValueError as exc:
                     logger.warning(
                         "ArgoCDObserverManager: invalid fallback ArgoCD config (%s) -- continuing with 0 instances",
-                        exc,
+                        type(exc).__name__,
                     )
                     fallback_cfg = None
                 if fallback_cfg is not None:
@@ -189,7 +188,13 @@ class ArgoCDObserverManager:
             seq = self._fetch_seq
 
         try:
-            await seed_default_argocd_instance(self._store)
+            try:
+                await seed_default_argocd_instance(self._store)
+            except ValueError as exc:
+                logger.warning(
+                    "ArgoCDObserverManager on_db_ready seed skipped: invalid default config (%s)",
+                    type(exc).__name__,
+                )
             configs = await self._store.list_instances()
         except IAMDatabaseUnavailableError:
             logger.warning("ArgoCDObserverManager on_db_ready deferred: PG unavailable")
@@ -302,6 +307,7 @@ class ArgoCDObserverManager:
             self.broadcast_callback,
             instance_config=cfg,
             client=client,
+            on_synced_callback=lambda: self._maybe_migrate_legacy(cfg, observer),
         )
         observer._running = True
         if hasattr(client, "on_stream_connected"):
@@ -350,70 +356,10 @@ class ArgoCDObserverManager:
     ) -> None:
         if hasattr(client, "on_stream_connected"):
             client.on_stream_connected = observer._mark_connected
-        retry_delay = 1.0
-        while self._running and observer._running:
-            try:
-                if not observer._resource_version:
-                    synced = await observer._initial_sync(suppress_callbacks=not observer._has_synced)
-                    if not synced:
-                        if not (self._running and observer._running):
-                            break
-                        await asyncio.sleep(retry_delay)
-                        retry_delay = min(retry_delay * 2, 30.0)
-                        continue
-                    await self._maybe_migrate_legacy(cfg, observer)
-                    await observer._fire_broadcast()
-
-                stream_started = time.monotonic()
-                received_event = False
-                async for event in client.stream_applications(observer._resource_version):
-                    if not (self._running and observer._running):
-                        break
-                    if not isinstance(event, dict):
-                        continue
-                    observer._mark_connected()
-                    received_event = True
-                    retry_delay = 1.0
-                    event_type = event.get("type", "")
-                    obj = event.get("application") or event.get("object") or {}
-                    if not isinstance(obj, dict):
-                        continue
-                    rv = (obj.get("metadata") or {}).get("resourceVersion", "")
-                    if rv:
-                        observer._resource_version = str(rv)
-                    if not observer._matches_namespace_filter(obj):
-                        continue
-                    if event_type in ("ADDED", "MODIFIED"):
-                        await observer._process_application(obj)
-                    elif event_type == "DELETED":
-                        await observer._process_deleted(obj)
-                if not (self._running and observer._running):
-                    break
-                if received_event or (time.monotonic() - stream_started >= 30.0):
-                    observer._mark_connected()
-                    retry_delay = 1.0
-                    continue
-            except ArgoCDResourceVersionExpiredError:
-                logger.warning("ArgoCDObserverManager[%s] resourceVersion expired -- relisting", cfg.slug)
-                observer._resource_version = ""
-                retry_delay = 1.0
-                continue
-            except asyncio.CancelledError:
-                break
-            except Exception as exc:
-                reason = _safe_error_reason(exc)
-                observer._runtime_status = observer._runtime_status.model_copy(
-                    update={"status": "degraded", "last_error": reason}
-                )
-                logger.warning("ArgoCDObserverManager[%s] stream error: %s", cfg.slug, reason)
-
-            if not (self._running and observer._running):
-                break
-            try:
-                await asyncio.sleep(retry_delay)
-            except asyncio.CancelledError:
-                break
-            retry_delay = min(retry_delay * 2, 30.0)
+        observer._client = client
+        if observer._on_synced_callback is None:
+            observer._on_synced_callback = lambda: self._maybe_migrate_legacy(cfg, observer)
+        await observer._watch_loop()
 
     async def _cleanup_loop(self) -> None:
         while self._running:
@@ -421,14 +367,6 @@ class ArgoCDObserverManager:
                 await asyncio.sleep(_CLEANUP_INTERVAL_S)
                 if not self._running:
                     break
-                if any(
-                    entry.observer.get_runtime_status().status != "connected"
-                    for entry in list(self._entries.values())
-                ):
-                    logger.debug(
-                        "ArgoCDObserverManager: skipping cleanup_stale_services while an observer is not connected"
-                    )
-                    continue
                 await self.blackboard.cleanup_stale_services()
             except asyncio.CancelledError:
                 break

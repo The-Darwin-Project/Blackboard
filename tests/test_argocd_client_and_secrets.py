@@ -1331,3 +1331,77 @@ class TestRound3ClientRegressions:
 
         sig = inspect.signature(_PinnedAsyncHTTPTransport.__init__)
         assert sig.parameters["insecure_tls"].default is False
+
+    async def test_stream_applications_idle_read_timeout_returns_cleanly(self) -> None:
+        """Expected idle ReadTimeout mid-stream after HTTP 200 returns cleanly without raising TIMEOUT."""
+        connected = False
+
+        class _TimeoutMidStream(httpx.AsyncByteStream):
+            async def __aiter__(self) -> AsyncIterator[bytes]:
+                yield (
+                    json.dumps(
+                        {"result": {"type": "MODIFIED", "application": {"metadata": {"name": "a1"}}}}
+                    )
+                    + "\n"
+                ).encode("utf-8")
+                raise httpx.ReadTimeout("idle 300s read timeout")
+
+            async def aclose(self) -> None:
+                return None
+
+        async def _handler(req: httpx.Request) -> httpx.Response:
+            return httpx.Response(200, stream=_TimeoutMidStream())
+
+        creds = ArgoCDCredentials(
+            server_url="https://argocd.example.com",
+            auth_token=_make_jwt(),
+            token_type="bearer",
+        )
+        client = _make_client(_make_config(), _static_creds_fn(creds), _handler)
+
+        def _on_connected() -> None:
+            nonlocal connected
+            connected = True
+
+        client.on_stream_connected = _on_connected
+        try:
+            events = [ev async for ev in client.stream_applications("1")]
+        finally:
+            await client.aclose()
+
+        assert connected is True
+        assert len(events) == 1
+
+    async def test_stream_applications_connect_timeout_before_200_raises_timeout(self) -> None:
+        """TimeoutException before HTTP 200 still raises ArgoCDClientError(TIMEOUT)."""
+        from src.observers.argocd_client import ArgoCDClientError, ArgoCDErrorReason
+
+        async def _handler(req: httpx.Request) -> httpx.Response:
+            raise httpx.ReadTimeout("header timeout")
+
+        creds = ArgoCDCredentials(
+            server_url="https://argocd.example.com",
+            auth_token=_make_jwt(),
+            token_type="bearer",
+        )
+        client = _make_client(_make_config(), _static_creds_fn(creds), _handler)
+        try:
+            with pytest.raises(ArgoCDClientError) as exc_info:
+                async for _ in client.stream_applications("1"):
+                    pass
+            assert exc_info.value.reason == ArgoCDErrorReason.TIMEOUT
+        finally:
+            await client.aclose()
+
+    async def test_in_stream_401_token_expired_raises_auth_error_not_410(self) -> None:
+        """In-stream http_code 401 with 'token expired' raises ArgoCDAuthError(AUTH_FAILED), not 410."""
+        from src.observers.argocd_client import (
+            ArgoCDAuthError,
+            ArgoCDErrorReason,
+            _parse_stream_line,
+        )
+
+        raw = json.dumps({"error": {"http_code": 401, "message": "token expired"}}).encode("utf-8")
+        with pytest.raises(ArgoCDAuthError) as exc_info:
+            _parse_stream_line(raw)
+        assert exc_info.value.reason == ArgoCDErrorReason.AUTH_FAILED

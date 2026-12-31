@@ -415,7 +415,7 @@ class TestT3ArgoCDModelsAndValidation:
                 slug="p02", display_name="P02", server_url=bad_url, secret_name="argocd-p02-creds"
             )
 
-    @pytest.mark.parametrize("bad_slug", ["", "Upper", "-leading", "a/b", "has space", "a" * 64, "my-slug-"])
+    @pytest.mark.parametrize("bad_slug", ["", "Upper", "-leading", "a/b", "has space", "a" * 64, "my-slug-", "valid-slug\n"])
     def test_t3_rejects_invalid_slugs(self, bad_slug: str):
         from src.observers.argocd_models import ArgoCDInstanceConfig
 
@@ -428,7 +428,7 @@ class TestT3ArgoCDModelsAndValidation:
             )
 
     @pytest.mark.parametrize(
-        "bad_secret", ["", "Upper", "-leading", "trailing-", "bad_underscore", "a" * 254]
+        "bad_secret", ["", "Upper", "-leading", "trailing-", "bad_underscore", "a" * 254, "valid-secret\n"]
     )
     def test_t3_rejects_invalid_rfc1123_secret_names(self, bad_secret: str):
         from src.observers.argocd_models import ArgoCDInstanceConfig
@@ -562,6 +562,40 @@ class TestT2MemoryArgoCDInstanceStoreAndSeeding:
 
         await dsl.seed_default_instance()
         assert await dsl.list_instances() == []
+
+    @pytest.mark.asyncio
+    async def test_h3_memory_store_read_only_allows_reads_seed_audit_and_blocks_mutations(
+        self, monkeypatch: pytest.MonkeyPatch
+    ):
+        from src.iam.models import IAMDatabaseUnavailableError, PRIMARY_ARGOCD_SLUG
+        from src.observers.argocd_models import ArgoCDInstanceConfig, ArgoCDInstancePatch
+        from src.observers.argocd_store import MemoryArgoCDInstanceStore
+
+        monkeypatch.setenv("ARGOCD_DEFAULT_SECRET_NAME", "darwin-argocd-creds")
+        monkeypatch.setenv("ARGOCD_SERVER", "https://argocd.example.com")
+
+        store = MemoryArgoCDInstanceStore(read_only=True)
+        dsl = _ArgoCDStoreDSL(store)
+
+        assert await dsl.seed_default_instance() is True
+        items = await dsl.list_instances()
+        assert [i.slug for i in items] == [PRIMARY_ARGOCD_SLUG]
+        assert (await dsl.get_instance(PRIMARY_ARGOCD_SLUG)) is not None
+        await dsl.record_test_audit(PRIMARY_ARGOCD_SLUG, "admin@example.com", "ok")
+
+        with pytest.raises(IAMDatabaseUnavailableError, match="PostgreSQL persistence"):
+            await store.create_instance(
+                ArgoCDInstanceConfig(slug="new-inst", secret_name="new-sec"),
+                actor_email="admin@example.com",
+            )
+        with pytest.raises(IAMDatabaseUnavailableError, match="PostgreSQL persistence"):
+            await store.update_instance(
+                PRIMARY_ARGOCD_SLUG,
+                ArgoCDInstancePatch(display_name="Edited"),
+                actor_email="admin@example.com",
+            )
+        with pytest.raises(IAMDatabaseUnavailableError, match="PostgreSQL persistence"):
+            await store.delete_instance(PRIMARY_ARGOCD_SLUG, actor_email="admin@example.com")
 
 
 # =============================================================================

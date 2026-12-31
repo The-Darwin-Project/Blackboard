@@ -1425,6 +1425,8 @@ return 1
                 await self.redis.srem("darwin:argocd_apps", app_key)
                 removed += 1
                 continue
+            if data.get("argocd_instance"):
+                continue
             last_seen = float(data.get("last_seen", 0))
             if (now - last_seen) > ZOMBIE_THRESHOLD:
                 logger.info(f"Removing stale config-only app: {app_key} (stale {now - last_seen:.0f}s)")

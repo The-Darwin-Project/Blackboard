@@ -36,15 +36,19 @@ def extract_instance_slug(rtype: ResourceType | str, norm_key: str) -> str | Non
     return None
 
 
-def _primary_legacy_alias(rtype: ResourceType | str, norm_key: str) -> tuple[str, str] | None:
-    """Return primary-only legacy alias key for openshift-gitops resources, else None."""
-    if not norm_key or "/" not in norm_key: return None
+def _primary_legacy_aliases(rtype: ResourceType | str, norm_key: str) -> tuple[tuple[str, str], ...]:
+    """Return ordered primary-only legacy aliases for openshift-gitops resources."""
+    if not norm_key or "/" not in norm_key: return ()
     slashes = norm_key.count("/")
-    if not ((rtype == "argocd_app" and slashes in (1, 2)) or (rtype == "service" and slashes == 2)): return None
+    if not ((rtype == "argocd_app" and slashes in (1, 2)) or (rtype == "service" and slashes == 2)): return ()
     prefix, rest = norm_key.split("/", 1)
-    if not rest: return None
+    if not rest: return ()
     from src.iam.models import PRIMARY_ARGOCD_SLUG
-    return (str(rtype), rest) if prefix == PRIMARY_ARGOCD_SLUG else None
+    if prefix != PRIMARY_ARGOCD_SLUG: return ()
+    if rtype == "argocd_app" and slashes == 2:
+        _, bare = rest.split("/", 1)
+        return (("argocd_app", rest), ("argocd_app", bare)) if bare else (("argocd_app", rest),)
+    return ((str(rtype), rest),)
 
 
 def match_candidates_in_bindings(
@@ -59,7 +63,8 @@ def match_candidates_in_bindings(
         if rtype == "argocd_instance":
             instance_slugs.append(norm); continue
         if (hit := bindings.get((rtype, norm))) is not None: return hit
-        if (alias := _primary_legacy_alias(rtype, norm)) is not None and (hit := bindings.get(alias)) is not None: return hit
+        for alias in _primary_legacy_aliases(rtype, norm):
+            if (hit := bindings.get(alias)) is not None: return hit
         if (slug := extract_instance_slug(rtype, norm)) is not None: instance_slugs.append(slug)
     # Pass 2: instance-level inheritance (explicit and derived)
     for slug in instance_slugs:
@@ -81,7 +86,8 @@ def match_argocd_health_team(
     for rtype, key, table in (("argocd_app", ak, app_teams), ("service", sk, service_teams)):
         if not key: continue
         if (hit := table.get(key)) is not None: return hit
-        if (alias := _primary_legacy_alias(rtype, key)) is not None and (hit := table.get(alias[1])) is not None: return hit
+        for _, alias_key in _primary_legacy_aliases(rtype, key):
+            if (hit := table.get(alias_key)) is not None: return hit
     # Pass 2: instance-level inheritance
     for rtype, key in (("argocd_app", ak), ("service", sk)):
         if key and (slug := extract_instance_slug(rtype, key)) is not None and (hit := instance_teams.get(slug)) is not None: return hit

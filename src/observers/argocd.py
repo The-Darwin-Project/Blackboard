@@ -114,6 +114,7 @@ class ArgoCDObserver:
         *,
         instance_config: Optional[ArgoCDInstanceConfig] = None,
         client: Optional[ArgoCDRestClient] = None,
+        on_synced_callback: Optional[Callable[[], Awaitable[None]]] = None,
     ):
         self.blackboard = blackboard
         self.anomaly_callback = anomaly_callback
@@ -130,6 +131,7 @@ class ArgoCDObserver:
             else frozenset()
         )
         self._client: Any = client
+        self._on_synced_callback = on_synced_callback
         if self._client is not None and hasattr(self._client, "on_stream_connected"):
             self._client.on_stream_connected = self._mark_connected
 
@@ -206,6 +208,20 @@ class ArgoCDObserver:
             except Exception as e:
                 logger.error("ArgoCDObserver[%s] broadcast_callback error: %s", self._instance_slug, e)
 
+    def _build_app_key_from_doc(self, app: dict) -> Optional[str]:
+        """Extract and validate the canonical app_key from an Application dict, or None if invalid."""
+        meta = app.get("metadata") or {}
+        app_ns = meta.get("namespace", "")
+        app_name = meta.get("name", "")
+        if not app_name:
+            return None
+        status = app.get("status") or {}
+        controller_ns = status.get("controllerNamespace") or ""
+        try:
+            return build_app_key(self._instance_slug, app_ns, app_name, controller_ns)
+        except ValueError:
+            return None
+
     def _matches_namespace_filter(self, app: dict) -> bool:
         """Match G8 dual namespace filter against metadata.namespace OR spec.destination.namespace."""
         if not self._app_namespace_filter:
@@ -268,6 +284,9 @@ class ArgoCDObserver:
                     continue
                 if not self._matches_namespace_filter(app):
                     continue
+                candidate_key = self._build_app_key_from_doc(app)
+                if candidate_key:
+                    seen_app_keys.add(candidate_key)
                 try:
                     processed_key = await self._process_application(
                         app, suppress_callbacks=suppress_callbacks
@@ -277,7 +296,15 @@ class ArgoCDObserver:
                         state = self._application_states.get(processed_key)
                         if state:
                             seen_services.update(state.get("resource_health", {}).keys())
+                    elif candidate_key and candidate_key in prev_apps:
+                        seen_services.update(
+                            prev_apps[candidate_key].get("resource_health", {}).keys()
+                        )
                 except Exception as app_err:
+                    if candidate_key and candidate_key in prev_apps:
+                        seen_services.update(
+                            prev_apps[candidate_key].get("resource_health", {}).keys()
+                        )
                     logger.warning(
                         "ArgoCDObserver[%s]: skipping malformed Application during sync (%s)",
                         self._instance_slug,
@@ -352,6 +379,7 @@ class ArgoCDObserver:
         except Exception as exc:
             logger.debug("ArgoCDObserver[%s] orphan service scan skipped (%s)", self._instance_slug, type(exc).__name__)
 
+        orphan_services -= seen_services
         for svc_name in orphan_services:
             self._unhealthy_services.discard(svc_name)
             try:
@@ -361,20 +389,29 @@ class ArgoCDObserver:
 
     async def _watch_loop(self) -> None:
         retry_delay = 1
+        consecutive_410 = 0
         while self._running:
             try:
-                if not self._resource_version:
-                    synced = await self._initial_sync(suppress_callbacks=not self._has_synced)
-                    if not synced:
-                        if not self._running:
-                            break
-                        try:
-                            await asyncio.sleep(retry_delay)
-                        except asyncio.CancelledError:
-                            break
-                        retry_delay = min(retry_delay * 2, 30)
-                        continue
-                    await self._fire_broadcast()
+                synced = await self._initial_sync(suppress_callbacks=not self._has_synced)
+                if not synced:
+                    if not self._running:
+                        break
+                    try:
+                        await asyncio.sleep(retry_delay)
+                    except asyncio.CancelledError:
+                        break
+                    retry_delay = min(retry_delay * 2, 30)
+                    continue
+                if self._on_synced_callback is not None:
+                    try:
+                        await self._on_synced_callback()
+                    except Exception as exc:
+                        logger.warning(
+                            "ArgoCDObserver[%s] on_synced_callback error (%s)",
+                            self._instance_slug,
+                            type(exc).__name__,
+                        )
+                await self._fire_broadcast()
 
                 stream_started = time.monotonic()
                 received_event = False
@@ -385,6 +422,7 @@ class ArgoCDObserver:
                         continue
                     self._mark_connected()
                     received_event = True
+                    consecutive_410 = 0
                     retry_delay = 1
                     event_type = event.get("type", "")
                     obj = event.get("application") or event.get("object") or {}
@@ -403,13 +441,16 @@ class ArgoCDObserver:
                     break
                 if received_event or (time.monotonic() - stream_started >= 30.0):
                     self._mark_connected()
+                    consecutive_410 = 0
                     retry_delay = 1
                     continue
             except ArgoCDResourceVersionExpiredError:
                 logger.warning("ArgoCDObserver[%s] stream resourceVersion expired -- re-listing", self._instance_slug)
                 self._resource_version = ""
-                retry_delay = 1
-                continue
+                consecutive_410 += 1
+                if consecutive_410 == 1:
+                    retry_delay = 1
+                    continue
             except asyncio.CancelledError:
                 break
             except Exception as exc:
@@ -439,10 +480,8 @@ class ArgoCDObserver:
             return None
 
         status = app.get("status") or {}
-        controller_ns = status.get("controllerNamespace") or ""
-        try:
-            app_key = build_app_key(self._instance_slug, app_ns, app_name, controller_ns)
-        except ValueError:
+        app_key = self._build_app_key_from_doc(app)
+        if not app_key:
             logger.warning(
                 "ArgoCDObserver[%s]: skipping Application with invalid identifier segment",
                 self._instance_slug,

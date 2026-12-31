@@ -303,12 +303,12 @@ def _parse_stream_line(raw_line: bytes) -> Optional[dict[str, Any]]:
     if err:
         http_code = err.get("http_code") if isinstance(err, dict) else None
         msg = str(err.get("message") if isinstance(err, dict) else err).lower()
-        if http_code == 410 or "too old" in msg or "expired" in msg:
-            raise ArgoCDResourceVersionExpiredError()
         if http_code == 401:
             raise ArgoCDAuthError(ArgoCDErrorReason.AUTH_FAILED)
         if http_code == 403:
             raise ArgoCDAuthError(ArgoCDErrorReason.FORBIDDEN)
+        if http_code == 410 or "too old" in msg or "expired" in msg:
+            raise ArgoCDResourceVersionExpiredError()
         raise ArgoCDClientError(ArgoCDErrorReason.HTTP_ERROR)
 
     result = obj.get("result")
@@ -504,26 +504,29 @@ class ArgoCDRestClient:
                         self.on_stream_connected()
 
                     buf = bytearray()
-                    async for chunk in resp.aiter_bytes():
-                        buf.extend(chunk)
-                        while True:
-                            nl = buf.find(b"\n")
-                            if nl == -1:
-                                break
-                            if nl > MAX_STREAM_LINE_BYTES:
+                    try:
+                        async for chunk in resp.aiter_bytes():
+                            buf.extend(chunk)
+                            while True:
+                                nl = buf.find(b"\n")
+                                if nl == -1:
+                                    break
+                                if nl > MAX_STREAM_LINE_BYTES:
+                                    raise ArgoCDStreamLimitError()
+                                raw_line = bytes(buf[:nl])
+                                del buf[: nl + 1]
+                                event = _parse_stream_line(raw_line)
+                                if event is not None:
+                                    yield event
+                            if len(buf) > MAX_STREAM_LINE_BYTES:
                                 raise ArgoCDStreamLimitError()
-                            raw_line = bytes(buf[:nl])
-                            del buf[: nl + 1]
-                            event = _parse_stream_line(raw_line)
+
+                        if buf:
+                            event = _parse_stream_line(bytes(buf))
                             if event is not None:
                                 yield event
-                        if len(buf) > MAX_STREAM_LINE_BYTES:
-                            raise ArgoCDStreamLimitError()
-
-                    if buf:
-                        event = _parse_stream_line(bytes(buf))
-                        if event is not None:
-                            yield event
+                    except httpx.ReadTimeout:
+                        return
                     return
             except ArgoCDAuthError as exc:
                 self._cached_jwt = None

@@ -190,14 +190,14 @@ class ArgoCDInstanceConfig(BaseModel):
     @field_validator("slug")
     @classmethod
     def _validate_slug(cls, v: str) -> str:
-        if not ARGOCD_SLUG_RE.match(v):
+        if not ARGOCD_SLUG_RE.fullmatch(v):
             raise ValueError("Invalid ArgoCD instance slug")
         return v
 
     @field_validator("secret_name")
     @classmethod
     def _validate_secret_name(cls, v: str) -> str:
-        if not RFC1123_SECRET_NAME_RE.match(v):
+        if not RFC1123_SECRET_NAME_RE.fullmatch(v):
             raise ValueError("Invalid RFC-1123 Kubernetes Secret name")
         return v
 
@@ -224,7 +224,7 @@ class ArgoCDInstancePatch(BaseModel):
     @field_validator("secret_name")
     @classmethod
     def _validate_secret_name(cls, v: Optional[str]) -> Optional[str]:
-        if v is not None and not RFC1123_SECRET_NAME_RE.match(v):
+        if v is not None and not RFC1123_SECRET_NAME_RE.fullmatch(v):
             raise ValueError("Invalid RFC-1123 Kubernetes Secret name")
         return v
 

@@ -165,7 +165,7 @@ class K8sArgoCDSecretResolver:
 
     async def resolve(self, secret_name: str, slug: str = "") -> ArgoCDCredentials:
         """Read and validate one ArgoCD Secret in POD_NAMESPACE with uniform redacted errors."""
-        if not isinstance(secret_name, str) or not RFC1123_SECRET_NAME_RE.match(secret_name):
+        if not isinstance(secret_name, str) or not RFC1123_SECRET_NAME_RE.fullmatch(secret_name):
             logger.warning("Rejected invalid ArgoCD secret reference")
             raise ArgoCDSecretError(ArgoCDSecretErrorReason.INVALID_SECRET_NAME)
 

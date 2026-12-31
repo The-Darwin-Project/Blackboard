@@ -20,6 +20,7 @@ from src.dependencies import get_argocd_manager, get_argocd_store
 from src.iam.authz_privilege import require_platform_admin_if_enabled
 from src.iam.binding_resolver import invalidate_binding_cache
 from src.iam.models import IAMError, PrincipalContext
+from src.iam.runtime import get_iam_cache
 from src.observers.argocd_client import ArgoCDRestClient
 from src.observers.argocd_manager import ArgoCDObserverManager
 from src.observers.argocd_models import (
@@ -38,12 +39,12 @@ router = APIRouter(prefix="/api/admin/argocd-instances", tags=["admin-argocd"])
 
 
 def _validate_slug(v: Any) -> Any:
-    if isinstance(v, str) and not ARGOCD_SLUG_RE.match(v):
+    if isinstance(v, str) and not ARGOCD_SLUG_RE.fullmatch(v):
         raise ValueError("Invalid ArgoCD instance slug")
     return v
 
 def _validate_secret_name(v: Any) -> Any:
-    if v is not None and isinstance(v, str) and not RFC1123_SECRET_NAME_RE.match(v):
+    if v is not None and isinstance(v, str) and not RFC1123_SECRET_NAME_RE.fullmatch(v):
         raise ValueError("Invalid RFC-1123 Kubernetes Secret name")
     return v
 
@@ -205,6 +206,8 @@ async def delete_argocd_instance(
     except IAMError as exc:
         raise_iam_http(exc)
     invalidate_binding_cache()
+    if (cache := get_iam_cache()) is not None:
+        await cache.invalidate_global()
     if manager is not None:
         await manager.reload()
     return {"status": "deleted", "deleted": slug}

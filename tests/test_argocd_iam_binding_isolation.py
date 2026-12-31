@@ -374,6 +374,43 @@ class TestT5TwoPassPrecedenceAndPrimaryOnlyAlias:
             instance_teams={}
         ) is None
 
+    def test_m4_primary_3_segment_bare_name_fallback_and_precedence(self):
+        """M4: bare argocd_app matches primary 3-seg, team-ns/app wins over bare, non-primary never matches."""
+        from src.iam.binding_match import match_argocd_health_team, match_candidates_in_bindings
+
+        bare_only = {("argocd_app", "my-app"): "team-bare"}
+        assert match_candidates_in_bindings(bare_only, [("argocd_app", "openshift-gitops/team-ns/my-app")]) == "team-bare"
+        assert match_candidates_in_bindings(bare_only, [("argocd_app", "other-inst/team-ns/my-app")]) is None
+
+        both = {
+            ("argocd_app", "my-app"): "team-bare",
+            ("argocd_app", "team-ns/my-app"): "team-ns",
+        }
+        assert match_candidates_in_bindings(both, [("argocd_app", "openshift-gitops/team-ns/my-app")]) == "team-ns"
+        assert match_candidates_in_bindings(both, [("argocd_app", "other-inst/team-ns/my-app")]) is None
+
+        assert match_argocd_health_team(
+            "openshift-gitops/team-ns/my-app",
+            "",
+            app_teams={"my-app": "team-bare"},
+            service_teams={},
+            instance_teams={},
+        ) == "team-bare"
+        assert match_argocd_health_team(
+            "openshift-gitops/team-ns/my-app",
+            "",
+            app_teams={"my-app": "team-bare", "team-ns/my-app": "team-ns"},
+            service_teams={},
+            instance_teams={},
+        ) == "team-ns"
+        assert match_argocd_health_team(
+            "other-inst/team-ns/my-app",
+            "",
+            app_teams={"my-app": "team-bare", "team-ns/my-app": "team-ns"},
+            service_teams={},
+            instance_teams={},
+        ) is None
+
 
 # =============================================================================
 # F-6: Non-ArgoCD 2-segment service protection & WS instance-only maps

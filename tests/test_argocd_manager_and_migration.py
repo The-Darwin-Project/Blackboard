@@ -1340,8 +1340,8 @@ async def test_manager_warns_when_zero_enabled_instances_and_default_secret_unse
 
 
 @pytest.mark.asyncio
-async def test_manager_run_instance_task_reconnects_without_relist_and_relists_on_410():
-    """ArgoCDObserverManager._run_instance_task skips _initial_sync on reconnect and relists with callbacks on 410."""
+async def test_manager_run_instance_task_relists_on_reconnect_and_410():
+    """ArgoCDObserverManager._run_instance_task delegates to _watch_loop, relisting on reconnect and 410."""
     from src.observers.argocd_client import ArgoCDResourceVersionExpiredError
     from src.observers.argocd_manager import ArgoCDObserverManager
 
@@ -1366,7 +1366,9 @@ async def test_manager_run_instance_task_reconnects_without_relist_and_relists_o
                 self.list_calls += 1
                 if self.list_calls == 1:
                     return [healthy], "10"
-                return [degraded], "20"
+                if self.list_calls == 2:
+                    return [degraded], "20"
+                return [degraded], "30"
 
             async def stream_applications(self, rv: str):
                 self.stream_rvs.append(rv)
@@ -1397,8 +1399,8 @@ async def test_manager_run_instance_task_reconnects_without_relist_and_relists_o
 
         await mgr._run_instance_task(cfg, obs, client)
 
-        assert client.list_calls == 2
-        assert client.stream_rvs == ["10", "11", "20"]
+        assert client.list_calls == 3
+        assert client.stream_rvs == ["10", "20", "30"]
         anomaly_cb.assert_awaited_once()
         assert anomaly_cb.await_args.args[1] == "argocd_health_degraded"
     finally:
@@ -1485,7 +1487,9 @@ async def test_manager_pg_outage_fallback_warns_on_invalid_argocd_server(monkeyp
             await asyncio.wait_for(mgr.start(), timeout=1.0)
         assert mgr.is_fallback_mode is True
         assert mgr.get_runtime_statuses() == {}
-        assert any("invalid" in r.getMessage().lower() for r in caplog.records if r.levelno >= logging.WARNING)
+        warnings = [r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING]
+        assert any("invalid" in m.lower() and "ValidationError" in m for m in warnings)
+        assert not any("169.254.169.254" in m for m in warnings)
         await mgr.stop()
     finally:
         await drv.close()
@@ -1521,8 +1525,8 @@ async def test_manager_locked_migration_leaves_flag_false_and_retries():
 
 
 @pytest.mark.asyncio
-async def test_cleanup_loop_skips_while_any_observer_not_connected(monkeypatch):
-    """_cleanup_loop skips cleanup_stale_services when any observer status != 'connected'."""
+async def test_cleanup_loop_runs_even_when_an_observer_is_degraded(monkeypatch):
+    """M22: _cleanup_loop runs cleanup_stale_services even while an observer status != 'connected'."""
     from src.observers.argocd_manager import ArgoCDObserverManager, _ManagedEntry
     from src.observers.argocd_models import ArgoCDInstanceRuntimeStatus
 
@@ -1558,4 +1562,127 @@ async def test_cleanup_loop_skips_while_any_observer_not_connected(monkeypatch):
     monkeypatch.setattr("src.observers.argocd_manager.asyncio.sleep", _fast_sleep)
     await mgr._cleanup_loop()
 
-    assert bb.cleanup_stale_services.await_count == 1
+    assert bb.cleanup_stale_services.await_count == 2
+
+
+# =========================================================================
+# Round-4 ai-review regressions (M7, M3, M12)
+# =========================================================================
+
+
+@pytest.mark.asyncio
+async def test_manager_on_db_ready_survives_invalid_default_config_and_loads_pg_instances(caplog):
+    """M7: on_db_ready catches ValueError from seed_default_argocd_instance (logging type only) and loads DB instances."""
+    from src.observers.argocd_manager import ArgoCDObserverManager
+
+    drv = NoKeysFakeRedisDriver(decode_responses=True)
+    try:
+        store = AsyncMock()
+        store.list_instances.return_value = [_make_config("p02")]
+        mgr = ArgoCDObserverManager(
+            blackboard=drv.bb,
+            store=store,
+            secret_resolver=_FakeSecretResolver(),
+        )
+        mgr._running = True
+        mgr._is_fallback_mode = True
+        leaked_url = "http://user:topsecret@169.254.169.254"
+        with (
+            patch(
+                "src.observers.argocd_manager.seed_default_argocd_instance",
+                new=AsyncMock(side_effect=ValueError(f"bad url {leaked_url}")),
+            ),
+            patch(
+                "src.observers.argocd_manager.ArgoCDRestClient",
+                return_value=_ScriptedRestClient(list_responses=[([], "1")]),
+            ),
+            caplog.at_level(logging.WARNING, logger="src.observers.argocd_manager"),
+        ):
+            await mgr.on_db_ready()
+
+        assert mgr.is_fallback_mode is False
+        assert "p02" in mgr.get_runtime_statuses()
+        warnings = [r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING]
+        assert any("ValueError" in m for m in warnings)
+        assert not any("topsecret" in m or "169.254.169.254" in m for m in warnings)
+        await mgr.stop()
+    finally:
+        await drv.close()
+
+
+@pytest.mark.asyncio
+async def test_cleanup_stale_services_preserves_instance_owned_config_only_apps():
+    """M3: cleanup_stale_services keeps argocd_instance-owned config-only apps regardless of age."""
+    drv = NoKeysFakeRedisDriver(decode_responses=True)
+    try:
+        r = drv.redis
+        # Instance-owned config-only app with very old last_seen -> MUST BE KEPT
+        await r.sadd("darwin:argocd_apps", "p02/owned-cfg")
+        await r.hset(
+            "darwin:argocd_app:p02/owned-cfg",
+            mapping={"name": "owned-cfg", "argocd_instance": "p02", "last_seen": "0"},
+        )
+        # Legacy config-only app without argocd_instance and very old last_seen -> REMOVED
+        await r.sadd("darwin:argocd_apps", "legacy/old-cfg")
+        await r.hset(
+            "darwin:argocd_app:legacy/old-cfg",
+            mapping={"name": "old-cfg", "last_seen": "0"},
+        )
+        # Orphan set member with missing hash -> REMOVED
+        await r.sadd("darwin:argocd_apps", "ghost/missing-hash")
+
+        removed = await drv.bb.cleanup_stale_services()
+
+        assert removed == 2
+        assert await r.sismember("darwin:argocd_apps", "p02/owned-cfg")
+        assert not await r.sismember("darwin:argocd_apps", "legacy/old-cfg")
+        assert not await r.sismember("darwin:argocd_apps", "ghost/missing-hash")
+    finally:
+        await drv.close()
+
+
+@pytest.mark.asyncio
+async def test_manager_retries_legacy_migration_on_reconnect_sync(monkeypatch):
+    """M12: _run_instance_task retries legacy migration on reconnect relist after lock contention."""
+    from src.observers.argocd_manager import ArgoCDObserverManager
+
+    drv = NoKeysFakeRedisDriver(decode_responses=True)
+    try:
+        cfg = _make_config(PRIMARY_ARGOCD_SLUG)
+        drv.bb.migrate_legacy_argocd_keys = AsyncMock(
+            side_effect=[{"locked": 1}, {"migrated": 1}]
+        )
+        app = _make_app("web", resources=[_deployment(name="web", health_status="Healthy")])
+
+        class _Client:
+            def __init__(self) -> None:
+                self.calls = 0
+
+            async def list_applications(self):
+                self.calls += 1
+                return [app], str(self.calls)
+
+            async def stream_applications(self, rv: str):
+                if self.calls == 1:
+                    raise RuntimeError("drop")
+                obs._running = False
+                if False:
+                    yield {}
+
+        mgr = ArgoCDObserverManager(
+            blackboard=drv.bb,
+            store=AsyncMock(),
+            secret_resolver=_FakeSecretResolver(),
+        )
+        obs = ArgoCDObserver(drv.bb, instance_config=cfg, client=_Client())
+        mgr._running = True
+        obs._running = True
+        mgr._registered_slugs = {PRIMARY_ARGOCD_SLUG}
+        monkeypatch.setattr("src.observers.argocd.asyncio.sleep", AsyncMock())
+
+        await mgr._run_instance_task(cfg, obs, obs._client)
+
+        assert mgr._migration_done is True
+        assert drv.bb.migrate_legacy_argocd_keys.await_count == 2
+    finally:
+        await drv.close()
