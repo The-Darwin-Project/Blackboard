@@ -262,7 +262,7 @@ function ChatInput({ eventId, wsSend, hideReplyBadge, variant = 'ops', onEventCr
             <button
               type="button"
               onClick={scrollToPending}
-              className="px-4 py-2 bg-accent-strong hover:bg-accent text-text-primary border-0 rounded-lg cursor-pointer font-semibold text-xs transition-colors"
+              className="px-4 py-2 bg-accent-strong hover:bg-indigo-700 text-text-primary border-0 rounded-lg cursor-pointer font-semibold text-xs transition-colors"
             >
               Pending decision above — select an option or Write-in ↑
             </button>

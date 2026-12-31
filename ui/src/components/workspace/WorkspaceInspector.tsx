@@ -30,6 +30,7 @@ import FloatingWindow from './FloatingWindow';
 import { extractDiffsFromConversation } from './diffParser';
 import type { AgentRegistryEntry, ConversationTurn, TokenUsageDict, EventEvidence, CiContext } from '../../api/types';
 import { STATUS_COLORS, DOMAIN_COLORS } from '../../constants/colors';
+import { safeHttpUrl, safeOpen } from '../../utils/safeOpen';
 import CopyButton from './CopyButton';
 
 interface WorkspaceInspectorProps {
@@ -76,12 +77,16 @@ export default function WorkspaceInspector({ isOpen, onClose, selectedEventId }:
   const statusColor = Object.hasOwn(STATUS_COLORS, statusKey)
     ? STATUS_COLORS[statusKey]
     : { bg: '#1e293b', text: '#94a3b8' };
+  const jiraContext = eventEvidence?.jira_context;
+  const jiraKey = jiraContext?.issue_key || null;
+  const safeJiraUrl = safeHttpUrl(jiraContext?.issue_url);
   const userTrigger = eventEvidence?.triggered_by || eventDoc?.created_by_email;
 
   const effectiveFloatingTarget = floatingTarget && floatingTarget.eventId === selectedEventId
     ? floatingTarget
     : null;
 
+  // Dedup active streams and busy ops agents bound to/running selectedEventId via canonicalRole Set.
   const activeAgentRoles = useMemo(() => {
     const roles = new Set<string>();
     if (!selectedEventId) return roles;
@@ -206,7 +211,7 @@ export default function WorkspaceInspector({ isOpen, onClose, selectedEventId }:
           >
             <div className="flex items-center gap-1.5 truncate">
               {isOverviewOpen ? <ChevronDown size={12} className="text-text-muted" /> : <ChevronRight size={12} className="text-text-muted" />}
-              <span className="truncate">{eventDoc.title || eventDoc.service || eventDoc.id || 'Session Overview'}</span>
+              <span className="truncate">{eventDoc.title || jiraKey || eventDoc.service || eventDoc.id || 'Session Overview'}</span>
             </div>
             <div className="flex items-center gap-1.5 flex-shrink-0">
               <span
@@ -255,6 +260,23 @@ export default function WorkspaceInspector({ isOpen, onClose, selectedEventId }:
                   </div>
                 )}
               </div>
+
+              {eventDoc.subject_type === 'jira' && jiraKey && (
+                <div className="flex items-center justify-between gap-2 text-text-muted">
+                  <span>Jira Issue</span>
+                  {safeJiraUrl ? (
+                    <button
+                      type="button"
+                      onClick={() => safeOpen(safeJiraUrl)}
+                      className="text-accent-text hover:underline font-mono truncate"
+                    >
+                      {jiraKey}
+                    </button>
+                  ) : (
+                    <span className="text-text-secondary font-mono truncate">{jiraKey}</span>
+                  )}
+                </div>
+              )}
 
               {eventEvidence?.ci_context && (
                 <div className="pt-1">

@@ -6,6 +6,7 @@ import { render, screen, fireEvent, waitFor } from '@testing-library/react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { MemoryRouter, Route, Routes } from 'react-router-dom';
 import CommandPalette, { OPEN_COMMAND_PALETTE_EVENT } from '../CommandPalette';
+import { buildCommandPaletteItems } from '../../../constants/navigation';
 
 const ITEMS = [
   { id: '/', label: 'Streams', group: 'Live' },
@@ -58,11 +59,15 @@ describe('CommandPalette', () => {
     expect(screen.queryByRole('dialog', { name: 'Quick jump' })).not.toBeInTheDocument();
     expect(document.activeElement).toBe(launcher);
 
-    // Ctrl+K toggles open then closed
+    // Ctrl+K toggles open then closed; click selection navigates; non-admin omits /admin
     fireEvent.keyDown(window, { key: 'k', ctrlKey: true });
     expect(screen.getByRole('dialog', { name: 'Quick jump' })).toBeInTheDocument();
     fireEvent.keyDown(window, { key: 'k', ctrlKey: true });
     expect(screen.queryByRole('dialog', { name: 'Quick jump' })).not.toBeInTheDocument();
+    fireEvent.keyDown(window, { key: 'k', ctrlKey: true });
+    fireEvent.click(screen.getByRole('option', { name: /Incidents/i }));
+    expect(screen.getByTestId('route-incidents')).toBeInTheDocument();
+    expect(buildCommandPaletteItems(false, false).some((item) => item.id === '/admin')).toBe(false);
   });
 
   it('gates Shifts and Admin items via QueryClient config and IAM me queries', async () => {

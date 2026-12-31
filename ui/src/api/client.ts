@@ -84,6 +84,21 @@ export function notifyOnboardingRequired() {
   _onOnboardingRequired?.();
 }
 
+function parseRetryAfter(header: string | null): number | undefined {
+  if (!header) return undefined;
+  const trimmed = header.trim();
+  if (!trimmed) return undefined;
+  if (/^\d+$/.test(trimmed)) {
+    const secs = Number(trimmed);
+    return Number.isFinite(secs) ? secs : undefined;
+  }
+  const dateMs = Date.parse(trimmed);
+  if (!Number.isNaN(dateMs)) {
+    return Math.max(0, Math.ceil((dateMs - Date.now()) / 1000));
+  }
+  return undefined;
+}
+
 /**
  * Custom API error with detailed context.
  */
@@ -93,13 +108,15 @@ export class ApiError extends Error {
   readonly endpoint: string;
   readonly detail?: string;
   readonly body?: Record<string, unknown>;
+  readonly retryAfter?: number;
 
   constructor(
     status: number,
     statusText: string,
     endpoint: string,
     detail?: string,
-    body?: Record<string, unknown>
+    body?: Record<string, unknown>,
+    retryAfter?: number
   ) {
     super(`API Error [${status}] ${endpoint}: ${detail || statusText}`);
     this.name = 'ApiError';
@@ -108,6 +125,7 @@ export class ApiError extends Error {
     this.endpoint = endpoint;
     this.detail = detail;
     this.body = body;
+    this.retryAfter = retryAfter;
   }
 
   get isNotFound(): boolean {
@@ -163,7 +181,8 @@ export async function fetchApi<T>(
     if (response.status === 403 && detail === 'onboarding_required') {
       notifyOnboardingRequired();
     }
-    throw new ApiError(response.status, response.statusText, endpoint, detail, body);
+    const retryAfter = parseRetryAfter(response.headers?.get?.('Retry-After') ?? null);
+    throw new ApiError(response.status, response.statusText, endpoint, detail, body, retryAfter);
   }
 
   return response.json();
@@ -454,7 +473,8 @@ export interface HeadhunterStatusResponse {
   platforms: {
     gitlab: HeadhunterPlatformStatus;
     github: HeadhunterPlatformStatus;
-    [key: string]: HeadhunterPlatformStatus;
+    jira?: HeadhunterPlatformStatus;
+    [key: string]: HeadhunterPlatformStatus | undefined;
   };
 }
 
@@ -502,7 +522,7 @@ export async function triggerHeadhunterPoll(): Promise<HeadhunterPollResponse> {
 }
 
 export async function resetHeadhunterBreaker(
-  platform: 'gitlab' | 'github',
+  platform: 'gitlab' | 'github' | 'jira',
 ): Promise<HeadhunterBreakerResetResponse> {
   return fetchApi<HeadhunterBreakerResetResponse>(
     `/queue/headhunter/breaker/${encodeURIComponent(platform)}/reset`,
@@ -550,12 +570,21 @@ export async function getJenkinsPending(): Promise<JenkinsPendingItem[]> {
 
 import type { JiraMission } from './types';
 
+export interface JiraActionResponse {
+  status: string;
+  key: string;
+  debounced?: boolean;
+}
+
 export async function getJiraMissions(): Promise<JiraMission[]> {
   return fetchApi<JiraMission[]>('/jira/missions');
 }
 
-export async function postJiraAction(key: string, action: 'approve' | 'reanalyze' | 'dismiss' | 'retry'): Promise<void> {
-  await fetchApi<unknown>(`/jira/missions/${encodeURIComponent(key)}/${action}`, { method: 'POST' });
+export async function postJiraAction(
+  key: string,
+  action: 'approve' | 'reanalyze' | 'dismiss' | 'retry',
+): Promise<JiraActionResponse> {
+  return fetchApi<JiraActionResponse>(`/jira/missions/${encodeURIComponent(key)}/${action}`, { method: 'POST' });
 }
 
 // =============================================================================

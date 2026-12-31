@@ -14,7 +14,7 @@ import { useWorkspaceScope } from '../contexts/WorkspaceScopeContext';
 import { closeEvent, dispatchOpsError, enforceCasualDomain, getEventReport } from '../api/client';
 import { nonEmptyStr } from '../utils/eventFormat';
 import { parseHttpUrl } from '../utils/safeOpen';
-import type { ApprovalBinding, ConversationTurn } from '../api/types';
+import type { ApprovalBinding, ConversationTurn, EventEvidence } from '../api/types';
 import TurnBubble from './TurnBubble';
 import ConversationEventHeader from './ConversationEventHeader';
 import ConfirmDialog from './ui/ConfirmDialog';
@@ -51,12 +51,16 @@ function parseGithubPrTarget(url: string): { platform: string; repo: string; mrI
   return { platform: 'github', repo: `${owner}/${repo}`, mrId, url: `https://github.com/${owner}/${repo}/pull/${mrId}` };
 }
 
-function eventToMarkdown(event: { id: string; source: string; status: string; service: string; subject_type?: string; event: { reason: string; evidence: unknown; timeDate: string }; conversation: ConversationTurn[] }): string {
+function eventToMarkdown(event: { id: string; title?: string | null; source: string; status: string; service: string; subject_type?: string; event: { reason: string; evidence: unknown; timeDate: string }; conversation: ConversationTurn[] }): string {
   const evidence = event.event.evidence;
-  const evidenceText = typeof evidence === 'string' ? evidence : (evidence as Record<string, string>)?.display_text || '';
+  const evObj = (evidence && typeof evidence === 'object') ? (evidence as EventEvidence) : undefined;
+  const evidenceText = typeof evidence === 'string' ? evidence : evObj?.display_text || '';
+  const jiraKey = nonEmptyStr(evObj?.jira_context?.issue_key);
+  const label = event.subject_type === 'kargo_stage' ? 'Stage' : event.subject_type === 'ci_gating' ? 'CI Job' : event.subject_type === 'jira' ? 'Jira Issue' : 'Service';
+  const targetValue = event.subject_type === 'jira' ? (jiraKey || event.service) : event.service;
   const lines: string[] = [
     `# Event: ${event.id}`, '',
-    `- **Source:** ${event.source}`, `- **${event.subject_type === 'kargo_stage' ? 'Stage' : event.subject_type === 'ci_gating' ? 'CI Job' : 'Service'}:** ${event.service}`,
+    `- **Source:** ${event.source}`, `- **${label}:** ${_escHtml(targetValue)}`,
     `- **Status:** ${event.status}`, `- **Reason:** ${_escHtml(event.event.reason)}`,
     `- **Evidence:** ${_escHtml(evidenceText)}`, `- **Time:** ${event.event.timeDate}`,
     '', '## Conversation', '',
@@ -451,7 +455,7 @@ export function ConversationFeed({ eventId, embedded = false, onInvalidateActive
           <button
             type="button"
             onClick={scrollToBottom}
-            className="absolute bottom-3 left-1/2 -translate-x-1/2 bg-accent-strong hover:bg-accent text-text-primary border border-accent/40 rounded-full px-3.5 py-1 text-[11px] font-semibold cursor-pointer flex items-center gap-1 shadow-lg z-[5] transition-colors"
+            className="absolute bottom-3 left-1/2 -translate-x-1/2 bg-accent-strong hover:bg-indigo-700 text-text-primary border border-accent/40 rounded-full px-3.5 py-1 text-[11px] font-semibold cursor-pointer flex items-center gap-1 shadow-lg z-[5] transition-colors"
           >
             &#x25BC; Jump to latest
           </button>

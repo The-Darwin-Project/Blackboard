@@ -14,9 +14,9 @@ import time
 import uuid
 from datetime import datetime, timezone
 from enum import Enum
-from typing import Any, Literal, Optional
+from typing import Any, Literal, Optional, TypedDict
 
-from pydantic import BaseModel, Field, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from .event_types import EventSource
 
@@ -29,7 +29,7 @@ ESCALATION_SCOPE_MAP: dict[str, str] = {
     "kargo_stage": "kargo",
     "service": "health",
     "system": "sync",
-    "jira": "health",
+    "jira": "jira",
     "github_issue": "health",
     "ci_gating": "jenkins",
     "gitlab_mr": "review",
@@ -262,6 +262,28 @@ class CIAnalysis(BaseModel):
     confidence: float = 0.0
 
 
+class JiraContext(TypedDict, total=False):
+    """Structured Jira mission context attached to EventEvidence.jira_context.
+
+    TypedDict preserves runtime dict identity for legacy callers while ConfigDict(extra='allow')
+    and nullable field annotations tolerate historical Redis/PG16 records with None or extra keys.
+    """
+
+    __pydantic_config__ = ConfigDict(extra="allow")
+
+    issue_key: str | None
+    project_key: str | None
+    issue_url: str | None
+    summary: str | None
+    status: str | None
+    priority: str | None
+    components: list[str] | None
+    labels: list[str] | None
+    mission_label: str | None
+    target_service: str | None
+    target_repo: str | None
+
+
 class EventEvidence(BaseModel):
     """Structured evidence for event ticket cards and multi-source rendering."""
     display_text: str = Field(..., description="Human-readable evidence string")
@@ -278,8 +300,8 @@ class EventEvidence(BaseModel):
     kargo_context: Optional[dict] = Field(
         None, description="Kargo stage context: project, stage, promotion, freight, phase, message, failed_step"
     )
-    jira_context: Optional[dict] = Field(
-        None, description="Jira issue context: issue_key, issue_url, summary, status, priority, components, labels"
+    jira_context: Optional[JiraContext] = Field(
+        None, description="Jira issue context: issue_key, project_key, issue_url, summary, status, priority, components, labels, mission_label, target_service, target_repo"
     )
     github_context: Optional[dict] = Field(
         None, description="GitHub PR context: owner, repo, pr_number, pr_title, pr_state, action, check_status, head_sha, pr_url, maintainer"
@@ -810,8 +832,10 @@ class FlowMetricsResponse(BaseModel):
     headhunter_pending: int = 0
     headhunter_gitlab_pending: int = 0
     headhunter_github_pending: int = 0
+    headhunter_jira_pending: int = 0
     headhunter_gitlab_breaker: str = "closed"
     headhunter_github_breaker: str = "closed"
+    headhunter_jira_breaker: str = "closed"
     aligner_pending: int = 0
     jenkins_pending: int = 0
     jenkins_breaker_open: bool = False
@@ -944,6 +968,7 @@ class ReportMeta(BaseModel):
     domain: str = "complicated"
     severity: str = "info"
     reason: str
+    title: Optional[str] = None
     turns: int = 0
     closed_at: str | float = ""
     indexed_at: float = 0.0

@@ -45,7 +45,8 @@ const columns = [
     ),
     sortingFn: (a, b) => new Date(a.original.closed_at).getTime() - new Date(b.original.closed_at).getTime(),
   }),
-  col.accessor('service', {
+  col.accessor((row) => row.title || row.service, {
+    id: 'service',
     header: 'Service',
     cell: (info) => (
       <span className="font-medium">{info.getValue()}</span>

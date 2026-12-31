@@ -81,7 +81,7 @@ export default function AdminTeamsTab({ isPlatformAdmin, enabled }: { isPlatform
         )}
       </AdminCard>
       {selectedTeam && <AdminTeamChannelCard key={selectedTeam.slug} team={selectedTeam} isPlatformAdmin={isPlatformAdmin} />}
-      {selectedTeam && <AdminTeamMembersPanel team={selectedTeam} isPlatformAdmin={isPlatformAdmin} />}
+      {selectedTeam && <AdminTeamMembersPanel key={`members:${selectedTeam.slug}`} team={selectedTeam} isPlatformAdmin={isPlatformAdmin} />}
       <ConfirmDialog
         open={pendingDelete !== null} title="Delete team"
         description={`Delete team "${pendingDelete ?? ''}" and its associated resource bindings?`}

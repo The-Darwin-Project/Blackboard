@@ -1,7 +1,7 @@
 // BlackBoard/ui/src/components/ui/SafeMarkdownPreview.tsx
 // @ai-rules:
 // 1. [Constraint]: <= 100L; sanitizes MarkdownPreview via rehype-sanitize AFTER rehypeRaw/rehypeAttrs and BEFORE slug/headings/rehypeRewrite/rehypePrism.
-// 2. [Pattern]: Schema, URL guard, clobber dedup, unsafe-slug prefixer, and Prism highlight-range cap live in ./safeMarkdownSchema.
+// 2. [Pattern]: Schema and URL guard live in ./safeMarkdownSchema; clobber dedup, unsafe-slug prefixer, and Prism highlight-range cap live in ./safeMarkdownPlugins.
 import { forwardRef } from 'react';
 import MarkdownPreview, { type MarkdownPreviewProps, type MarkdownPreviewRef } from '@uiw/react-markdown-preview';
 import rehypeSanitize from 'rehype-sanitize';

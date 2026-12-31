@@ -1,6 +1,7 @@
 // BlackBoard/ui/src/components/workspace/WorkspaceHeader.tsx
 // @ai-rules:
 // 1. [Constraint]: Single slim top bar (h-10); uses shared InlineTitleEditor keyed by effectiveEventId so state never leaks across sessions.
+// 2. [Pattern]: Inline rename is gated to chat/slack events and disabled when isReadOnlyGlobal.
 // 2. [Pattern]: Utility account/admin controls delegate to shared HeaderAccountControls (QueryClientContext-safe).
 // 3. [Gotcha]: activeAgentCount dedups by agent_id || role across registered + ephemeral agents; keyless agents get a unique fallback key.
 // 4. [Gotcha]: CopyButton and WorkspaceSessionActionsMenu are keyed by effectiveEventId so transient state never leaks across selection changes.
@@ -51,10 +52,12 @@ export default function WorkspaceHeader({
     : 0;
   const scopeLabel = scope === 'team' && teamSlug ? teamSlug : scope === 'global' ? 'Global' : null;
   const contextCrumb = eventDoc?.title ? (eventDoc.service || scopeLabel) : scopeLabel;
-  const sessionLabel = eventDoc?.service || effectiveEventId || 'New Task';
+  const jiraKey = eventDoc?.event?.evidence?.jira_context?.issue_key || null;
+  const sessionLabel = jiraKey || eventDoc?.service || effectiveEventId || 'New Task';
+  const isRenameableSource = Boolean(effectiveEventId) && (eventDoc?.source === 'chat' || eventDoc?.source === 'slack');
 
   const handleRename = async (clean: string) => {
-    if (!effectiveEventId || isReadOnlyGlobal) return;
+    if (!effectiveEventId || isReadOnlyGlobal || !isRenameableSource) return;
     try {
       await updateEventTitle(effectiveEventId, clean);
     } catch (err) {
@@ -112,11 +115,11 @@ export default function WorkspaceHeader({
           value={eventDoc?.title ?? ''}
           fallbackLabel={sessionLabel}
           onSave={handleRename}
-          disabled={isReadOnlyGlobal || !effectiveEventId}
-          disabledTitle={isReadOnlyGlobal ? 'Read-Only Global Fleet view' : undefined}
+          disabled={isReadOnlyGlobal || !isRenameableSource}
+          disabledTitle={isReadOnlyGlobal && isRenameableSource ? 'Read-Only Global Fleet view' : (eventDoc?.title || '')}
           ariaLabel="Event Title"
           editButtonLabel="Rename Event"
-          showEditButton={Boolean(effectiveEventId)}
+          showEditButton={isRenameableSource}
         />
 
         {effectiveEventId && (

@@ -2,7 +2,7 @@
 // @ai-rules:
 // 1. [Constraint]: Typed React Testing Library + QueryClient specs for the 5-tab IAM Admin Console.
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { render, screen, fireEvent, waitFor, cleanup } from '@testing-library/react';
+import { render, screen, fireEvent, waitFor, cleanup, within } from '@testing-library/react';
 import { createElement, type ReactNode } from 'react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { MemoryRouter } from 'react-router-dom';
@@ -582,5 +582,104 @@ describe('AdminPage CR-19 coverage', () => {
         expect(body.assigned_team_slug).toBeNull();
       });
     }
+  });
+
+  it('AdminUserRow Revoke Admin ConfirmDialog cancels without calling setPlatformAdmin and confirms with user email (F1)', async () => {
+    const fetchMock = vi.fn(async (url: string, opts?: RequestInit) => {
+      if (url.startsWith('/api/iam/users') && (!opts?.method || opts.method === 'GET')) {
+        return jsonResp([{ email: 'ops@example.com', display_name: 'Ops User', full_name: 'Ops User', is_platform_admin: true, is_platform_admin_source: 'manual', team_memberships: [] }]);
+      }
+      if (url === '/api/iam/users/ops%40example.com/platform-admin' && opts?.method === 'PATCH') {
+        return jsonResp({ email: 'ops@example.com', is_platform_admin: false });
+      }
+      return jsonResp({});
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    const { default: AdminUsersTab } = await import('../components/admin/AdminUsersTab');
+    render(createElement(AdminUsersTab, { isPlatformAdmin: true, currentEmail: 'admin@example.com', enabled: true }), { wrapper: makeQcWrapper() });
+    await waitFor(() => expect(screen.getByText('ops@example.com')).toBeTruthy());
+
+    fireEvent.click(screen.getByRole('button', { name: 'Revoke Admin' }));
+    const cancelDialog = await screen.findByRole('dialog', { name: 'Revoke platform admin' });
+    fireEvent.click(within(cancelDialog).getByRole('button', { name: 'Cancel' }));
+    expect(fetchMock.mock.calls.some(([, o]) => o?.method === 'PATCH')).toBe(false);
+
+    fireEvent.click(screen.getByRole('button', { name: 'Revoke Admin' }));
+    const confirmDialog = await screen.findByRole('dialog', { name: 'Revoke platform admin' });
+    fireEvent.click(within(confirmDialog).getByRole('button', { name: 'Revoke Admin' }));
+    await waitFor(() => {
+      expect(fetchMock).toHaveBeenCalledWith(
+        '/api/iam/users/ops%40example.com/platform-admin',
+        expect.objectContaining({ method: 'PATCH', body: JSON.stringify({ is_platform_admin: false }) }),
+      );
+    });
+  });
+
+  it('AdminTeamMembersPanel Remove ConfirmDialog cancels without calling DELETE (F2)', async () => {
+    const fetchMock = vi.fn(async (url: string, opts?: RequestInit) => {
+      if (url.startsWith('/api/iam/teams/ci-alpha/members') && (!opts?.method || opts.method === 'GET')) {
+        return jsonResp([{ team_slug: 'ci-alpha', user_email: 'member@example.com', role: 'member', source: 'manual' }]);
+      }
+      if (opts?.method === 'DELETE') return jsonResp({ removed: 'member@example.com' });
+      return jsonResp([]);
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    const { default: AdminTeamMembersPanel } = await import('../components/admin/AdminTeamMembersPanel');
+    render(
+      createElement(AdminTeamMembersPanel, { team: { slug: 'ci-alpha', name: 'CI Alpha', description: '', idp_groups: [] }, isPlatformAdmin: true }),
+      { wrapper: makeQcWrapper() },
+    );
+    await waitFor(() => expect(screen.getByText('member@example.com')).toBeTruthy());
+
+    fireEvent.click(screen.getByRole('button', { name: 'Remove' }));
+    await screen.findByRole('dialog', { name: 'Remove team member' });
+    fireEvent.click(screen.getByRole('button', { name: 'Cancel' }));
+    expect(screen.queryByRole('dialog', { name: 'Remove team member' })).toBeNull();
+    expect(fetchMock.mock.calls.some(([, o]) => o?.method === 'DELETE')).toBe(false);
+  });
+
+  it('AdminTeamsTab keeps ConfirmDialog open with error on delete failure and resets IdP group draft on team switch (F14, P1)', async () => {
+    const fetchMock = vi.fn(async (url: string, opts?: RequestInit) => {
+      if (opts?.method === 'DELETE' && url.includes('/api/iam/teams/team-alpha')) {
+        return jsonResp({ detail: 'Team has active bindings' }, 409);
+      }
+      if (url === '/api/iam/teams/team-alpha/members') return jsonResp([]);
+      if (url === '/api/iam/teams/team-beta/members') return jsonResp([]);
+      if (url.startsWith('/api/iam/teams')) {
+        return jsonResp([
+          { slug: 'team-alpha', name: 'Team Alpha', description: '', idp_groups: ['alpha-grp'] },
+          { slug: 'team-beta', name: 'Team Beta', description: '', idp_groups: ['beta-grp'] },
+        ]);
+      }
+      return jsonResp([]);
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    const { default: AdminTeamsTab } = await import('../components/admin/AdminTeamsTab');
+    render(createElement(AdminTeamsTab, { isPlatformAdmin: true, enabled: true }), { wrapper: makeQcWrapper() });
+    await waitFor(() => expect(screen.getByText('team-alpha')).toBeTruthy());
+
+    // Delete failure keeps ConfirmDialog open with error banner
+    const deleteBtns = screen.getAllByRole('button', { name: /^Delete$/i });
+    fireEvent.click(deleteBtns[0]);
+    fireEvent.click(await screen.findByRole('button', { name: 'Confirm Delete' }));
+    await waitFor(() => {
+      expect(screen.getByRole('dialog', { name: 'Delete team' })).toBeTruthy();
+      expect(screen.getByRole('alert').textContent).toContain('Team has active bindings');
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'Cancel' }));
+
+    // Switching selected team resets AdminTeamMembersPanel IdP group draft (key={selectedTeam.slug})
+    fireEvent.click(screen.getByText('team-alpha'));
+    await waitFor(() => expect(screen.getByText('Members: Team Alpha')).toBeTruthy());
+    fireEvent.click(screen.getByRole('button', { name: 'Edit Groups' }));
+    const alphaInput = screen.getByDisplayValue('alpha-grp') as HTMLInputElement;
+    fireEvent.change(alphaInput, { target: { value: 'leaked-draft' } });
+    expect(alphaInput.value).toBe('leaked-draft');
+
+    fireEvent.click(screen.getByText('team-beta'));
+    await waitFor(() => expect(screen.getByText('Members: Team Beta')).toBeTruthy());
+    expect(screen.queryByDisplayValue('leaked-draft')).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: 'Edit Groups' }));
+    expect(screen.getByDisplayValue('beta-grp')).toBeTruthy();
   });
 });

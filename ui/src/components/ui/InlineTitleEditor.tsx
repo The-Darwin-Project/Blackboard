@@ -1,7 +1,7 @@
 // BlackBoard/ui/src/components/ui/InlineTitleEditor.tsx
 // @ai-rules:
 // 1. [Constraint]: <= 100L; click/pencil inline rename respecting disabled/read-only, keeping error visible on blur.
-// 2. [Pattern]: Escape registers at current OverlayDepthContext only when focus is inside editor; double-Enter guarded by isSubmittingRef.
+// 2. [Pattern]: Escape registers at current OverlayDepthContext when focus is inside editor or error is visible; double-Enter guarded by isSubmittingRef.
 import { useCallback, useContext, useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent } from 'react';
 import { Pencil } from 'lucide-react';
 import { OverlayDepthContext, pushOverlayEscape } from '../../utils/overlayStack';
@@ -21,17 +21,17 @@ export default function InlineTitleEditor({
   const [isEditing, setIsEditing] = useState(false), [draft, setDraft] = useState('');
   const [isSubmitting, setIsSubmitting] = useState(false), [errorMessage, setErrorMessage] = useState<string | null>(null);
   const containerRef = useRef<HTMLDivElement>(null), editBtnRef = useRef<HTMLButtonElement>(null);
-  const restoreFocusRef = useRef(false), mountedRef = useRef(true), isSubmittingRef = useRef(false);
+  const restoreFocusRef = useRef(false), mountedRef = useRef(true), isSubmittingRef = useRef(false), errorMessageRef = useRef<string | null>(null);
 
   if (disabled && (isEditing || errorMessage)) { setIsEditing(false); setErrorMessage(null); }
   const finishEditing = useCallback((restoreFocus: boolean) => { restoreFocusRef.current = restoreFocus; setErrorMessage(null); setIsEditing(false); }, []);
 
   useEffect(() => { mountedRef.current = true; return () => { mountedRef.current = false; }; }, []);
-  useLayoutEffect(() => { isSubmittingRef.current = isSubmitting; });
+  useLayoutEffect(() => { isSubmittingRef.current = isSubmitting; errorMessageRef.current = errorMessage; });
   useLayoutEffect(() => { if ((!isEditing || disabled) && restoreFocusRef.current) { restoreFocusRef.current = false; editBtnRef.current?.focus(); } }, [isEditing, disabled]);
   useEffect(() => {
     if (!isEditing || disabled) return;
-    return pushOverlayEscape(() => { if (!isSubmittingRef.current) finishEditing(true); }, depth, () => Boolean(containerRef.current?.contains(document.activeElement)));
+    return pushOverlayEscape(() => { if (!isSubmittingRef.current) finishEditing(true); }, depth, () => Boolean(errorMessageRef.current || containerRef.current?.contains(document.activeElement)));
   }, [isEditing, disabled, depth, finishEditing]);
 
   const startEditing = () => { if (!disabled) { setErrorMessage(null); setDraft(value); setIsEditing(true); } };

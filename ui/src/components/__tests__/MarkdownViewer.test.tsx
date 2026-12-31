@@ -109,4 +109,20 @@ describe('MarkdownViewer', () => {
     fireEvent.keyDown(window, { key: 'Tab' });
     expect(document.activeElement).toBe(viewerMax);
   });
+
+  it('uses OverlayDepthContext-aligned zIndex matching Modal tier (1100 + depth * 20)', () => {
+    const { rerender } = render(<MarkdownViewer filename="z0.md" content="hi" onClose={vi.fn()} />);
+    const dialog0 = screen.getByRole('dialog');
+    expect(dialog0.style.zIndex).toBe('1101');
+    expect((dialog0.previousElementSibling as HTMLElement).style.zIndex).toBe('1100');
+
+    rerender(
+      <OverlayDepthContext.Provider value={1}>
+        <MarkdownViewer filename="z1.md" content="hi" onClose={vi.fn()} />
+      </OverlayDepthContext.Provider>,
+    );
+    const dialog1 = screen.getByRole('dialog');
+    expect(dialog1.style.zIndex).toBe('1121');
+    expect((dialog1.previousElementSibling as HTMLElement).style.zIndex).toBe('1120');
+  });
 });

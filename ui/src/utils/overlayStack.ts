@@ -25,10 +25,6 @@ function handleKeyDown(e: KeyboardEvent) {
   }
 }
 
-export function getTopOverlayDepth(): number {
-  return stack.length > 0 ? stack[stack.length - 1].depth : -1;
-}
-
 export function hasActiveOverlayFor(e?: KeyboardEvent): boolean {
   return stack.some((entry) => !e || !entry.shouldHandle || entry.shouldHandle(e));
 }

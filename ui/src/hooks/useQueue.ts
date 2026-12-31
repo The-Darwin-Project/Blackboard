@@ -106,6 +106,7 @@ export function useTriggerHeadhunterPoll() {
       if (data?.debounced) return;
       queryClient.invalidateQueries({ queryKey: ['headhunterPending'] });
       queryClient.invalidateQueries({ queryKey: ['headhunterStatus'] });
+      queryClient.invalidateQueries({ queryKey: ['jiraMissions'] });
     },
   });
 }
@@ -113,11 +114,12 @@ export function useTriggerHeadhunterPoll() {
 export function useResetHeadhunterBreaker() {
   const queryClient = useQueryClient();
   return useMutation({
-    mutationFn: (platform: 'gitlab' | 'github') => resetHeadhunterBreaker(platform),
+    mutationFn: (platform: 'gitlab' | 'github' | 'jira') => resetHeadhunterBreaker(platform),
     onSuccess: (data) => {
       if (data?.debounced) return;
       queryClient.invalidateQueries({ queryKey: ['headhunterPending'] });
       queryClient.invalidateQueries({ queryKey: ['headhunterStatus'] });
+      queryClient.invalidateQueries({ queryKey: ['jiraMissions'] });
     },
   });
 }
@@ -170,6 +172,8 @@ export function useQueueInvalidation() {
   };
   const hhCooldownTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const hhPendingTrailingRef = useRef(false);
+  const jiraCooldownTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const jiraPendingTrailingRef = useRef(false);
 
   useEffect(() => {
     return () => {
@@ -178,6 +182,11 @@ export function useQueueInvalidation() {
         hhCooldownTimerRef.current = null;
       }
       hhPendingTrailingRef.current = false;
+      if (jiraCooldownTimerRef.current !== null) {
+        clearTimeout(jiraCooldownTimerRef.current);
+        jiraCooldownTimerRef.current = null;
+      }
+      jiraPendingTrailingRef.current = false;
     };
   }, []);
 
@@ -202,6 +211,26 @@ export function useQueueInvalidation() {
     }, HH_INVALIDATE_COOLDOWN_MS);
   }, [queryClient]);
 
+  const invalidateJiraMissions = useCallback(() => {
+    const runInvalidation = () => {
+      queryClient?.invalidateQueries({ queryKey: ['jiraMissions'] });
+    };
+
+    if (jiraCooldownTimerRef.current !== null) {
+      jiraPendingTrailingRef.current = true;
+      return;
+    }
+
+    runInvalidation();
+    jiraCooldownTimerRef.current = setTimeout(() => {
+      jiraCooldownTimerRef.current = null;
+      if (jiraPendingTrailingRef.current) {
+        jiraPendingTrailingRef.current = false;
+        runInvalidation();
+      }
+    }, HH_INVALIDATE_COOLDOWN_MS);
+  }, [queryClient]);
+
   return {
     invalidateActive: () => queryClient?.invalidateQueries({ queryKey: ['activeEvents'] }),
     invalidateEvent: (eventId: string) => queryClient?.invalidateQueries({ queryKey: ['eventDocument', eventId] }),
@@ -213,6 +242,7 @@ export function useQueueInvalidation() {
     invalidateWaitingApproval: () => queryClient?.invalidateQueries({ queryKey: ['waitingApprovalEvents'] }),
     optimisticPatchTurn,
     invalidateHeadhunter,
+    invalidateJiraMissions,
     invalidateAligner: () => queryClient?.invalidateQueries({ queryKey: ['alignerPending'] }),
     invalidateJenkins: () => queryClient?.invalidateQueries({ queryKey: ['jenkinsPending'] }),
     optimisticRemoveEvent: (eventId: string) => {

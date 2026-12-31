@@ -163,20 +163,21 @@ export default function MarkdownViewer({
     window.addEventListener('blur', onUp);
   };
 
+  const baseZ = 1100 + depth * 20;
   const windowStyle: React.CSSProperties = maximized
-    ? { top: 0, left: 0, width: '100vw', height: '100vh' }
-    : { top: pos.y, left: pos.x, width: size.width, height: size.height };
+    ? { top: 0, left: 0, width: '100vw', height: '100vh', zIndex: baseZ + 1 }
+    : { top: pos.y, left: pos.x, width: size.width, height: size.height, zIndex: baseZ + 1 };
 
   return (
     <OverlayDepthContext.Provider value={depth + 1}>
-      <div className="fixed inset-0 bg-black/40 z-[999]" onClick={onClose} aria-hidden="true" />
+      <div className="fixed inset-0 bg-black/40" style={{ zIndex: baseZ }} onClick={onClose} aria-hidden="true" />
       <div
         ref={dialogRef}
         role="dialog"
         aria-modal="true"
         aria-label={filename}
         style={windowStyle}
-        className={`fixed z-[1000] bg-bg-primary border border-border flex flex-col shadow-2xl ${
+        className={`fixed bg-bg-primary border border-border flex flex-col shadow-2xl ${
           maximized ? 'rounded-none' : 'rounded-lg'
         }`}
       >

@@ -889,19 +889,43 @@ class TestATDDT20BoundariesAndCorpusFitness:
                     f"headhunter_port.py unexpected import-from level={node.level} mod={node.module}"
                 )
 
+    def test_t20b_jira_context_utils_pure_stdlib_exports(self):
+        """src/utils/jira_context.py stays pure stdlib-only and exports validate_jira_base_url + escape_jql_string."""
+        jc_path = REPO_ROOT / "src" / "utils" / "jira_context.py"
+        tree = ast.parse(jc_path.read_text(), filename=str(jc_path))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    assert not alias.name.startswith("src"), (
+                        f"jira_context.py must be stdlib-only, found import {alias.name}"
+                    )
+            elif isinstance(node, ast.ImportFrom):
+                assert node.level == 0, f"jira_context.py must not use relative imports: {node.module}"
+                assert not (node.module or "").startswith("src"), (
+                    f"jira_context.py must be stdlib-only, found import from {node.module}"
+                )
+
+        import src.utils.jira_context as jc_utils
+
+        assert callable(getattr(jc_utils, "validate_jira_base_url", None))
+        assert callable(getattr(jc_utils, "escape_jql_string", None))
+
     def test_t20c_zero_verify_false_in_vcs_modules(self):
-        """Zero verify=False keyword arguments allowed in VCS HTTP modules (AST check)."""
+        """Zero verify=False keyword arguments allowed in VCS and Jira HTTP modules (AST check)."""
         targets = [
             REPO_ROOT / "src" / "utils" / "tls.py",
             REPO_ROOT / "src" / "utils" / "vcs_approval.py",
             REPO_ROOT / "src" / "utils" / "github_app.py",
             REPO_ROOT / "src" / "routes" / "queue.py",
+            REPO_ROOT / "src" / "routes" / "jira.py",
             REPO_ROOT / "src" / "agents" / "headhunter.py",
             REPO_ROOT / "src" / "agents" / "headhunter_gitlab.py",
             REPO_ROOT / "src" / "agents" / "headhunter_github.py",
+            REPO_ROOT / "src" / "agents" / "headhunter_jira.py",
             REPO_ROOT / "src" / "agents" / "headhunter_models.py",
             REPO_ROOT / "src" / "agents" / "headhunter_port.py",
             REPO_ROOT / "src" / "agents" / "headhunter_utils.py",
+            REPO_ROOT / "src" / "agents" / "handlers_integration.py",
         ]
         for path in targets:
             tree = ast.parse(path.read_text(), filename=str(path))

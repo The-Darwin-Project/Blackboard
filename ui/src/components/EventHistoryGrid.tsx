@@ -75,7 +75,7 @@ function GridTile({ report, isSelected, onClick }: {
       </div>
 
       <div className="flex justify-between items-center mb-2 gap-2">
-        <strong className="text-text-primary text-[15px] truncate">{report.service}</strong>
+        <strong className="text-text-primary text-[15px] truncate">{report.title || report.service}</strong>
         <span className="text-xs text-text-muted flex-shrink-0">
           {new Date(report.closed_at).toLocaleString([], { dateStyle: 'short', timeStyle: 'short' })}
         </span>

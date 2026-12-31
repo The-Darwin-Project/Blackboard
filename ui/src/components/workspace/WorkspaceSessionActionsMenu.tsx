@@ -8,7 +8,6 @@ import { Copy, FileText, MoreHorizontal, ShieldAlert, Trash2, X } from 'lucide-r
 import { closeEvent, dispatchOpsError, enforceCasualDomain, getEventReport } from '../../api/client';
 import { useDismissOnOutsideOrEscape } from '../../hooks/useDismissOnOutsideOrEscape';
 import { handleMenuKeyDown } from '../../utils/menuKeyboard';
-import { pushOverlayEscape } from '../../utils/overlayStack';
 import { sanitizeClipboardText } from '../../utils/clipboard';
 import ErrorBoundary from '../ErrorBoundary';
 import ConfirmDialog from '../ui/ConfirmDialog';
@@ -28,11 +27,12 @@ export default function WorkspaceSessionActionsMenu({ eventId, status, source, r
   const [actionErr, setActionErr] = useState<string | null>(null);
   const menuRef = useRef<HTMLDivElement>(null), listRef = useRef<HTMLDivElement>(null), triggerRef = useRef<HTMLButtonElement>(null);
   const mountedRef = useRef(true), busyRef = useRef(false), loadingRef = useRef(false), eventIdRef = useRef(eventId), reportSeqRef = useRef(0);
-  useLayoutEffect(() => { eventIdRef.current = eventId; }, [eventId]);
+  const [prevEventId, setPrevEventId] = useState(eventId);
+  if (prevEventId !== eventId) { setPrevEventId(eventId); setLoadingReport(false); setReportErr(null); setReport(null); }
+  useLayoutEffect(() => { eventIdRef.current = eventId; return () => { reportSeqRef.current += 1; loadingRef.current = false; }; }, [eventId]);
   useEffect(() => { mountedRef.current = true; return () => { mountedRef.current = false; }; }, []);
-  useEffect(() => { if (open) listRef.current?.querySelector<HTMLButtonElement>('[role="menuitem"]:not(:disabled)')?.focus(); }, [open]);
-  useEffect(() => (loadingReport ? pushOverlayEscape(() => { reportSeqRef.current += 1; loadingRef.current = false; setLoadingReport(false); }, 1) : undefined), [loadingReport]);
   useDismissOnOutsideOrEscape(open, menuRef, () => setOpen(false));
+  useEffect(() => { if (open) listRef.current?.querySelector<HTMLButtonElement>('[role="menuitem"]:not(:disabled)')?.focus(); }, [open]);
 
   const canClose = !readOnly && Boolean(status && status !== 'closed');
   const canEnforceCasual = !readOnly && Boolean(status && ['active', 'waiting_approval'].includes(status) && source && ['chat', 'slack'].includes(source));
@@ -46,7 +46,7 @@ export default function WorkspaceSessionActionsMenu({ eventId, status, source, r
       const data = await getEventReport(reqId);
       if (mountedRef.current && eventIdRef.current === reqId && reportSeqRef.current === seq) setReport(data.markdown);
     } catch (err) {
-      if (mountedRef.current && eventIdRef.current === reqId && reportSeqRef.current === seq) { dispatchOpsError(err, reqId); setReportErr(err instanceof Error ? err.message : 'Failed to load report'); }
+      if (mountedRef.current && eventIdRef.current === reqId && reportSeqRef.current === seq) setReportErr(err instanceof Error ? err.message : 'Failed to load report');
     } finally {
       if (reportSeqRef.current === seq) { loadingRef.current = false; if (mountedRef.current && eventIdRef.current === reqId) setLoadingReport(false); }
     }
@@ -86,6 +86,7 @@ export default function WorkspaceSessionActionsMenu({ eventId, status, source, r
           {onDeselectEvent && <button type="button" role="menuitem" onClick={() => { setOpen(false); onDeselectEvent(); }} className={ITEM_CLS}><X size={13} /><span>Close Session</span></button>}
         </div>
       )}
+      {loadingReport && <div role="status" className="fixed top-12 right-4 z-50 flex items-center gap-2 rounded-lg border border-border bg-bg-secondary px-3 py-2 text-xs text-text-secondary shadow-lg"><span>Loading report…</span><button type="button" aria-label="Cancel report loading" onClick={() => { reportSeqRef.current += 1; loadingRef.current = false; setLoadingReport(false); }} className="p-0.5 hover:text-text-primary"><X size={12} /></button></div>}
       {reportErr && <div role="alert" className="fixed top-12 right-4 z-50 flex items-center gap-2 rounded-lg border border-rose-500/40 bg-rose-950/90 px-3 py-2 text-xs text-rose-200 shadow-lg"><span>{reportErr}</span><button type="button" aria-label="Dismiss report error" onClick={() => setReportErr(null)} className="p-0.5 hover:text-white"><X size={12} /></button></div>}
       {report !== null && (
         <ErrorBoundary resetKey={report} fallback={<div role="alert" className="fixed top-12 right-4 z-50 flex items-center gap-2 rounded-lg border border-rose-500/40 bg-rose-950/90 px-3 py-2 text-xs text-rose-200 shadow-lg"><span>Failed to load report viewer.</span><button type="button" aria-label="Dismiss viewer error" onClick={() => setReport(null)} className="p-0.5 hover:text-white"><X size={12} /></button></div>}>

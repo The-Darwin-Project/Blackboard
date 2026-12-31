@@ -361,7 +361,7 @@ describe('Shared UI Primitives', () => {
     }
   });
 
-  it('InlineTitleEditor guards double-Enter and passes Escape through when error is unfocused', async () => {
+  it('InlineTitleEditor guards double-Enter and clears unfocused error on Escape before bubbling to Modal', async () => {
     let resolveSave!: () => void;
     const onSave = vi.fn(() => new Promise<void>((res) => { resolveSave = res; }));
     const onModalClose = vi.fn();
@@ -379,21 +379,19 @@ describe('Shared UI Primitives', () => {
     expect(onSave).toHaveBeenCalledTimes(1);
     resolveSave();
     await waitFor(() => expect(screen.queryByRole('textbox')).toBeNull());
-
-    // Unfocused error editor lets Escape fall through to enclosing Modal
+    // Unfocused error editor captures first Escape to clear error/editor; second Escape closes Modal
     const failSave = vi.fn().mockRejectedValueOnce(new Error('Denied'));
-    render(
-      <Modal open onClose={onModalClose} title="Card 2">
-        <InlineTitleEditor value="Old" onSave={failSave} editButtonLabel="Rename 2" />
-        <button type="button">Outside btn</button>
-      </Modal>,
-    );
+    render(<Modal open onClose={onModalClose} title="Card 2"><InlineTitleEditor value="Old" onSave={failSave} editButtonLabel="Rename 2" /><button type="button">Outside btn</button></Modal>);
     fireEvent.click(screen.getByRole('button', { name: 'Rename 2' }));
     const inp2 = screen.getByRole('textbox', { name: 'Title' });
     fireEvent.change(inp2, { target: { value: 'Bad' } });
     fireEvent.keyDown(inp2, { key: 'Enter' });
     await waitFor(() => expect(screen.getByRole('alert')).toBeInTheDocument());
     screen.getByRole('button', { name: 'Outside btn' }).focus();
+    fireEvent.keyDown(window, { key: 'Escape' });
+    expect(screen.queryByRole('alert')).toBeNull();
+    expect(screen.queryByRole('textbox', { name: 'Title' })).toBeNull();
+    expect(onModalClose).not.toHaveBeenCalled();
     fireEvent.keyDown(window, { key: 'Escape' });
     expect(onModalClose).toHaveBeenCalledTimes(1);
   });

@@ -80,7 +80,7 @@ export default function WorkspaceTaskItem({
           size={14}
         />
         <span className="text-xs font-mono font-medium truncate min-w-0 flex-1 text-text-primary">
-          {evt.title || evt.service || evt.id.slice(4, 12)}
+          {evt.title || evt.evidence?.jira_context?.issue_key || evt.service || evt.id.slice(4, 12)}
         </span>
         <CopyButton
           text={evt.id}

@@ -773,3 +773,123 @@ def test_m7_event_markdown_upgrades_to_5_backticks_if_content_has_4():
     assert "    ````\n" in md
     assert "    some code" in md
     assert "    `````\n" in md
+
+
+# ---------------------------------------------------------------------------
+# Step 6 (S-2, T-12): reason/fallback HTML escaping + Jira Context rendering
+# ---------------------------------------------------------------------------
+
+
+def test_step6_reason_html_escaped():
+    """S-2/T-12: event.event.reason containing raw HTML tags must be escaped via _esc()."""
+    ev = EventDocument(
+        source="headhunter",
+        service="proj",
+        subject_type="jira",
+        event=EventInput(
+            reason="<script>alert(1)</script> and <img src=x onerror=x>",
+            evidence=EventEvidence(
+                display_text="clean evidence",
+                source_type="headhunter",
+                severity="info",
+                domain_confidence="assessed",
+            ),
+        ),
+    )
+    md = Brain._event_to_markdown(ev)
+    assert "<script>" not in md
+    assert "<img " not in md
+    assert "&lt;script&gt;alert(1)&lt;/script&gt;" in md
+    assert "&lt;img src=x onerror=x&gt;" in md
+
+
+def test_step6_fallback_evidence_html_escaped():
+    """S-2/T-12: Fallback string evidence (non-EventEvidence) must be escaped via _esc()."""
+    raw_input = EventInput.model_construct(
+        reason="plain reason",
+        evidence="<script>alert(1)</script> <img onerror=x>",
+        timeDate="2026-12-31T12:00:00Z",
+    )
+    ev = EventDocument.model_construct(
+        id="evt-raw01",
+        source="chat",
+        service="test-service",
+        subject_type="service",
+        status=EventDocument.model_fields["status"].default,
+        event=raw_input,
+        conversation=[],
+    )
+    md = Brain._event_to_markdown(ev)
+    assert "<script>" not in md
+    assert "<img " not in md
+    assert "&lt;script&gt;alert(1)&lt;/script&gt;" in md
+    assert "&lt;img onerror=x&gt;" in md
+
+
+def test_step6_jira_subject_label_uses_issue_key_escaped():
+    """T-12: subject_type='jira' heading label displays escaped jc['issue_key'] or event.service."""
+    ev_with_key = _make_typed_event(
+        source="headhunter",
+        service="proj",
+        subject_type="jira",
+        jira_context={"issue_key": "PROJ-123"},
+    )
+    md_key = Brain._event_to_markdown(ev_with_key)
+    assert "- **Jira Issue:** PROJ-123" in md_key
+
+    ev_xss_key = _make_typed_event(
+        source="headhunter",
+        service="proj",
+        subject_type="jira",
+        jira_context={"issue_key": "PROJ-1<script>alert(1)</script>"},
+    )
+    md_xss = Brain._event_to_markdown(ev_xss_key)
+    assert "<script>" not in md_xss
+    assert "- **Jira Issue:** PROJ-1&lt;script&gt;alert(1)&lt;/script&gt;" in md_xss
+
+    ev_fallback = _make_typed_event(
+        source="headhunter",
+        service="proj<img onerror=x>",
+        subject_type="jira",
+        jira_context=None,
+    )
+    md_fb = Brain._event_to_markdown(ev_fallback)
+    assert "<img " not in md_fb
+    assert "- **Jira Issue:** proj&lt;img onerror=x&gt;" in md_fb
+
+
+def test_step6_jira_context_section_all_fields_escaped():
+    """S-2/T-12: ## Jira Context renders all 10 fields with every value HTML-escaped."""
+    ev = _make_typed_event(
+        source="headhunter",
+        service="proj",
+        subject_type="jira",
+        jira_context={
+            "issue_key": "PROJ-123",
+            "issue_url": "https://jira.example.com/browse/PROJ-123?q=<script>u</script>",
+            "summary": "Fix bug <script>alert(1)</script> & <img onerror=x>",
+            "status": "In Progress <b>s</b>",
+            "priority": "High <script>p</script>",
+            "components": ["api<script>c</script>", "ui & core"],
+            "labels": ["darwin", "evil<img onerror=x>"],
+            "mission_label": "ops<script>m</script>",
+            "target_service": "svc-<script>t</script>",
+            "target_repo": "org/repo<img onerror=x>",
+        },
+    )
+    md = Brain._event_to_markdown(ev)
+    assert "## Jira Context" in md
+    assert "<script>" not in md
+    assert "</script>" not in md
+    assert "<img " not in md
+    assert "<b>" not in md
+    assert "PROJ-123" in md
+    assert "https://jira.example.com/browse/PROJ-123?q=&lt;script&gt;u&lt;/script&gt;" in md
+    assert "Fix bug &lt;script&gt;alert(1)&lt;/script&gt; &amp; &lt;img onerror=x&gt;" in md
+    assert "In Progress &lt;b&gt;s&lt;/b&gt;" in md
+    assert "High &lt;script&gt;p&lt;/script&gt;" in md
+    assert "api&lt;script&gt;c&lt;/script&gt;, ui &amp; core" in md
+    assert "darwin, evil&lt;img onerror=x&gt;" in md
+    assert "ops&lt;script&gt;m&lt;/script&gt;" in md
+    assert "svc-&lt;script&gt;t&lt;/script&gt;" in md
+    assert "org/repo&lt;img onerror=x&gt;" in md

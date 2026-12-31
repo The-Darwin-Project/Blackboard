@@ -145,10 +145,13 @@ describe('WorkspaceHeader (T-7, T-8, T-10)', () => {
       window.addEventListener('keydown', bubbleListener);
       try {
         renderHeader({ onDeselectEvent });
-        fireEvent.click(screen.getByRole('button', { name: 'Session actions' }));
+        const trigger = screen.getByRole('button', { name: 'Session actions' });
+        trigger.focus();
+        fireEvent.click(trigger);
         fireEvent.keyDown(window, { key: 'Escape' });
         expect(screen.queryByRole('menu')).not.toBeInTheDocument();
         expect(bubbleListener).not.toHaveBeenCalled();
+        expect(document.activeElement).toBe(trigger);
 
         fireEvent.click(screen.getByRole('button', { name: 'Session actions' }));
         fireEvent.click(screen.getByRole('menuitem', { name: 'Force Close' }));
@@ -211,23 +214,43 @@ describe('WorkspaceHeader (T-7, T-8, T-10)', () => {
       expect(screen.queryByTestId('mock-markdown-viewer')).not.toBeInTheDocument();
     });
 
-    it('cancels pending View Report on Escape, re-enables menu item, and discards late resolution', async () => {
+    it('shows visible loading pill with Cancel button for pending View Report without consuming Escape', async () => {
       let resolveReport!: (v: { event_id: string; markdown: string }) => void;
       vi.spyOn(api, 'getEventReport').mockImplementation(() => new Promise((r) => { resolveReport = r; }));
       renderHeader();
 
-      fireEvent.click(screen.getByRole('button', { name: 'Session actions' }));
+      const trigger = screen.getByRole('button', { name: 'Session actions' });
+      trigger.focus();
+      fireEvent.click(trigger);
       fireEvent.click(screen.getByRole('menuitem', { name: 'View Report' }));
-      fireEvent.click(screen.getByRole('button', { name: 'Session actions' }));
-      expect(screen.getByRole('menuitem', { name: /Loading report/i })).toBeDisabled();
+      expect(screen.getByRole('status').textContent).toContain('Loading report');
 
-      fireEvent.keyDown(window, { key: 'Escape' });
-      expect(screen.getByRole('menuitem', { name: 'View Report' })).not.toBeDisabled();
+      // Escape closes the open menu without cancelling the pending report request
+      fireEvent.click(trigger);
+      expect(screen.getByRole('menuitem', { name: /Loading report/i })).toBeDisabled();
       fireEvent.keyDown(window, { key: 'Escape' });
       expect(screen.queryByRole('menu')).not.toBeInTheDocument();
+      expect(screen.getByRole('status').textContent).toContain('Loading report');
+
+      // Clicking Cancel clears loading, re-enables View Report, and discards late resolution
+      fireEvent.click(screen.getByRole('button', { name: 'Cancel report loading' }));
+      expect(screen.queryByRole('status')).not.toBeInTheDocument();
+      fireEvent.click(trigger);
+      expect(screen.getByRole('menuitem', { name: 'View Report' })).not.toBeDisabled();
 
       await act(async () => { resolveReport({ event_id: 'evt-100', markdown: '# Cancelled' }); await Promise.resolve(); });
       expect(screen.queryByTestId('mock-markdown-viewer')).not.toBeInTheDocument();
+    });
+
+    it('keeps View Report errors local in reportErr alert without calling dispatchOpsError', async () => {
+      vi.spyOn(api, 'getEventReport').mockRejectedValueOnce(new Error('report boom'));
+      const errSpy = vi.spyOn(api, 'dispatchOpsError').mockImplementation(() => {});
+      renderHeader();
+
+      fireEvent.click(screen.getByRole('button', { name: 'Session actions' }));
+      fireEvent.click(screen.getByRole('menuitem', { name: 'View Report' }));
+      await waitFor(() => expect(screen.getByRole('alert').textContent).toContain('report boom'));
+      expect(errSpy).not.toHaveBeenCalled();
     });
 
     it('restores focus to Session actions button when Force Close ConfirmDialog closes', async () => {

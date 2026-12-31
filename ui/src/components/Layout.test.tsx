@@ -242,4 +242,48 @@ describe('Layout header branding', () => {
     fireEvent.keyDown(window, { key: 'Escape' });
     expect(screen.queryByTestId('chat-panel')).not.toBeInTheDocument();
   });
+
+  it('hides Admin link in Header and /admin in CommandPalette for non-admin users', async () => {
+    vi.mocked(useAuth).mockReturnValue({
+      isAuthenticated: true,
+      isLoading: false,
+      user: { profile: { email: 'user@example.com' } },
+    } as unknown as ReturnType<typeof useAuth>);
+    vi.mocked(useWSConnection).mockReturnValue({
+      connectionDegraded: false,
+      reconnect: vi.fn(),
+    } as unknown as ReturnType<typeof useWSConnection>);
+    vi.stubGlobal('fetch', vi.fn(async (url: string) => {
+      if (String(url).startsWith('/api/iam/me')) {
+        return new Response(JSON.stringify({
+          email: 'user@example.com', iam_enabled: true, resolution: 'l1', iam_degraded: false,
+          break_glass_eligible: false, is_platform_admin: false, enforce_onboarding: false,
+          team_memberships: [], managed_team_slugs: [],
+        }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+      }
+      if (String(url).startsWith('/config')) {
+        return new Response(JSON.stringify({ nightwatcher: { enabled: false }, auth: { enabled: false } }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+      }
+      return new Response(JSON.stringify([]), { status: 200, headers: { 'Content-Type': 'application/json' } });
+    }));
+
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    render(
+      <QueryClientProvider client={qc}>
+        <MemoryRouter initialEntries={['/']}>
+          <OpsControlProvider>
+            <ActiveStreamsProvider>
+              <Layout />
+            </ActiveStreamsProvider>
+          </OpsControlProvider>
+        </MemoryRouter>
+      </QueryClientProvider>,
+    );
+
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Live' })).toBeInTheDocument());
+    expect(screen.queryByRole('link', { name: /^Admin/i })).toBeNull();
+    fireEvent.keyDown(window, { key: 'k', ctrlKey: true });
+    await waitFor(() => expect(screen.getByRole('dialog', { name: 'Quick jump' })).toBeInTheDocument());
+    expect(screen.queryByRole('option', { name: /^Admin/i })).toBeNull();
+  });
 });

@@ -2,10 +2,14 @@
 // @ai-rules:
 // 1. [Constraint]: Only evict selectedEventId if previously OBSERVED in active/waiting_approval/closed and now absent from ALL three.
 // 2. [Pattern]: Eviction calls onNewTask (WorkspaceLayout.handleDeselectEvent uses replace:true so Back is not trapped).
-// 3. [Gotcha]: Skip eviction while ANY of the 3 sources is loading, fetching, errored, or undefined.
+// 3. [Gotcha]: Eviction is skipped while ANY of the 3 sources (active, waiting_approval, closed) is loading, fetching, errored or has no data yet
+//    (isLoading* / isFetching* / isError* / data === undefined). A failed poll or in-flight refetch yields stale/empty lists and must never evict.
 // 4. [Pattern]: Scoping 'mine' vs 'all' (Global) is client-side only; persisted to localStorage ('darwin:workspaceScope').
 //    Project filter exists ONLY in Global/Team mode and resets to 'all' when toggling to My Tasks.
+//    Project is derived from evidence.project, gitlab_context.project_path, gitlab_context.project, github_context.repo, github_issue_context.repo, kargo_context.project, jira_context.project_key (trimmed).
+//    A selected project that leaves availableProjects falls back to 'all' (effectiveProject).
 // 5. [Pattern]: Supports SlidersHorizontal popover (Group By: Status|Project, Sort By: Newest|Most Active|Oldest, Closed Only switch).
+//    An event renders in exactly one folder (closed > waiting > active/deferred); stale waiting entries are dropped deterministically.
 // 6. [Constraint]: Panel root keeps `pr-1.5` to reserve the gutter under the absolute `right-0 w-1.5` resize handle.
 /**
  * Collapsible left panel for conversation switching in Agent Workspace.
@@ -45,6 +49,7 @@ function deriveProject(evt: ActiveEvent): string {
     || asTrimmed(ev?.github_context?.repo)
     || asTrimmed(ev?.github_issue_context?.repo)
     || asTrimmed(ev?.kargo_context?.project)
+    || asTrimmed(ev?.jira_context?.project_key)
   );
 }
 
@@ -147,6 +152,7 @@ export default function WorkspaceSessionsHub({
       return delta || a.id.localeCompare(b.id);
     };
 
+    // Single-folder event membership: closed > waiting > active/deferred (drops stale waiting cache entries).
     const closedIds = new Set(rawClosedEvents.map((e) => e.id));
     const activeNonWaitingIds = new Set(rawActiveEvents.filter((e) => e.status !== 'waiting_approval').map((e) => e.id));
     const isSupersededWaiting = (id: string) => closedIds.has(id) || activeNonWaitingIds.has(id);

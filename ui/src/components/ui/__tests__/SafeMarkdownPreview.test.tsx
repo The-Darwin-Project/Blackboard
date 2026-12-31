@@ -4,6 +4,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import { render, screen } from '@testing-library/react';
 import SafeMarkdownPreview from '../SafeMarkdownPreview';
+import { dedupClobberPrefixPlugin } from '../safeMarkdownPlugins';
 
 describe('SafeMarkdownPreview', () => {
   it('strips script, iframe, inline event handlers, and unsafe link schemes (including backslash-relative)', () => {
@@ -164,5 +165,81 @@ describe('SafeMarkdownPreview', () => {
     const safeLink = screen.getByText('safe').closest('a');
     expect(safeLink?.getAttribute('id')).toBe('user-content-fetch');
     expect(safeLink?.getAttribute('name')).toBe('user-content-cookie');
+  });
+
+  it('normalizes alert octicon dimensions, strips arbitrary/orphan svg & path nodes (L7/S1, F12)', () => {
+    const md = [
+      '> [!TIP]\n> Tip alert text',
+      '<path d="M0 0 L99 99" />',
+      '<svg width="999" height="999"><path d="M0 0 L99 99" /></svg>',
+    ].join('\n\n');
+    const { container } = render(<SafeMarkdownPreview source={md} />);
+    const svg = container.querySelector('p.markdown-alert-title > svg');
+    const path = svg?.querySelector('path');
+    expect(svg).not.toBeNull();
+    expect(svg?.getAttribute('width')).toBe('16');
+    expect(svg?.getAttribute('height')).toBe('16');
+    expect(svg?.getAttribute('viewBox')).toBe('0 0 16 16');
+    expect(path?.getAttribute('d')).toBeTruthy();
+    expect(path?.getAttribute('width')).toBeNull();
+    expect(path?.getAttribute('height')).toBeNull();
+    expect(container.querySelectorAll('svg')).toHaveLength(1);
+    expect(container.querySelector('path[d="M0 0 L99 99"]')).toBeNull();
+
+    // Direct AST check: orphan svg, path-less alert svg, orphan path, missing/oversized svg dims, path width/height
+    const tree = {
+      type: 'root',
+      children: [
+        { type: 'element', tagName: 'path', properties: { d: 'M0 0 L99 99' }, children: [] },
+        { type: 'element', tagName: 'svg', properties: { width: '999' }, children: [{ type: 'element', tagName: 'path', properties: {}, children: [] }] },
+        { type: 'element', tagName: 'p', properties: { className: ['markdown-alert-title'] }, children: [
+          { type: 'element', tagName: 'svg', properties: { width: '200', height: '200', viewBox: '0 0 99 99' }, children: [] },
+          { type: 'element', tagName: 'svg', children: [{ type: 'element', tagName: 'path', properties: { width: '50', height: '50', id: 'bad' }, children: [] }] },
+        ] },
+      ],
+    };
+    dedupClobberPrefixPlugin()(tree);
+    expect(tree.children).toHaveLength(1);
+    const alertChildren = tree.children[0].children!;
+    expect(alertChildren).toHaveLength(1);
+    expect(alertChildren[0].properties).toEqual({ width: '16', height: '16', viewBox: '0 0 16 16' });
+    expect(alertChildren[0].children![0].properties).toEqual({});
+  });
+
+  it('strips nested-brace and cumulative >500 highlight meta, blocks percent-encoded unsafe URLs, and keeps heading slug stable (F12, INFO)', () => {
+    const md = [
+      '```ts {1-{2-999}1000000}\nconst n = 1;\n```',
+      '```ts {1-250, 251-501}\nconst c = 2;\n```',
+      '[pctjs](java%73cript:alert(1))',
+      '[pctproto](%2f%2fevil.example/payload)',
+    ].join('\n\n');
+    const { container } = render(<SafeMarkdownPreview source={md} />);
+    const blocks = container.querySelectorAll('code.language-ts');
+    expect(blocks).toHaveLength(2);
+    expect(blocks[0].querySelector('.highlight-line')).toBeNull();
+    expect(blocks[1].querySelector('.highlight-line')).toBeNull();
+    for (const label of ['pctjs', 'pctproto']) {
+      expect(screen.queryByText(label)?.closest('a')?.getAttribute('href') ?? '').toBe('');
+    }
+
+    // Re-rendering the same heading id stays identical even after DOM attaches window[id]
+    const headingMd = '# StableCustomHeading';
+    const slugId = 'stablecustomheading';
+    const first = render(<SafeMarkdownPreview source={headingMd} />);
+    const firstId = first.container.querySelector('h1')?.getAttribute('id');
+    expect(firstId).toBe(slugId);
+    const sentinel = document.createElement('div');
+    sentinel.id = slugId;
+    document.body.appendChild(sentinel);
+    try {
+      (window as Record<string, unknown>)[slugId] = sentinel;
+      const second = render(<SafeMarkdownPreview source={headingMd} />);
+      expect(second.container.querySelector('h1')?.getAttribute('id')).toBe(firstId);
+      second.unmount();
+    } finally {
+      delete (window as Record<string, unknown>)[slugId];
+      sentinel.remove();
+      first.unmount();
+    }
   });
 });

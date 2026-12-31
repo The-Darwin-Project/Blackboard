@@ -462,4 +462,34 @@ describe('ProfilePreferencesModal, Headers, AdminInboxTab & ActivityPanel T-16',
     fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
     await waitFor(() => expect(screen.getByLabelText(/Display Name/i)).toBeInTheDocument());
   });
+
+  it('ProfilePreferencesModal disables Save, hides ack, and skips requests/mutations when iam_enabled=false (F14)', async () => {
+    vi.doMock('../contexts/AuthContext', () => ({
+      useAuth: () => ({
+        user: { profile: { email: 'ada@example.com', name: 'Ada' } },
+        isAuthenticated: true, isLoading: false, isRenewing: false,
+        authConfig: { enabled: true }, iamEnabled: false, trustedProxyEnabled: false,
+        loginDisclaimer: '', postLoginRedirect: '/', login: vi.fn(), logout: vi.fn(), getAccessToken: () => 'tok', renewToken: vi.fn(),
+      }),
+    }));
+    const fetchMock = vi.fn(async () => jsonResp({}));
+    vi.stubGlobal('fetch', fetchMock);
+    const { default: ProfilePreferencesModal } = await import('../components/onboarding/ProfilePreferencesModal');
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    render(
+      createElement(
+        QueryClientProvider,
+        { client: qc },
+        createElement(ProfilePreferencesModal, {
+          iamMe: makeMe({ email: 'ada@example.com', iam_enabled: false, onboarding_completed_at: null, ai_governance_ack_at: null }),
+          onClose: vi.fn(),
+        }),
+      ),
+    );
+    expect(screen.queryByRole('checkbox', { name: /governance|acknowledge/i })).not.toBeInTheDocument();
+    const saveBtn = screen.getByRole('button', { name: 'Save' });
+    expect(saveBtn).toBeDisabled();
+    fireEvent.submit(saveBtn.closest('form')!);
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
 });
