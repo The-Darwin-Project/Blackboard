@@ -138,32 +138,33 @@ PLAN_TOOL_SCHEMA = {
 
 def format_jira_for_llm(issue: dict) -> str:
     """Format Jira issue into a structured prompt for the LLM."""
-    fields = issue.get("fields", {})
+    fields = issue.get("fields") or {}
     key = issue.get("key", "?")
 
     parts = [
         f"# Jira Issue: {key}",
         f"**Summary:** {fields.get('summary', 'N/A')}",
-        f"**Type:** {fields.get('issuetype', {}).get('name', 'N/A')}",
-        f"**Status:** {fields.get('status', {}).get('name', 'N/A')}",
-        f"**Priority:** {fields.get('priority', {}).get('name', 'N/A')}",
+        f"**Type:** {(fields.get('issuetype') or {}).get('name', 'N/A')}",
+        f"**Status:** {(fields.get('status') or {}).get('name', 'N/A')}",
+        f"**Priority:** {(fields.get('priority') or {}).get('name', 'N/A')}",
     ]
 
-    components = [c.get("name", "") for c in fields.get("components", [])]
+    components = [c.get("name", "") for c in (fields.get("components") or []) if isinstance(c, dict)]
     if components:
         parts.append(f"**Components:** {', '.join(components)}")
 
-    fix_versions = [v.get("name", "") for v in fields.get("fixVersions", [])]
+    fix_versions = [v.get("name", "") for v in (fields.get("fixVersions") or []) if isinstance(v, dict)]
     if fix_versions:
         parts.append(f"**Fix Versions:** {', '.join(fix_versions)}")
 
-    labels = fields.get("labels", [])
+    labels = fields.get("labels") or []
     if labels:
         parts.append(f"**Labels:** {', '.join(labels)}")
 
-    parent = fields.get("parent", {})
+    parent = fields.get("parent") or {}
     if parent:
-        parts.append(f"**Parent:** {parent.get('key', '')} - {parent.get('fields', {}).get('summary', '')}")
+        parent_fields = parent.get("fields") or {}
+        parts.append(f"**Parent:** {parent.get('key', '')} - {parent_fields.get('summary', '')}")
 
     desc = fields.get("description", "")
     if desc:
@@ -171,26 +172,43 @@ def format_jira_for_llm(issue: dict) -> str:
             desc = adf_to_markdown(desc)
         parts.append(f"\n## Description\n\n{desc}")
 
-    comments = fields.get("comment", {}).get("comments", [])
+    comments = (fields.get("comment") or {}).get("comments") or []
     if comments:
         parts.append("\n## Comments")
         for c in comments[-5:]:
-            author = c.get("author", {}).get("displayName", "Unknown")
+            if not isinstance(c, dict):
+                continue
+            author = (c.get("author") or {}).get("displayName", "Unknown")
             body = c.get("body", "")
             if isinstance(body, dict):
                 body = adf_to_markdown(body)
             parts.append(f"\n**{author}:**\n{body}")
 
-    links = fields.get("issuelinks", [])
+    links = fields.get("issuelinks") or []
     if links:
         parts.append("\n## Linked Issues")
         for link in links:
-            link_type = link.get("type", {}).get("name", "")
-            inward = link.get("inwardIssue", {})
-            outward = link.get("outwardIssue", {})
+            if not isinstance(link, dict):
+                continue
+            link_type = (link.get("type") or {}).get("name", "")
+            inward = link.get("inwardIssue") or {}
+            outward = link.get("outwardIssue") or {}
             target = inward or outward
             if target:
-                parts.append(f"- {link_type}: {target.get('key', '')} - {target.get('fields', {}).get('summary', '')}")
+                target_fields = target.get("fields") or {}
+                parts.append(f"- {link_type}: {target.get('key', '')} - {target_fields.get('summary', '')}")
+
+    if "subtasks" in fields and isinstance(fields.get("subtasks"), list):
+        subtasks = [st for st in fields["subtasks"] if isinstance(st, dict)]
+        if not subtasks:
+            parts.append("**Subtasks:** None")
+        else:
+            parts.append("\n## Subtasks")
+            for st in subtasks:
+                st_fields = st.get("fields") or {}
+                parts.append(
+                    f"- {st.get('key', '?')} [{(st_fields.get('status') or {}).get('name', 'Unknown')}] - {st_fields.get('summary', '')}"
+                )
 
     return "\n".join(parts)
 
@@ -497,7 +515,7 @@ class HeadhunterJira:
                     "jql": jql,
                     "startAt": str(start_at),
                     "maxResults": str(max_results),
-                    "fields": "summary,description,status,comment,issuelinks,parent,labels,components,fixVersions",
+                    "fields": "summary,description,issuetype,priority,status,comment,issuelinks,subtasks,parent,labels,components,fixVersions",
                 },
             )
             data = resp.json()

@@ -195,6 +195,95 @@ class TestFormatJiraForLLM:
         assert "Test VM boot" in text
         assert "kubevirt-ui" in text
 
+    def test_renders_type_priority_and_omits_subtasks_when_absent(self):
+        issue = {
+            "key": "PROJ-1",
+            "fields": {
+                "summary": "Parent story",
+                "issuetype": {"name": "Story"},
+                "status": {"name": "In Progress"},
+                "priority": {"name": "High"},
+            },
+        }
+        text = format_jira_for_llm(issue)
+        assert "**Type:** Story" in text
+        assert "**Priority:** High" in text
+        assert "Subtasks" not in text
+
+    def test_renders_subtasks_none_when_empty_list(self):
+        issue = {
+            "key": "PROJ-1",
+            "fields": {
+                "summary": "Task with no subtasks",
+                "issuetype": {"name": "Task"},
+                "status": {"name": "To Do"},
+                "priority": {"name": "Medium"},
+                "subtasks": [],
+            },
+        }
+        text = format_jira_for_llm(issue)
+        assert "**Subtasks:** None" in text
+
+    def test_renders_non_empty_subtasks_with_status(self):
+        issue = {
+            "key": "PROJ-1",
+            "fields": {
+                "summary": "Parent task",
+                "issuetype": {"name": "Story"},
+                "status": {"name": "In Progress"},
+                "priority": {"name": "High"},
+                "subtasks": [
+                    {
+                        "key": "PROJ-2",
+                        "fields": {"summary": "First child", "status": {"name": "Done"}},
+                    },
+                    {
+                        "key": "PROJ-3",
+                        "fields": {"summary": "Second child", "status": None},
+                    },
+                ],
+            },
+        }
+        text = format_jira_for_llm(issue)
+        assert "## Subtasks" in text
+        assert "- PROJ-2 [Done] - First child" in text
+        assert "- PROJ-3 [Unknown] - Second child" in text
+
+    def test_handles_null_fields_without_raising(self):
+        issue = {
+            "key": "PROJ-1",
+            "fields": {
+                "summary": "Sparse issue",
+                "issuetype": None,
+                "status": None,
+                "priority": None,
+                "components": None,
+                "fixVersions": None,
+                "labels": None,
+                "parent": None,
+                "comment": None,
+                "issuelinks": None,
+                "subtasks": None,
+            },
+        }
+        text = format_jira_for_llm(issue)
+        assert "**Type:** N/A" in text
+        assert "**Status:** N/A" in text
+        assert "**Priority:** N/A" in text
+        assert "Subtasks" not in text
+
+    @pytest.mark.asyncio
+    async def test_jql_search_requests_issuetype_priority_and_subtasks(self, jira_head):
+        resp = MagicMock()
+        resp.json.return_value = {"issues": [], "total": 0}
+        with patch.object(jira_head, "_get", AsyncMock(return_value=resp)) as mock_get:
+            result = await jira_head._jql_search("project = PROJ")
+        assert result == []
+        fields_param = mock_get.call_args.kwargs["params"]["fields"].split(",")
+        assert "issuetype" in fields_param
+        assert "priority" in fields_param
+        assert "subtasks" in fields_param
+
 
 # =========================================================================
 # Event Creation
@@ -2123,6 +2212,39 @@ class TestRound2JiraRegressionChecks:
         assert mock_client.get.call_args.args[0] == "https://jira.example.com/rest/api/3/issue/PROJ-200"
         assert mock_client_cls.call_args.kwargs["follow_redirects"] is False
         assert "PROJ-200" in ctx.append_and_broadcast.call_args[0][1].thoughts
+
+    @pytest.mark.asyncio
+    async def test_fetch_jira_issue_requests_metadata_and_subtasks_fields(self, monkeypatch):
+        from src.agents.handlers_integration import handle_fetch_jira_issue
+
+        _set_jira_env(monkeypatch)
+        ctx = _make_jira_ctx(event=_make_jira_event("PROJ-1"))
+        with patch("src.agents.handlers_integration.httpx.AsyncClient") as mock_client_cls:
+            mock_client = AsyncMock()
+            mock_client.get = AsyncMock(return_value=MagicMock(
+                status_code=200,
+                json=lambda: {
+                    "key": "PROJ-2",
+                    "fields": {
+                        "summary": "Sibling",
+                        "issuetype": {"name": "Task"},
+                        "priority": {"name": "High"},
+                        "status": {"name": "Open"},
+                        "subtasks": [],
+                    },
+                },
+            ))
+            mock_client_cls.return_value.__aenter__.return_value = mock_client
+            ret = await handle_fetch_jira_issue(ctx, "evt-fetch-fields", {"issue_key": "PROJ-2"}, None)
+
+        assert ret is True
+        fields_param = mock_client.get.call_args.kwargs["params"]["fields"].split(",")
+        for field_name in ("issuetype", "priority", "subtasks", "parent", "components"):
+            assert field_name in fields_param
+        thoughts = ctx.append_and_broadcast.call_args[0][1].thoughts
+        assert "**Type:** Task" in thoughts
+        assert "**Priority:** High" in thoughts
+        assert "**Subtasks:** None" in thoughts
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
