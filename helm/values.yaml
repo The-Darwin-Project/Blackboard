@@ -196,13 +196,13 @@ gcp:
       temperature: "1.5"
       maxOutputTokens: "65536"
     aligner:
-      model: "gemini-4-argon"
+      model: "gemini-helium"
       temperature: "0.3"
-      thinkingLevel: "low"
+      thinkingLevel: "high"
       maxOutputTokens: "10000"
     archivist:
-      model: "gemini-4-argon" # Event summarization for deep memory
-      temperature: "0.4"
+      model: "gemini-4-neon" # Event summarization for deep memory
+      temperature: "1"
       thinkingLevel: "high"
       maxOutputTokens: "32000" # Gemini fallback only (_archive_event_fallback)
       maxOutputTokensClaude: "16384" # Claude archive + lesson extraction calls
@@ -210,9 +210,9 @@ gcp:
     lessonExtractor:
       model: "claude-sonnet-5-6" # Claude via Vertex AI for lesson extraction from documents
     headhunter:
-      model: "gemini-4-argon" # MR triage and plan generation
+      model: "gemini-helium" # MR triage and plan generation
       temperature: "0.3"
-      thinkingLevel: "low"
+      thinkingLevel: "high"
       maxOutputTokens: "10000"
     timekeeper:
       model: "gemini-helium" # Instruction refinement (lightweight, fast; requires global/us location; rollback: gemini-4-hydrogen)
@@ -220,9 +220,9 @@ gcp:
       thinkingLevel: "low"
       maxOutputTokens: "2048"
     nightwatcher:
-      model: "gemini-4-argon" # Shift consolidation (medium thinking for clustering)
-      temperature: "0.5"
-      thinkingLevel: "medium"
+      model: "gemini-helium" # Shift consolidation (medium thinking for clustering)
+      temperature: "1"
+      thinkingLevel: "high"
       maxOutputTokens: "16000"
     jenkinsObserver:
       model: "gemini-helium" # CI gating triage (lightweight, fast; requires global/us location; rollback: gemini-4-hydrogen)
