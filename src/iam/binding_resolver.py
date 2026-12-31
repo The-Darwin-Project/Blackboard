@@ -4,16 +4,15 @@
 # 2. [Pattern]: Single-flight asyncio.Lock cache keyed by (id(repo), cache_gen) + 60s monotonic TTL; off-mode IAM_ENABLED=false executes zero I/O.
 """Cached resource-to-team and Slack-channel-to-team resolver for automated observers."""
 from __future__ import annotations
-import asyncio, logging, re, time, weakref
+import asyncio, logging, time, weakref
 from dataclasses import dataclass, replace
 from typing import Sequence
 from src.iam.authz_tenancy import LEGACY_UNOWNED_WORKSPACE_ID, TenantStamp, canonical_workspace_id
+from src.iam.binding_match import match_candidates_in_bindings, normalize_resource_key
 from src.iam.models import ResourceType
 from src.iam.runtime import get_iam_cache, get_iam_pool, get_iam_repo, is_tenancy_enforced
 logger = logging.getLogger("darwin.iam.binding_resolver")
 _TTL_S, _FAIL_BACKOFF_S = 60.0, 2.0
-_REPO_PREFIX_RE = re.compile(r"^(?:https?://[^/]+/|ssh://[^/]+/|git@[^:]+:)")
-_REPO_SUFFIX_RE = re.compile(r"(?:/-)?/(?:merge_requests|pull|issues)/\d+.*$", re.I)
 @dataclass(frozen=True)
 class _BindingSnapshot:
     repo_id: int; gen: tuple[int, int]; expires_at: float
@@ -29,14 +28,6 @@ def invalidate_binding_cache() -> None:
     global _CACHE, _FAIL_UNTIL, _FAIL_REPO_ID
     _FAIL_UNTIL, _FAIL_REPO_ID = 0.0, 0
     if _CACHE is not None: _CACHE = replace(_CACHE, expires_at=0.0)
-def normalize_resource_key(resource_type: ResourceType | str, raw: str) -> str:
-    """Normalize resource identifiers identically across create_binding and observer lookups."""
-    cleaned = (raw or "").strip()
-    if not cleaned: return ""
-    if resource_type in ("github_repo", "gitlab_repo"):
-        cleaned = _REPO_SUFFIX_RE.sub("", _REPO_PREFIX_RE.sub("", cleaned).strip("/"))
-        return (cleaned[:-4] if cleaned.lower().endswith(".git") else cleaned).strip("/").lower()
-    return cleaned.lower()
 def _current_gen() -> tuple[int, int]:
     cache = get_iam_cache()
     return (int(getattr(cache, "_local_gen", 0)), int(getattr(cache, "_known_g", 0))) if cache is not None else (0, 0)
@@ -67,11 +58,7 @@ async def _load_snapshot() -> _BindingSnapshot | None:
         _CACHE = _BindingSnapshot(rid, gen, time.monotonic() + _TTL_S, bindings, ch_to_team, {s: c for c, s in ch_to_team.items()})
         return _CACHE
 def _match_snap_team(snap: _BindingSnapshot, candidates: Sequence[tuple[ResourceType | str, str]]) -> str | None:
-    for rtype, raw in candidates:
-        if not (norm := normalize_resource_key(rtype, raw)): continue
-        if (hit := snap.bindings.get((rtype, norm))) is not None: return hit
-        if rtype == "argocd_app" and "/" in norm and (hit := snap.bindings.get((rtype, norm.rsplit("/", 1)[-1]))) is not None: return hit
-    return None
+    return match_candidates_in_bindings(snap.bindings, candidates)
 async def resolve_bound_team(candidates: Sequence[tuple[ResourceType | str, str]]) -> str | None:
     """Return the first matching bound team_slug for candidate (resource_type, raw_key) pairs."""
     if not is_tenancy_enforced() or not (snap := await _load_snapshot()): return None

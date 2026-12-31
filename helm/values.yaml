@@ -542,10 +542,10 @@ observer:
   namespaces:
     - darwin
 # =============================================================================
-# ArgoCD Application Observer (sole discovery, health, and sync source)
+# ArgoCD Application Observer (REST/Stream -- sole discovery, health, and sync source)
 # =============================================================================
 argocdObserver:
-  enabled: true # Set to true when ArgoCD Application CRDs are watchable cluster-wide
+  enabled: true # K8s CRD watch was replaced by REST/Stream; requires argocd.enabled: true (auto-seed) or an instance registered via Admin -> ArgoCD
   nameMapping: "" # JSON string: {"raw-resource-name": "darwin-service-name"} -- reserved for future mismatches
 # =============================================================================
 # Kargo Stage Observer (promotion failure detection via K8s Watch)

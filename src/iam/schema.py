@@ -11,6 +11,7 @@ from typing import Any
 from src.iam.schema_requests import REQUESTS_SCHEMA_DDL
 from src.iam.schema_v2 import apply_schema_v2
 from src.iam.schema_v3 import apply_schema_v3
+from src.iam.schema_v4 import apply_schema_v4
 
 CORE_SCHEMA_DDL = """
 CREATE TABLE IF NOT EXISTS iam_schema_version (
@@ -78,3 +79,4 @@ async def ensure_iam_schema(conn: Any) -> None:
         )
         await apply_schema_v2(conn)
         await apply_schema_v3(conn)
+        await apply_schema_v4(conn)

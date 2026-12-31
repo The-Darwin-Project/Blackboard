@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import logging
+import re
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 
@@ -58,9 +59,14 @@ async def get_graph_data(request: Request, blackboard: BlackboardState = Depends
     if is_tenant_iam_active(): graph.tickets = filter_items_for_request(request, caller, graph.tickets)
     return graph
 
-@router.get("/service/{service_name}")
+_INVALID_SVC_PATH_RE = re.compile(r"[\x00-\x1f\x7f*?\[\]]")
+
+@router.get("/service/{service_name:path}")
 async def get_service_details(service_name: str, request: Request, blackboard: BlackboardState = Depends(get_blackboard)) -> dict:
     """Get detailed information for a specific service (D8 dual-mode, D7 degraded read)."""
     await resolve_d8_caller(request, allow_degraded_read=True)
-    if (service := await blackboard.get_service(service_name)) is None: raise HTTPException(status_code=404, detail=f"Service '{service_name}' not found")
+    if not service_name or len(service_name) > 256 or ".." in service_name.split("/") or _INVALID_SVC_PATH_RE.search(service_name):
+        raise HTTPException(status_code=400, detail="Invalid service name")
+    if (service := await blackboard.get_service(service_name)) is None:
+        raise HTTPException(status_code=404, detail="Service not found")
     return service.model_dump()

@@ -1,7 +1,7 @@
 // BlackBoard/ui/src/components/admin/AdminPage.tsx
 // @ai-rules:
 // 1. [Constraint]: <= 100L; root uses h-full overflow-y-auto inside Layout's overflow-hidden Outlet.
-// 2. [Pattern]: 5-tab IAM console (Inbox, Teams, Bindings, Users, Health) gated on useIamMe().
+// 2. [Pattern]: 6-tab IAM console (Inbox, Teams, Bindings, Users, Health, ArgoCD) gated on useIamMe().
 import { useState } from 'react';
 import { Shield } from 'lucide-react';
 import { useIamMe, useInboxCount } from '../../hooks/useIam';
@@ -11,8 +11,9 @@ import AdminTeamsTab from './AdminTeamsTab';
 import AdminBindingsTab from './AdminBindingsTab';
 import AdminUsersTab from './AdminUsersTab';
 import AdminHealthTab from './AdminHealthTab';
+import AdminArgoCDTab from './AdminArgoCDTab';
 
-type AdminTab = 'inbox' | 'teams' | 'bindings' | 'users' | 'health';
+type AdminTab = 'inbox' | 'teams' | 'bindings' | 'users' | 'health' | 'argocd';
 
 const TABS: ReadonlyArray<{ id: AdminTab; label: string }> = [
   { id: 'inbox', label: 'Inbox' },
@@ -20,6 +21,7 @@ const TABS: ReadonlyArray<{ id: AdminTab; label: string }> = [
   { id: 'bindings', label: 'Bindings' },
   { id: 'users', label: 'Users' },
   { id: 'health', label: 'Health' },
+  { id: 'argocd', label: 'ArgoCD' },
 ];
 
 export default function AdminPage() {
@@ -29,6 +31,7 @@ export default function AdminPage() {
   const canPollInbox = iamEnabled && Boolean(me?.is_platform_admin || (me?.managed_team_slugs?.length ?? 0) > 0);
   const { data: inboxCount } = useInboxCount(canPollInbox);
   const isPlatformAdmin = Boolean(me?.is_platform_admin);
+  const canManageArgoCD = !isLoading && Boolean(me) && (isPlatformAdmin || (Boolean(me?.iam_degraded) && Boolean(me?.break_glass_eligible)));
 
   return (
     <div className="h-full overflow-y-auto p-6 space-y-5 bg-bg-primary text-text-primary">
@@ -80,6 +83,7 @@ export default function AdminPage() {
       {tab === 'bindings' && <AdminBindingsTab isPlatformAdmin={isPlatformAdmin} enabled={iamEnabled} />}
       {tab === 'users' && <AdminUsersTab isPlatformAdmin={isPlatformAdmin} currentEmail={me?.email ?? null} enabled={iamEnabled} />}
       {tab === 'health' && <AdminHealthTab isPlatformAdmin={isPlatformAdmin} />}
+      {tab === 'argocd' && <AdminArgoCDTab canManage={canManageArgoCD} />}
     </div>
   );
 }
