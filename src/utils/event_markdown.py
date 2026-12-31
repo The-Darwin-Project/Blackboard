@@ -73,13 +73,19 @@ def event_to_markdown(event: EventDocument, service_meta=None, mermaid: str = ""
         subj_label = "Topic"
     else:
         subj_label = "Service"
+    jc = evidence.jira_context if isinstance(evidence, EventEvidence) else None
+    subj_value = (
+        _esc((jc.get("issue_key") if isinstance(jc, dict) else None) or event.service)
+        if subject_type == "jira"
+        else event.service
+    )
     lines = [
         f"# Event: {event.id}",
         f"",
         f"- **Source:** {event.source}",
-        f"- **{subj_label}:** {event.service}",
+        f"- **{subj_label}:** {subj_value}",
         f"- **Status:** {event.status.value}",
-        f"- **Reason:** {event.event.reason}",
+        f"- **Reason:** {_esc(event.event.reason)}",
     ]
     if getattr(event, "title", None):
         lines.append(f"- **Title:** {_esc(event.title)}")
@@ -181,6 +187,30 @@ def event_to_markdown(event: EventDocument, service_meta=None, mermaid: str = ""
             body = issue_ctx.get("body", "")
             if body:
                 lines.append(f"- **Body (truncated):** {_esc(body[:300])}")
+        if isinstance(evidence.jira_context, dict) and evidence.jira_context:
+            jc = evidence.jira_context
+            lines.append("")
+            lines.append("## Jira Context")
+            if jc.get("issue_key"):
+                lines.append(f"- **Issue Key:** {_esc(jc['issue_key'])}")
+            if jc.get("issue_url"):
+                lines.append(f"- **Issue URL:** {_esc(jc['issue_url'])}")
+            if jc.get("summary"):
+                lines.append(f"- **Summary:** {_esc(jc['summary'])}")
+            if jc.get("status"):
+                lines.append(f"- **Status:** {_esc(jc['status'])}")
+            if jc.get("priority"):
+                lines.append(f"- **Priority:** {_esc(jc['priority'])}")
+            if jc.get("components"):
+                lines.append(f"- **Components:** {_esc_join(jc['components'])}")
+            if jc.get("labels"):
+                lines.append(f"- **Labels:** {_esc_join(jc['labels'])}")
+            if jc.get("mission_label"):
+                lines.append(f"- **Mission Label:** {_esc(jc['mission_label'])}")
+            if jc.get("target_service"):
+                lines.append(f"- **Target Service:** {_esc(jc['target_service'])}")
+            if jc.get("target_repo"):
+                lines.append(f"- **Target Repo:** {_esc(jc['target_repo'])}")
         if evidence.ci_context:
             cc = evidence.ci_context
             lines.append("")
@@ -219,7 +249,7 @@ def event_to_markdown(event: EventDocument, service_meta=None, mermaid: str = ""
             if maintainer.get("emails"):
                 lines.append(f"- **Maintainer Emails:** {_esc_join(maintainer['emails'])}")
     else:
-        lines.append(f"- **Evidence:** {evidence}")
+        lines.append(f"- **Evidence:** {_esc(evidence)}")
     lines.append(f"- **Time:** {event.event.timeDate}")
 
     if mermaid:

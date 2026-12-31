@@ -19,7 +19,7 @@ import {
   Square, ExternalLink, PlusCircle, FileText, RefreshCw, XCircle, CheckCircle2, RotateCcw, ArrowUpCircle,
 } from 'lucide-react';
 import { ACTOR_COLORS } from '../../constants/colors';
-import { parseHttpUrl, safeOpen } from '../../utils/safeOpen';
+import { parseHttpUrl, safeHttpUrl, safeOpen } from '../../utils/safeOpen';
 import { closeEvent, dispatchOpsError, type HeadhunterTodo } from '../../api/client';
 import type { AgentRegistryEntry, KargoStageStatus, JiraMission, JenkinsPendingItem, PendingApproval } from '../../api/types';
 import type { ContextMenuItem } from './ContextMenu';
@@ -70,7 +70,7 @@ export function agentMenuItems(
 }
 
 export function eventMenuItems(
-  evt: { id: string; status: string; source: string; evidence?: unknown; approval_requested_sha?: string | null; pending_approval?: PendingApproval | null },
+  evt: { id: string; status: string; source: string; subject_type?: string; evidence?: unknown; approval_requested_sha?: string | null; pending_approval?: PendingApproval | null },
   selectEvent: (id: string) => void,
   onClosed?: () => void,
   onError?: (err: unknown) => void,
@@ -79,7 +79,10 @@ export function eventMenuItems(
   const gc = ev?.gitlab_context as Record<string, unknown> | undefined;
   const ghc = ev?.github_context as Record<string, unknown> | undefined;
   const ghic = ev?.github_issue_context as Record<string, unknown> | undefined;
+  const jc = ev?.jira_context as Record<string, unknown> | undefined;
   const nonEmpty = (v: unknown): string | null => (typeof v === 'string' && v ? v : null);
+  const rawJiraUrl = nonEmpty(jc?.issue_url);
+  const validJiraUrl = safeHttpUrl(rawJiraUrl);
   // Label follows the evidence field the URL came from, so an empty github_context ({}) or a GitLab URL
   // can never be mislabelled as GitHub. Only the generic target_url falls back to host/path inspection.
   type MrKind = 'gitlab' | 'pr' | 'issue';
@@ -115,9 +118,14 @@ export function eventMenuItems(
     { id: 'chat', label: 'Open Chat', icon: <MessageSquare size={18} />, color: '#3b82f6', onClick: () => selectEvent(evt.id) },
     { id: 'plan', label: 'Open Plan', icon: <ListChecks size={18} />, color: '#8b5cf6', onClick: () => selectEvent(evt.id) },
     { id: 'sep1', label: '', icon: null, separator: true, onClick: () => {} },
+    ...(validJiraUrl ? [
+      { id: 'open-jira', label: 'Open in Jira', icon: <ExternalLink size={18} />, color: '#2684FF', onClick: () => safeOpen(validJiraUrl) },
+      { id: 'copy-jira', label: 'Copy URL', icon: <Copy size={18} />, color: '#64748b', onClick: () => { navigator.clipboard?.writeText?.(validJiraUrl)?.catch(() => {}); } },
+      { id: 'sep-jira', label: '', icon: null, separator: true, onClick: () => {} },
+    ] : []),
     ...(mrUrl ? [
       { id: 'open-mr', label: mrLabel, icon: <ExternalLink size={18} />, color: '#f59e0b', onClick: () => safeOpen(mrUrl) },
-      { id: 'copy-mr', label: 'Copy URL', icon: <Copy size={18} />, color: '#64748b', onClick: () => navigator.clipboard.writeText(mrUrl) },
+      { id: 'copy-mr', label: 'Copy URL', icon: <Copy size={18} />, color: '#64748b', onClick: () => { navigator.clipboard?.writeText?.(mrUrl)?.catch(() => {}); } },
       { id: 'sep-mr', label: '', icon: null, separator: true, onClick: () => {} },
     ] : []),
     { id: 'stop', label: 'Force Close', icon: <Square size={18} />, danger: true,
@@ -269,9 +277,29 @@ export function kargoStageMenuItems(
 export function jiraMissionMenuItems(
   mission: JiraMission,
   openContentTile: (title: string, content: string) => void,
-  actions: { approve: (key: string) => void; reanalyze: (key: string) => void; dismiss: (key: string) => void; retry: (key: string) => void },
+  actions: {
+    approve: (key: string) => void;
+    reanalyze: (key: string) => void;
+    dismiss: (key: string) => void;
+    retry: (key: string) => void;
+    isPending?: boolean;
+  },
+  selectEvent?: (eventId: string) => void,
 ): ContextMenuItem[] {
+  const pending = Boolean(actions.isPending);
+  const phase = mission.phase;
+  const isActiveExec = phase === 'executing' || phase === 'waiting_approval';
+  const canApprove = !pending && phase === 'analyzed';
+  const canReanalyze = !pending && (phase === 'pending_analysis' || phase === 'analyzed');
+  const canRetry = !pending && phase === 'stalled';
+  const canDismiss = !pending && !isActiveExec;
+  const eventId = mission.event_id;
+
   return [
+    ...(eventId && selectEvent ? [
+      { id: 'open-event', label: 'Open Event', icon: <MessageSquare size={18} />, color: '#3b82f6',
+        onClick: () => selectEvent(eventId) },
+    ] : []),
     { id: 'view-plan', label: 'View Plan', icon: <FileText size={18} />, color: '#8b5cf6',
       disabled: !mission.analysis,
       onClick: () => mission.analysis && openContentTile(`${mission.key}: Analysis`, mission.analysis),
@@ -280,12 +308,16 @@ export function jiraMissionMenuItems(
       onClick: () => safeOpen(mission.issue_url) },
     { id: 'sep1', label: '', icon: null, separator: true, onClick: () => {} },
     { id: 'approve', label: 'Approve (→ To Do)', icon: <CheckCircle2 size={18} />, color: '#22c55e',
+      disabled: !canApprove,
       onClick: () => actions.approve(mission.key) },
     { id: 'reanalyze', label: 'Re-analyze', icon: <RefreshCw size={18} />, color: '#f59e0b',
+      disabled: !canReanalyze,
       onClick: () => actions.reanalyze(mission.key) },
     { id: 'retry', label: 'Retry (Reset & Re-trigger)', icon: <RotateCcw size={18} />, color: '#6366f1',
+      disabled: !canRetry,
       onClick: () => actions.retry(mission.key) },
     { id: 'dismiss', label: 'Dismiss', icon: <XCircle size={18} />, color: '#ef4444',
+      disabled: !canDismiss,
       onClick: () => actions.dismiss(mission.key) },
   ];
 }

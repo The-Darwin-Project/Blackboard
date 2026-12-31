@@ -11,8 +11,8 @@ import { useEventDocument, useQueueInvalidation } from '../hooks/useQueue';
 import { useWSMessage } from '../contexts/WebSocketContext';
 import { closeEvent, dispatchOpsError, enforceCasualDomain, getEventReport } from '../api/client';
 import { nonEmptyStr } from '../utils/eventFormat';
-import { parseHttpUrl } from '../utils/safeOpen';
-import type { ApprovalBinding, ConversationTurn } from '../api/types';
+import { parseHttpUrl, safeHttpUrl, safeOpen } from '../utils/safeOpen';
+import type { ApprovalBinding, ConversationTurn, EventEvidence } from '../api/types';
 import TurnBubble, { StatusBadge } from './TurnBubble';
 import MarkdownViewer from './MarkdownViewer';
 import SourceIcon from './SourceIcon';
@@ -47,12 +47,16 @@ function parseGithubPrTarget(url: string): { platform: string; repo: string; mrI
   return { platform: 'github', repo: `${owner}/${repo}`, mrId, url: `https://github.com/${owner}/${repo}/pull/${mrId}` };
 }
 
-function eventToMarkdown(event: { id: string; source: string; status: string; service: string; subject_type?: string; event: { reason: string; evidence: unknown; timeDate: string }; conversation: ConversationTurn[] }): string {
+function eventToMarkdown(event: { id: string; title?: string | null; source: string; status: string; service: string; subject_type?: string; event: { reason: string; evidence: unknown; timeDate: string }; conversation: ConversationTurn[] }): string {
   const evidence = event.event.evidence;
-  const evidenceText = typeof evidence === 'string' ? evidence : (evidence as Record<string, string>)?.display_text || '';
+  const evObj = (evidence && typeof evidence === 'object') ? (evidence as EventEvidence) : undefined;
+  const evidenceText = typeof evidence === 'string' ? evidence : evObj?.display_text || '';
+  const jiraKey = nonEmptyStr(evObj?.jira_context?.issue_key);
+  const label = event.subject_type === 'kargo_stage' ? 'Stage' : event.subject_type === 'ci_gating' ? 'CI Job' : event.subject_type === 'jira' ? 'Jira Issue' : 'Service';
+  const targetValue = event.subject_type === 'jira' ? (jiraKey || event.service) : event.service;
   const lines: string[] = [
     `# Event: ${event.id}`, '',
-    `- **Source:** ${event.source}`, `- **${event.subject_type === 'kargo_stage' ? 'Stage' : event.subject_type === 'ci_gating' ? 'CI Job' : 'Service'}:** ${event.service}`,
+    `- **Source:** ${event.source}`, `- **${label}:** ${_escHtml(targetValue)}`,
     `- **Status:** ${event.status}`, `- **Reason:** ${_escHtml(event.event.reason)}`,
     `- **Evidence:** ${_escHtml(evidenceText)}`, `- **Time:** ${event.event.timeDate}`,
     '', '## Conversation', '',
@@ -254,7 +258,37 @@ export function ConversationFeed({ eventId, onInvalidateActive, onClose, onOpenC
                 style={{ background: 'none', border: 'none', color: '#94a3b8', cursor: 'pointer', padding: '2px 4px', fontSize: 16, lineHeight: 1, display: 'flex', alignItems: 'center' }}
                 title="Back to Activity">←</button>
             )}
-            <span style={{ fontSize: 13, color: '#e2e8f0', fontWeight: 600 }}>{selectedEvent.service}</span>
+            {(() => {
+              const ev = selectedEvent.event?.evidence as EventEvidence | undefined;
+              const jiraKey = nonEmptyStr(ev?.jira_context?.issue_key);
+              const safeJiraUrl = safeHttpUrl(ev?.jira_context?.issue_url);
+              const heading = selectedEvent.title || jiraKey || selectedEvent.service;
+              const showJiraLink = selectedEvent.subject_type === 'jira' && Boolean(jiraKey) && Boolean(safeJiraUrl);
+              return showJiraLink && heading === jiraKey ? (
+                <button
+                  type="button"
+                  onClick={() => safeOpen(safeJiraUrl)}
+                  style={{ background: 'none', border: 'none', padding: 0, cursor: 'pointer', fontSize: 13, color: '#60a5fa', fontWeight: 600, fontFamily: 'monospace' }}
+                  title="Open in Jira"
+                >
+                  {heading}
+                </button>
+              ) : (
+                <>
+                  <span style={{ fontSize: 13, color: '#e2e8f0', fontWeight: 600 }}>{heading}</span>
+                  {showJiraLink && (
+                    <button
+                      type="button"
+                      onClick={() => safeOpen(safeJiraUrl)}
+                      style={{ background: 'none', border: 'none', padding: 0, cursor: 'pointer', fontSize: 11, color: '#60a5fa', fontFamily: 'monospace' }}
+                      title="Open in Jira"
+                    >
+                      {jiraKey}
+                    </button>
+                  )}
+                </>
+              );
+            })()}
             <StatusBadge status={selectedEvent.status} />
             <span style={{ fontSize: 11, color: '#64748b', fontFamily: 'monospace' }}>{selectedEvent.id}</span>
             {selectedEvent.event?.evidence?.triggered_by && (

@@ -18,6 +18,7 @@ import { ListTodo, GitCompare, Users, Terminal, X, ChevronDown, ChevronRight, Za
 import { useResizablePanel } from '../../hooks/useResizablePanel';
 import { useEventDocument } from '../../hooks/useQueue';
 import { useOpsControlSafe } from '../../contexts/OpsStateContext';
+import { useWorkspaceScope } from '../../contexts/WorkspaceScopeContext';
 import { useActiveStreamsSafe } from '../../contexts/activeStreamsStore';
 import { updateEventTitle } from '../../api/client';
 import PlanProgress from '../PlanProgress';
@@ -33,6 +34,7 @@ import { extractDiffsFromConversation } from './diffParser';
 import type { AgentRegistryEntry } from '../../api/types';
 import { STATUS_COLORS, DOMAIN_COLORS } from '../../constants/colors';
 import { formatTokenCount } from '../../utils/formatTokens';
+import { safeHttpUrl, safeOpen } from '../../utils/safeOpen';
 import CopyButton from './CopyButton';
 import type { ConversationTurn, TokenUsageDict, EventEvidence, CiContext } from '../../api/types';
 
@@ -108,6 +110,7 @@ export default function WorkspaceInspector({ isOpen, onClose, selectedEventId }:
     storageKey: 'darwin:workspaceInspectorWidth', enabled: isOpen,
   });
 
+  const { isReadOnlyGlobal } = useWorkspaceScope();
   const opsControl = useOpsControlSafe();
   const { activeStreams } = useActiveStreamsSafe();
 
@@ -123,6 +126,9 @@ export default function WorkspaceInspector({ isOpen, onClose, selectedEventId }:
     ? DOMAIN_COLORS[brainDomain as keyof typeof DOMAIN_COLORS]
     : DOMAIN_COLORS.casual;
   const statusColor = STATUS_COLORS[eventDoc?.status || 'active'] || { bg: '#1e293b', text: '#94a3b8' };
+  const jiraContext = eventEvidence?.jira_context;
+  const jiraKey = jiraContext?.issue_key || null;
+  const safeJiraUrl = safeHttpUrl(jiraContext?.issue_url);
   const userTrigger = eventEvidence?.triggered_by || eventDoc?.created_by_email;
 
   // Auto-close floating stream window if selected event changes or closes
@@ -183,7 +189,16 @@ export default function WorkspaceInspector({ isOpen, onClose, selectedEventId }:
   const [isSubmittingTitle, setIsSubmittingTitle] = useState(false);
   const [titleError, setTitleError] = useState<string | null>(null);
 
+  const canRename = Boolean(eventDoc?.id) && (eventDoc?.source === 'chat' || eventDoc?.source === 'slack') && !isReadOnlyGlobal;
+
+  useEffect(() => {
+    setIsEditingTitle(false);
+    setDraftTitle('');
+    setTitleError(null);
+  }, [selectedEventId, eventDoc?.id]);
+
   const startEditingTitle = () => {
+    if (!canRename) return;
     setDraftTitle(eventDoc?.title || '');
     setTitleError(null);
     setIsEditingTitle(true);
@@ -193,6 +208,11 @@ export default function WorkspaceInspector({ isOpen, onClose, selectedEventId }:
     if (e.key === 'Enter') {
       e.preventDefault();
       if (isSubmittingTitle) return;
+      if (!canRename) {
+        setTitleError(null);
+        setIsEditingTitle(false);
+        return;
+      }
       const clean = draftTitle.trim().replace(/\s+/g, ' ');
       if (clean && clean !== eventDoc?.title && eventDoc?.id) {
         setIsSubmittingTitle(true);
@@ -294,7 +314,7 @@ export default function WorkspaceInspector({ isOpen, onClose, selectedEventId }:
           >
             <div className="flex items-center gap-1.5 truncate">
               {isOverviewOpen ? <ChevronDown size={12} className="text-text-muted" /> : <ChevronRight size={12} className="text-text-muted" />}
-              <span className="truncate">{eventDoc.title || eventDoc.service || eventDoc.id || 'Session Overview'}</span>
+              <span className="truncate">{eventDoc.title || jiraKey || eventDoc.service || eventDoc.id || 'Session Overview'}</span>
             </div>
             <div className="flex items-center gap-1.5 flex-shrink-0">
               <span
@@ -318,7 +338,7 @@ export default function WorkspaceInspector({ isOpen, onClose, selectedEventId }:
                 <span className="truncate font-mono" title={eventDoc.id}>{eventDoc.id}</span>
                 <CopyButton text={eventDoc.id} label="Copy Event ID" iconSize={12} />
               </div>
-              {isEditingTitle ? (
+              {isEditingTitle && canRename ? (
                 <div className="flex items-center gap-1.5 bg-bg-tertiary/40 px-2 py-1 rounded border border-accent">
                   <input
                     type="text"
@@ -343,9 +363,9 @@ export default function WorkspaceInspector({ isOpen, onClose, selectedEventId }:
               ) : (
                 <div className="flex items-center justify-between gap-1.5 bg-bg-tertiary/40 px-2 py-1 rounded border border-border/50">
                   <span
-                    onClick={startEditingTitle}
-                    className="text-text-primary font-medium truncate text-[11px] cursor-pointer hover:underline"
-                    title={eventDoc.title ? `${eventDoc.title} (Click to rename)` : 'Click to add title'}
+                    onClick={canRename ? startEditingTitle : undefined}
+                    className={`text-text-primary font-medium truncate text-[11px] ${canRename ? 'cursor-pointer hover:underline' : ''}`}
+                    title={eventDoc.title ? (canRename ? `${eventDoc.title} (Click to rename)` : eventDoc.title) : (canRename ? 'Click to add title' : undefined)}
                   >
                     {eventDoc.title || 'Untitled Event'}
                   </span>
@@ -355,14 +375,16 @@ export default function WorkspaceInspector({ isOpen, onClose, selectedEventId }:
                         {eventDoc.title_source}
                       </span>
                     )}
-                    <button
-                      onClick={startEditingTitle}
-                      className="p-0.5 text-text-muted hover:text-text-secondary rounded hover:bg-bg-secondary transition-colors"
-                      aria-label="Rename Event"
-                      title="Rename Event"
-                    >
-                      <Pencil size={10} />
-                    </button>
+                    {canRename && (
+                      <button
+                        onClick={startEditingTitle}
+                        className="p-0.5 text-text-muted hover:text-text-secondary rounded hover:bg-bg-secondary transition-colors"
+                        aria-label="Rename Event"
+                        title="Rename Event"
+                      >
+                        <Pencil size={10} />
+                      </button>
+                    )}
                   </div>
                 </div>
               )}
@@ -384,6 +406,23 @@ export default function WorkspaceInspector({ isOpen, onClose, selectedEventId }:
                   </div>
                 )}
               </div>
+
+              {eventDoc.subject_type === 'jira' && jiraKey && (
+                <div className="flex items-center justify-between gap-2 text-text-muted">
+                  <span>Jira Issue</span>
+                  {safeJiraUrl ? (
+                    <button
+                      type="button"
+                      onClick={() => safeOpen(safeJiraUrl)}
+                      className="text-accent hover:underline font-mono truncate"
+                    >
+                      {jiraKey}
+                    </button>
+                  ) : (
+                    <span className="text-text-secondary font-mono truncate">{jiraKey}</span>
+                  )}
+                </div>
+              )}
 
               {/* CI Context if present */}
               {eventEvidence?.ci_context && (

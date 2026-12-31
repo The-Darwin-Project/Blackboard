@@ -53,7 +53,7 @@ export default function WaitingBell({ onEventClick }: { onEventClick: (eventId: 
           if (lastTurn.waitingFor === 'user') {
             waiting.push({
               id: doc.id,
-              service: doc.service,
+              service: doc.title || doc.event?.evidence?.jira_context?.issue_key || doc.service,
               waitingSince: lastTurn.timestamp * 1000, // Convert to ms
               waitingFor: lastTurn.waitingFor,
               lastThoughts: lastTurn.thoughts || 'Waiting for your response',

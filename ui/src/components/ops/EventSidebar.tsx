@@ -35,14 +35,15 @@ const {
 import { getClosedEvents } from '../../api/client';
 import { ACTOR_COLORS } from '../../constants/colors';
 import { useSchedules } from '../../hooks/useTimeKeeper';
-import { useJiraMissions, useJiraActions } from '../../hooks/useJira';
+import { useJiraMissions } from '../../hooks/useJira';
 import SourceIcon, { JenkinsIcon } from '../SourceIcon';
 import { TreeGroup, TreeNode, EventNode, EmptyLabel, AgentDot, EventDot } from './TreePrimitives';
 import {
   agentMenuItems, eventMenuItems, alignerPendingMenuItems,
-  jenkinsQueueMenuItems, kargoStageMenuItems, jiraMissionMenuItems,
+  jenkinsQueueMenuItems, kargoStageMenuItems,
 } from './sidebarMenus';
 import HeadhunterQueueGroup from './HeadhunterQueueGroup';
+import JiraMissionsGroup from './JiraMissionsGroup';
 import { MOCK_EVENTS, MOCK_HH_TODOS, MOCK_CLOSED_EVENTS } from './mockData';
 
 const DEV_MODE = import.meta.env.DEV;
@@ -209,8 +210,7 @@ export default function EventSidebar() {
   const { data: hhTodos = [], isError: hhError } = useHeadhunterPending();
   const { data: alignerPending = [] } = useAlignerPending();
   const { data: jenkinsPending = [] } = useJenkinsPending();
-  const { data: jiraMissions = [] } = useJiraMissions();
-  const jiraActions = useJiraActions();
+  const { data: jiraMissions = [], isError: jiraMissionsError } = useJiraMissions();
   const { data: schedules = [] } = useSchedules();
 
   if (collapsed) {
@@ -238,7 +238,18 @@ export default function EventSidebar() {
   const recentClosed = closedSource;
   const activeEvts = events.filter(e => e.status === 'active' || e.status === 'new');
   const deferredEvts = events.filter(e => e.status === 'deferred');
-  const approvalEvts = isDemoMode ? [] : (waitingApprovalEvents || []);
+  const rawApprovalEvts = isDemoMode ? [] : (waitingApprovalEvents || []);
+  const seenApprovalIds = new Set(rawApprovalEvts.map(e => e.id));
+  const approvalEvts = isDemoMode
+    ? []
+    : [...rawApprovalEvts, ...events.filter(e => e.status === 'waiting_approval' && !seenApprovalIds.has(e.id))];
+  const uniqueEventCount = new Set([
+    ...activeEvts.map(e => e.id),
+    ...deferredEvts.map(e => e.id),
+    ...approvalEvts.map(e => e.id),
+  ]).size;
+  const systemBadgeCount =
+    registeredAgents.length + uniqueEventCount + jiraMissions.length + kargoStages.length + demoHH.length + schedules.length;
 
   const { squads: squadGroups, sensors: sensorAgents, standalone: standaloneAgents } = partitionAgents(registeredAgents);
 
@@ -308,7 +319,7 @@ export default function EventSidebar() {
           {/* System tree - constrained when event selected so chat gets remaining space */}
           <div className="overflow-auto flex-1">
           <CollapsibleSection title="System" defaultOpen={!selectedEventId} badge={
-            <span className="text-[12px] text-text-muted">{registeredAgents.length + events.length + kargoStages.length + demoHH.length + schedules.length}</span>
+            <span className="text-[12px] text-text-muted">{systemBadgeCount}</span>
           }>
             <div className="px-0.5">
             {/* Agents Group */}
@@ -320,14 +331,25 @@ export default function EventSidebar() {
 
               {/* Event-bound squads */}
               {Array.from(squadGroups.entries()).map(([eventId, squadAgents]) => {
-                const event = events.find(e => e.id === eventId) || recentClosed.find(e => e.id === eventId);
+                const event =
+                  events.find(e => e.id === eventId)
+                  || approvalEvts.find(e => e.id === eventId)
+                  || recentClosed.find(e => e.id === eventId);
+                const squadEvent = event as {
+                  subject_type?: string;
+                  service?: string;
+                  evidence?: { jira_context?: { issue_key?: string | null } | null };
+                } | undefined;
+                const squadService = squadEvent?.subject_type === 'jira'
+                  ? (squadEvent.evidence?.jira_context?.issue_key || squadEvent.service)
+                  : squadEvent?.service;
 
                 return (
                   <TreeGroup
                     key={eventId}
                     nested
                     icon={<Users size={14} className="text-accent" />}
-                    label={squadLabelFor(eventId, event?.service)}
+                    label={squadLabelFor(eventId, squadService)}
                     count={squadAgents.length}
                     countColor={groupCountColor(squadAgents)}
                   >
@@ -368,9 +390,9 @@ export default function EventSidebar() {
             </TreeGroup>
 
             {/* Events Group -- never forceCollapsed so user can hot-swap between events */}
-            <TreeGroup icon={<Radio size={16} />} label="Events" count={events.length}
-              countColor={events.length > 0 ? '#3b82f6' : '#64748b'}>
-              {events.length === 0 && <EmptyLabel>No active events</EmptyLabel>}
+            <TreeGroup icon={<Radio size={16} />} label="Events" count={uniqueEventCount}
+              countColor={uniqueEventCount > 0 ? '#3b82f6' : '#64748b'}>
+              {uniqueEventCount === 0 && <EmptyLabel>No active events</EmptyLabel>}
               {activeEvts.map(evt => (
                 <EventNode key={evt.id} evt={evt} isSelected={selectedEventId === evt.id}
                   onClick={() => selectEvent(evt.id)}
@@ -426,23 +448,15 @@ export default function EventSidebar() {
             </TreeGroup>
 
             {/* Jira Missions Group */}
-            <TreeGroup icon={<SourceIcon source="headhunter" subjectType="jira" size={16} />} label="Jira Missions" count={jiraMissions.length}
-              countColor={jiraMissions.length > 0 ? '#2684FF' : '#64748b'}
-              forceCollapsed={!!selectedEventId}>
-              {jiraMissions.length === 0 && <EmptyLabel>No Jira missions</EmptyLabel>}
-              {jiraMissions.map(m => (
-                <TreeNode key={m.key}
-                  icon={<SourceIcon source="headhunter" subjectType="jira" size={14} />}
-                  label={m.key}
-                  sublabel={m.phase}
-                  sublabelColor={m.phase === 'analyzed' ? '#22c55e' : m.phase === 'approved' ? '#3b82f6' : '#64748b'}
-                  onContextMenu={(e) => {
-                    e.preventDefault();
-                    setCtxMenu({ x: e.clientX, y: e.clientY, items: jiraMissionMenuItems(m, openContentTile, jiraActions) });
-                  }}
-                />
-              ))}
-            </TreeGroup>
+            <JiraMissionsGroup
+              missions={jiraMissions}
+              isError={jiraMissionsError}
+              forceCollapsed={!!selectedEventId}
+              selectEvent={selectEvent}
+              openContentTile={openContentTile}
+              onOpenContextMenu={setCtxMenu}
+              onCloseContextMenu={closeCtxMenu}
+            />
 
             {/* Kargo Stages Group */}
             <TreeGroup icon={<SourceIcon source="aligner" subjectType="kargo_stage" size={16} />} label="Kargo Stages" count={kargoStages.length}

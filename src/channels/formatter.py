@@ -22,9 +22,11 @@ from __future__ import annotations
 import logging
 import re
 from typing import TYPE_CHECKING, Any
+from urllib.parse import urlparse
 
 if TYPE_CHECKING:
     from ..models import ConversationTurn, EventDocument
+from ..utils.jira_context import is_valid_jira_key
 from .approval_blocks import build_approval_blocks
 
 logger = logging.getLogger("darwin.formatter")
@@ -418,18 +420,73 @@ def get_turn_attachment_color(turn: "ConversationTurn") -> str | None:
     return None
 
 
+def _escape_slack_mrkdwn(text: str) -> str:
+    """Escape Slack mrkdwn special characters (&, <, >) without double-encoding."""
+    if not text:
+        return ""
+    return str(text).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+
+
+def _is_safe_http_url(url: object) -> bool:
+    """Return True iff url is a strict http(s) URL with netloc and no mrkdwn/control chars."""
+    if not isinstance(url, str) or not url:
+        return False
+    if any(ch in "<>|" or ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in url):
+        return False
+    try:
+        parsed = urlparse(url)
+    except ValueError:
+        return False
+    return parsed.scheme in ("http", "https") and bool(parsed.netloc)
+
+
+def _format_jira_ref(issue_key: object, issue_url: object) -> str:
+    """Format a validated Jira key/URL pair for Slack mrkdwn; never emit unsafe links."""
+    if not is_valid_jira_key(issue_key):
+        return ""
+    if _is_safe_http_url(issue_url):
+        return f"<{issue_url}|{issue_key}>"
+    return str(issue_key)
+
+
+def _extract_event_jira_fields(event_doc: "EventDocument") -> tuple[object, object]:
+    """Extract (issue_key, issue_url) from an EventDocument's jira_context when present."""
+    ev = getattr(event_doc.event, "evidence", None)
+    if isinstance(ev, dict):
+        jc = ev.get("jira_context")
+    elif ev is not None and not isinstance(ev, str):
+        jc = getattr(ev, "jira_context", None)
+    else:
+        jc = None
+    if not isinstance(jc, dict):
+        return None, None
+    return jc.get("issue_key"), jc.get("issue_url")
+
+
 def build_event_report_md(event_doc: "EventDocument") -> str:
     """Build a Markdown report of the event conversation for Slack file attachment."""
-    subj_label = SUBJECT_LABEL.get(getattr(event_doc, "subject_type", "service"), "Service")
+    subj_type = getattr(event_doc, "subject_type", "service")
+    subj_label = SUBJECT_LABEL.get(subj_type, "Service")
+    subj_value = _escape_slack_mrkdwn(str(event_doc.service or ""))
+    if subj_type == "jira":
+        issue_key, issue_url = _extract_event_jira_fields(event_doc)
+        jira_ref = _format_jira_ref(issue_key, issue_url)
+        if jira_ref:
+            subj_value = jira_ref
     lines = [
         f"# Event: {event_doc.id}",
         f"- **Source:** {event_doc.source}",
-        f"- **{subj_label}:** {event_doc.service}",
+        f"- **{subj_label}:** {subj_value}",
         f"- **Status:** {event_doc.status}",
-        f"- **Reason:** {event_doc.event.reason}",
+        f"- **Reason:** {_escape_slack_mrkdwn(event_doc.event.reason)}",
+    ]
+    title = getattr(event_doc, "title", None)
+    if title:
+        lines.append(f"- **Title:** {_escape_slack_mrkdwn(title)}")
+    lines.extend([
         "",
         "## Conversation",
-    ]
+    ])
     for t in event_doc.conversation:
         name = t.user_name or {"brain": "FRIDAY", "jarvis": "JARVIS"}.get(t.actor, t.actor)
         if t.actor == "user" and t.source == "automated":
@@ -470,22 +527,32 @@ def build_event_report_md(event_doc: "EventDocument") -> str:
 
 def format_event_summary(event_doc: "EventDocument") -> list[dict]:
     """Format the initial thread-parent message for an event."""
-    reason = event_doc.event.reason
+    reason = _escape_slack_mrkdwn(event_doc.event.reason)
     evidence = ""
     if hasattr(event_doc.event.evidence, "display_text"):
         evidence = event_doc.event.evidence.display_text
     elif isinstance(event_doc.event.evidence, str):
         evidence = event_doc.event.evidence
 
-    subj_label = SUBJECT_LABEL.get(getattr(event_doc, "subject_type", "service"), "Service")
-    subj_icon = SUBJECT_EMOJI.get(getattr(event_doc, "subject_type", "service"), "")
+    subj_type = getattr(event_doc, "subject_type", "service")
+    subj_label = SUBJECT_LABEL.get(subj_type, "Service")
+    subj_icon = SUBJECT_EMOJI.get(subj_type, "")
+    subj_value = _escape_slack_mrkdwn(str(event_doc.service or ""))
+    if subj_type == "jira":
+        issue_key, issue_url = _extract_event_jira_fields(event_doc)
+        jira_ref = _format_jira_ref(issue_key, issue_url)
+        if jira_ref:
+            subj_value = jira_ref
+    title = getattr(event_doc, "title", None)
+    title_line = f">*Title:* {_escape_slack_mrkdwn(title)}\n" if title else ""
     prefix = f"{subj_icon} " if subj_icon else ""
     blocks = [
         _section(
             f"{prefix}*Event `{event_doc.id}` created*\n"
-            f">*{subj_label}:* {event_doc.service}\n"
+            f">*{subj_label}:* {subj_value}\n"
+            f"{title_line}"
             f">*Reason:* {reason}\n"
-            + (f">*Evidence:* {_truncate(evidence, 500)}" if evidence else "")
+            + (f">*Evidence:* {_escape_slack_mrkdwn(_truncate(evidence, 500))}" if evidence else "")
         ),
     ]
     return blocks
@@ -641,12 +708,19 @@ def build_home_tab_view(
                 subj_type = "kargo_stage"
             src_icon = SUBJECT_EMOJI.get(subj_type) or resolve_source_emoji(evt)
             status_icon = STATUS_EMOJI.get(evt.get("status", ""), ":gear:")
-            reason = _truncate(evt.get("reason", ""), 120)
+            reason = _escape_slack_mrkdwn(_truncate(evt.get("reason", ""), 120))
             evt_id = evt.get("id", "?")
-            svc = evt.get("service", "general")
+            svc = _escape_slack_mrkdwn(str(evt.get("service", "general")))
             label = SUBJECT_LABEL.get(subj_type, "Service")
             turns = evt.get("turns", 0)
-            line = f"{status_icon} `{evt_id}` {src_icon} *{label}: {svc}* -- {reason} _({turns} turns)_"
+            display_subject = svc
+            if subj_type == "jira":
+                jira_ref = _format_jira_ref(evt.get("jira_key"), evt.get("issue_url"))
+                if jira_ref:
+                    display_subject = jira_ref
+            raw_title = evt.get("title")
+            detail = _escape_slack_mrkdwn(_truncate(raw_title, 120)) if raw_title else reason
+            line = f"{status_icon} `{evt_id}` {src_icon} *{label}: {display_subject}* -- {detail} _({turns} turns)_"
             blocks.append(_section(line))
     else:
         blocks.append(_section("_No active events. All systems nominal._"))
@@ -659,8 +733,8 @@ def build_home_tab_view(
         lines = []
         for evt in recent_closed[:8]:
             evt_id = evt.get("id", "?")
-            svc = evt.get("service", "general")
-            summary = _truncate(evt.get("summary", ""), 100)
+            svc = _escape_slack_mrkdwn(str(evt.get("service", "general")))
+            summary = _escape_slack_mrkdwn(_truncate(evt.get("summary", ""), 100))
             lines.append(f"- `{evt_id}` *{svc}* -- {summary}")
         blocks.append(_section("\n".join(lines)))
     else:

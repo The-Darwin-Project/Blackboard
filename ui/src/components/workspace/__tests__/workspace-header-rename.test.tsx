@@ -19,8 +19,9 @@ vi.mock('../../../contexts/OpsStateContext', () => ({
   useOpsControl: () => opsState,
 }));
 
-let mockEventDoc: { id: string; service: string; status: string; title?: string | null; title_source?: string | null } = {
+let mockEventDoc: { id: string; source: string; service: string; status: string; title?: string | null; title_source?: string | null } = {
   id: 'evt-100',
+  source: 'chat',
   service: 'payment-service',
   status: 'active',
   title: 'Fix Payment Webhook Timeout',
@@ -37,6 +38,7 @@ describe('WorkspaceHeader Inline Rename (T-6)', () => {
   beforeEach(() => {
     mockEventDoc = {
       id: 'evt-100',
+      source: 'chat',
       service: 'payment-service',
       status: 'active',
       title: 'Fix Payment Webhook Timeout',

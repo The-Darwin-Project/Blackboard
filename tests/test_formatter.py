@@ -465,3 +465,305 @@ def test_format_tool_result_blocks_helper():
     assert ":mag: *take_note*" in text
     assert "Note recorded successfully" in text
 
+
+# ── Step 6 (S-5, T-12): Slack mrkdwn escaping & Jira link validation ───
+
+def _make_jira_event_doc(
+    *,
+    issue_key: str | None = "PROJ-123",
+    issue_url: str | None = "https://jira.example.com/browse/PROJ-123",
+    title: str | None = "PROJ-123: Fix login bug",
+    service: str = "proj",
+    reason: str = "Jira mission",
+    display_text: str = "Mission ticket",
+) -> EventDocument:
+    from src.models import EventEvidence
+
+    jc: dict[str, object] = {}
+    if issue_key is not None:
+        jc["issue_key"] = issue_key
+    if issue_url is not None:
+        jc["issue_url"] = issue_url
+    return EventDocument(
+        id="evt-jira1",
+        source="headhunter",
+        service=service,
+        subject_type="jira",
+        title=title,
+        event=EventInput(
+            reason=reason,
+            evidence=EventEvidence(
+                display_text=display_text,
+                source_type="headhunter",
+                severity="info",
+                domain_confidence="assessed",
+                jira_context=jc or None,
+            ),
+        ),
+    )
+
+
+_UNSAFE_JIRA_URLS = [
+    "javascript:alert(1)",
+    "data:text/html,<script>alert(1)</script>",
+    "http://evil.com|spoof",
+    "https://evil.com>injected",
+    "https://jira.example.com/browse/PROJ-123<bad",
+    "https://jira.example.com/browse/PROJ-123 bad",
+    "https://jira.example.com/browse/PROJ-123\nfoo",
+    "https://jira.example.com/browse/PROJ-123\x00",
+    "https:///no-netloc",
+    "ftp://jira.example.com/browse/PROJ-123",
+]
+
+
+def test_step6_escape_slack_mrkdwn_escapes_special_chars():
+    """S-5/T-12: _escape_slack_mrkdwn escapes &, <, and > without double-encoding."""
+    from src.channels.formatter import _escape_slack_mrkdwn
+
+    assert _escape_slack_mrkdwn("A & B <!channel> <@U123> > C") == (
+        "A &amp; B &lt;!channel&gt; &lt;@U123&gt; &gt; C"
+    )
+    assert _escape_slack_mrkdwn("plain text") == "plain text"
+    assert _escape_slack_mrkdwn("") == ""
+
+
+def test_step6_report_md_and_summary_emit_validated_jira_link():
+    """S-5/T-12: Valid Jira key + strict http(s) URL emits <issue_url|issue_key> in report and summary."""
+    from src.channels.formatter import format_event_summary
+
+    ev = _make_jira_event_doc()
+    md = build_event_report_md(ev)
+    assert "<https://jira.example.com/browse/PROJ-123|PROJ-123>" in md
+
+    blocks = format_event_summary(ev)
+    text = "\n".join(b.get("text", {}).get("text", "") for b in blocks)
+    assert "<https://jira.example.com/browse/PROJ-123|PROJ-123>" in text
+
+
+@pytest.mark.parametrize("bad_url", _UNSAFE_JIRA_URLS)
+def test_step6_report_md_and_summary_reject_unsafe_jira_urls(bad_url):
+    """S-5/T-12: Unsafe Jira URLs must never emit <url|key> Slack mrkdwn links."""
+    from src.channels.formatter import format_event_summary
+
+    ev = _make_jira_event_doc(issue_key="PROJ-123", issue_url=bad_url, title=None)
+
+    md = build_event_report_md(ev)
+    assert "PROJ-123" in md
+    assert f"<{bad_url}|PROJ-123>" not in md
+    assert f"<{bad_url}|" not in md
+
+    blocks = format_event_summary(ev)
+    text = "\n".join(b.get("text", {}).get("text", "") for b in blocks)
+    assert "PROJ-123" in text
+    assert f"<{bad_url}|PROJ-123>" not in text
+    assert f"<{bad_url}|" not in text
+
+
+@pytest.mark.parametrize("bad_key", ["bad key", "proj-123", "PROJ-1|spoof", "<@U123>", ""])
+def test_step6_report_md_and_summary_reject_invalid_jira_keys(bad_key):
+    """S-5/T-12: Invalid Jira issue keys must never emit <url|key> Slack mrkdwn links."""
+    from src.channels.formatter import format_event_summary
+
+    ev = _make_jira_event_doc(
+        issue_key=bad_key,
+        issue_url="https://jira.example.com/browse/PROJ-123",
+        title="PROJ-123: Fix login bug",
+    )
+
+    md = build_event_report_md(ev)
+    assert "PROJ-123: Fix login bug" in md
+    assert f"|{bad_key}>" not in md
+    assert "<@U123>" not in md
+
+    blocks = format_event_summary(ev)
+    text = "\n".join(b.get("text", {}).get("text", "") for b in blocks)
+    assert "PROJ-123: Fix login bug" in text
+    assert f"|{bad_key}>" not in text
+    assert "<@U123>" not in text
+
+
+def test_step6_title_mrkdwn_escaped_in_report_summary_and_home_tab():
+    """S-5/T-12: Slack mrkdwn control chars in title (<!channel>, <@U123>, &, <, >) are escaped."""
+    from src.channels.formatter import build_home_tab_view, format_event_summary
+
+    malicious_title = "PROJ-123: Alert <!channel> & <@U123> > prod"
+    expected_escaped = "PROJ-123: Alert &lt;!channel&gt; &amp; &lt;@U123&gt; &gt; prod"
+
+    ev = _make_jira_event_doc(title=malicious_title)
+
+    md = build_event_report_md(ev)
+    assert expected_escaped in md
+    assert "<!channel>" not in md
+    assert "<@U123>" not in md
+
+    blocks = format_event_summary(ev)
+    summary_text = "\n".join(b.get("text", {}).get("text", "") for b in blocks)
+    assert expected_escaped in summary_text
+    assert "<!channel>" not in summary_text
+    assert "<@U123>" not in summary_text
+
+    home = build_home_tab_view(
+        active_events=[
+            {
+                "id": "evt-jira1",
+                "source": "headhunter",
+                "service": "proj",
+                "subject_type": "jira",
+                "jira_key": "PROJ-123",
+                "title": malicious_title,
+                "status": "active",
+                "reason": "Jira mission",
+                "turns": 2,
+            }
+        ],
+        recent_closed=[],
+        agents=[],
+    )
+    home_text = "\n".join(
+        b.get("text", {}).get("text", "") for b in home["blocks"] if b.get("type") == "section"
+    )
+    assert expected_escaped in home_text
+    assert "PROJ-123" in home_text
+    assert "<!channel>" not in home_text
+    assert "<@U123>" not in home_text
+
+
+def test_step6_home_tab_view_displays_jira_key_and_validates_url():
+    """S-5/T-12: build_home_tab_view displays jira_key/title/subject_type and validates issue_url."""
+    from src.channels.formatter import build_home_tab_view
+
+    home = build_home_tab_view(
+        active_events=[
+            {
+                "id": "evt-jira1",
+                "source": "headhunter",
+                "service": "proj",
+                "subject_type": "jira",
+                "jira_key": "PROJ-123",
+                "issue_url": "https://jira.example.com/browse/PROJ-123",
+                "title": "PROJ-123: Upgrade controller",
+                "status": "active",
+                "reason": "Mission active",
+                "turns": 3,
+            },
+            {
+                "id": "evt-jira2",
+                "source": "headhunter",
+                "service": "proj",
+                "subject_type": "jira",
+                "jira_key": "PROJ-456",
+                "issue_url": "javascript:alert(1)",
+                "title": "PROJ-456: Evil link",
+                "status": "active",
+                "reason": "Mission active",
+                "turns": 1,
+            },
+            {
+                "id": "evt-jira3",
+                "source": "headhunter",
+                "service": "proj",
+                "subject_type": "jira",
+                "jira_key": "bad|key",
+                "issue_url": "https://jira.example.com/browse/PROJ-789",
+                "title": "PROJ-789: Bad key",
+                "status": "active",
+                "reason": "Mission active",
+                "turns": 1,
+            },
+        ],
+        recent_closed=[],
+        agents=[],
+    )
+    home_text = "\n".join(
+        b.get("text", {}).get("text", "") for b in home["blocks"] if b.get("type") == "section"
+    )
+    assert "Jira Issue" in home_text
+    assert "<https://jira.example.com/browse/PROJ-123|PROJ-123>" in home_text
+    assert "PROJ-123: Upgrade controller" in home_text
+    assert "<javascript:alert(1)|PROJ-456>" not in home_text
+    assert "javascript:alert(1)" not in home_text
+    assert "|bad|key>" not in home_text
+
+
+@pytest.mark.parametrize("bad_url", _UNSAFE_JIRA_URLS)
+def test_step6_home_tab_view_rejects_unsafe_jira_urls(bad_url):
+    """S-5/T-12: build_home_tab_view rejects unsafe URL schemes/delimiters/controls in links."""
+    from src.channels.formatter import build_home_tab_view
+
+    home = build_home_tab_view(
+        active_events=[
+            {
+                "id": "evt-jira1",
+                "source": "headhunter",
+                "service": "proj",
+                "subject_type": "jira",
+                "jira_key": "PROJ-123",
+                "issue_url": bad_url,
+                "title": "Unsafe link check",
+                "status": "active",
+                "reason": "Mission active",
+                "turns": 1,
+            }
+        ],
+        recent_closed=[],
+        agents=[],
+    )
+    home_text = "\n".join(
+        b.get("text", {}).get("text", "") for b in home["blocks"] if b.get("type") == "section"
+    )
+    assert "PROJ-123" in home_text
+    assert f"<{bad_url}|PROJ-123>" not in home_text
+    assert f"<{bad_url}|" not in home_text
+
+
+def test_step6_mrkdwn_escaped_in_reason_evidence_and_fallback_service():
+    """R5-1: format_event_summary and build_home_tab_view escape Slack mrkdwn in reason, evidence, and fallback service/svc."""
+    from src.channels.formatter import build_home_tab_view, format_event_summary
+
+    malicious_reason = "Alert <!channel> <https://evil.example|Click> here"
+    malicious_evidence = "Jira summary <!channel> <https://evil.example|Click>"
+    malicious_service = "svc <!channel> <https://evil.example|Click>"
+
+    ev = _make_jira_event_doc(
+        issue_key=None,
+        issue_url=None,
+        title="Safe title",
+        service=malicious_service,
+        reason=malicious_reason,
+        display_text=malicious_evidence,
+    )
+    blocks = format_event_summary(ev)
+    summary_text = "\n".join(b.get("text", {}).get("text", "") for b in blocks)
+    for raw in ("<!channel>", "<https://evil.example|Click>"):
+        assert raw not in summary_text
+    assert "&lt;!channel&gt;" in summary_text
+    assert "&lt;https://evil.example|Click&gt;" in summary_text
+    assert "svc &lt;!channel&gt; &lt;https://evil.example|Click&gt;" in summary_text
+
+    home = build_home_tab_view(
+        active_events=[
+            {
+                "id": "evt-mrkdwn-1",
+                "source": "headhunter",
+                "service": malicious_service,
+                "subject_type": "jira",
+                "jira_key": None,
+                "issue_url": None,
+                "title": "",
+                "status": "active",
+                "reason": malicious_reason,
+                "turns": 1,
+            }
+        ],
+        recent_closed=[],
+        agents=[],
+    )
+    home_text = "\n".join(
+        b.get("text", {}).get("text", "") for b in home["blocks"] if b.get("type") == "section"
+    )
+    for raw in ("<!channel>", "<https://evil.example|Click>"):
+        assert raw not in home_text
+    assert "&lt;!channel&gt;" in home_text
+    assert "&lt;https://evil.example|Click&gt;" in home_text
+    assert "svc &lt;!channel&gt; &lt;https://evil.example|Click&gt;" in home_text

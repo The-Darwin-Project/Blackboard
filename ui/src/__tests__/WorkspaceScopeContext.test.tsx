@@ -60,7 +60,7 @@ describe('WorkspaceScopeContext & Scoped UI ATDD (T-15)', () => {
   it('Given a non-admin vs platform_admin When rendering ScopeSwitcher and WorkspaceHeader Then G-2 labels reflect Read-Only Global Fleet vs Global (All) and disable global mutations', async () => {
     let currentMe = makeMe(); mockAuthAndWs(vi.fn(), true); stubIamFetch(() => currentMe);
     vi.doMock('../contexts/OpsStateContext', () => ({ useOpsControl: () => ({ registeredAgents: [], ephemeralAgents: [], selectedEventId: 'evt-global-1' }) }));
-    vi.doMock('../hooks/useQueue', () => ({ useEventDocument: () => ({ data: { id: 'evt-global-1', service: 'infra', title: 'Global Alert', workspace_scope: 'global' } }) }));
+    vi.doMock('../hooks/useQueue', () => ({ useEventDocument: () => ({ data: { id: 'evt-global-1', source: 'chat', service: 'infra', title: 'Global Alert', workspace_scope: 'global' } }) }));
     const { WorkspaceScopeProvider } = await import('../contexts/WorkspaceScopeContext');
     const { default: ScopeSwitcher } = await import('../components/ScopeSwitcher');
     const { default: WorkspaceHeader } = await import('../components/workspace/WorkspaceHeader');

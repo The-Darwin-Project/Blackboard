@@ -1520,3 +1520,58 @@ class TestHourlyTokenRollupAndWorkerATDD:
         assert flushed == 1
         assert list(buf._buckets.keys()) == [100]
 
+
+class TestStep4FlowJiraParity:
+    """T-11: GET /flow returns headhunter_jira_pending and headhunter_jira_breaker."""
+
+    @pytest.mark.asyncio
+    async def test_step4_get_flow_populates_jira_telemetry_and_handles_stubbed_hh(self):
+        """Given Headhunter exposing Jira pending count and breaker state (and a stub lacking them)
+        When GET /flow executes
+        Then FlowMetricsResponse includes headhunter_jira_pending and headhunter_jira_breaker
+        with safe defaults 0/'closed' on stubbed hh, and FlowSnapshot fields stay unchanged."""
+        assert frozenset(FlowSnapshot.model_fields.keys()) == _EXISTING_FLOW_SNAPSHOT_FIELDS
+
+        mock_bb = AsyncMock()
+        mock_bb.get_flow_metrics = AsyncMock(
+            return_value={"queue_depth": 0, "active_events": 1, "waiting_approval_events": 0}
+        )
+        mock_bb.get_active_events_with_status = AsyncMock(return_value={})
+        mock_bb.get_latest_flow_snapshot = AsyncMock(return_value=None)
+        mock_bb.redis = None
+
+        class _JiraHeadhunterStub:
+            pending_count = 7
+            gitlab_pending_count = 2
+            github_pending_count = 1
+            gitlab_breaker_state = "closed"
+            github_breaker_state = "closed"
+            jira_pending_count = 4
+            jira_breaker_state = "open"
+
+        mock_brain = MagicMock()
+        mock_brain.agents = {"_headhunter": _JiraHeadhunterStub()}
+        mock_brain.get_staleness_guard_metrics = MagicMock(return_value=[])
+        mock_brain.get_active_subscription_count = MagicMock(return_value=0)
+        mock_brain.count_global_wip = AsyncMock(return_value=1)
+
+        driver = HeadhunterTelemetryProtocolDriver()
+        code, body = await driver.get_flow_metrics(mock_bb, mock_brain)
+        assert code == 200
+        assert body["headhunter_pending"] == 7
+        assert body["headhunter_jira_pending"] == 4
+        assert body["headhunter_jira_breaker"] == "open"
+
+        class _LegacyHeadhunterStub:
+            pending_count = 3
+            gitlab_pending_count = 2
+            github_pending_count = 1
+            gitlab_breaker_state = "closed"
+            github_breaker_state = "closed"
+
+        mock_brain.agents = {"_headhunter": _LegacyHeadhunterStub()}
+        code2, body2 = await driver.get_flow_metrics(mock_bb, mock_brain)
+        assert code2 == 200
+        assert body2["headhunter_jira_pending"] == 0
+        assert body2["headhunter_jira_breaker"] == "closed"
+

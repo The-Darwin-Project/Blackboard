@@ -1496,10 +1496,29 @@ class SlackChannel:
         active_docs = [ev for eid in await self._blackboard.get_active_events() if (ev := await self._blackboard.get_event(eid))]
         if is_tenancy_enforced(): active_docs = await filter_slack_events_for_user(principal, active_docs)
         visible_active_ids = {event.id for event in active_docs}
-        active_events = [{
-            "id": e.id, "source": e.source, "service": e.service, "subject_type": getattr(e, "subject_type", "service"),
-            "status": e.status.value, "reason": e.event.reason, "turns": len(e.conversation),
-        } for e in active_docs]
+        active_events = []
+        for e in active_docs:
+            ev_obj = getattr(e.event, "evidence", None)
+            if isinstance(ev_obj, dict):
+                jc = ev_obj.get("jira_context")
+            elif ev_obj is not None and not isinstance(ev_obj, str):
+                jc = getattr(ev_obj, "jira_context", None)
+            else:
+                jc = None
+            if not isinstance(jc, dict):
+                jc = {}
+            active_events.append({
+                "id": e.id,
+                "source": e.source,
+                "service": e.service,
+                "subject_type": getattr(e, "subject_type", "service"),
+                "title": getattr(e, "title", None),
+                "jira_key": jc.get("issue_key"),
+                "issue_url": jc.get("issue_url"),
+                "status": e.status.value,
+                "reason": e.event.reason,
+                "turns": len(e.conversation),
+            })
 
         import time as _time
         closed_ids = await self._blackboard.redis.zrangebyscore(self._blackboard.EVENT_CLOSED, _time.time() - 86400, "+inf")

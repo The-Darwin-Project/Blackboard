@@ -13,24 +13,26 @@ from __future__ import annotations
 import asyncio
 import base64
 import inspect
-import ipaddress
 import json
 import logging
 import os
 import re
-import socket
 import time
 from typing import TYPE_CHECKING
-from urllib.parse import unquote, urlparse
 
 import httpx
 
 from ..models import ConversationTurn
 from ..slack_gate import SlackAccessGate
 from ..utils import redact_pii, redact_secrets_only
-from ..utils.jira_context import extract_jira_context, normalize_and_validate_jira_key
+from ..utils.jira_context import (
+    extract_jira_context,
+    normalize_and_validate_jira_key,
+    validate_jira_base_url as _validate_jira_base_url,
+)
 from ..utils.maintainers import is_slack_recipient_allowed, resolve_maintainer_emails
 from ..utils.prompt_sanitize import sanitize_kargo_id, sanitize_untrusted_line
+from ..utils.tls import resolve_ca_bundle
 from ..utils.vcs_target import parse_vcs_target_url
 from .tool_gates import NON_AGENT_ACTORS
 
@@ -305,72 +307,7 @@ _ATTACHMENT_MIME_TYPES: dict[str, str] = {
     ".txt": "text/plain; charset=utf-8",
     ".json": "application/json; charset=utf-8",
 }
-_RFC1123_FQDN_RE = re.compile(
-    r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*\.[a-z]{2,63}$"
-)
-_INTERNAL_DNS_SUFFIXES = (".internal", ".local", ".svc", ".cluster.local", ".lan", ".home", ".arpa")
-_SAFE_BASE_PATH_RE = re.compile(r"(?:/[A-Za-z0-9._-]+)*")
 _SAFE_FILENAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,250}$")
-_CTRL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f]")
-
-
-def _validate_jira_base_url(jira_url: object, *, allowed_hosts: set[str] | None = None) -> str:
-    """Validate Jira base URL (HTTPS alpha-TLD FQDN, safe path, strict allowlist; no IP/internal)."""
-    if not isinstance(jira_url, str):
-        raise ValueError("Invalid JIRA_URL: expected a string.")
-    raw = jira_url.strip()
-    if not raw or not raw.isascii() or "\\" in raw or "?" in raw or "#" in raw or _CTRL_CHARS_RE.search(raw):
-        raise ValueError("Invalid JIRA_URL: contains disallowed characters.")
-    parsed = urlparse(raw)
-    if parsed.scheme != "https":
-        raise ValueError("Invalid JIRA_URL: scheme must be https.")
-    if parsed.username is not None or parsed.password is not None:
-        raise ValueError("Invalid JIRA_URL: userinfo is not allowed.")
-    if parsed.params:
-        raise ValueError("Invalid JIRA_URL: path parameters are not allowed.")
-    try:
-        port = parsed.port
-    except ValueError as exc:
-        raise ValueError("Invalid JIRA_URL: malformed port.") from exc
-    if port not in (None, 443):
-        raise ValueError(f"Invalid JIRA_URL: disallowed port {port}.")
-    hostname = (parsed.hostname or "").lower()
-    if not hostname or hostname == "localhost" or hostname.endswith(".localhost"):
-        raise ValueError(f"Invalid JIRA_URL: disallowed host '{hostname}'.")
-    try:
-        ipaddress.ip_address(hostname)
-    except ValueError:
-        pass
-    else:
-        raise ValueError(f"Invalid JIRA_URL: IP literal '{hostname}' is not allowed.")
-    try:
-        socket.inet_aton(hostname)
-    except OSError:
-        pass
-    else:
-        raise ValueError(f"Invalid JIRA_URL: IPv4 literal '{hostname}' is not allowed.")
-    if not _RFC1123_FQDN_RE.fullmatch(hostname):
-        raise ValueError(f"Invalid JIRA_URL: host '{hostname}' is not a valid FQDN.")
-    if allowed_hosts is None:
-        env_allow = os.getenv("JIRA_ALLOWED_HOSTS", "")
-        effective_allow = {h.strip().lower() for h in env_allow.split(",") if h.strip()}
-    else:
-        effective_allow = {h.strip().lower() for h in allowed_hosts if h.strip()}
-    if effective_allow:
-        if hostname not in effective_allow:
-            raise ValueError(f"Invalid JIRA_URL: host '{hostname}' is not allowlisted.")
-    elif any(hostname.endswith(sfx) for sfx in _INTERNAL_DNS_SUFFIXES):
-        raise ValueError(f"Invalid JIRA_URL: internal host '{hostname}' is not allowed.")
-    clean_path = parsed.path.rstrip("/")
-    if clean_path:
-        if "%" in clean_path:
-            raise ValueError("Invalid JIRA_URL: percent-encoding is not allowed in base path.")
-        decoded = unquote(clean_path)
-        if "//" in decoded or any(seg in (".", "..") for seg in decoded.split("/")):
-            raise ValueError("Invalid JIRA_URL: unsafe base path.")
-        if not _SAFE_BASE_PATH_RE.fullmatch(clean_path):
-            raise ValueError("Invalid JIRA_URL: disallowed characters in base path.")
-    return f"https://{hostname}{clean_path}"
 
 
 def _prepare_jira_request(issue_key: object) -> tuple[str, str, str] | None:
@@ -541,7 +478,7 @@ async def handle_fetch_jira_issue(
         else:
             safe_jira_url, safe_key, auth_header = prepared
             try:
-                async with httpx.AsyncClient(timeout=15, follow_redirects=False) as client:
+                async with httpx.AsyncClient(timeout=15, verify=resolve_ca_bundle(), follow_redirects=False) as client:
                     resp = await client.get(
                         f"{safe_jira_url}/rest/api/3/issue/{safe_key}",
                         headers={"Authorization": auth_header},
@@ -601,7 +538,7 @@ async def handle_comment_jira_issue(
                             ]}
                             adf_doc["content"].insert(0, mention_node)
                     adf_body = {"body": adf_doc}
-                    async with httpx.AsyncClient(timeout=15, follow_redirects=False) as client:
+                    async with httpx.AsyncClient(timeout=15, verify=resolve_ca_bundle(), follow_redirects=False) as client:
                         resp = await client.post(
                             f"{safe_jira_url}/rest/api/3/issue/{safe_key}/comment",
                             headers={"Authorization": auth_header, "Content-Type": "application/json"},
@@ -636,7 +573,7 @@ async def handle_comment_jira_issue(
 async def _get_jira_reporter(issue_key: str, jira_url: str, auth_header: str) -> str:
     """Fetch the reporter accountId for a Jira issue."""
     try:
-        async with httpx.AsyncClient(timeout=10, follow_redirects=False) as client:
+        async with httpx.AsyncClient(timeout=10, verify=resolve_ca_bundle(), follow_redirects=False) as client:
             resp = await client.get(
                 f"{jira_url}/rest/api/3/issue/{issue_key}",
                 headers={"Authorization": auth_header},
@@ -677,7 +614,7 @@ async def handle_transition_jira_issue(
             else:
                 try:
                     headers = {"Authorization": auth_header, "Content-Type": "application/json"}
-                    async with httpx.AsyncClient(timeout=15, follow_redirects=False) as client:
+                    async with httpx.AsyncClient(timeout=15, verify=resolve_ca_bundle(), follow_redirects=False) as client:
                         tr_resp = await client.get(
                             f"{safe_jira_url}/rest/api/3/issue/{safe_key}/transitions",
                             headers=headers,
@@ -694,7 +631,7 @@ async def handle_transition_jira_issue(
                             available = [t["name"] for t in transitions]
                             result_text = f"Transition '{target_status}' not available for {safe_key}. Available: {available}"
                         else:
-                            async with httpx.AsyncClient(timeout=15, follow_redirects=False) as client:
+                            async with httpx.AsyncClient(timeout=15, verify=resolve_ca_bundle(), follow_redirects=False) as client:
                                 post_resp = await client.post(
                                     f"{safe_jira_url}/rest/api/3/issue/{safe_key}/transitions",
                                     headers=headers,
@@ -790,7 +727,7 @@ async def _post_jira_attachment(
 ) -> str:
     """Execute multipart attachment POST and validate Jira response body."""
     try:
-        async with httpx.AsyncClient(timeout=30, follow_redirects=False) as client:
+        async with httpx.AsyncClient(timeout=30, verify=resolve_ca_bundle(), follow_redirects=False) as client:
             resp = await client.post(
                 f"{safe_jira_url}/rest/api/3/issue/{safe_key}/attachments",
                 headers={

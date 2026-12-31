@@ -118,20 +118,25 @@ Brain routes all Headhunter events identically regardless of platform origin.
 
 ## Headhunter Jira (Jira Missions)
 
-Separate in-process daemon from GitLab Headhunter. Polls Jira Cloud for issues with the configured label (default `darwin`).
+Jira polling head coordinated inside `Headhunter` via `Headhunter._run_platform_head("jira", ...)` with its own `HeadhunterCircuitBreaker("jira")` and pure-Redis snapshot (`darwin:headhunter:snapshot:jira`, persisted as `JiraPlatformSnapshot` / `JiraMissionSnapshotItem`). Polls Jira Cloud v3 (`/rest/api/3/search/jql`) for issues strictly assigned to `HEADHUNTER_JIRA_BOT_ACCOUNT_ID` and labeled with `HEADHUNTER_JIRA_LABEL` (default `darwin`), using `escape_jql_string()` on JQL literals and cursor pagination (`nextPageToken` / `isLast`, capped at `_MAX_JQL_PAGES = 10`).
 
-**Two-phase flow:**
+**Two-phase flow & tri-state reconciler:**
 
-1. **Planning** issues → Claude BA analysis → Jira comment with structured validation plan
-2. **To Do** issues (human-approved) → Claude plan generation → Brain event with `source=headhunter_jira`
+1. **Planning** issues → capped comment-tail hydration (`_hydrate_comment_tail`, `_MAX_COMMENT_HYDRATIONS_PER_CYCLE = 25` when `comment.total > len(comments)`, reversing `orderBy=-created&maxResults=50`) → Claude BA analysis → Jira comment with structured validation plan (OSS-generic fallback prompt if no skill URL matches). Issues in `event_created` or `stalled` moved back to `Planning` auto-reset to `analyzed` anchored to the bot comment.
+2. **To Do** issues (human-approved) → WIP-gated (`check_flow_gate()`) Claude plan generation → Brain event with `source="headhunter"` and `subject_type="jira"`, `service=proj.lower()`, deterministic `title="{KEY}: {summary}"` (`<=100` chars, `title_source="fallback"`), nullable `JiraContext` (`TypedDict` with `extra="allow"`), and isolated `ESCALATION_SCOPE_MAP["jira"] = "jira"`.
+3. **In Progress / To Do reconciliation:** Always runs (even when WIP is saturated) using a self-healing active-event dict and cold-tier `lookup_event()`. Open events stay `executing`/`waiting_approval`; archive `UNAVAILABLE` or raised exceptions hold state without false stalling; missing `event_id`, `ABSENT`, orphaned `In Progress`, or closed events (after bounded 1-shot `duplicate` recovery) transition durably to `phase="stalled"` with 7-day TTL refreshed on every poll. Uniform CAS (`_commit_issue_state` checking `op_nonce` and dismissed tombstones) runs before `post_comment()` and `create_jira_event()`.
 
-**State:** Redis keys `darwin:headhunter:jira:{issue_key}` (7-day TTL). Cold-start recovery reconstructs state from existing bot comments.
+**Close feedback:** On abnormal closes (`ABNORMAL_CLOSE_REASONS`: `stale`, `timeout`, `idle_timeout`, `error`, `user_closed`, `force_closed`) with zero anchored Brain Jira close activity (`_has_brain_jira_close_activity`), `Headhunter._dispatch_jira_feedback()` posts a single Tier-1 AI-attributed, templated, secret-redacted interruption note via `post_interruption_feedback()` without transitioning Jira status. User closes (`POST /queue/{id}/close`) trigger feedback asynchronously via `_headhunter_close_signal.set()`.
 
-**Skill selection:** Labels beyond the base `darwin` label map to custom system prompts via `HEADHUNTER_JIRA_SKILL_<LABEL>=<git raw url>` (5-minute cache).
+**State:** Redis keys `darwin:headhunter:jira:{issue_key}` and 300s dismissed tombstones `darwin:headhunter:jira:dismissed:{issue_key}` (7-day mission TTL) accessed via the `BlackboardState` facade. Snapshot read path serves Operations Center with zero Jira HTTP calls; `Headhunter` exposes public Jira facade methods (`record_dismissed`, `clear_dismissed`, `patch_jira_mission_in_snapshot`, `dismiss_jira_mission_in_snapshot`, `trigger_poll`).
 
-**Operations Center API:** `GET /jira/missions` plus approve/reanalyze/dismiss/retry actions. See [api-reference.md](api-reference.md).
+**Security & sanitization:** `validate_jira_base_url()`, `is_valid_jira_key()`, `resolve_ca_bundle()` (zero `verify=False`, `follow_redirects=False`), full untrusted-field sanitization in `format_jira_for_llm()` with explicit `max_len` caps, and `redact_secrets_only()` + sentinel defanging inside `post_comment()`.
 
-**Brain skill:** `brain_skills/source/headhunter_jira.md` loaded for Jira-sourced events.
+**Skill selection:** Labels beyond the base `darwin` label map to custom system prompts via `HEADHUNTER_JIRA_SKILL_<LABEL>=<git raw url>` (5-minute cache, `GITLAB_HOST`-pinned HTTPS).
+
+**Operations Center API:** Pure-Redis `GET /jira/missions` plus hardened `approve`/`reanalyze`/`dismiss`/`retry` actions via shared `src/routes/headhunter_operator_helpers.py`. See [api-reference.md](api-reference.md).
+
+**Brain skill:** `src/agents/brain_skills/source/headhunter_jira.md` loaded for Jira-sourced events (`source="headhunter"`, `subject_type="jira"`).
 
 ## Nightwatcher (Agent 6)
 

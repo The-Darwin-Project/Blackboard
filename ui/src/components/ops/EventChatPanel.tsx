@@ -14,6 +14,7 @@ import { useEventDocument, useActiveEvents, useQueueInvalidation } from '../../h
 import { STATUS_COLORS } from '../../constants/colors';
 import { MOCK_EVENTS, MOCK_EVENT_DOC } from './mockData';
 import { formatTokenCount } from '../../utils/formatTokens';
+import { safeHttpUrl, safeOpen } from '../../utils/safeOpen';
 import SourceIcon from '../SourceIcon';
 import { ConversationFeed } from '../ConversationFeed';
 import { PlanProgress } from '../PlanProgress';
@@ -203,7 +204,25 @@ export default function EventChatPanel({ eventId, onClose }: EventChatPanelProps
           <CollapsibleSection title="Details">
             <div className="space-y-1.5 text-[13px] text-text-muted">
               <div className="flex justify-between"><span>Source</span><span className="flex items-center gap-1"><SourceIcon source={doc.source} subjectType={doc.subject_type} evidence={doc.event?.evidence as unknown as Record<string, unknown> | undefined} size={18} />{doc.source}</span></div>
-              <div className="flex justify-between"><span>{doc.subject_type === 'kargo_stage' ? 'Stage' : doc.subject_type === 'ci_gating' ? 'CI Job' : 'Service'}</span><span className="text-text-secondary">{doc.service}</span></div>
+              <div className="flex justify-between"><span>{doc.subject_type === 'kargo_stage' ? 'Stage' : doc.subject_type === 'ci_gating' ? 'CI Job' : doc.subject_type === 'jira' ? 'Jira Issue' : 'Service'}</span>{(() => {
+                const jc = (doc.event?.evidence as EventEvidence | undefined)?.jira_context;
+                const issueKey = jc?.issue_key || null;
+                const safeIssueUrl = safeHttpUrl(jc?.issue_url);
+                if (doc.subject_type === 'jira' && issueKey) {
+                  return safeIssueUrl ? (
+                    <button
+                      type="button"
+                      onClick={() => safeOpen(safeIssueUrl)}
+                      className="text-accent hover:underline font-mono"
+                    >
+                      {issueKey}
+                    </button>
+                  ) : (
+                    <span className="text-text-secondary font-mono">{issueKey}</span>
+                  );
+                }
+                return <span className="text-text-secondary">{doc.service}</span>;
+              })()}</div>
               {doc.event?.evidence?.triggered_by && (
                 <div className="flex justify-between"><span>User</span><span className="text-text-secondary">{doc.event.evidence.triggered_by}</span></div>
               )}

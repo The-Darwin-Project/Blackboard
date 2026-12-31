@@ -667,4 +667,71 @@ describe('WorkspaceInspector (T-8 & Tabs)', () => {
       expect(screen.getByTestId('floating-window')).toBeInTheDocument();
     });
   });
+
+  describe('Jira issue link and rename source gating (C1-1)', () => {
+    it.each(['chat', 'slack'])('shows Rename Event button for source=%s', (source) => {
+      vi.spyOn(queueHook, 'useEventDocument').mockReturnValue({
+        data: {
+          id: 'evt-rename-1',
+          service: 'auth-service',
+          status: 'active',
+          source,
+          title: 'Editable title',
+          conversation: [],
+        },
+        isLoading: false,
+        isError: false,
+      } as never);
+      renderComponent({ selectedEventId: 'evt-rename-1' });
+      expect(screen.getByRole('button', { name: /rename event/i })).toBeInTheDocument();
+    });
+
+    it.each(['headhunter', 'aligner', 'jenkins', 'gitlab'])(
+      'hides Rename Event button for non-chat/slack source=%s',
+      (source) => {
+        vi.spyOn(queueHook, 'useEventDocument').mockReturnValue({
+          data: {
+            id: 'evt-norename-1',
+            service: 'proj',
+            status: 'active',
+            source,
+            title: 'Automated Event',
+            conversation: [],
+          },
+          isLoading: false,
+          isError: false,
+        } as never);
+        renderComponent({ selectedEventId: 'evt-norename-1' });
+        expect(screen.queryByRole('button', { name: /rename event/i })).not.toBeInTheDocument();
+      },
+    );
+
+    it('renders Jira Issue link button and hides Rename Event button for Jira headhunter events', () => {
+      vi.spyOn(queueHook, 'useEventDocument').mockReturnValue({
+        data: {
+          id: 'evt-jira-1',
+          service: 'proj',
+          status: 'active',
+          source: 'headhunter',
+          subject_type: 'jira',
+          title: 'PROJ-123: Investigate regression',
+          event: {
+            evidence: {
+              jira_context: {
+                issue_key: 'PROJ-123',
+                issue_url: 'https://jira.example.com/browse/PROJ-123',
+              },
+            },
+          },
+          conversation: [],
+        },
+        isLoading: false,
+        isError: false,
+      } as never);
+      renderComponent({ selectedEventId: 'evt-jira-1' });
+      expect(screen.getByText('Jira Issue')).toBeInTheDocument();
+      expect(screen.getByRole('button', { name: 'PROJ-123' })).toBeInTheDocument();
+      expect(screen.queryByRole('button', { name: /rename event/i })).not.toBeInTheDocument();
+    });
+  });
 });

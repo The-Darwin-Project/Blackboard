@@ -18,7 +18,7 @@ import {
 } from '../../../hooks/useQueue';
 import { useSchedules } from '../../../hooks/useTimeKeeper';
 import { useJiraMissions, useJiraActions } from '../../../hooks/useJira';
-import { getClosedEvents } from '../../../api/client';
+import { getClosedEvents, ApiError } from '../../../api/client';
 import type { AgentRegistryEntry, KargoStageStatus } from '../../../api/types';
 
 vi.mock('../../../contexts/OpsStateContext', () => ({
@@ -47,9 +47,13 @@ vi.mock('../../../hooks/useJira', () => ({
   useJiraActions: vi.fn(),
 }));
 
-vi.mock('../../../api/client', () => ({
-  getClosedEvents: vi.fn().mockResolvedValue([]),
-}));
+vi.mock('../../../api/client', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../../api/client')>();
+  return {
+    ...actual,
+    getClosedEvents: vi.fn().mockResolvedValue([]),
+  };
+});
 
 const SQUAD_A = 'evt-05e15dcc';
 const SQUAD_B = 'evt-8f2a1b4c';
@@ -99,12 +103,14 @@ const agentNode = (container: HTMLElement, label: string) => {
 describe('EventSidebar - Dynamic Agents Tree with Squads', () => {
   let selectEventMock: ReturnType<typeof vi.fn>;
   let setHotspotMock: ReturnType<typeof vi.fn>;
+  let openContentTileMock: ReturnType<typeof vi.fn>;
 
   beforeEach(() => {
     vi.clearAllMocks();
     localStorage.clear();
     selectEventMock = vi.fn();
     setHotspotMock = vi.fn();
+    openContentTileMock = vi.fn();
     vi.mocked(getClosedEvents).mockResolvedValue([]);
 
     vi.mocked(useActiveEvents).mockReturnValue({
@@ -136,7 +142,16 @@ describe('EventSidebar - Dynamic Agents Tree with Squads', () => {
     vi.mocked(useJenkinsPending).mockReturnValue({ data: [] } as never);
     vi.mocked(useSchedules).mockReturnValue({ data: [] } as never);
     vi.mocked(useJiraMissions).mockReturnValue({ data: [] } as never);
-    vi.mocked(useJiraActions).mockReturnValue({} as never);
+    vi.mocked(useJiraActions).mockReturnValue({
+      runAction: vi.fn(),
+      approve: vi.fn(),
+      reanalyze: vi.fn(),
+      dismiss: vi.fn(),
+      retry: vi.fn(),
+      isPending: false,
+      error: null,
+      reset: vi.fn(),
+    } as never);
   });
 
   afterEach(() => {
@@ -155,7 +170,7 @@ describe('EventSidebar - Dynamic Agents Tree with Squads', () => {
       setHotspot: setHotspotMock,
       connected: true,
       send: vi.fn(),
-      openContentTile: vi.fn(),
+      openContentTile: openContentTileMock,
       registeredAgents,
       kargoStages: overrides.kargoStages ?? [],
     } as never);
@@ -857,6 +872,256 @@ describe('EventSidebar - Dynamic Agents Tree with Squads', () => {
       expect(within(section).getByText('wait-for-merge')).toBeInTheDocument();
       expect(within(section).getByText('legacy-stage')).toBeInTheDocument();
       expect(within(section).getByText('Errored')).toBeInTheDocument();
+    });
+  });
+
+  describe('Jira Missions progressive nav, phases, CB banner, errors & deduped counts (T-14, T-15)', () => {
+    const baseMission = (over: Record<string, unknown> = {}) => ({
+      key: 'PROJ-101',
+      project_key: 'PROJ',
+      summary: 'Fix auth timeout',
+      status: 'Planning',
+      priority: 'High',
+      labels: ['darwin'],
+      mission_label: 'darwin',
+      phase: 'analyzed',
+      event_id: null,
+      event_status: null,
+      close_reason: null,
+      wip_blocked: false,
+      issue_url: 'https://jira.example.com/browse/PROJ-101',
+      analysis: '# Plan\nRestart worker',
+      updated_at: '2026-12-31T10:00:00Z',
+      ...over,
+    });
+
+    const systemSectionBadge = () => {
+      const btn = screen.getAllByText('System')
+        .map(n => n.closest('button'))
+        .find(b => b?.hasAttribute('aria-expanded')) as HTMLElement;
+      if (!btn) throw new Error('System CollapsibleSection toggle not found');
+      return btn.querySelector('span:last-child') as HTMLElement;
+    };
+
+    it('uses progressive click: event_id -> selectEvent, else analysis -> openContentTile, else safeOpen', () => {
+      const openSpy = vi.spyOn(window, 'open').mockImplementation(() => null);
+      try {
+        setupOpsControl([]);
+        vi.mocked(useJiraMissions).mockReturnValue({
+          data: [
+            baseMission({ key: 'PROJ-1', event_id: 'evt-jira-01', phase: 'executing', analysis: '# Ignored' }),
+            baseMission({ key: 'PROJ-2', event_id: null, phase: 'analyzed', analysis: '# Plan A' }),
+            baseMission({ key: 'PROJ-3', event_id: null, phase: 'pending_analysis', analysis: null, issue_url: 'https://jira.example.com/browse/PROJ-3' }),
+          ],
+        } as never);
+        renderSidebar();
+
+        const { section } = groupSection('Jira Missions');
+
+        fireEvent.click(within(section).getByText(/PROJ-1/));
+        expect(selectEventMock).toHaveBeenCalledWith('evt-jira-01');
+        expect(openContentTileMock).not.toHaveBeenCalled();
+        expect(openSpy).not.toHaveBeenCalled();
+
+        fireEvent.click(within(section).getByText(/PROJ-2/));
+        expect(openContentTileMock).toHaveBeenCalledWith(expect.stringContaining('PROJ-2'), '# Plan A');
+        expect(openSpy).not.toHaveBeenCalled();
+
+        fireEvent.click(within(section).getByText(/PROJ-3/));
+        expect(openSpy).toHaveBeenCalledWith('https://jira.example.com/browse/PROJ-3', '_blank', 'noopener,noreferrer');
+      } finally {
+        openSpy.mockRestore();
+      }
+    });
+
+    it('renders all 7 semantic phases and WIP indicator when wip_blocked is true', () => {
+      const phases = [
+        'pending_analysis',
+        'reanalyze_requested',
+        'analyzed',
+        'queued_wip',
+        'waiting_approval',
+        'executing',
+        'stalled',
+      ];
+      setupOpsControl([]);
+      vi.mocked(useJiraMissions).mockReturnValue({
+        data: phases.map((phase, idx) =>
+          baseMission({
+            key: `PROJ-${200 + idx}`,
+            phase,
+            wip_blocked: phase === 'queued_wip',
+          }),
+        ),
+      } as never);
+      renderSidebar();
+
+      const { section } = groupSection('Jira Missions');
+      for (const phase of phases) {
+        const pattern = new RegExp(phase.replace(/_/g, '[_ ]'), 'i');
+        expect(within(section).getByText(pattern)).toBeInTheDocument();
+      }
+      expect(within(section).getByText(/\bWIP\b/)).toBeInTheDocument();
+    });
+
+    it('renders degraded Jira circuit-breaker banner for open and half_open states with Reset("jira") and Poll Now', () => {
+      const resetMutate = vi.fn();
+      const pollMutate = vi.fn();
+      setupOpsControl([]);
+      vi.mocked(useJiraMissions).mockReturnValue({ data: [baseMission()] } as never);
+      vi.mocked(useResetHeadhunterBreaker).mockReturnValue({ mutate: resetMutate, isPending: false } as never);
+      vi.mocked(useTriggerHeadhunterPoll).mockReturnValue({ mutate: pollMutate, isPending: false } as never);
+      vi.mocked(useHeadhunterStatus).mockReturnValue({
+        data: {
+          platforms: {
+            gitlab: { enabled: false, pending_count: 0, queued_count: 0, last_poll_at: null, partial_error: null, breaker: { state: 'closed', consecutive_failures: 0, next_retry_at: null, last_error: null } },
+            github: { enabled: false, pending_count: 0, queued_count: 0, last_poll_at: null, partial_error: null, breaker: { state: 'closed', consecutive_failures: 0, next_retry_at: null, last_error: null } },
+            jira: { enabled: true, pending_count: 1, queued_count: 0, last_poll_at: 1700000000, partial_error: null, breaker: { state: 'open', consecutive_failures: 3, next_retry_at: 1700000300, last_error: 'Jira 502' } },
+          },
+        },
+      } as never);
+      renderSidebar();
+
+      const { section } = groupSection('Jira Missions');
+      expect(within(section).getByText(/open/i)).toBeInTheDocument();
+
+      fireEvent.click(within(section).getByRole('button', { name: /Reset/i }));
+      expect(resetMutate).toHaveBeenCalledWith('jira');
+
+      fireEvent.click(within(section).getByRole('button', { name: /Poll Now/i }));
+      expect(pollMutate).toHaveBeenCalledTimes(1);
+
+      cleanup();
+      resetMutate.mockClear();
+      vi.mocked(useHeadhunterStatus).mockReturnValue({
+        data: {
+          platforms: {
+            gitlab: { enabled: false, pending_count: 0, queued_count: 0, last_poll_at: null, partial_error: null, breaker: { state: 'closed', consecutive_failures: 0, next_retry_at: null, last_error: null } },
+            github: { enabled: false, pending_count: 0, queued_count: 0, last_poll_at: null, partial_error: null, breaker: { state: 'closed', consecutive_failures: 0, next_retry_at: null, last_error: null } },
+            jira: { enabled: true, pending_count: 1, queued_count: 0, last_poll_at: 1700000000, partial_error: null, breaker: { state: 'half_open', consecutive_failures: 3, next_retry_at: null, last_error: 'Jira 503' } },
+          },
+        },
+      } as never);
+      renderSidebar();
+
+      const halfSection = groupSection('Jira Missions').section;
+      expect(within(halfSection).getByText(/half[_ ]open/i)).toBeInTheDocument();
+      fireEvent.click(within(halfSection).getByRole('button', { name: /Reset/i }));
+      expect(resetMutate).toHaveBeenCalledWith('jira');
+    });
+
+    it('shows debounced notice after a debounced Jira action response', async () => {
+      const approveFn = vi.fn().mockResolvedValue({ status: 'debounced', key: 'PROJ-101', debounced: true });
+      setupOpsControl([]);
+      vi.mocked(useJiraMissions).mockReturnValue({ data: [baseMission()] } as never);
+      vi.mocked(useJiraActions).mockReturnValue({
+        runAction: vi.fn().mockResolvedValue({ status: 'debounced', key: 'PROJ-101', debounced: true }),
+        approve: approveFn,
+        reanalyze: vi.fn(),
+        dismiss: vi.fn(),
+        retry: vi.fn(),
+        isPending: false,
+        error: null,
+        reset: vi.fn(),
+      } as never);
+      renderSidebar();
+
+      const { section } = groupSection('Jira Missions');
+      fireEvent.contextMenu(within(section).getByText(/PROJ-101/));
+      fireEvent.click(screen.getByRole('menuitem', { name: /Approve/i }));
+
+      const status = await within(section).findByRole('status');
+      expect(status.textContent?.toLowerCase()).toContain('debounced');
+    });
+
+    it('renders dismissible inline role="alert" displaying event_id on 409 ApiError', () => {
+      const resetFn = vi.fn();
+      const conflictErr = new ApiError(
+        409,
+        'Conflict',
+        '/jira/missions/PROJ-101/approve',
+        'active_event_in_progress',
+        { detail: 'active_event_in_progress', event_id: 'evt-live-99' },
+      );
+      setupOpsControl([]);
+      vi.mocked(useJiraMissions).mockReturnValue({ data: [baseMission()] } as never);
+      vi.mocked(useJiraActions).mockReturnValue({
+        runAction: vi.fn(),
+        approve: vi.fn(),
+        reanalyze: vi.fn(),
+        dismiss: vi.fn(),
+        retry: vi.fn(),
+        isPending: false,
+        error: conflictErr,
+        reset: resetFn,
+      } as never);
+      renderSidebar();
+
+      const { section } = groupSection('Jira Missions');
+      const alert = within(section).getByRole('alert');
+      expect(alert.textContent).toContain('evt-live-99');
+
+      fireEvent.click(within(section).getByRole('button', { name: /Dismiss error/i }));
+      expect(within(section).queryByRole('alert')).toBeNull();
+      expect(resetFn).toHaveBeenCalledTimes(1);
+    });
+
+    it('deduplicates overlapping event IDs across active and approval lists and includes jiraMissions in System badge', () => {
+      setupOpsControl([agent({ agent_id: 'a1', role: 'architect' })]);
+      vi.mocked(useActiveEvents).mockReturnValue({
+        data: [
+          { id: 'evt-1', status: 'active', source: 'chat', service: 'svc-a', created: new Date().toISOString() },
+          { id: 'evt-2', status: 'waiting_approval', source: 'chat', service: 'svc-b', created: new Date().toISOString() },
+        ],
+      } as never);
+      vi.mocked(useWaitingApprovalEvents).mockReturnValue({
+        data: [
+          { id: 'evt-2', status: 'waiting_approval', source: 'chat', service: 'svc-b', created: new Date().toISOString() },
+          { id: 'evt-3', status: 'waiting_approval', source: 'headhunter', service: 'proj', created: new Date().toISOString() },
+        ],
+      } as never);
+      vi.mocked(useJiraMissions).mockReturnValue({
+        data: [baseMission({ key: 'PROJ-10' }), baseMission({ key: 'PROJ-11' })],
+      } as never);
+      renderSidebar();
+
+      // Unique events = {evt-1, evt-2, evt-3} -> 3
+      expect(groupBadge('Events').textContent).toBe('3');
+      // System = 1 agent + 3 unique events + 2 jiraMissions = 6
+      expect(systemSectionBadge().textContent).toBe('6');
+    });
+
+    it('resolves squadLabelFor from approvalEvts and displays jira_context.issue_key for Jira events while preserving non-Jira labels', () => {
+      setupOpsControl([
+        agent({ agent_id: 'a-jira', role: 'developer', bound_event_id: 'evt-jiraap01' }),
+        agent({ agent_id: 'a-wait', role: 'architect', bound_event_id: 'evt-wait0001' }),
+        agent({ agent_id: 'a-act', role: 'qe', bound_event_id: SQUAD_A }),
+      ]);
+      vi.mocked(useWaitingApprovalEvents).mockReturnValue({
+        data: [
+          {
+            id: 'evt-jiraap01',
+            status: 'waiting_approval',
+            source: 'headhunter',
+            subject_type: 'jira',
+            service: 'proj',
+            evidence: { jira_context: { issue_key: 'PROJ-42' } },
+            created: new Date().toISOString(),
+          },
+          {
+            id: 'evt-wait0001',
+            status: 'waiting_approval',
+            source: 'chat',
+            service: 'billing-api',
+            created: new Date().toISOString(),
+          },
+        ],
+      } as never);
+      renderSidebar();
+
+      expect(screen.getByText('Squad • PROJ-42 (jiraap01)')).toBeInTheDocument();
+      expect(screen.getByText('Squad • billing-api (wait0001)')).toBeInTheDocument();
+      expect(screen.getByText('Squad • release-app (05e15dcc)')).toBeInTheDocument();
     });
   });
 });

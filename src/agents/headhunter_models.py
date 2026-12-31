@@ -16,6 +16,15 @@ from typing import Any, Literal
 
 BreakerState = Literal["closed", "open", "half_open"]
 
+ABNORMAL_CLOSE_REASONS: frozenset[str] = frozenset({
+    "stale",
+    "timeout",
+    "idle_timeout",
+    "error",
+    "user_closed",
+    "force_closed",
+})
+
 _REDACT_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"-----BEGIN [A-Z0-9 ]{0,40}PRIVATE KEY-----.*"), "[REDACTED_KEY]"),
     (re.compile(r"://[^/\s?#]{1,1024}@"), "://[REDACTED]@"),
@@ -225,6 +234,7 @@ class PlatformBreakerStatus:
     consecutive_failures: int = 0
     next_retry_at: float | None = None
     last_error: str | None = None
+    platform: Literal["gitlab", "github", "jira"] | None = None
 
 
 @dataclass
@@ -239,6 +249,38 @@ class PlatformSnapshot:
     partial_error: str | None = None
     breaker: PlatformBreakerStatus = field(default_factory=PlatformBreakerStatus)
     items: list[PlatformQueueItem] = field(default_factory=list)
+
+
+@dataclass
+class JiraMissionSnapshotItem:
+    """Normalized metadata-only Jira mission item for Redis snapshots."""
+
+    key: str
+    project_key: str = ""
+    summary: str = ""
+    status: str = ""
+    priority: str = ""
+    labels: list[str] = field(default_factory=list)
+    mission_label: str = ""
+    issue_url: str = ""
+    wip_blocked: bool = False
+
+
+@dataclass
+class JiraPlatformSnapshot:
+    """Jira poll snapshot persisted to Redis for zero-HTTP read endpoints.
+
+    Intentionally omits VCS `queued_count` so Jira Redis payloads stay schema-clean
+    (locked by tests/test_headhunter.py); /queue/headhunter/status derives 0 explicitly.
+    """
+
+    platform: Literal["jira"] = "jira"
+    enabled: bool = False
+    pending_count: int = 0
+    last_poll_at: float | None = None
+    partial_error: str | None = None
+    breaker: PlatformBreakerStatus = field(default_factory=lambda: PlatformBreakerStatus(platform="jira"))
+    items: list[JiraMissionSnapshotItem] = field(default_factory=list)
 
 
 class HeadhunterCircuitBreaker:
@@ -342,9 +384,13 @@ class HeadhunterCircuitBreaker:
 
     def to_status(self) -> PlatformBreakerStatus:
         """Return an immutable-style status snapshot for /status and /flow telemetry."""
+        plat: Literal["gitlab", "github", "jira"] | None = (
+            self.platform if self.platform in ("gitlab", "github", "jira") else None
+        )
         return PlatformBreakerStatus(
             state=self.state,
             consecutive_failures=self.consecutive_failures,
             next_retry_at=self.next_retry_at,
             last_error=self.last_error,
+            platform=plat,
         )

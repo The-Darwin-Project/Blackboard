@@ -222,6 +222,21 @@ export interface CiContext {
   [key: string]: unknown;
 }
 
+export interface JiraContext {
+  issue_key?: string | null;
+  project_key?: string | null;
+  issue_url?: string | null;
+  summary?: string | null;
+  status?: string | null;
+  priority?: string | null;
+  components?: string[] | null;
+  labels?: string[] | null;
+  mission_label?: string | null;
+  target_service?: string | null;
+  target_repo?: string | null;
+  [key: string]: unknown;
+}
+
 export interface EventEvidence {
   display_text: string;
   source_type: string;
@@ -248,6 +263,7 @@ export interface EventEvidence {
     created_at?: string;
     [key: string]: unknown;
   };
+  jira_context?: JiraContext | null;
 }
 
 /** List-level event summary returned by /queue/active and /queue/closed/list. */
@@ -576,8 +592,10 @@ export interface FlowMetrics {
   headhunter_pending: number;
   headhunter_gitlab_pending?: number;
   headhunter_github_pending?: number;
+  headhunter_jira_pending?: number;
   headhunter_gitlab_breaker?: 'closed' | 'open' | 'half_open' | string;
   headhunter_github_breaker?: 'closed' | 'open' | 'half_open' | string;
+  headhunter_jira_breaker?: 'closed' | 'open' | 'half_open' | string;
   aligner_pending: number;
   jenkins_pending: number;
   jenkins_breaker_open: boolean;
@@ -999,6 +1017,7 @@ export interface ScheduledEvent {
 
 export interface ReportMeta {
   event_id: string;
+  title?: string | null;
   service: string;
   source: string;
   subject_type?: SubjectType;
@@ -1052,15 +1071,31 @@ export interface KargoStageStatus {
 // Jira Missions (Headhunter tracked issues)
 // =============================================================================
 
+export type JiraMissionPhase =
+  | 'pending_analysis'
+  | 'reanalyze_requested'
+  | 'analyzed'
+  | 'queued_wip'
+  | 'waiting_approval'
+  | 'executing'
+  | 'stalled';
+
 export interface JiraMission {
   key: string;
+  project_key: string;
   summary: string;
   status: string;
   priority: string;
   labels: string[];
-  phase: 'pending' | 'analyzed' | 'approved' | 'executing';
+  mission_label: string;
+  phase: JiraMissionPhase;
+  event_id: string | null;
+  event_status: string | null;
+  close_reason: string | null;
+  wip_blocked: boolean;
   issue_url: string;
   analysis: string | null;
+  updated_at: string | null;
 }
 
 // =============================================================================

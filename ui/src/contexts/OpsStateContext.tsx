@@ -202,7 +202,7 @@ export function OpsControlProvider({ children }: { children: ReactNode }) {
     }
     setApprovalError(null);
   }, [approvalError, connected, send, clearDriftInFlight]);
-  const { invalidateActive, invalidateEvent, invalidateAll, invalidateClosed, invalidateWaitingApproval, invalidateHeadhunter, invalidateAligner, invalidateJenkins, optimisticRemoveEvent, optimisticPatchEvent, optimisticPatchTurn } = useQueueInvalidation();
+  const { invalidateActive, invalidateEvent, invalidateAll, invalidateClosed, invalidateWaitingApproval, invalidateHeadhunter, invalidateJiraMissions, invalidateAligner, invalidateJenkins, optimisticRemoveEvent, optimisticPatchEvent, optimisticPatchTurn } = useQueueInvalidation();
   const { data: activeEvents } = useActiveEvents();
 
   const ephemeralAgents = useMemo(() => {
@@ -249,7 +249,7 @@ export function OpsControlProvider({ children }: { children: ReactNode }) {
     return () => window.removeEventListener('darwin:opsError', onOpsError);
   }, [clearDriftInFlight]);
 
-  useWSReconnect(() => { clearDriftInFlight(); invalidateAll(); invalidateKargoStages(); invalidateHeadhunter(); invalidateAligner(); invalidateJenkins(); });
+  useWSReconnect(() => { clearDriftInFlight(); invalidateAll(); invalidateKargoStages(); invalidateHeadhunter(); invalidateJiraMissions(); invalidateAligner(); invalidateJenkins(); });
 
   useWSMessage((msg) => {
     if (msg.type === 'event_created' && msg.event_id) {
@@ -259,6 +259,7 @@ export function OpsControlProvider({ children }: { children: ReactNode }) {
       }
       invalidateActive();
       invalidateHeadhunter();
+      invalidateJiraMissions();
       invalidateAligner();
       invalidateJenkins();
     } else if (msg.type === 'event_closed') {
@@ -274,6 +275,7 @@ export function OpsControlProvider({ children }: { children: ReactNode }) {
         // -- invalidate so the queue sidebar drops it instead of showing a zombie.
         invalidateWaitingApproval();
         invalidateHeadhunter();
+        invalidateJiraMissions();
         invalidateAligner();
         invalidateJenkins();
         if (closedId === selectedEventIdRef.current) {
@@ -309,6 +311,7 @@ export function OpsControlProvider({ children }: { children: ReactNode }) {
       // query is a harmless no-op refetch (#240).
       invalidateWaitingApproval();
       invalidateHeadhunter();
+      invalidateJiraMissions();
       if (msg.event_id) invalidateEvent(msg.event_id as string);
     } else if (msg.type === 'subscription_changed') {
       invalidateActive();

@@ -79,7 +79,8 @@ async def get_flow_metrics(
     except Exception as exc:
         logger.warning("Flow enrichment from snapshot failed: %s", exc)
 
-    hh_pending, hh_gl_pending, hh_gh_pending, hh_gl_breaker, hh_gh_breaker = 0, 0, 0, "closed", "closed"
+    hh_pending, hh_gl_pending, hh_gh_pending, hh_jira_pending = 0, 0, 0, 0
+    hh_gl_breaker, hh_gh_breaker, hh_jira_breaker = "closed", "closed", "closed"
     aligner_pending_count = 0
     wip_used = 0
     wip_cap = int(os.getenv("MAX_ACTIVE_EVENTS", "20"))
@@ -94,6 +95,18 @@ async def get_flow_metrics(
                 hh.github_pending_count,
                 hh.gitlab_breaker_state,
                 hh.github_breaker_state,
+            )
+            raw_jira_pending = getattr(hh, "jira_pending_count", 0)
+            hh_jira_pending = (
+                raw_jira_pending
+                if isinstance(raw_jira_pending, int) and not isinstance(raw_jira_pending, bool)
+                else 0
+            )
+            raw_jira_breaker = getattr(hh, "jira_breaker_state", "closed")
+            hh_jira_breaker = (
+                raw_jira_breaker
+                if isinstance(raw_jira_breaker, str) and raw_jira_breaker
+                else "closed"
             )
         aligner_ref = brain.agents.get("_aligner") if brain else None
         if aligner_ref:
@@ -170,6 +183,8 @@ async def get_flow_metrics(
         headhunter_github_pending=hh_gh_pending,
         headhunter_gitlab_breaker=hh_gl_breaker,
         headhunter_github_breaker=hh_gh_breaker,
+        headhunter_jira_pending=hh_jira_pending,
+        headhunter_jira_breaker=hh_jira_breaker,
         aligner_pending=aligner_pending_count,
         jenkins_pending=jenkins_pending,
         jenkins_breaker_open=jenkins_breaker_open,

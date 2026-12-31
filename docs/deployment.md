@@ -187,14 +187,20 @@ Helm block: `headhunter.github.enabled`, `headhunter.github.repos`, `headhunter.
 
 | Variable | Description | Default |
 | --- | --- | --- |
-| `JIRA_URL` | Jira Cloud base URL | (required if enabled) |
+| `JIRA_URL` | Jira Cloud base URL (validated by `validate_jira_base_url()`; invalid URL disables Jira head) | (required if enabled) |
 | `JIRA_EMAIL` | Jira API user email | (required if enabled) |
 | `JIRA_API_TOKEN` | Jira API token | (required if enabled) |
 | `HEADHUNTER_JIRA_LABEL` | Label filter for tracked issues | `darwin` |
-| `HEADHUNTER_JIRA_BOT_ACCOUNT_ID` | Bot account ID for mention detection | (optional) |
-| `HEADHUNTER_JIRA_SKILL_<LABEL>` | Label → git raw URL for custom system prompts | (optional) |
+| `HEADHUNTER_JIRA_BOT_ACCOUNT_ID` | Bot account ID for strict JQL assignee eligibility, mention detection, and `approve`/`retry` assignee alignment (`HeadhunterJira.enabled()` returns `False` if unset) | (required if enabled) |
+| `HEADHUNTER_JIRA_SKILL_<LABEL>` | Label → git raw URL for custom system prompts (HTTPS, `GITLAB_HOST`-pinned, 5m cache) | (optional) |
 
-Helm block: `jira.enabled`, `jira.existingSecret`, `jira.maxActive`, `jira.model`, `jira.skills`.
+**Startup & TLS notes:**
+
+- **Jira-only startup:** `should_start_headhunter()` returns `(should_start, gitlab_enabled, active_platforms)`. Headhunter starts whenever at least one of GitLab, GitHub, or Jira is validly configured (e.g., Jira alone without GitLab/GitHub logs `"Headhunter started (Jira)"`).
+- **Global WIP cap:** `To Do` event creation uses `MAX_ACTIVE_EVENTS` (`app.maxActiveEvents`, default `20`); `Planning` analysis, snapshot updates, and `stalled` TTL refreshes continue when WIP is full. There is no `jira.maxActive` setting.
+- **TLS verification:** All Jira HTTP calls (`headhunter_jira.py`, `routes/jira.py`, `handlers_integration.py`) verify TLS via `resolve_ca_bundle()` with `follow_redirects=False`; `verify=False` is forbidden and raises `ValueError` if `GITLAB_SSL_VERIFY` disables verification.
+
+Helm block: `jira.enabled`, `jira.existingSecret` (keys: `email`, `api-token`, `bot-account-id`), `jira.url`, `jira.label`, `jira.model`, `jira.skills`.
 
 ### On Ice and Idle Timeout
 

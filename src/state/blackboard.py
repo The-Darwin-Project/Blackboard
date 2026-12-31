@@ -4156,6 +4156,7 @@ return 1
             "severity": severity,
             "turns": len(event.conversation),
             "reason": event.event.reason,
+            "title": getattr(event, "title", None),
             "display_text": display_text,
             "closed_at": time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime(indexed_at)),
             "indexed_at": indexed_at,
@@ -5506,6 +5507,83 @@ return 1
     # =========================================================================
 
     JIRA_MISSION_PREFIX = "darwin:headhunter:jira:"
+    JIRA_MISSION_DISMISSED_PREFIX = "darwin:headhunter:jira:dismissed:"
+
+    async def get_jira_mission_state(self, issue_key: str) -> dict | None:
+        """Load cached mission state dict for a Jira issue, or None if missing/invalid."""
+        if not is_valid_jira_key(issue_key):
+            raise ValueError("Invalid Jira issue key format")
+        raw = await self.redis.get(f"{self.JIRA_MISSION_PREFIX}{issue_key}")
+        if not raw:
+            return None
+        text = raw.decode("utf-8", errors="replace") if isinstance(raw, bytes) else str(raw)
+        try:
+            parsed = json.loads(text)
+            return parsed if isinstance(parsed, dict) else None
+        except (TypeError, ValueError):
+            return None
+
+    async def set_jira_mission_state(
+        self, issue_key: str, state: dict, ttl_seconds: int = 604800,
+    ) -> None:
+        """Persist mission state dict for a Jira issue with TTL."""
+        if not is_valid_jira_key(issue_key):
+            raise ValueError("Invalid Jira issue key format")
+        await self.redis.set(
+            f"{self.JIRA_MISSION_PREFIX}{issue_key}",
+            json.dumps(state),
+            ex=max(1, int(ttl_seconds)),
+        )
+
+    async def get_jira_mission_states(self, issue_keys: list[str]) -> dict[str, dict | None]:
+        """Batch-load cached mission state dicts for Jira issues via MGET."""
+        if not issue_keys:
+            return {}
+        result: dict[str, dict | None] = {}
+        valid_keys: list[str] = []
+        for key in issue_keys:
+            if not is_valid_jira_key(key):
+                logger.warning("Skipping invalid Jira issue key in batch state read")
+                result[key] = None
+                continue
+            valid_keys.append(key)
+        if not valid_keys:
+            return result
+        redis_keys = [f"{self.JIRA_MISSION_PREFIX}{key}" for key in valid_keys]
+        raw_values = await self.redis.mget(redis_keys)
+        for key, raw in zip(valid_keys, raw_values):
+            if not raw:
+                result[key] = None
+                continue
+            text = raw.decode("utf-8", errors="replace") if isinstance(raw, bytes) else str(raw)
+            try:
+                parsed = json.loads(text)
+                result[key] = parsed if isinstance(parsed, dict) else None
+            except (TypeError, ValueError):
+                result[key] = None
+        return result
+
+    async def set_jira_mission_dismissed(self, issue_key: str, ttl_seconds: int = 300) -> None:
+        """Set a short-lived dismissed tombstone for a Jira issue."""
+        if not is_valid_jira_key(issue_key):
+            raise ValueError("Invalid Jira issue key format")
+        await self.redis.set(
+            f"{self.JIRA_MISSION_DISMISSED_PREFIX}{issue_key}",
+            "1",
+            ex=max(1, int(ttl_seconds)),
+        )
+
+    async def is_jira_mission_dismissed(self, issue_key: str) -> bool:
+        """Return True iff the Jira issue currently has a dismissed tombstone."""
+        if not is_valid_jira_key(issue_key):
+            raise ValueError("Invalid Jira issue key format")
+        return bool(await self.redis.exists(f"{self.JIRA_MISSION_DISMISSED_PREFIX}{issue_key}"))
+
+    async def clear_jira_mission_dismissed(self, issue_key: str) -> None:
+        """Clear the dismissed tombstone for a Jira issue."""
+        if not is_valid_jira_key(issue_key):
+            raise ValueError("Invalid Jira issue key format")
+        await self.redis.delete(f"{self.JIRA_MISSION_DISMISSED_PREFIX}{issue_key}")
 
     async def clear_jira_mission_state(self, issue_key: str) -> None:
         """Clear cached mission analysis state for a Jira issue."""
@@ -5524,7 +5602,7 @@ return 1
     ) -> None:
         """Persist a redacted Headhunter platform snapshot to Redis with TTL."""
         plat = str(platform).strip().lower()
-        if plat not in ("gitlab", "github"):
+        if plat not in ("gitlab", "github", "jira"):
             raise ValueError(f"Unsupported Headhunter snapshot platform: {platform!r}")
         if dataclasses.is_dataclass(snapshot):
             payload = dataclasses.asdict(snapshot)
@@ -5543,7 +5621,7 @@ return 1
     async def get_headhunter_snapshot(self, platform: str) -> dict | None:
         """Load the latest Headhunter platform snapshot from Redis, or None if missing/invalid."""
         plat = str(platform).strip().lower()
-        if plat not in ("gitlab", "github"):
+        if plat not in ("gitlab", "github", "jira"):
             return None
         raw = await self.redis.get(f"{self._HEADHUNTER_SNAPSHOT_PREFIX}{plat}")
         if not raw:

@@ -28,12 +28,10 @@ export default function ContextMenu({ x, y, items, onClose }: ContextMenuProps) 
   const menuRef = useRef<HTMLDivElement>(null);
   const focusIdx = useRef(0);
   const onCloseRef = useRef(onClose);
-  const itemsRef = useRef(items);
 
   useEffect(() => {
     onCloseRef.current = onClose;
-    itemsRef.current = items;
-  }, [onClose, items]);
+  }, [onClose]);
 
   const clampPosition = useCallback(() => {
     if (!menuRef.current) return { left: x, top: y };
@@ -49,17 +47,25 @@ export default function ContextMenu({ x, y, items, onClose }: ContextMenuProps) 
     };
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') { onCloseRef.current(); return; }
-      const actionItems = itemsRef.current.filter(i => !i.separator && !i.disabled);
-      if (actionItems.length === 0) return;
+      const enabledItems = Array.from(
+        menuRef.current?.querySelectorAll<HTMLElement>('[role="menuitem"]:not([disabled])') ?? [],
+      );
+      if (enabledItems.length === 0) return;
       if (e.key === 'ArrowDown') {
         e.preventDefault();
-        focusIdx.current = (focusIdx.current + 1) % actionItems.length;
-        (menuRef.current?.querySelectorAll('[role="menuitem"]')[focusIdx.current] as HTMLElement)?.focus();
+        const currentIdx = enabledItems.indexOf(document.activeElement as HTMLElement);
+        focusIdx.current = currentIdx >= 0
+          ? (currentIdx + 1) % enabledItems.length
+          : (focusIdx.current + 1) % enabledItems.length;
+        enabledItems[focusIdx.current]?.focus();
       }
       if (e.key === 'ArrowUp') {
         e.preventDefault();
-        focusIdx.current = (focusIdx.current - 1 + actionItems.length) % actionItems.length;
-        (menuRef.current?.querySelectorAll('[role="menuitem"]')[focusIdx.current] as HTMLElement)?.focus();
+        const currentIdx = enabledItems.indexOf(document.activeElement as HTMLElement);
+        focusIdx.current = currentIdx >= 0
+          ? (currentIdx - 1 + enabledItems.length) % enabledItems.length
+          : (focusIdx.current - 1 + enabledItems.length) % enabledItems.length;
+        enabledItems[focusIdx.current]?.focus();
       }
     };
     document.addEventListener('mousedown', onClick);
@@ -71,7 +77,7 @@ export default function ContextMenu({ x, y, items, onClose }: ContextMenuProps) 
   }, []);
 
   useEffect(() => {
-    const first = menuRef.current?.querySelector('[role="menuitem"]') as HTMLElement;
+    const first = menuRef.current?.querySelector<HTMLElement>('[role="menuitem"]:not([disabled])');
     first?.focus();
   }, []);
 

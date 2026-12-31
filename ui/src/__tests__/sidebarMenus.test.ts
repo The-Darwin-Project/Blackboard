@@ -9,13 +9,14 @@ import {
   agentMenuItems,
   eventMenuItems,
   hhMenuItems,
+  jiraMissionMenuItems,
   kargoStageMenuItems,
   formatHeadhunterLabel,
   getHeadhunterItemKey,
   isGitHubTodo,
   isGitHubIssue,
 } from '../components/ops/sidebarMenus';
-import type { AgentRegistryEntry, KargoStageStatus } from '../api/types';
+import type { AgentRegistryEntry, JiraMission, KargoStageStatus } from '../api/types';
 import type { HeadhunterTodo } from '../api/client';
 
 const originalClipboard = Object.getOwnPropertyDescriptor(navigator, 'clipboard');
@@ -797,5 +798,139 @@ describe('dispatchOpsError 409 mapping', () => {
     const ev = dispatchSpy.mock.calls[0][0] as CustomEvent;
     expect(ev.type).toBe('darwin:opsError');
     expect(ev.detail).toEqual({ eventId: 'evt-1', kind: 'closed', message: 'Already closed' });
+  });
+});
+
+describe('eventMenuItems Jira context (T-15)', () => {
+  it('includes Open in Jira and Copy URL when jira_context.issue_url is valid http(s)', () => {
+    const openMock = vi.fn();
+    vi.stubGlobal('open', openMock);
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    Object.assign(navigator, { clipboard: { writeText } });
+
+    const evt = {
+      id: 'evt-jira-1',
+      status: 'active',
+      source: 'headhunter',
+      subject_type: 'jira',
+      evidence: {
+        jira_context: {
+          issue_key: 'PROJ-123',
+          issue_url: 'https://jira.example.com/browse/PROJ-123',
+        },
+      },
+    };
+    const items = eventMenuItems(evt, vi.fn());
+    const openItem = items.find(i => i.label === 'Open in Jira');
+    const copyItem = items.find(i => i.label === 'Copy URL');
+
+    expect(openItem).toBeDefined();
+    expect(copyItem).toBeDefined();
+
+    openItem?.onClick();
+    expect(openMock).toHaveBeenCalledWith('https://jira.example.com/browse/PROJ-123', '_blank', 'noopener,noreferrer');
+
+    copyItem?.onClick();
+    expect(writeText).toHaveBeenCalledWith('https://jira.example.com/browse/PROJ-123');
+  });
+
+  it('omits Open in Jira when jira_context.issue_url is non-http(s)', () => {
+    const evt = {
+      id: 'evt-jira-xss',
+      status: 'active',
+      source: 'headhunter',
+      subject_type: 'jira',
+      evidence: {
+        jira_context: {
+          issue_key: 'PROJ-124',
+          issue_url: 'javascript:alert(1)',
+        },
+      },
+    };
+    const items = eventMenuItems(evt, vi.fn());
+    expect(items.find(i => i.label === 'Open in Jira')).toBeUndefined();
+  });
+});
+
+describe('jiraMissionMenuItems Open Event & phase-aware disabled guards (T-14)', () => {
+  const makeMission = (over: Partial<JiraMission> & { phase: string; event_id?: string | null }): JiraMission => ({
+    key: 'PROJ-123',
+    summary: 'Fix worker leak',
+    status: 'Planning',
+    priority: 'High',
+    labels: ['darwin'],
+    issue_url: 'https://jira.example.com/browse/PROJ-123',
+    analysis: '# Plan',
+    ...over,
+  } as JiraMission);
+
+  const buildMenu = (
+    mission: JiraMission,
+    actions: { approve: ReturnType<typeof vi.fn>; reanalyze: ReturnType<typeof vi.fn>; dismiss: ReturnType<typeof vi.fn>; retry: ReturnType<typeof vi.fn>; isPending?: boolean },
+    selectEvent?: ReturnType<typeof vi.fn>,
+  ) =>
+    (jiraMissionMenuItems as unknown as (
+      m: JiraMission,
+      openContentTile: (title: string, content: string) => void,
+      a: typeof actions,
+      sel?: (id: string) => void,
+    ) => ReturnType<typeof jiraMissionMenuItems>)(mission, vi.fn(), actions, selectEvent);
+
+  const makeActions = (isPending = false) => ({
+    approve: vi.fn(),
+    reanalyze: vi.fn(),
+    dismiss: vi.fn(),
+    retry: vi.fn(),
+    isPending,
+  });
+
+  it('includes Open Event calling selectEvent when mission.event_id is present', () => {
+    const selectEvent = vi.fn();
+    const items = buildMenu(makeMission({ phase: 'executing', event_id: 'evt-jira-9' }), makeActions(), selectEvent);
+    const openEvt = items.find(i => i.label === 'Open Event' || i.id === 'open-event');
+    expect(openEvt).toBeDefined();
+    expect(openEvt?.disabled).toBeFalsy();
+    openEvt?.onClick();
+    expect(selectEvent).toHaveBeenCalledWith('evt-jira-9');
+  });
+
+  it('omits or disables Open Event when mission.event_id is null', () => {
+    const items = buildMenu(makeMission({ phase: 'analyzed', event_id: null }), makeActions(), vi.fn());
+    const openEvt = items.find(i => i.label === 'Open Event' || i.id === 'open-event');
+    expect(!openEvt || Boolean(openEvt.disabled)).toBe(true);
+  });
+
+  const phaseMatrix: Array<{
+    phase: string;
+    approve: boolean;
+    reanalyze: boolean;
+    retry: boolean;
+    dismiss: boolean;
+  }> = [
+    { phase: 'pending_analysis', approve: false, reanalyze: true, retry: false, dismiss: true },
+    { phase: 'reanalyze_requested', approve: false, reanalyze: false, retry: false, dismiss: true },
+    { phase: 'analyzed', approve: true, reanalyze: true, retry: false, dismiss: true },
+    { phase: 'queued_wip', approve: false, reanalyze: false, retry: false, dismiss: true },
+    { phase: 'waiting_approval', approve: false, reanalyze: false, retry: false, dismiss: false },
+    { phase: 'executing', approve: false, reanalyze: false, retry: false, dismiss: false },
+    { phase: 'stalled', approve: false, reanalyze: false, retry: true, dismiss: true },
+  ];
+
+  it.each(phaseMatrix)(
+    'enforces phase guards for $phase (approve=$approve, reanalyze=$reanalyze, retry=$retry, dismiss=$dismiss)',
+    ({ phase, approve, reanalyze, retry, dismiss }) => {
+      const items = buildMenu(makeMission({ phase, event_id: phase === 'executing' ? 'evt-1' : null }), makeActions(), vi.fn());
+      expect(Boolean(items.find(i => i.id === 'approve')?.disabled)).toBe(!approve);
+      expect(Boolean(items.find(i => i.id === 'reanalyze')?.disabled)).toBe(!reanalyze);
+      expect(Boolean(items.find(i => i.id === 'retry')?.disabled)).toBe(!retry);
+      expect(Boolean(items.find(i => i.id === 'dismiss')?.disabled)).toBe(!dismiss);
+    },
+  );
+
+  it('disables all mutation items when isPending is true', () => {
+    const items = buildMenu(makeMission({ phase: 'analyzed', event_id: null }), makeActions(true), vi.fn());
+    for (const id of ['approve', 'reanalyze', 'retry', 'dismiss']) {
+      expect(items.find(i => i.id === id)?.disabled).toBe(true);
+    }
   });
 });

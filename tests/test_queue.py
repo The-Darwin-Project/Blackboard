@@ -3015,6 +3015,93 @@ class TestATDDT14OperatorControlsAndRBAC:
         warnings = "\n".join(r.getMessage() for r in caplog.records)
         assert "non-fatal" in warnings.lower()
 
+    @pytest.mark.asyncio
+    async def test_step5_require_headhunter_operator_rejects_approver_on_iam_degraded(self, monkeypatch):
+        """Given IAM_ENABLED=true, IAM_ENFORCE_ONBOARDING=true, and PG16 unhealthy
+        When APPROVER_GROUPS-only vs OBS_ADMIN_GROUPS callers invoke operator controls
+        Then APPROVER_GROUPS is rejected with 503 iam_unavailable while OBS_ADMIN_GROUPS succeeds."""
+        from types import SimpleNamespace
+        import fakeredis.aioredis
+        from src.iam.cache import RedisAuthzCache
+        from src.iam.memory_repo import InMemoryIAMRepository
+        from src.iam.reconciler import JITIdentityReconciler
+        from src.iam.runtime import reset_iam_runtime, set_iam_runtime
+
+        monkeypatch.setenv("IAM_ENABLED", "true")
+        monkeypatch.setenv("IAM_ENFORCE_ONBOARDING", "true")
+        monkeypatch.setattr("src.auth.DEX_ENABLED", True)
+        monkeypatch.setattr("src.auth.TRUSTED_PROXY_ENABLED", False)
+        monkeypatch.setattr("src.auth.OBS_ADMIN_GROUPS", frozenset({"obs-admins"}))
+        monkeypatch.setattr("src.auth.APPROVER_GROUPS", frozenset({"approvers"}))
+
+        repo = InMemoryIAMRepository()
+        redis = fakeredis.aioredis.FakeRedis(decode_responses=True)
+        pool = SimpleNamespace(is_healthy=False, health_snapshot=lambda: {"healthy": False})
+        set_iam_runtime(pool=pool, repo=repo, cache=RedisAuthzCache(redis, JITIdentityReconciler(repo), pool=pool, ttl_s=60, micro_ttl_s=5.0))
+
+        hh = _make_fake_headhunter()
+        hh.reset_breaker = AsyncMock()
+        driver = HeadhunterQueueProtocolDriver(AsyncMock(), mock_hh=hh)
+        try:
+            monkeypatch.setattr(
+                "src.auth._validate_jwt",
+                lambda _t: {"sub": "appr@example.com", "email": "appr@example.com", "name": "Appr", "groups": ["approvers"]},
+            )
+            r_poll = await driver.request("POST", "/queue/headhunter/poll", headers={"Authorization": "Bearer jwt-a"})
+            assert r_poll.status_code == 503 and r_poll.json()["detail"] == "iam_unavailable"
+            r_brk = await driver.request("POST", "/queue/headhunter/breaker/jira/reset", headers={"Authorization": "Bearer jwt-a"})
+            assert r_brk.status_code == 503 and r_brk.json()["detail"] == "iam_unavailable"
+
+            monkeypatch.setattr(
+                "src.auth._validate_jwt",
+                lambda _t: {"sub": "ops@example.com", "email": "ops@example.com", "name": "Ops", "groups": ["obs-admins"]},
+            )
+            r_ops_poll = await driver.request("POST", "/queue/headhunter/poll", headers={"Authorization": "Bearer jwt-o"})
+            assert r_ops_poll.status_code == 202
+            r_ops_brk = await driver.request("POST", "/queue/headhunter/breaker/jira/reset", headers={"Authorization": "Bearer jwt-o"})
+            assert r_ops_brk.status_code == 200
+        finally:
+            await redis.aclose()
+            reset_iam_runtime()
+
+    @pytest.mark.asyncio
+    async def test_step5_require_headhunter_operator_runs_assert_onboarded_before_rbac(self, monkeypatch):
+        """Given an un-onboarded caller without operator groups
+        When they invoke POST /queue/headhunter/poll under IAM_ENFORCE_ONBOARDING=true
+        Then onboarding_required 403 is raised strictly before operator RBAC 403."""
+        from types import SimpleNamespace
+        import fakeredis.aioredis
+        from src.iam.cache import RedisAuthzCache
+        from src.iam.memory_repo import InMemoryIAMRepository
+        from src.iam.reconciler import JITIdentityReconciler
+        from src.iam.runtime import reset_iam_runtime, set_iam_runtime
+
+        monkeypatch.setenv("IAM_ENABLED", "true")
+        monkeypatch.setenv("IAM_ENFORCE_ONBOARDING", "true")
+        monkeypatch.setattr("src.auth.DEX_ENABLED", True)
+        monkeypatch.setattr("src.auth.TRUSTED_PROXY_ENABLED", False)
+        monkeypatch.setattr("src.auth.OBS_ADMIN_GROUPS", frozenset({"obs-admins"}))
+        monkeypatch.setattr("src.auth.APPROVER_GROUPS", frozenset({"approvers"}))
+
+        repo = InMemoryIAMRepository()
+        await repo.upsert_jit_user(email="newbie@example.com", display_name="Newbie", full_name="Newbie")
+        redis = fakeredis.aioredis.FakeRedis(decode_responses=True)
+        pool = SimpleNamespace(is_healthy=True, health_snapshot=lambda: {"healthy": True})
+        set_iam_runtime(pool=pool, repo=repo, cache=RedisAuthzCache(redis, JITIdentityReconciler(repo), pool=pool, ttl_s=60, micro_ttl_s=5.0))
+
+        driver = HeadhunterQueueProtocolDriver(AsyncMock(), mock_hh=_make_fake_headhunter())
+        try:
+            monkeypatch.setattr(
+                "src.auth._validate_jwt",
+                lambda _t: {"sub": "newbie@example.com", "email": "newbie@example.com", "name": "Newbie", "groups": []},
+            )
+            resp = await driver.request("POST", "/queue/headhunter/poll", headers={"Authorization": "Bearer jwt-n"})
+            assert resp.status_code == 403
+            assert resp.json()["detail"] == "onboarding_required"
+        finally:
+            await redis.aclose()
+            reset_iam_runtime()
+
 
 # =============================================================================
 # Step 2 (T-6): Sidecar Binary Stripping (/queue/{id}/turns & blackboard_update) & Helm Body Limit
@@ -4204,3 +4291,109 @@ class TestQueueApprovalHardeningH3MaMb:
                 app.dependency_overrides.clear()
 
         assert resp.status_code == 200
+
+
+class TestStep4JiraCloseSignalAndHeadhunterRoutes:
+    """T-6 / T-11: async close signal on POST /queue/{id}/close and Jira platform parity."""
+
+    @pytest.mark.asyncio
+    async def test_step4_close_event_by_user_signals_headhunter_close_async(self, monkeypatch):
+        """Given an active source='headhunter' Jira event
+        When POST /queue/{id}/close completes
+        Then brain._headhunter_close_signal is set non-blockingly without any Jira HTTP call."""
+        monkeypatch.setattr("src.auth.DEX_ENABLED", False)
+        monkeypatch.setattr("src.auth.TRUSTED_PROXY_ENABLED", False)
+
+        from src.models import EventDocument, EventEvidence, EventInput, EventStatus
+
+        event = EventDocument(
+            id="evt-step4-close-hh",
+            source="headhunter",
+            service="proj",
+            subject_type="jira",
+            status=EventStatus.ACTIVE,
+            event=EventInput(
+                reason="jira mission",
+                evidence=EventEvidence(
+                    display_text="Jira mission: PROJ-123",
+                    source_type="headhunter",
+                    severity="info",
+                    jira_context={"issue_key": "PROJ-123", "project_key": "PROJ"},
+                ),
+            ),
+        )
+
+        mock_bb = AsyncMock()
+        mock_bb.get_event = AsyncMock(return_value=event)
+        mock_bb.close_event = AsyncMock()
+        mock_bb.delete_slack_mapping = AsyncMock()
+        mock_bb.persist_report = AsyncMock()
+        mock_bb.append_journal = AsyncMock()
+        mock_bb.redis = None
+
+        close_signal = asyncio.Event()
+        mock_brain = MagicMock()
+        mock_brain._headhunter_close_signal = close_signal
+        mock_brain.agents = {}
+        mock_brain.cancel_active_task = AsyncMock(return_value=False)
+        mock_brain.cancel_subscription = MagicMock()
+        mock_brain.clear_cycle_id = MagicMock()
+        mock_brain.clear_waiting = MagicMock()
+        mock_brain.cleanup_jarvis_event_state = MagicMock()
+        monkeypatch.setattr("src.routes.queue.get_brain", AsyncMock(return_value=mock_brain))
+        monkeypatch.setattr("src.routes.queue.get_blackboard", AsyncMock(return_value=mock_bb))
+
+        def _forbid_http(*_args, **_kwargs):
+            raise AssertionError("Outbound HTTP forbidden inside POST /queue/{id}/close")
+
+        with (
+            patch("src.main.lifespan") as mock_lifespan,
+            patch("httpx.AsyncClient", side_effect=_forbid_http),
+        ):
+            mock_lifespan.return_value.__aenter__ = AsyncMock()
+            mock_lifespan.return_value.__aexit__ = AsyncMock()
+            from src import dependencies
+            from src.main import app
+
+            app.dependency_overrides[dependencies.get_blackboard] = lambda: mock_bb
+            app.dependency_overrides[dependencies.get_brain] = lambda: mock_brain
+            try:
+                async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+                    resp = await client.post("/queue/evt-step4-close-hh/close", json={"reason": "operator stop"})
+            finally:
+                app.dependency_overrides.clear()
+
+        assert resp.status_code == 200
+        assert close_signal.is_set(), "Expected brain._headhunter_close_signal to be set on headhunter close"
+
+    @pytest.mark.asyncio
+    async def test_step4_headhunter_status_and_breaker_reset_accept_jira(self, monkeypatch):
+        """Given Headhunter coordinator
+        When GET /queue/headhunter/status and POST /queue/headhunter/breaker/jira/reset are called
+        Then both accept 'jira' cleanly without 422 and reset the Jira circuit breaker."""
+        monkeypatch.setattr("src.auth.DEX_ENABLED", False)
+        monkeypatch.setattr("src.auth.TRUSTED_PROXY_ENABLED", False)
+        _reset_operator_debounces()
+
+        hh = _make_fake_headhunter()
+        if "jira" in hh._breakers:
+            hh._breakers["jira"].state = "open"
+            hh._breakers["jira"].consecutive_failures = 3
+
+        mock_bb = AsyncMock()
+        mock_bb.get_headhunter_snapshot = AsyncMock(return_value=None)
+        driver = HeadhunterQueueProtocolDriver(mock_bb, mock_hh=hh)
+
+        r_status = await driver.request("GET", "/queue/headhunter/status")
+        assert r_status.status_code == 200
+        platforms = r_status.json()["platforms"]
+        assert "jira" in platforms, f"Expected 'jira' in /queue/headhunter/status platforms, got {list(platforms)}"
+
+        r_reset = await driver.request("POST", "/queue/headhunter/breaker/jira/reset")
+        assert r_reset.status_code == 200, f"Expected 200 for jira breaker reset, got {r_reset.status_code}: {r_reset.text}"
+        assert r_reset.json() == {"reset": True, "debounced": False, "platform": "jira", "state": "closed"}
+        assert "jira" in hh._breakers
+        assert hh._breakers["jira"].state == "closed"
+        assert hh._breakers["jira"].consecutive_failures == 0
+        assert hh._poll_wake_signal.is_set()
+        _reset_operator_debounces()

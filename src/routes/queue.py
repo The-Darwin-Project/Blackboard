@@ -86,6 +86,15 @@ from ..iam.authz_tenant_deps import extract_requested_scope, require_tenant_read
 from ..iam.d8_task_token import task_token_allows_private_event
 from ..iam.models import PrincipalContext, normalize_email
 from ..iam.runtime import get_task_token_port, is_iam_enabled, is_tenancy_enforced
+from .headhunter_operator_helpers import (
+    _acquire_hh_poll_lock,
+    _busy_lock_response,
+    _get_headhunter_or_503,
+    _require_headhunter_operator,
+    _resolve_di,
+    check_and_record_debounce,
+    is_debounced,
+)
 from .tenant_http_helpers import (
     assert_can_mutate_item_or_403, assert_can_view_item_or_404, assert_d8_item_access,
     check_bound_item_mutate_or_403, filter_bound_records_for_request, filter_items_for_request,
@@ -874,7 +883,7 @@ async def close_event_by_user(
     # Cancel any running agent task before closing (prevents orphaned CLI processes)
     cancelled = False
     try:
-        brain = await get_brain()
+        brain = await _resolve_di(request, get_brain)
         cancelled = await brain.cancel_active_task(event_id, f"User force-close: {body.reason}")
         brain.cancel_subscription(event_id)
         brain.clear_cycle_id(event_id)
@@ -905,6 +914,14 @@ async def close_event_by_user(
     except RedisError as exc:
         logger.warning("close_event Redis mutation failed (%s)", type(exc).__name__)
         raise HTTPException(status_code=503, detail="Blackboard state temporarily unavailable")
+    if event.source == "headhunter":
+        try:
+            brain = await _resolve_di(request, get_brain)
+            close_sig = getattr(brain, "_headhunter_close_signal", None)
+            if close_sig is not None:
+                close_sig.set()
+        except Exception as exc:
+            logger.warning("Headhunter close signal failed for %s (non-fatal): %s", event_id, exc)
     # Clean up Slack thread mapping if event had Slack context
     if event.slack_channel_id and event.slack_thread_ts:
         await blackboard.delete_slack_mapping(event.slack_channel_id, event.slack_thread_ts)
@@ -921,7 +938,7 @@ async def close_event_by_user(
     # Archive to deep memory (fire-and-forget, same path as Brain._close_and_broadcast)
     if not archive_external:
         try:
-            brain = await get_brain()
+            brain = await _resolve_di(request, get_brain)
             archivist = brain.agents.get("_archivist_memory")
             if archivist and hasattr(archivist, "archive_event"):
                 closed_event = await blackboard.get_event(event_id)
@@ -1863,46 +1880,11 @@ async def _read_headhunter_snapshot_safe(blackboard: BlackboardState | None, pla
         return None
 
 
-async def _require_headhunter_operator(request: Request, action: str, repo_candidates: list[tuple[str, str]] | None = None) -> PrincipalContext:
-    from .. import auth
-
-    auth_enabled = auth.is_auth_enabled()
-    user = auth.get_user_from_request(request)
-    if not auth_enabled:
-        return PrincipalContext.from_user(user, resolution="stateless", is_platform_admin=True)
-    if not user or not getattr(user, "email", None):
-        logger.warning("[Audit] Denied Headhunter operator %s: unauthenticated", action)
-        raise HTTPException(status_code=401, detail="Authentication required")
-    bg, enforced = has_stateless_approver(user), is_onboarding_enforced()
-    if not is_iam_enabled() and bg:
-        logger.info("[Audit] Allowed Headhunter operator %s for %s (stateless)", action, user.email)
-        return PrincipalContext.from_user(user, resolution="stateless")
-    if enforced or is_iam_enabled():
-        principal = await resolve_principal_from_user(user)
-        if getattr(principal, "is_platform_admin", False) is True or (getattr(principal, "iam_degraded", False) is True and bg):
-            if enforced:
-                assert_onboarded(principal, stateless_break_glass=bg)
-            logger.info("[Audit] Allowed Headhunter operator %s for %s (%s)", action, user.email, "stateless" if bg else "platform_admin")
-            return principal
-        if repo_candidates and is_iam_enabled():
-            if enforced: assert_onboarded(principal, stateless_break_glass=bg)
-            await check_bound_item_mutate_or_403(principal, repo_candidates, min_team_role="maintainer", allow_stateless_approver=True)
-            logger.info("[Audit] Allowed Headhunter operator %s for %s (team_maintainer)", action, user.email)
-            return principal
-        if getattr(principal, "iam_degraded", False) is True:
-            raise HTTPException(status_code=503, detail="iam_unavailable")
-    logger.warning(
-        "[Audit] Denied Headhunter operator %s for %s (roles=%s)",
-        action, user.email, user.roles,
-    )
-    raise HTTPException(status_code=403, detail="Forbidden: Headhunter operator group membership required")
-
-
 async def _hh_poll_dep(request: Request) -> PrincipalContext:
     return await _require_headhunter_operator(request, "poll")
 
 
-async def _hh_breaker_dep(request: Request, platform: Literal["gitlab", "github"]) -> PrincipalContext:
+async def _hh_breaker_dep(request: Request, platform: Literal["gitlab", "github", "jira"]) -> PrincipalContext:
     return await _require_headhunter_operator(request, f"breaker_reset:{platform}")
 
 
@@ -1927,45 +1909,6 @@ async def _hh_item_dep(request: Request, action: Literal["promote", "dismiss", "
             elif plat == "gitlab": candidates = _hh_repo_candidates(plat, project_id=raw.get("project_id")) if raw.get("project_id") is not None else _hh_repo_candidates(plat, owner=raw.get("owner"), repo=raw.get("repo"), path=raw.get("project_path"))
     except Exception: pass
     return await _require_headhunter_operator(request, label, repo_candidates=candidates)
-
-
-async def _resolve_di(request: Request | None, dep_fn):
-    if request is not None and hasattr(request, "app"):
-        override = getattr(request.app, "dependency_overrides", {}).get(dep_fn)
-        if override is not None:
-            val = override()
-            return await val if inspect.isawaitable(val) else val
-    return await dep_fn()
-
-
-async def _get_headhunter_or_503(request: Request | None = None):
-    try:
-        brain = await _resolve_di(request, get_brain)
-    except RuntimeError:
-        raise HTTPException(status_code=503, detail="Brain not initialized")
-    hh = brain.agents.get("_headhunter") if brain else None
-    if hh is None:
-        raise HTTPException(status_code=503, detail="Headhunter not initialized")
-    return hh
-
-
-async def _acquire_hh_poll_lock(hh: Any) -> tuple[bool, asyncio.Lock | None]:
-    lock = getattr(hh, "_poll_lock", None)
-    if lock is None:
-        return True, None
-    try:
-        await asyncio.wait_for(lock.acquire(), timeout=5.0)
-    except asyncio.TimeoutError:
-        return False, None
-    return True, lock
-
-
-def _busy_lock_response() -> JSONResponse:
-    return JSONResponse(
-        status_code=409,
-        content={"detail": "Headhunter poll cycle is currently busy; retry shortly."},
-        headers={"Retry-After": "5"},
-    )
 
 
 def _match_snapshot_item(snap: object, req: HeadhunterItemActionRequest) -> tuple[Any, dict] | None:
@@ -2174,19 +2117,25 @@ async def headhunter_platform_status(_caller: PrincipalContext = Depends(require
     except RuntimeError:
         pass
 
+    from ..agents.headhunter_jira import is_jira_configured
+
+    jira_env_enabled = is_jira_configured()
+
     env_enabled = {
         "gitlab": os.getenv("HEADHUNTER_ENABLED", "false").lower() == "true",
         "github": os.getenv("HEADHUNTER_GITHUB_ENABLED", "false").lower() == "true",
+        "jira": jira_env_enabled,
     }
 
     platforms: dict[str, dict[str, Any]] = {}
-    for plat in ("gitlab", "github"):
+    for plat in ("gitlab", "github", "jira"):
         snap = await _read_headhunter_snapshot_safe(blackboard, plat)
         live_cb = getattr(hh, "_breakers", {}).get(plat) if hh is not None else None
         if snap is not None:
             enabled = bool(_snap_attr(snap, "enabled", env_enabled[plat]))
             pending_count = _safe_int_val(_snap_attr(snap, "pending_count", 0)) or 0
-            queued_count = _safe_int_val(_snap_attr(snap, "queued_count", 0)) or 0
+            # JiraPlatformSnapshot omits VCS queued_count (locked by test_headhunter.py).
+            queued_count = 0 if plat == "jira" else (_safe_int_val(_snap_attr(snap, "queued_count", 0)) or 0)
             last_poll_at = _snap_attr(snap, "last_poll_at", None)
             partial_error = _redact_hh_error(_snap_attr(snap, "partial_error", None))
             raw_brk = _snap_attr(snap, "breaker", None)
@@ -2250,7 +2199,7 @@ async def trigger_headhunter_poll(request: Request):
 
 @router.post("/headhunter/breaker/{platform}/reset", dependencies=[Depends(_hh_breaker_dep)])
 async def reset_headhunter_breaker(
-    platform: Literal["gitlab", "github"],
+    platform: Literal["gitlab", "github", "jira"],
     request: Request,
 ):
     """Manually reset a platform circuit breaker to closed and wake the poll loop."""
@@ -2314,9 +2263,7 @@ async def headhunter_item_action(
         return _busy_lock_response()
     debounce_key = (action, req.platform, req.item_number)
     try:
-        now = time.monotonic()
-        last_ts = _hh_last_item_action_ts.get(debounce_key)
-        if last_ts is not None and (now - last_ts) < _HH_OPERATOR_DEBOUNCE_S:
+        if is_debounced(_hh_last_item_action_ts, debounce_key, window_s=_HH_OPERATOR_DEBOUNCE_S):
             return JSONResponse(
                 status_code=202 if action == "promote" else 200,
                 content={"ok": False, "debounced": True, "action": action, "platform": req.platform},
@@ -2335,7 +2282,7 @@ async def headhunter_item_action(
         logger.warning("Headhunter %s Redis mutation failed (%s)", action, type(exc).__name__)
         raise HTTPException(status_code=503, detail="Blackboard state temporarily unavailable")
 
-    _hh_last_item_action_ts[debounce_key] = time.monotonic()
+    check_and_record_debounce(_hh_last_item_action_ts, debounce_key, window_s=_HH_OPERATOR_DEBOUNCE_S)
     if action == "promote":
         return JSONResponse(status_code=202, content=result)
     return result
