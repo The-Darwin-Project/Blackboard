@@ -1,13 +1,12 @@
 // BlackBoard/ui/src/components/ui/Modal.tsx
 // @ai-rules:
 // 1. [Constraint]: <= 100L; portal dialog using shared LIFO overlayStack, focus trap, and backdrop drag-safe close.
-// 2. [Pattern]: OverlayDepthContext orders nested modals regardless of bottom-up effect order.
-import { createContext, useContext, useEffect, useId, useLayoutEffect, useRef, type ReactNode, type RefObject } from 'react';
+// 2. [Pattern]: OverlayDepthContext orders nested modals and z-index above FloatingWindow/MarkdownViewer.
+import { useContext, useEffect, useId, useLayoutEffect, useRef, type ReactNode, type RefObject } from 'react';
 import { createPortal } from 'react-dom';
 import { X } from 'lucide-react';
-import { getFocusableElements, getTopOverlayDepth, pushOverlayEscape } from './overlayStack';
+import { OverlayDepthContext, getFocusableElements, isTopOverlay, pushOverlayEscape } from '../../utils/overlayStack';
 
-const OverlayDepthContext = createContext(0);
 type ModalLabel = { title: string; ariaLabel?: string } | { title?: string; ariaLabel: string };
 export type ModalProps = ModalLabel & {
   open: boolean;
@@ -30,21 +29,19 @@ export default function Modal({
   const panelRef = useRef<HTMLDivElement>(null);
   const triggerRef = useRef<HTMLElement | null>(null);
   const mouseDownOnBackdropRef = useRef(false);
-  const onCloseRef = useRef(onClose);
-  const closeDisabledRef = useRef(closeDisabled);
-  const initialFocusRefHolder = useRef(initialFocusRef);
+  const onCloseRef = useRef(onClose), closeDisabledRef = useRef(closeDisabled), initialFocusRefHolder = useRef(initialFocusRef);
 
-  useLayoutEffect(() => {
-    onCloseRef.current = onClose; closeDisabledRef.current = closeDisabled; initialFocusRefHolder.current = initialFocusRef;
-  });
+  useLayoutEffect(() => { onCloseRef.current = onClose; closeDisabledRef.current = closeDisabled; initialFocusRefHolder.current = initialFocusRef; });
   useEffect(() => {
     if (!open) return;
-    triggerRef.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     const panel = panelRef.current;
-    const popEscape = pushOverlayEscape(() => { if (!closeDisabledRef.current) onCloseRef.current(); }, depth);
-    if (panel && depth >= getTopOverlayDepth()) (initialFocusRefHolder.current?.current ?? getFocusableElements(panel)[0] ?? panel).focus();
+    const activeBefore = document.activeElement;
+    if (activeBefore instanceof HTMLElement && !panel?.contains(activeBefore)) triggerRef.current = activeBefore;
+    else if (!panel?.contains(activeBefore)) triggerRef.current = null;
+    const popEscape = pushOverlayEscape(() => { if (!closeDisabledRef.current) onCloseRef.current(); }, depth + 0.5);
+    if (panel && isTopOverlay(popEscape.token)) (initialFocusRefHolder.current?.current ?? getFocusableElements(panel)[0] ?? panel).focus();
     const onTab = (e: KeyboardEvent) => {
-      if (e.key !== 'Tab' || !panelRef.current || depth < getTopOverlayDepth()) return;
+      if (e.key !== 'Tab' || !panelRef.current || !isTopOverlay(popEscape.token)) return;
       const nodes = getFocusableElements(panelRef.current);
       if (nodes.length === 0) { e.preventDefault(); panelRef.current.focus(); return; }
       const [first, last, active] = [nodes[0], nodes[nodes.length - 1], document.activeElement];
@@ -55,8 +52,7 @@ export default function Modal({
     return () => {
       popEscape();
       window.removeEventListener('keydown', onTab, true);
-      const prev = triggerRef.current;
-      const active = document.activeElement;
+      const prev = triggerRef.current, active = document.activeElement;
       if (prev?.isConnected && !(prev as HTMLButtonElement).disabled && (!active || active === document.body || panel?.contains(active))) prev.focus();
     };
   }, [open, depth]);
@@ -66,7 +62,8 @@ export default function Modal({
   return createPortal(
     <OverlayDepthContext.Provider value={depth + 1}>
       <div
-        className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4"
+        className="fixed inset-0 flex items-center justify-center bg-black/60 p-4"
+        style={{ zIndex: 1100 + depth * 20 }}
         onMouseDown={(e) => { mouseDownOnBackdropRef.current = e.target === e.currentTarget; }}
         onClick={(e) => {
           if (mouseDownOnBackdropRef.current && e.target === e.currentTarget && !closeDisabledRef.current) onCloseRef.current();

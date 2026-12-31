@@ -16,13 +16,14 @@ MembershipSource = Literal["idp", "manual", "join_request", "bootstrap", "task_t
 AdminSource = Literal["manual", "idp", "bootstrap"]
 ResolutionMode = Literal["l1", "db", "degraded", "stateless", "task_token"]
 WorkspaceScope = Literal["private", "team", "global"]
-ResourceType = Literal["service", "gitlab_repo", "github_repo", "kargo_project", "argocd_app", "ci_job", "jira_project"]
+ResourceType = Literal["service", "gitlab_repo", "github_repo", "kargo_project", "argocd_app", "argocd_instance", "ci_job", "jira_project"]
 
 ROLE_RANK: dict[str, int] = {"viewer": 1, "member": 2, "maintainer": 3, "team_admin": 4}
 VALID_TEAM_ROLES: frozenset[str] = frozenset(ROLE_RANK)
 VALID_RESOURCE_TYPES: frozenset[str] = frozenset({
-    "service", "gitlab_repo", "github_repo", "kargo_project", "argocd_app", "ci_job", "jira_project",
+    "service", "gitlab_repo", "github_repo", "kargo_project", "argocd_app", "argocd_instance", "ci_job", "jira_project",
 })
+PRIMARY_ARGOCD_SLUG: str = "openshift-gitops"
 
 
 def normalize_email(email: str | None) -> str | None:

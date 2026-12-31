@@ -2,10 +2,10 @@
 // @ai-rules:
 // 1. [Pattern]: Background image imported via Vite asset pipeline (content-hashed filename).
 // 2. [Pattern]: Disclaimer default in component. Override via config.auth.loginDisclaimer if non-empty.
-// 3. [Pattern]: Login button hidden -- revealed on hover over "PROJECT DARWIN" title zone.
+// 3. [Pattern]: Login button revealed on hover, keyboard focus (:focus-within), and touch (@media (hover: none)).
 // 4. [Gotcha]: Vite import resolves to a URL string — the browser still fetches from the server.
 //    Cache API stores the blob on first load so the image survives pod restarts.
-// 5. [Pattern]: useCachedImage hook: Cache API first → network fallback → Vite URL fallback.
+// 5. [Pattern]: useCachedImage hook: Cache API first → network fallback → Vite URL fallback; revokes blob URLs on cleanup.
 import { useState, useEffect } from 'react';
 import { useAuth } from '../contexts/AuthContext';
 import bgImage from '../assets/projectDarwin.webp';
@@ -13,34 +13,46 @@ import bgImage from '../assets/projectDarwin.webp';
 const BG_CACHE = 'darwin-login-bg';
 
 function useCachedImage(url: string): string {
-  const [src, setSrc] = useState(url);
+  const [cachedState, setCachedState] = useState<{ sourceUrl: string; blobUrl: string } | null>(null);
 
   useEffect(() => {
     if (!('caches' in window)) return;
     let revoked = false;
+    let objectUrl: string | null = null;
+    const controller = new AbortController();
+
+    const applyResponse = async (resp: Response) => {
+      const blob = await resp.blob();
+      const next = URL.createObjectURL(blob);
+      if (revoked) { URL.revokeObjectURL(next); return; }
+      objectUrl = next;
+      setCachedState({ sourceUrl: url, blobUrl: next });
+    };
 
     (async () => {
       try {
         const cache = await caches.open(BG_CACHE);
         const cached = await cache.match(url);
-        if (cached) {
-          const blob = await cached.blob();
-          if (!revoked) setSrc(URL.createObjectURL(blob));
-          return;
-        }
-        const resp = await fetch(url);
+        if (cached) { await applyResponse(cached); return; }
+        const resp = await fetch(url, { signal: controller.signal });
         if (resp.ok) {
           await cache.put(url, resp.clone());
-          const blob = await resp.blob();
-          if (!revoked) setSrc(URL.createObjectURL(blob));
+          await applyResponse(resp);
         }
-      } catch { /* Cache API unavailable or fetch failed — use Vite URL */ }
+      } catch { /* Cache API unavailable, aborted, or fetch failed — use Vite URL */ }
     })();
 
-    return () => { revoked = true; };
+    return () => {
+      revoked = true;
+      controller.abort();
+      if (objectUrl) {
+        URL.revokeObjectURL(objectUrl);
+        objectUrl = null;
+      }
+    };
   }, [url]);
 
-  return src;
+  return cachedState && cachedState.sourceUrl === url ? cachedState.blobUrl : url;
 }
 
 const DEFAULT_DISCLAIMER =
@@ -54,9 +66,8 @@ const LoginPage = () => {
   const cachedBg = useCachedImage(bgImage);
 
   return (
-    <div style={{
+    <div className="bg-bg-void" style={{
       position: 'fixed', inset: 0,
-      backgroundColor: '#030712',
     }}>
       <img
         src={cachedBg}
@@ -289,7 +300,8 @@ const LoginPage = () => {
           margin-bottom: -1px;
           z-index: 1;
         }
-        .title-zone:hover .title-glow-hint {
+        .title-zone:hover .title-glow-hint,
+        .title-zone:focus-within .title-glow-hint {
           opacity: 0 !important;
           animation: none;
         }
@@ -335,11 +347,36 @@ const LoginPage = () => {
           background: rgba(56, 189, 248, 0.8);
           box-shadow: 0 0 12px 2px rgba(56, 189, 248, 0.5);
         }
-        .login-btn-visible {
+        .login-btn-visible,
+        .title-zone:focus-within .login-btn,
+        .login-btn:focus-visible {
           opacity: 1;
           pointer-events: auto;
           margin-top: -2px;
           animation: btn-reveal 0.35s ease-out, btn-glow 3s ease-in-out 0.35s infinite;
+        }
+        @media (hover: none) {
+          .title-glow-hint {
+            opacity: 0 !important;
+            animation: none;
+          }
+          .login-btn {
+            opacity: 1;
+            pointer-events: auto;
+            margin-top: -2px;
+          }
+        }
+        @media (prefers-reduced-motion: reduce) {
+          .energy-particle,
+          .swirl,
+          .title-glow-hint,
+          .login-btn,
+          .login-btn-visible,
+          .title-zone:focus-within .login-btn,
+          .login-btn:focus-visible {
+            animation: none !important;
+            transition: none !important;
+          }
         }
         .login-btn:hover {
           background: linear-gradient(180deg, rgba(56, 189, 248, 0.3) 0%, rgba(30, 58, 138, 0.8) 100%);

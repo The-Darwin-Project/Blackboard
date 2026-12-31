@@ -25,7 +25,7 @@ export interface ConfirmDialogProps {
 const CONFIRM_TONE: Record<NonNullable<ConfirmDialogProps['tone']>, string> = {
   danger: 'bg-rose-950/60 border-rose-600/50 text-rose-200 hover:bg-rose-900/70',
   warning: 'bg-amber-950/60 border-amber-600/50 text-amber-200 hover:bg-amber-900/70',
-  default: 'bg-accent/20 border-accent/40 text-accent hover:bg-accent/30',
+  default: 'bg-accent/20 border-accent/40 text-accent-text hover:bg-accent/30',
 };
 
 function ConfirmDialogBody({
@@ -39,6 +39,7 @@ function ConfirmDialogBody({
 
   const handleSubmit = (e: FormEvent) => {
     e.preventDefault();
+    e.stopPropagation();
     if (busy) return;
     const trimmed = value.trim();
     if (hasPrompt && promptRequired && !trimmed) return;

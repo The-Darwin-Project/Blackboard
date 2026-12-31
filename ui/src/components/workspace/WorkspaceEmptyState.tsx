@@ -4,7 +4,7 @@
 // 2. [Pattern]: Preserve exact 2-arg createChatEvent(text, 'general') arity when attachments are empty.
 /**
  * Cold-boot empty state for Agent Workspace when no session is selected.
- * Offers starter chips and dispatches new sessions via POST /chat/ (createChatEvent).
+ * Offers subtle starter chips and dispatches new sessions via POST /chat/ (createChatEvent).
  */
 import { useState, useRef, useEffect } from 'react';
 import { Bot } from 'lucide-react';
@@ -69,13 +69,13 @@ export default function WorkspaceEmptyState({ onSelectEvent }: WorkspaceEmptySta
   };
 
   return (
-    <div className="flex-1 flex flex-col items-center justify-center p-6 text-center max-w-2xl mx-auto h-full">
-      <div className="w-14 h-14 rounded-2xl bg-accent/15 border border-accent/30 flex items-center justify-center mb-4 text-accent shadow-lg shadow-accent/5">
-        <Bot size={32} />
+    <div className="flex-1 flex flex-col items-center justify-center px-6 py-8 text-center max-w-3xl mx-auto w-full h-full">
+      <div className="w-12 h-12 rounded-2xl bg-accent/15 border border-accent/25 flex items-center justify-center mb-4 text-accent shadow-lg shadow-accent/10">
+        <Bot size={26} />
       </div>
-      <h1 className="text-xl font-semibold text-text-primary mb-2">How can I help you today?</h1>
+      <h1 className="text-2xl font-semibold text-text-primary tracking-tight mb-2">How can I help you today?</h1>
       <p className="text-sm text-text-muted mb-6 max-w-md">
-        Select a common workflow below or type an objective to coordinate the swarm.
+        Pick a workflow or describe your objective to coordinate the swarm.
       </p>
       <WorkspaceStarterChips onSelectPrompt={setPrompt} disabled={isSubmitting} />
       <WorkspacePromptForm
@@ -92,7 +92,7 @@ export default function WorkspaceEmptyState({ onSelectEvent }: WorkspaceEmptySta
         onPaste={(e) => void handlePaste(e)}
         dragHandlers={dragHandlers}
       />
-      {error && <div className="mt-3 text-xs text-rose-400 bg-rose-950/40 px-3 py-1.5 rounded border border-rose-800/40">{error}</div>}
+      {error && <div role="alert" className="mt-3 text-xs text-rose-300 bg-rose-950/50 px-3 py-1.5 rounded-lg border border-rose-500/40">{error}</div>}
     </div>
   );
 }

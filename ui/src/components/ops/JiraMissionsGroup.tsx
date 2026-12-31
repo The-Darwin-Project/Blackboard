@@ -90,12 +90,16 @@ export default function JiraMissionsGroup({
 
   const pollData = triggerHhPoll.data;
   const breakerData = resetHhBreaker.data;
-  useEffect(() => {
+  const [prevPollData, setPrevPollData] = useState<typeof pollData>(undefined);
+  const [prevBreakerData, setPrevBreakerData] = useState<typeof breakerData>(undefined);
+  if (pollData !== prevPollData) {
+    setPrevPollData(pollData);
     if (pollData?.debounced) setDebouncedNotice('Poll request debounced — try again shortly.');
-  }, [pollData]);
-  useEffect(() => {
+  }
+  if (breakerData !== prevBreakerData) {
+    setPrevBreakerData(breakerData);
     if (breakerData?.debounced) setDebouncedNotice('Breaker reset debounced — try again shortly.');
-  }, [breakerData]);
+  }
 
   useEffect(() => {
     if (!debouncedNotice) return;

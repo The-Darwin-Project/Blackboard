@@ -6,17 +6,21 @@
 // 4. [Constraint]: closeEvent via REST, not WS -- ensures request completes even if WS is flaky.
 // 5. [Pattern]: TurnBubble and MarkdownViewer extracted to own files (transparency compliance refactor).
 // 6. [Constraint]: Feed edge fade uses the .fade-edges-y class (index.css), never an inline full-width maskImage: that would fade the scrollbar thumb.
-import { useState, useEffect, useRef, useCallback, useMemo } from 'react';
+// 7. [Pattern]: embedded={true} hides the 2-row sticky header (ConversationEventHeader), centers turns in max-w-3xl, and docks a pending-decision banner above the floating composer.
+import { lazy, Suspense, useState, useEffect, useLayoutEffect, useRef, useCallback, useMemo } from 'react';
 import { useEventDocument, useQueueInvalidation } from '../hooks/useQueue';
 import { useWSMessage } from '../contexts/WebSocketContext';
+import { useWorkspaceScope } from '../contexts/WorkspaceScopeContext';
 import { closeEvent, dispatchOpsError, enforceCasualDomain, getEventReport } from '../api/client';
 import { nonEmptyStr } from '../utils/eventFormat';
-import { parseHttpUrl, safeHttpUrl, safeOpen } from '../utils/safeOpen';
+import { parseHttpUrl } from '../utils/safeOpen';
 import type { ApprovalBinding, ConversationTurn, EventEvidence } from '../api/types';
-import TurnBubble, { StatusBadge } from './TurnBubble';
-import MarkdownViewer from './MarkdownViewer';
-import SourceIcon from './SourceIcon';
-import { DOMAIN_COLORS, SEVERITY_COLORS, PHASE_COLORS } from '../constants/colors';
+import TurnBubble from './TurnBubble';
+import ConversationEventHeader from './ConversationEventHeader';
+import ConfirmDialog from './ui/ConfirmDialog';
+import ErrorBoundary from './ErrorBoundary';
+
+const MarkdownViewer = lazy(() => import('./MarkdownViewer'));
 
 function _escHtml(s: string): string {
   return s
@@ -101,12 +105,13 @@ function eventToMarkdown(event: { id: string; title?: string | null; source: str
 
 interface ConversationFeedProps {
   eventId: string;
+  embedded?: boolean;
   onInvalidateActive: () => void;
   onClose?: () => void;
   onOpenContentTile?: (title: string, content: string) => void;
 }
 
-export function ConversationFeed({ eventId, onInvalidateActive, onClose, onOpenContentTile }: ConversationFeedProps) {
+export function ConversationFeed({ eventId, embedded = false, onInvalidateActive, onClose, onOpenContentTile }: ConversationFeedProps) {
   const [brainThinking, setBrainThinking] = useState<{ eventId: string; text: string; isThought: boolean } | null>(null);
   const [attachments, setAttachments] = useState<Array<{ eventId: string; filename: string; content: string }>>([]);
   const [recallHits, setRecallHits] = useState<Set<string>>(new Set());
@@ -115,10 +120,28 @@ export function ConversationFeed({ eventId, onInvalidateActive, onClose, onOpenC
   const [turnViewer, setTurnViewer] = useState<{ content: string; filename: string } | null>(null);
   const [userScrolled, setUserScrolled] = useState(false);
   const [enforcingCasual, setEnforcingCasual] = useState(false);
+  const [closing, setClosing] = useState(false);
+  const [reportLoading, setReportLoading] = useState(false);
+  const [confirmAction, setConfirmAction] = useState<'close' | 'enforce_casual' | null>(null);
   const feedRef = useRef<HTMLDivElement>(null);
+  const mountedRef = useRef(true);
+  const eventIdRef = useRef(eventId);
+  const closingRef = useRef(false);
+  const enforcingRef = useRef(false);
+  const reportInFlightRef = useRef(false);
 
+  const { isReadOnlyGlobal } = useWorkspaceScope();
   const { data: selectedEvent, isError: eventError } = useEventDocument(eventId);
   const { invalidateActive, invalidateEvent, optimisticUpdateTurnStatus } = useQueueInvalidation();
+
+  useLayoutEffect(() => {
+    eventIdRef.current = eventId;
+  }, [eventId]);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => { mountedRef.current = false; };
+  }, []);
 
   const fallbackBinding = useMemo<ApprovalBinding | null>(() => {
     if (!selectedEvent) return null;
@@ -229,14 +252,14 @@ export function ConversationFeed({ eventId, onInvalidateActive, onClose, onOpenC
 
   if (eventError) {
     return (
-      <div style={{ flex: 1, display: 'flex', alignItems: 'center', justifyContent: 'center', color: '#ef4444', fontSize: 13 }}>
+      <div role="alert" className="flex-1 flex items-center justify-center text-rose-400 text-[13px]">
         Failed to load event conversation.
       </div>
     );
   }
   if (!selectedEvent) {
     return (
-      <div style={{ flex: 1, display: 'flex', alignItems: 'center', justifyContent: 'center', color: '#64748b', fontSize: 13 }}>
+      <div className="flex-1 flex items-center justify-center text-text-muted text-[13px]">
         Loading event...
       </div>
     );
@@ -248,185 +271,218 @@ export function ConversationFeed({ eventId, onInvalidateActive, onClose, onOpenC
     onInvalidateActive();
   };
 
+  const handleConfirmClose = () => {
+    if (isReadOnlyGlobal || closingRef.current) return;
+    const reqEventId = selectedEvent.id;
+    closingRef.current = true;
+    setClosing(true);
+    closeEvent(reqEventId)
+      .then(() => {
+        if (!mountedRef.current || eventIdRef.current !== reqEventId) return;
+        setConfirmAction(null);
+        handleStatusChange();
+      })
+      .catch((err: unknown) => {
+        if (!mountedRef.current || eventIdRef.current !== reqEventId) return;
+        setConfirmAction(null);
+        dispatchOpsError(err, reqEventId);
+      })
+      .finally(() => {
+        closingRef.current = false;
+        if (mountedRef.current) setClosing(false);
+      });
+  };
+
+  const handleConfirmEnforceCasual = () => {
+    if (isReadOnlyGlobal || enforcingRef.current) return;
+    const reqEventId = selectedEvent.id;
+    enforcingRef.current = true;
+    setEnforcingCasual(true);
+    enforceCasualDomain(reqEventId)
+      .then(() => {
+        if (!mountedRef.current || eventIdRef.current !== reqEventId) return;
+        setConfirmAction(null);
+        handleStatusChange();
+      })
+      .catch((err: unknown) => {
+        if (!mountedRef.current || eventIdRef.current !== reqEventId) return;
+        setConfirmAction(null);
+        dispatchOpsError(err, reqEventId);
+      })
+      .finally(() => {
+        enforcingRef.current = false;
+        if (mountedRef.current) setEnforcingCasual(false);
+      });
+  };
+
+  const handleReport = async () => {
+    if (reportInFlightRef.current) return;
+    const reqEventId = selectedEvent.id;
+    reportInFlightRef.current = true;
+    setReportLoading(true);
+    try {
+      let md: string;
+      try { const data = await getEventReport(reqEventId); md = data.markdown; }
+      catch { md = eventToMarkdown(selectedEvent); }
+      if (!mountedRef.current || eventIdRef.current !== reqEventId) return;
+      if (onOpenContentTile) {
+        onOpenContentTile(`Report: ${reqEventId.slice(0, 12)}`, md);
+      } else {
+        setReportContent(md);
+        setReportOpen(true);
+      }
+    } finally {
+      reportInFlightRef.current = false;
+      if (mountedRef.current) setReportLoading(false);
+    }
+  };
+
+  const scrollToPendingApproval = () => {
+    feedRef.current?.querySelector('[data-pending-approval="true"]')?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+  };
+
+  const feedItems = (
+    <>
+      {selectedEvent.conversation.map((turn: ConversationTurn, i: number) => {
+        const turnAttachment = (turn.actor === 'brain' && turn.action === 'route')
+          ? attachments.find((a) => a.eventId === eventId)
+          : null;
+        const prevTurn = i > 0 ? selectedEvent.conversation[i - 1] : null;
+        const hasRecallContext = (
+          (prevTurn?.action === 'reflex' && prevTurn?.actor === 'system') ||
+          (turn.actor === 'brain' && (turn.action === 'response' || turn.action === 'route') && recallHits.has(eventId))
+        );
+        return (
+          <TurnBubble key={i} turn={turn} eventId={selectedEvent.id} attachment={turnAttachment} recallApplied={hasRecallContext} approvalBinding={turn.pendingApproval ? fallbackBinding : undefined} onStatusChange={handleStatusChange} onViewReport={(content, filename) => {
+            if (onOpenContentTile) {
+              onOpenContentTile(filename, content);
+            } else {
+              setTurnViewer({ content, filename });
+            }
+          }} />
+        );
+      })}
+      {brainThinking && brainThinking.eventId === eventId && (
+        <div className="px-3.5 py-2.5 my-1.5 border-l-[3px] border-violet-500 bg-violet-500/5 rounded-md text-[13px] text-text-secondary">
+          <span className="inline-flex items-center gap-1.5">
+            <span className="friday-thinking-dots" />
+            <span className="text-violet-400 font-semibold text-xs">FRIDAY is thinking</span>
+          </span>
+          {brainThinking.text && (
+            <p className="mt-1.5 mb-0 whitespace-pre-wrap italic opacity-75">{brainThinking.text}</p>
+          )}
+        </div>
+      )}
+    </>
+  );
+
+  const renderLazyViewer = (filename: string, content: string, onCloseViewer: () => void) => (
+    <ErrorBoundary
+      fallback={
+        <div role="alert" className="fixed inset-0 z-[1100] flex items-center justify-center bg-black/60 p-4">
+          <div className="rounded-lg border border-rose-500/40 bg-bg-secondary p-4 text-xs text-rose-200 flex items-center gap-3">
+            <span>Failed to load viewer. Try refreshing the page.</span>
+            <button type="button" onClick={onCloseViewer} className="rounded border border-border bg-bg-tertiary px-2.5 py-1 text-text-primary cursor-pointer">Close</button>
+          </div>
+        </div>
+      }
+    >
+      <Suspense fallback={null}>
+        <MarkdownViewer filename={filename} content={content} onClose={onCloseViewer} />
+      </Suspense>
+    </ErrorBoundary>
+  );
+
   return (
-    <div style={{ display: 'flex', flexDirection: 'column', flex: 1, minHeight: 0, overflow: 'hidden' }}>
-      {/* Sticky event header -- two rows */}
-      <div style={{ padding: '8px 12px', borderBottom: '1px solid #333', background: '#1e293b', flexShrink: 0 }}>
-        {/* Row 1: identity */}
-        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 6 }}>
-          <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
-            {onClose && (
-              <button onClick={onClose}
-                style={{ background: 'none', border: 'none', color: '#94a3b8', cursor: 'pointer', padding: '2px 4px', fontSize: 16, lineHeight: 1, display: 'flex', alignItems: 'center' }}
-                title="Back to Activity">←</button>
-            )}
-            {(() => {
-              const ev = selectedEvent.event?.evidence as EventEvidence | undefined;
-              const jiraKey = nonEmptyStr(ev?.jira_context?.issue_key);
-              const safeJiraUrl = safeHttpUrl(ev?.jira_context?.issue_url);
-              const heading = selectedEvent.title || jiraKey || selectedEvent.service;
-              const showJiraLink = selectedEvent.subject_type === 'jira' && Boolean(jiraKey) && Boolean(safeJiraUrl);
-              return showJiraLink && heading === jiraKey ? (
-                <button
-                  type="button"
-                  onClick={() => safeOpen(safeJiraUrl)}
-                  style={{ background: 'none', border: 'none', padding: 0, cursor: 'pointer', fontSize: 13, color: '#60a5fa', fontWeight: 600, fontFamily: 'monospace' }}
-                  title="Open in Jira"
-                >
-                  {heading}
-                </button>
-              ) : (
-                <>
-                  <span style={{ fontSize: 13, color: '#e2e8f0', fontWeight: 600 }}>{heading}</span>
-                  {showJiraLink && (
-                    <button
-                      type="button"
-                      onClick={() => safeOpen(safeJiraUrl)}
-                      style={{ background: 'none', border: 'none', padding: 0, cursor: 'pointer', fontSize: 11, color: '#60a5fa', fontFamily: 'monospace' }}
-                      title="Open in Jira"
-                    >
-                      {jiraKey}
-                    </button>
-                  )}
-                </>
-              );
-            })()}
-            <StatusBadge status={selectedEvent.status} />
-            <span style={{ fontSize: 11, color: '#64748b', fontFamily: 'monospace' }}>{selectedEvent.id}</span>
-            {selectedEvent.event?.evidence?.triggered_by && (
-              <span style={{ fontSize: 11, color: '#93c5fd', fontWeight: 500 }}>{selectedEvent.event.evidence.triggered_by}</span>
-            )}
-          </div>
-          <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
-            <SourceIcon source={selectedEvent.source} subjectType={selectedEvent.subject_type} evidence={selectedEvent.event?.evidence as unknown as Record<string, unknown> | undefined} size={14} />
-            <span style={{ fontSize: 11, color: '#64748b' }}>{selectedEvent.source} | {selectedEvent.conversation.length} turns</span>
-          </div>
-        </div>
-        {/* Row 2: actions + metadata pills */}
-        <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
-          <button
-            onClick={async () => {
-              let md: string;
-              try { const data = await getEventReport(selectedEvent.id); md = data.markdown; }
-              catch { md = eventToMarkdown(selectedEvent); }
-              if (onOpenContentTile) {
-                onOpenContentTile(`Report: ${selectedEvent.id.slice(0, 12)}`, md);
-              } else {
-                setReportContent(md);
-                setReportOpen(true);
-              }
-            }}
-            style={{ background: '#1e3a5f', border: '1px solid #2563eb44', borderRadius: 4, color: '#93c5fd', fontSize: 12, padding: '3px 10px', cursor: 'pointer', fontWeight: 600 }}
-            title="View event report"
-          >Report</button>
-          {selectedEvent.status === 'waiting_approval' && (
-            <button
-              type="button"
-              onClick={() => document.querySelector('[data-pending-approval="true"]')?.scrollIntoView({ behavior: 'smooth', block: 'center' })}
-              style={{ background: '#1e3a8a', border: '1px solid #3b82f644', borderRadius: 4, color: '#93c5fd', fontSize: 12, padding: '3px 10px', cursor: 'pointer', fontWeight: 600 }}
-              title="Scroll to pending decision"
-            >Pending Decision ↑</button>
-          )}
-          {selectedEvent.status !== 'closed' && (
-            <button
-              onClick={() => {
-                if (window.confirm(`Force-close event ${selectedEvent.id}?\nThis will stop all Brain processing.`)) {
-                  closeEvent(selectedEvent.id)
-                    .then(() => handleStatusChange())
-                    .catch((err: unknown) => dispatchOpsError(err, selectedEvent.id));
-                }
-              }}
-              style={{ background: '#7f1d1d', border: '1px solid #dc262644', borderRadius: 4, color: '#fca5a5', fontSize: 12, padding: '3px 10px', cursor: 'pointer', fontWeight: 600 }}
-              title="Force close"
-            >Force Close</button>
-          )}
-          {['active', 'waiting_approval'].includes(selectedEvent.status) && selectedEvent.source && ['chat', 'slack'].includes(selectedEvent.source) && (
-            <button
-              disabled={enforcingCasual}
-              onClick={() => {
-                if (enforcingCasual) return;
-                if (window.confirm(`Enforce CASUAL domain on ${selectedEvent.id}?\nThis restricts FRIDAY to conversational tools only.`)) {
-                  setEnforcingCasual(true);
-                  enforceCasualDomain(selectedEvent.id)
-                    .then(() => handleStatusChange())
-                    .catch((err: unknown) => dispatchOpsError(err, selectedEvent.id))
-                    .finally(() => setEnforcingCasual(false));
-                }
-              }}
-              style={{ background: '#1e3a5f', border: '1px solid #3b82f644', borderRadius: 4, color: '#93c5fd', fontSize: 12, padding: '3px 10px', cursor: enforcingCasual ? 'default' : 'pointer', fontWeight: 600, opacity: enforcingCasual ? 0.6 : 1 }}
-              title="Force domain to CASUAL — restricts FRIDAY to conversational tools only"
-            >{enforcingCasual ? 'Enforcing…' : 'Enforce Casual'}</button>
-          )}
-          <div style={{ flex: 1 }} />
-          {(() => {
-            const ev = selectedEvent.event?.evidence;
-            if (!ev || typeof ev === 'string') return null;
-            const domain = ev.brain_domain || ev.domain || 'disorder';
-            const dc = Object.hasOwn(DOMAIN_COLORS, domain) ? DOMAIN_COLORS[domain as keyof typeof DOMAIN_COLORS] : DOMAIN_COLORS.disorder;
-            const severity = ev.brain_severity || ev.severity || 'info';
-            const sc = Object.hasOwn(SEVERITY_COLORS, severity) ? SEVERITY_COLORS[severity] : SEVERITY_COLORS.info;
-            const phase = selectedEvent.brain_phase || null;
-            const pc = phase ? (Object.hasOwn(PHASE_COLORS, phase) ? PHASE_COLORS[phase] : PHASE_COLORS.triage) : null;
-            return (
-              <>
-                <span style={{ fontSize: 11, padding: '2px 8px', borderRadius: 8, fontWeight: 600, background: dc.bg, color: dc.text, border: `1px solid ${dc.border}30` }}>{domain}</span>
-                <span style={{ fontSize: 11, padding: '2px 8px', borderRadius: 8, fontWeight: 600, background: sc.bg, color: sc.text }}>{severity}</span>
-                {pc && <span style={{ fontSize: 11, padding: '2px 8px', borderRadius: 8, fontWeight: 600, background: pc.bg, color: pc.text, border: `1px solid ${pc.border}30` }}>{pc.label}</span>}
-              </>
-            );
-          })()}
-        </div>
-      </div>
+    <div className="flex flex-col flex-1 min-h-0 overflow-hidden">
+      {!embedded && (
+        <ConversationEventHeader
+          event={selectedEvent}
+          isReadOnlyGlobal={isReadOnlyGlobal}
+          enforcingCasual={enforcingCasual}
+          reportLoading={reportLoading}
+          onClose={onClose}
+          onReport={() => void handleReport()}
+          onScrollToPending={scrollToPendingApproval}
+          onRequestClose={() => setConfirmAction('close')}
+          onRequestEnforceCasual={() => setConfirmAction('enforce_casual')}
+        />
+      )}
 
-      {reportOpen && <MarkdownViewer filename={`event-${selectedEvent.id}.md`} content={reportContent} onClose={() => setReportOpen(false)} />}
-      {turnViewer && <MarkdownViewer filename={turnViewer.filename} content={turnViewer.content} onClose={() => setTurnViewer(null)} />}
+      {!embedded && !isReadOnlyGlobal && (
+        <>
+          <ConfirmDialog
+            open={confirmAction === 'close'}
+            title="Force Close Event"
+            description={`Force-close event ${selectedEvent.id}? This will stop all Brain processing.`}
+            confirmLabel="Force Close"
+            tone="danger"
+            busy={closing}
+            onConfirm={handleConfirmClose}
+            onCancel={() => { if (!closing) setConfirmAction(null); }}
+          />
+          <ConfirmDialog
+            open={confirmAction === 'enforce_casual'}
+            title="Enforce Casual Domain"
+            description={`Enforce CASUAL domain on ${selectedEvent.id}? This restricts FRIDAY to conversational tools only.`}
+            confirmLabel="Enforce Casual"
+            tone="warning"
+            busy={enforcingCasual}
+            onConfirm={handleConfirmEnforceCasual}
+            onCancel={() => { if (!enforcingCasual) setConfirmAction(null); }}
+          />
+        </>
+      )}
 
-      <div style={{ flex: 1, minHeight: 0, position: 'relative' }}>
-        <div ref={feedRef} onScroll={handleFeedScroll} className={selectedEvent.conversation.length > 3 ? 'fade-edges-y' : undefined} style={{ position: 'absolute', inset: 0, overflow: 'auto', padding: 12 }}>
-          {selectedEvent.conversation.map((turn: ConversationTurn, i: number) => {
-            const turnAttachment = (turn.actor === 'brain' && turn.action === 'route')
-              ? attachments.find((a) => a.eventId === eventId)
-              : null;
-            const prevTurn = i > 0 ? selectedEvent.conversation[i - 1] : null;
-            const hasRecallContext = (
-              (prevTurn?.action === 'reflex' && prevTurn?.actor === 'system') ||
-              (turn.actor === 'brain' && (turn.action === 'response' || turn.action === 'route') && recallHits.has(eventId))
-            );
-            return (
-              <TurnBubble key={i} turn={turn} eventId={selectedEvent.id} attachment={turnAttachment} recallApplied={hasRecallContext} approvalBinding={turn.pendingApproval ? fallbackBinding : undefined} onStatusChange={handleStatusChange} onViewReport={(content, filename) => {
-                if (onOpenContentTile) {
-                  onOpenContentTile(filename, content);
-                } else {
-                  setTurnViewer({ content, filename });
-                }
-              }} />
-            );
-          })}
-          {brainThinking && brainThinking.eventId === eventId && (
-            <div style={{ padding: '10px 14px', margin: '6px 0', borderLeft: '3px solid #8b5cf6', background: '#7c3aed08', borderRadius: 6, fontSize: 13, color: '#94a3b8' }}>
-              <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
-                <span className="friday-thinking-dots" />
-                <span style={{ color: '#a78bfa', fontWeight: 600, fontSize: 12 }}>FRIDAY is thinking</span>
-              </span>
-              {brainThinking.text && (
-                <p style={{ margin: '6px 0 0', whiteSpace: 'pre-wrap', fontStyle: 'italic', opacity: 0.7 }}>{brainThinking.text}</p>
-              )}
+      {reportOpen && renderLazyViewer(`event-${selectedEvent.id}.md`, reportContent, () => setReportOpen(false))}
+      {turnViewer && renderLazyViewer(turnViewer.filename, turnViewer.content, () => setTurnViewer(null))}
+
+      <div className="flex-1 min-h-0 relative">
+        <div
+          ref={feedRef}
+          onScroll={handleFeedScroll}
+          className={`absolute inset-0 overflow-auto ${embedded ? 'py-4' : 'p-3'} ${selectedEvent.conversation.length > 3 ? 'fade-edges-y' : ''}`.trim()}
+        >
+          {embedded ? (
+            <div className="max-w-3xl mx-auto w-full px-4">
+              {feedItems}
             </div>
+          ) : (
+            feedItems
           )}
         </div>
         {userScrolled && (
-          <button onClick={scrollToBottom}
-            style={{
-              position: 'absolute', bottom: 12, left: '50%', transform: 'translateX(-50%)',
-              background: '#1e40af', color: '#93c5fd', border: '1px solid #3b82f633',
-              borderRadius: 20, padding: '4px 14px', fontSize: 11, fontWeight: 600,
-              cursor: 'pointer', display: 'flex', alignItems: 'center', gap: 4,
-              boxShadow: '0 4px 12px rgba(0,0,0,0.4)', zIndex: 5,
-            }}>
+          <button
+            type="button"
+            onClick={scrollToBottom}
+            className="absolute bottom-3 left-1/2 -translate-x-1/2 bg-accent-strong hover:bg-indigo-700 text-text-primary border border-accent/40 rounded-full px-3.5 py-1 text-[11px] font-semibold cursor-pointer flex items-center gap-1 shadow-lg z-[5] transition-colors"
+          >
             &#x25BC; Jump to latest
           </button>
         )}
       </div>
+
+      {embedded && selectedEvent.status === 'waiting_approval' && (
+        <div className="flex-shrink-0 max-w-3xl mx-auto w-full px-4 pb-2 pt-1">
+          <div
+            data-testid="docked-pending-decision"
+            className="rounded-xl border border-amber-500/30 bg-bg-secondary/95 shadow-xl px-4 py-2.5 flex items-center justify-between gap-3"
+          >
+            <div className="flex items-center gap-2 min-w-0">
+              <span className="w-2 h-2 rounded-full bg-amber-400 animate-pulse flex-shrink-0" />
+              <span className="text-xs font-semibold text-amber-300 truncate">Pending decision</span>
+              <span className="text-[11px] text-text-muted truncate hidden sm:inline">Select an option or write-in above</span>
+            </div>
+            <button
+              type="button"
+              onClick={scrollToPendingApproval}
+              className="flex-shrink-0 px-3 py-1 rounded-lg bg-amber-500/15 border border-amber-500/35 hover:bg-amber-500/25 text-amber-200 text-xs font-medium transition-colors cursor-pointer"
+            >
+              Jump to decision ↑
+            </button>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

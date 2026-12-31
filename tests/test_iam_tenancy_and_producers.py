@@ -103,11 +103,12 @@ class TestT1SchemaV3BindingResolverAndChannelConfig:
         from src.iam.repository import PostgresIAMRepository
         from src.iam.schema import ensure_iam_schema
         from src.iam.schema_v3 import apply_schema_v3
+        from src.iam.schema_v4 import apply_schema_v4
         dsn = _require_pg16(); conn = await asyncpg.connect(dsn)
         try:
-            await conn.execute("DROP TABLE IF EXISTS iam_audit_log, team_resource_bindings, assistance_requests, team_join_requests, team_memberships, workspaces, teams, users, iam_schema_version CASCADE")
+            await conn.execute("DROP TABLE IF EXISTS iam_audit_log, argocd_instance_seed_meta, argocd_instances, team_resource_bindings, assistance_requests, team_join_requests, team_memberships, workspaces, teams, users, iam_schema_version CASCADE")
             await ensure_iam_schema(conn)
-            assert await conn.fetchval("SELECT MAX(version) FROM iam_schema_version") == 3 and await apply_schema_v3(conn) is False
+            assert await conn.fetchval("SELECT MAX(version) FROM iam_schema_version") == 4 and await apply_schema_v3(conn) is False and await apply_schema_v4(conn) is False
             assert await conn.fetchval("SELECT column_name FROM information_schema.columns WHERE table_name='teams' AND column_name='slack_channel_id'") == "slack_channel_id"
             assert await conn.fetchval("SELECT indexname FROM pg_indexes WHERE tablename='teams' AND indexname='uq_teams_slack_channel_id'") == "uq_teams_slack_channel_id"
         finally: await conn.close()
@@ -116,6 +117,7 @@ class TestT1SchemaV3BindingResolverAndChannelConfig:
             pg_repo = PostgresIAMRepository(pool)
             await pg_repo.create_team(slug="t-one", name="T1", actor_email="pa@example.com"); await pg_repo.create_team(slug="t-two", name="T2", actor_email="pa@example.com")
             assert (await pg_repo.update_team(slug="t-one", slack_channel_id="C01ALPHA1", actor_email="pa@example.com")).slack_channel_id == "C01ALPHA1"
+            assert (await pg_repo.create_binding(team_slug="t-one", resource_type="argocd_instance", resource_key="p02", actor_email="pa@example.com")).resource_type == "argocd_instance"
             with pytest.raises(ResourceAlreadyBoundError): await pg_repo.update_team(slug="t-two", slack_channel_id="C01ALPHA1", actor_email="pa@example.com")
         finally: await pool.close()
 

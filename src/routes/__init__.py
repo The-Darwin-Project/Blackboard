@@ -2,6 +2,7 @@
 # @ai-rules:
 # 1. [Constraint]: Expose core route configurations.
 """API routes for Darwin Blackboard."""
+from .argocd_instances import router as argocd_instances_router
 from .chat import router as chat_router
 from .events import router as events_router
 from .feedback import router as feedback_router
@@ -27,6 +28,7 @@ from .observations import global_router as observations_global_router
 from .observations_mgmt import mgmt_router as observations_mgmt_router
 
 __all__ = [
+    "argocd_instances_router",
     "chat_router",
     "dex_proxy_router",
     "events_router",

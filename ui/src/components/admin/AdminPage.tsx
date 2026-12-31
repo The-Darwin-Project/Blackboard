@@ -1,37 +1,50 @@
 // BlackBoard/ui/src/components/admin/AdminPage.tsx
 // @ai-rules:
 // 1. [Constraint]: <= 100L; root uses h-full overflow-y-auto inside Layout's overflow-hidden Outlet.
-// 2. [Pattern]: 5-tab IAM console (Inbox, Teams, Bindings, Users, Health) gated on useIamMe().
-import { useState } from 'react';
+// 2. [Pattern]: 6-tab IAM console (Inbox, Teams, Bindings, Users, Health, ArgoCD) using shared WAI-ARIA Tabs synced to ?tab= search param.
+import { useSearchParams } from 'react-router-dom';
 import { Shield } from 'lucide-react';
 import { useIamMe, useInboxCount } from '../../hooks/useIam';
 import { Badge } from './AdminPrimitives';
+import Tabs, { TabPanel, type TabItem } from '../ui/Tabs';
 import AdminInboxTab from './AdminInboxTab';
 import AdminTeamsTab from './AdminTeamsTab';
 import AdminBindingsTab from './AdminBindingsTab';
 import AdminUsersTab from './AdminUsersTab';
 import AdminHealthTab from './AdminHealthTab';
+import AdminArgoCDTab from './AdminArgoCDTab';
 
-type AdminTab = 'inbox' | 'teams' | 'bindings' | 'users' | 'health';
-
-const TABS: ReadonlyArray<{ id: AdminTab; label: string }> = [
-  { id: 'inbox', label: 'Inbox' },
-  { id: 'teams', label: 'Teams' },
-  { id: 'bindings', label: 'Bindings' },
-  { id: 'users', label: 'Users' },
-  { id: 'health', label: 'Health' },
-];
+type AdminTab = 'inbox' | 'teams' | 'bindings' | 'users' | 'health' | 'argocd';
+const VALID_TABS = new Set<AdminTab>(['inbox', 'teams', 'bindings', 'users', 'health', 'argocd']);
 
 export default function AdminPage() {
-  const [tab, setTab] = useState<AdminTab>('inbox');
+  const [searchParams, setSearchParams] = useSearchParams();
+  const rawTab = searchParams.get('tab');
+  const tab: AdminTab = rawTab && VALID_TABS.has(rawTab as AdminTab) ? (rawTab as AdminTab) : 'inbox';
   const { data: me, isLoading } = useIamMe();
   const iamEnabled = Boolean(me?.iam_enabled);
   const canPollInbox = iamEnabled && Boolean(me?.is_platform_admin || (me?.managed_team_slugs?.length ?? 0) > 0);
   const { data: inboxCount } = useInboxCount(canPollInbox);
   const isPlatformAdmin = Boolean(me?.is_platform_admin);
+  const canManageArgoCD = !isLoading && Boolean(me) && (isPlatformAdmin || (Boolean(me?.iam_degraded) && Boolean(me?.break_glass_eligible)));
+
+  const tabs: ReadonlyArray<TabItem<AdminTab>> = [
+    { id: 'inbox', label: 'Inbox', badge: inboxCount?.count },
+    { id: 'teams', label: 'Teams' },
+    { id: 'bindings', label: 'Bindings' },
+    { id: 'users', label: 'Users' },
+    { id: 'health', label: 'Health' },
+    { id: 'argocd', label: 'ArgoCD' },
+  ];
+
+  const onTabChange = (next: AdminTab) => {
+    const params = new URLSearchParams(searchParams);
+    params.set('tab', next);
+    setSearchParams(params, { replace: true });
+  };
 
   return (
-    <div className="h-full overflow-y-auto p-6 space-y-5 bg-bg-primary text-text-primary">
+    <div className="h-full overflow-y-auto p-3 sm:p-6 space-y-5 bg-bg-primary text-text-primary">
       <div className="flex flex-wrap items-center justify-between gap-3 border-b border-border pb-3">
         <div className="flex items-center gap-2.5">
           <Shield size={18} className="text-accent" />
@@ -57,29 +70,16 @@ export default function AdminPage() {
         </div>
       )}
 
-      <div className="flex items-center gap-1 border-b border-border pb-2">
-        {TABS.map(t => (
-          <button
-            key={t.id}
-            type="button"
-            onClick={() => setTab(t.id)}
-            className={`px-3 py-1.5 rounded text-xs font-medium transition-colors ${
-              tab === t.id
-                ? 'bg-accent/20 text-accent'
-                : 'text-text-muted hover:text-text-secondary hover:bg-bg-tertiary'
-            }`}
-          >
-            {t.label}
-            {t.id === 'inbox' && (inboxCount?.count ?? 0) > 0 ? ` (${inboxCount?.count})` : ''}
-          </button>
-        ))}
-      </div>
-
-      {tab === 'inbox' && <AdminInboxTab isPlatformAdmin={isPlatformAdmin} enabled={iamEnabled} />}
-      {tab === 'teams' && <AdminTeamsTab isPlatformAdmin={isPlatformAdmin} enabled={iamEnabled} />}
-      {tab === 'bindings' && <AdminBindingsTab isPlatformAdmin={isPlatformAdmin} enabled={iamEnabled} />}
-      {tab === 'users' && <AdminUsersTab isPlatformAdmin={isPlatformAdmin} currentEmail={me?.email ?? null} enabled={iamEnabled} />}
-      {tab === 'health' && <AdminHealthTab isPlatformAdmin={isPlatformAdmin} />}
+      <Tabs tabs={tabs} activeId={tab} onChange={onTabChange} ariaLabel="IAM administration sections" idPrefix="admin">
+        <TabPanel id={tab} idPrefix="admin" className="pt-4">
+          {tab === 'inbox' && <AdminInboxTab isPlatformAdmin={isPlatformAdmin} enabled={iamEnabled} />}
+          {tab === 'teams' && <AdminTeamsTab isPlatformAdmin={isPlatformAdmin} enabled={iamEnabled} />}
+          {tab === 'bindings' && <AdminBindingsTab isPlatformAdmin={isPlatformAdmin} enabled={iamEnabled} />}
+          {tab === 'users' && <AdminUsersTab isPlatformAdmin={isPlatformAdmin} currentEmail={me?.email ?? null} enabled={iamEnabled} />}
+          {tab === 'health' && <AdminHealthTab isPlatformAdmin={isPlatformAdmin} />}
+          {tab === 'argocd' && <AdminArgoCDTab canManage={canManageArgoCD} />}
+        </TabPanel>
+      </Tabs>
     </div>
   );
 }

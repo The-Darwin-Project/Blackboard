@@ -1,4 +1,7 @@
 // BlackBoard/ui/src/components/workspace/__tests__/workspace-empty-state.test.tsx
+// @ai-rules:
+// 1. [Pattern]: Verifies cold-boot WorkspaceEmptyState chips, prompt submission, single-navigation delegation, attachments, and smart paste.
+// 2. [Constraint]: Preserve exact 2-arg createChatEvent(text, 'general') assertions when attachments are empty.
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { render, screen, fireEvent, waitFor } from '@testing-library/react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
@@ -37,7 +40,8 @@ describe('WorkspaceEmptyState (T-5)', () => {
   it('renders greeting title and prompt chips', () => {
     renderWithProviders(<WorkspaceEmptyState onSelectEvent={mockOnSelectEvent} />);
 
-    expect(screen.getByText(/What would you like to build|Ask Darwin|Workspace|How can I help/i)).toBeInTheDocument();
+    expect(screen.getByRole('heading', { name: /What would you like to build|Ask Darwin|How can I help/i })).toBeInTheDocument();
+    expect(screen.getByText('FRIDAY • Workspace')).toBeInTheDocument();
     // Chips
     expect(screen.getByText(/Review PR/i)).toBeInTheDocument();
     expect(screen.getByText(/Debug Pipeline/i)).toBeInTheDocument();

@@ -5,7 +5,7 @@
 // 3. [Constraint]: Dismissed on outside click, Esc, or item click. Keyboard accessible (arrow keys + Enter).
 // 4. [Pattern]: Separators rendered as thin horizontal lines between action groups.
 import { useCallback, useEffect, useLayoutEffect, useRef, type ReactNode } from 'react';
-import { pushOverlayEscape } from '../ui/overlayStack';
+import { pushOverlayEscape } from '../../utils/overlayStack';
 
 export interface ContextMenuItem {
   id: string;

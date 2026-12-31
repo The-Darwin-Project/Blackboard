@@ -300,6 +300,7 @@ class LiveAPIAdapter:
         self._brain = brain
         self._session = None
         self._session_ctx = None
+        self._primed_session = None
         self._shadow = os.getenv("SYSTEM2_SHADOW", "true").lower() == "true"
         self._model = os.getenv("LLM_MODEL_SYSTEM2", "gemini-3.8-live")
         try:
@@ -425,10 +426,7 @@ class LiveAPIAdapter:
                 try:
                     kwargs = {
                         "thinking_config": types.ThinkingConfig(include_thoughts=True),
-                        "generation_config": types.GenerationConfig(
-                            max_output_tokens=int(os.getenv("SYSTEM2_MAX_TOKENS", "4096")),
-                            temperature=float(os.getenv("SYSTEM2_TEMPERATURE", "1.5")),
-                        ),
+                        "max_output_tokens": int(os.getenv("SYSTEM2_MAX_TOKENS", "4096")),
                         "system_instruction": types.Content(
                             parts=[types.Part(text=SYSTEM_INSTRUCTION)]
                         ),
@@ -437,6 +435,15 @@ class LiveAPIAdapter:
                             sliding_window=types.SlidingWindow()
                         ),
                     }
+                    raw_temp = (os.getenv("SYSTEM2_TEMPERATURE") or "").strip()
+                    if raw_temp:
+                        try:
+                            kwargs["temperature"] = float(raw_temp)
+                        except ValueError:
+                            logger.warning(
+                                "Ignoring invalid SYSTEM2_TEMPERATURE=%r; using model default",
+                                raw_temp,
+                            )
                     if self._model.startswith("gemini-3.8-live"):
                         kwargs["output_audio_transcription"] = types.AudioTranscriptionConfig()
                     else:
@@ -618,7 +625,8 @@ class LiveAPIAdapter:
         if not self._session:
             return
 
-        if was_idle:
+        if was_idle and getattr(self, "_primed_session", None) is not self._session:
+            self._primed_session = self._session
             await self._send_wake_priming()
 
         try:
@@ -2408,6 +2416,7 @@ class LiveAPIAdapter:
                 pass
             self._session = None
             self._session_ctx = None
+            self._primed_session = None
         self._seen_neurons.clear()
         self._text_buffer.clear()
         self._last_audit_sent.clear()

@@ -1,8 +1,10 @@
 // BlackBoard/ui/src/contexts/WebSocketContext.test.tsx
+// @ai-rules:
+// 1. [Constraint]: Tests WebSocketContext reconnect backoff, 4001/1006 guards, StrictMode remount, and latest-closure dispatch.
 import { StrictMode, useState } from 'react';
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { render, screen, act, cleanup } from '@testing-library/react';
-import { WebSocketProvider, useWSConnection, useWSMessage } from './WebSocketContext';
+import { WebSocketProvider, useWSConnection, useWSMessage, useWSReconnect } from './WebSocketContext';
 import { useAuth, type AuthState } from './AuthContext';
 
 vi.mock('../api/client', () => ({
@@ -268,5 +270,34 @@ describe('WebSocketContext resilience', () => {
     await act(async () => { await vi.advanceTimersByTimeAsync(20_000); });
     await act(async () => { await vi.advanceTimersByTimeAsync(10_000); });
     expect(testWindow().mockWsInstances.length).toBeGreaterThan(wsCountWhileHung);
+  });
+
+  it('invokes the latest useWSMessage and useWSReconnect closures after rerender without stale capture', () => {
+    const onMsg = vi.fn();
+    const onReconnect = vi.fn();
+
+    function TagProbe({ tag }: { tag: string }) {
+      useWSMessage((msg) => onMsg(tag, msg.type));
+      useWSReconnect(() => onReconnect(tag));
+      return null;
+    }
+
+    const { rerender } = render(<WebSocketProvider><TagProbe tag="v1" /></WebSocketProvider>);
+    rerender(<WebSocketProvider><TagProbe tag="v2" /></WebSocketProvider>);
+
+    act(() => {
+      const ws1 = lastSocket();
+      ws1.onmessage?.({ data: JSON.stringify({ type: 'ping-test' }) });
+      ws1.onclose?.({ code: 1006 });
+      vi.advanceTimersByTime(10_000);
+    });
+    act(() => {
+      lastSocket().onopen?.();
+    });
+
+    expect(onMsg).toHaveBeenCalledWith('v2', 'ping-test');
+    expect(onMsg).not.toHaveBeenCalledWith('v1', expect.anything());
+    expect(onReconnect).toHaveBeenCalledWith('v2');
+    expect(onReconnect).not.toHaveBeenCalledWith('v1');
   });
 });

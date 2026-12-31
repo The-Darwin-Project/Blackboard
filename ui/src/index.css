@@ -43,6 +43,8 @@
   /* Accent */
   --color-accent: #6366f1;
   --color-accent-hover: #818cf8;
+  --color-accent-text: #a5b4fc;
+  --color-accent-strong: #4f46e5;
   
   /* Border */
   --color-border: #334155;

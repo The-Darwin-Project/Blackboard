@@ -138,12 +138,55 @@ See [helm/README.md](../helm/README.md) for full chart documentation, optional i
 | --- | --- | --- |
 | `K8S_OBSERVER_ENABLED` | Enable K8s metrics observer | `true` |
 | `K8S_OBSERVER_INTERVAL` | Observer poll interval (seconds) | (see code) |
+| `POD_NAMESPACE` | Release namespace from `metadata.namespace` (unconditional; used by ephemeral agents and ArgoCD Secret resolution) | `darwin` |
+| `ARGOCD_OBSERVER_ENABLED` | Enable pure REST/Stream ArgoCD observer supervisor | `false` (`true` in Helm) |
+| `ARGOCD_SERVER` | Seed server URL for the primary `openshift-gitops` instance (when `argocd.enabled=true`) | (empty) |
+| `ARGOCD_INSECURE` | Seed TLS skip-verify flag for the primary `openshift-gitops` instance | `true` |
+| `ARGOCD_DEFAULT_SECRET_NAME` | Seed Secret name for the primary `openshift-gitops` instance (`argocd.existingSecret` or `<release>-argocd`) | (empty) |
 | `KARGO_OBSERVER_ENABLED` | Enable Kargo promotion watcher | `false` |
 | `TIMEKEEPER_ENABLED` | Enable TimeKeeper (requires DEX) | `false` |
 | `TIMEKEEPER_POLL_INTERVAL` | TimeKeeper poll interval (seconds) | `30` |
 | `TIMEKEEPER_MAX_PER_USER` | Max schedules per user | `10` |
 | `TIMEKEEPER_MAX_TOTAL` | Max schedules system-wide | `50` |
 | `LLM_MODEL_TIMEKEEPER` | TimeKeeper refiner model | `gemini-helium` |
+
+#### Multi-Instance ArgoCD Secret Contract & Least-Privilege RBAC
+
+> **Upgrading ArgoCD Observer (Chart Default Behavior):** `argocdObserver.enabled` remains `true` by default, but K8s CRD watch has been replaced by REST/Stream discovery. Upgrades running with `argocdObserver.enabled: true` and `argocd.enabled: false` no longer discover ArgoCD applications automatically via CRD watch. Choose one of two upgrade paths:
+>
+> 1. Enable primary auto-seed by setting `argocd.enabled: true` with `argocd.existingSecret` and `argocd.server`.
+> 2. Register ArgoCD instances via the Admin UI (`Admin -> ArgoCD`) or `POST /api/admin/argocd-instances`.
+
+Additional ArgoCD instances registered via the Admin API/UI reference Kubernetes Secrets in `POD_NAMESPACE` (never plaintext tokens in PostgreSQL). Each Secret must carry the label `darwin.io/secret-type: argocd` and contain:
+
+| Key | Required | Description |
+| :--- | :--- | :--- |
+| `auth-token` | Yes | Static JWT Bearer token (`argocd account generate-token`) or account password |
+| `server` | Yes | Canonical ArgoCD server URL or `host:port`. The Secret binds credentials to its own `server` endpoint; canonical `(scheme, host, port)` is pinned to this value (blocks host mismatch and `https -> http` downgrade), and an empty or missing `server` fails closed |
+| `username` | Optional | Login username for password-based `/api/v1/session` auth (defaults to `admin`) |
+| `token-type` | Optional | Explicit auth mode (`bearer` or `password`) |
+
+Example Secret for a secondary ArgoCD instance:
+
+```yaml
+apiVersion: v1
+kind: Secret
+metadata:
+  name: my-team-argocd-creds
+  namespace: darwin
+  labels:
+    darwin.io/secret-type: argocd
+type: Opaque
+stringData:
+  server: https://argocd.example.com
+  auth-token: "<jwt-or-password>"
+  token-type: bearer   # optional: bearer | password
+  username: admin      # optional: used only for password login
+```
+
+- **Primary-only exemption:** `ARGOCD_DEFAULT_SECRET_NAME` is auto-exempt from the `darwin.io/secret-type: argocd` label requirement **strictly** when `slug == "openshift-gitops"`. The chart's generated `<release>-argocd` placeholder Secret includes the label.
+- **TLS verification default:** Newly registered instances default to `insecure_tls: false` (TLS verified; insecure mode is opt-in in the Admin UI/API). Helm's `argocd.insecure` (`ARGOCD_INSECURE`) defaults to `true` only for the seeded primary `openshift-gitops` instance.
+- **Least-privilege RBAC (`argocd-secret-reader`):** When `observer.enabled=false` and `argocdObserver.enabled=true` or `argocd.enabled=true`, the Helm chart creates the `<release>-brain` `ServiceAccount`, binds it to the Brain pod, and renders a namespace-scoped `Role` and `RoleBinding` ending in `argocd-secret-reader` granting only `secrets: ["get"]` in the release namespace. Cluster-wide `cluster-reader` (`pods: delete`) is not rendered unless `observer.enabled=true`. When `observer.enabled=true`, `metrics-reader` and `cluster-reader` remain active and the standalone `argocd-secret-reader` resources are skipped.
 
 ### Headhunter (GitLab)
 
@@ -549,7 +592,7 @@ Darwin sidecars and Brain components consume credentials via standard Kubernetes
 | :--- | :--- | :--- | :--- | :--- |
 | **GitHub App** | `github.existingSecret` | `app-id`, optional `installation-id`, `*.pem` | `/secrets/github` | Brain, Sidecars, Ephemeral |
 | **GitLab PAT** | `gitlab.existingSecret` | `token`, `host` | `/secrets/gitlab` | Brain, Sidecars, Ephemeral |
-| **ArgoCD** | `argocd.existingSecret` | `server`, `auth-token` | `/secrets/argocd` | Architect, SysAdmin, Ephemeral |
+| **ArgoCD** | `argocd.existingSecret` | Label `darwin.io/secret-type: argocd`; required `auth-token`, `server`; optional `username`, `token-type` | `/secrets/argocd` (single primary mount) & K8s API `get` (Brain multi-instance) | Brain, Architect, SysAdmin, Ephemeral |
 | **Kargo** | `kargo.existingSecret` | `server`, `auth-token` | `/secrets/kargo` | Architect, SysAdmin, Ephemeral |
 | **Remote K8s Clusters** | `remoteClusters.<name>.existingSecret` | `kubeconfig` | `/secrets/remote-clusters/<name>` | Sidecars, Ephemeral |
 | **Jenkins** | `jenkinsObserver.jenkins.existingSecret` | `username`, `api-token` (URL via `JENKINS_URL` env var) | `/secrets/jenkins` | SysAdmin, Developer, Ephemeral |

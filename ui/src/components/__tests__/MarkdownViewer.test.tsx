@@ -4,7 +4,9 @@
 import { useState } from 'react';
 import { describe, expect, it, vi } from 'vitest';
 import { fireEvent, render, screen } from '@testing-library/react';
+import { OverlayDepthContext } from '../../utils/overlayStack';
 import MarkdownViewer from '../MarkdownViewer';
+import Modal from '../ui/Modal';
 
 vi.mock('../ui/SafeMarkdownPreview', () => ({
   default: ({ source }: { source: string }) => <div data-testid="safe-md">{source}</div>,
@@ -76,5 +78,51 @@ describe('MarkdownViewer', () => {
     fireEvent.blur(window);
     fireEvent.mouseMove(document, { clientX: 300, clientY: 200 });
     expect(dialog.style.left).toBe(movedLeft);
+  });
+
+  it('yields Tab focus trap when a higher-depth Modal is open and resumes after unmount', () => {
+    const { rerender } = render(
+      <div>
+        <MarkdownViewer filename="base.md" content="hi" onClose={vi.fn()} />
+        <OverlayDepthContext.Provider value={1}>
+          <Modal open onClose={vi.fn()} title="Higher">
+            <button type="button">Higher action</button>
+          </Modal>
+        </OverlayDepthContext.Provider>
+      </div>,
+    );
+    const higherClose = screen.getByRole('button', { name: 'Close dialog' });
+    const higherAction = screen.getByRole('button', { name: 'Higher action' });
+    higherAction.focus();
+    fireEvent.keyDown(window, { key: 'Tab' });
+    expect(document.activeElement).toBe(higherClose);
+    expect(document.activeElement).not.toBe(screen.getByRole('button', { name: 'Close viewer' }));
+
+    rerender(
+      <div>
+        <MarkdownViewer filename="base.md" content="hi" onClose={vi.fn()} />
+      </div>,
+    );
+    const viewerClose = screen.getByRole('button', { name: 'Close viewer' });
+    const viewerMax = screen.getByRole('button', { name: 'Maximize' });
+    viewerClose.focus();
+    fireEvent.keyDown(window, { key: 'Tab' });
+    expect(document.activeElement).toBe(viewerMax);
+  });
+
+  it('uses OverlayDepthContext-aligned zIndex matching Modal tier (1100 + depth * 20)', () => {
+    const { rerender } = render(<MarkdownViewer filename="z0.md" content="hi" onClose={vi.fn()} />);
+    const dialog0 = screen.getByRole('dialog');
+    expect(dialog0.style.zIndex).toBe('1101');
+    expect((dialog0.previousElementSibling as HTMLElement).style.zIndex).toBe('1100');
+
+    rerender(
+      <OverlayDepthContext.Provider value={1}>
+        <MarkdownViewer filename="z1.md" content="hi" onClose={vi.fn()} />
+      </OverlayDepthContext.Provider>,
+    );
+    const dialog1 = screen.getByRole('dialog');
+    expect(dialog1.style.zIndex).toBe('1121');
+    expect((dialog1.previousElementSibling as HTMLElement).style.zIndex).toBe('1120');
   });
 });

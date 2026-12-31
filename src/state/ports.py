@@ -232,6 +232,7 @@ class TopologyRepository(Protocol):
         argocd_app: str,
         namespace: str,
         last_operations: Optional[list] = None,
+        argocd_instance: Optional[str] = None,
     ) -> None: ...
 
     async def get_service(self, name: str) -> Optional[Service]: ...
@@ -290,6 +291,14 @@ class TopologyRepository(Protocol):
     async def cleanup_stale_services(self) -> int: ...
 
     async def get_config_only_apps(self) -> list[dict]: ...
+
+    async def purge_argocd_instance_state(
+        self, instance_slug: str, *, clear_suppressions: bool = False,
+    ) -> dict[str, int]: ...
+
+    async def migrate_legacy_argocd_keys(
+        self, primary_slug: str, registered_slugs: set[str] | None = None,
+    ) -> dict[str, int]: ...
 
 
 @runtime_checkable

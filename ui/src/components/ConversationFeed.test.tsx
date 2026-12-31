@@ -1,12 +1,13 @@
 // BlackBoard/ui/src/components/ConversationFeed.test.tsx
 // @ai-rules:
 // 1. [Pattern]: Guards that the feed edge-fade is applied via the .fade-edges-y class (not an inline full-width mask) only when turns > 3.
-// 2. [Constraint]: TurnBubble/MarkdownViewer are stubbed; the scroll container is located via its inline position/overflow styles.
+// 2. [Constraint]: TurnBubble/MarkdownViewer are stubbed; the scroll container is located via its Tailwind absolute/overflow-auto classes.
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { render, screen, fireEvent, waitFor, act } from '@testing-library/react';
+import { render, screen, fireEvent, waitFor, act, within } from '@testing-library/react';
 import { ConversationFeed } from './ConversationFeed';
 import { useEventDocument, useQueueInvalidation } from '../hooks/useQueue';
 import { useWSMessage } from '../contexts/WebSocketContext';
+import * as WorkspaceScopeContext from '../contexts/WorkspaceScopeContext';
 
 vi.mock('../hooks/useQueue', () => ({
   useEventDocument: vi.fn(),
@@ -40,10 +41,8 @@ const renderFeed = (n: number) => {
     },
     isError: false,
   } as never);
-  const { container } = render(<ConversationFeed eventId="evt-feed-1" onClose={vi.fn()} />);
-  const feed = Array.from(container.querySelectorAll<HTMLElement>('div')).find(
-    (el) => el.style.overflow === 'auto' && el.style.position === 'absolute',
-  );
+  const { container } = render(<ConversationFeed eventId="evt-feed-1" onInvalidateActive={vi.fn()} onClose={vi.fn()} />);
+  const feed = container.querySelector<HTMLElement>('div.absolute.inset-0.overflow-auto');
   if (!feed) throw new Error('feed scroll container not found');
   return feed;
 };
@@ -62,7 +61,7 @@ describe('ConversationFeed edge fade', () => {
     const feed = renderFeed(4);
     expect(feed.classList.contains('fade-edges-y')).toBe(true);
     expect(feed.style.maskImage).toBeFalsy();
-    expect(feed.style.overflow).toBe('auto');
+    expect(feed.classList.contains('overflow-auto')).toBe(true);
   });
 
   it('does not apply fade-edges-y with 3 or fewer turns', () => {
@@ -174,16 +173,20 @@ describe('ConversationFeed edge fade', () => {
     expect(screen.getByText('svc')).toBeInTheDocument();
   });
 
-  it('dispatches ops error and clears busy state when enforceCasualDomain rejects', async () => {
+  it('dispatches ops error and clears busy state when enforceCasualDomain rejects via ConfirmDialog', async () => {
     const client = await import('../api/client');
     const err = new Error('forbidden');
     vi.mocked(client.enforceCasualDomain).mockRejectedValueOnce(err);
-    const confirmSpy = vi.spyOn(window, 'confirm').mockReturnValueOnce(true);
+    const confirmSpy = vi.spyOn(window, 'confirm').mockImplementation(() => {
+      throw new Error('window.confirm must not be used');
+    });
 
     try {
       renderFeed(1);
-      const btn = screen.getByRole('button', { name: 'Enforce Casual' });
-      fireEvent.click(btn);
+      fireEvent.click(screen.getByRole('button', { name: 'Enforce Casual' }));
+      const dialog = screen.getByRole('dialog');
+      expect(dialog).toBeInTheDocument();
+      fireEvent.click(within(dialog).getByRole('button', { name: 'Enforce Casual' }));
 
       await waitFor(() => {
         expect(client.dispatchOpsError).toHaveBeenCalledWith(err, 'evt-feed-1');
@@ -191,8 +194,127 @@ describe('ConversationFeed edge fade', () => {
       await waitFor(() => {
         expect(screen.getByRole('button', { name: 'Enforce Casual' })).not.toBeDisabled();
       });
+      expect(confirmSpy).not.toHaveBeenCalled();
     } finally {
       confirmSpy.mockRestore();
+    }
+  });
+
+  it('opens ConfirmDialog for Force Close (never window.confirm) and honors cancel/confirm', async () => {
+    const client = await import('../api/client');
+    vi.mocked(client.closeEvent).mockResolvedValueOnce({ status: 'closed' } as never);
+    const confirmSpy = vi.spyOn(window, 'confirm').mockImplementation(() => {
+      throw new Error('window.confirm must not be used');
+    });
+
+    try {
+      renderFeed(1);
+      fireEvent.click(screen.getByRole('button', { name: 'Force Close' }));
+      const dialog = screen.getByRole('dialog');
+      expect(within(dialog).getByText(/Force-close event evt-feed-1/i)).toBeInTheDocument();
+
+      fireEvent.click(within(dialog).getByRole('button', { name: 'Cancel' }));
+      expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+      expect(client.closeEvent).not.toHaveBeenCalled();
+
+      fireEvent.click(screen.getByRole('button', { name: 'Force Close' }));
+      const dialog2 = screen.getByRole('dialog');
+      fireEvent.click(within(dialog2).getByRole('button', { name: 'Force Close' }));
+
+      await waitFor(() => {
+        expect(client.closeEvent).toHaveBeenCalledWith('evt-feed-1');
+      });
+      expect(confirmSpy).not.toHaveBeenCalled();
+    } finally {
+      confirmSpy.mockRestore();
+    }
+  });
+
+  it('embedded mode hides sticky 2-row header, centers turns in max-w-3xl, and docks waiting_approval banner', () => {
+    vi.mocked(useEventDocument).mockReturnValue({
+      data: {
+        id: 'evt-embed-1',
+        source: 'chat',
+        status: 'waiting_approval',
+        service: 'svc',
+        event: { reason: 'r', evidence: 'e', timeDate: '2026-01-01T00:00:00Z' },
+        conversation: turns(2),
+      },
+      isError: false,
+    } as never);
+
+    const { container } = render(<ConversationFeed eventId="evt-embed-1" embedded onInvalidateActive={vi.fn()} />);
+
+    const scrollMock = vi.fn();
+    const fakeApproval = document.createElement('div');
+    fakeApproval.setAttribute('data-pending-approval', 'true');
+    fakeApproval.scrollIntoView = scrollMock;
+    const feedScroll = container.querySelector<HTMLElement>('div.absolute.inset-0.overflow-auto');
+    expect(feedScroll).not.toBeNull();
+    feedScroll!.appendChild(fakeApproval);
+
+    expect(screen.queryByRole('button', { name: 'Report' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Force Close' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Enforce Casual' })).not.toBeInTheDocument();
+    expect(container.querySelector('.max-w-3xl')).not.toBeNull();
+
+    const banner = screen.getByTestId('docked-pending-decision');
+    expect(banner).toBeInTheDocument();
+    expect(within(banner).getByText('Pending decision')).toBeInTheDocument();
+
+    fireEvent.click(within(banner).getByRole('button', { name: /Jump to decision/i }));
+    expect(scrollMock).toHaveBeenCalledWith({ behavior: 'smooth', block: 'center' });
+  });
+
+  it('dispatches ops error, closes dialog, and re-enables Force Close when closeEvent rejects', async () => {
+    const client = await import('../api/client');
+    const err = new Error('close failed');
+    vi.mocked(client.closeEvent).mockRejectedValueOnce(err);
+
+    renderFeed(1);
+    fireEvent.click(screen.getByRole('button', { name: 'Force Close' }));
+    const dialog = screen.getByRole('dialog');
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Force Close' }));
+
+    await waitFor(() => {
+      expect(client.dispatchOpsError).toHaveBeenCalledWith(err, 'evt-feed-1');
+    });
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Force Close' })).not.toBeDisabled();
+  });
+
+  it('canceling Enforce Casual ConfirmDialog does not call enforceCasualDomain', async () => {
+    const client = await import('../api/client');
+
+    renderFeed(1);
+    fireEvent.click(screen.getByRole('button', { name: 'Enforce Casual' }));
+    const dialog = screen.getByRole('dialog');
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Cancel' }));
+
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+    expect(client.enforceCasualDomain).not.toHaveBeenCalled();
+  });
+
+  it('hides Force Close and Enforce Casual when isReadOnlyGlobal is true while keeping Report', () => {
+    const scopeSpy = vi.spyOn(WorkspaceScopeContext, 'useWorkspaceScope').mockReturnValue({
+      iamEnabled: true,
+      isPlatformAdmin: false,
+      scope: 'global',
+      teamSlug: null,
+      scopeKey: 'global',
+      queryScopeKey: 'global',
+      isReadOnlyGlobal: true,
+      availableTeams: [],
+      setScopeSelection: vi.fn(),
+    });
+
+    try {
+      renderFeed(1);
+      expect(screen.getByRole('button', { name: 'Report' })).toBeInTheDocument();
+      expect(screen.queryByRole('button', { name: 'Force Close' })).not.toBeInTheDocument();
+      expect(screen.queryByRole('button', { name: 'Enforce Casual' })).not.toBeInTheDocument();
+    } finally {
+      scopeSpy.mockRestore();
     }
   });
 });

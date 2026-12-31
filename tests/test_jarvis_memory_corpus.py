@@ -195,6 +195,33 @@ class TestPrimingTurnOnWake:
         adapter._connect.assert_awaited_once()
         adapter._send_wake_priming.assert_awaited_once()
 
+    async def test_priming_turn_fires_once_under_concurrent_fresh_wake_pulses(self):
+        from src.adapters.live_api_adapter import LiveAPIAdapter
+
+        adapter = _make_jarvis_adapter(session=None)
+        shared_session = AsyncMock()
+        lock = asyncio.Lock()
+
+        async def _fake_connect():
+            async with lock:
+                await asyncio.sleep(0)
+                if adapter._session is None:
+                    adapter._session = shared_session
+
+        async def _fake_priming():
+            await asyncio.sleep(0)
+
+        adapter._connect = _fake_connect
+        adapter._send_wake_priming = AsyncMock(side_effect=_fake_priming)
+        adapter._format_pulse = MagicMock(return_value="pulse text")
+
+        await asyncio.gather(
+            *(LiveAPIAdapter.send_pulse(adapter, _make_pulse_batch()) for _ in range(3))
+        )
+
+        adapter._send_wake_priming.assert_awaited_once()
+        assert shared_session.send.await_count == 3
+
     async def test_priming_turn_skipped_on_reconnect_not_fresh_wake(self):
         """T-8: when a session already exists (not a fresh wake), send_pulse() must NOT
         fire _send_wake_priming() again -- this is the was_idle gate's whole purpose."""

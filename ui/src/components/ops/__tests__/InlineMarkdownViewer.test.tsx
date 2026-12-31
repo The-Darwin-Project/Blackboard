@@ -11,7 +11,7 @@ afterEach(() => {
 });
 
 const stripControlAndWhitespace = (value: string) =>
-  value.replace(/[\u0000-\u0020\u007f]+/g, '').toLowerCase();
+  value.replace(/[\u0000-\u0020\u007f]+/g, '').toLowerCase(); // eslint-disable-line no-control-regex
 
 describe('InlineMarkdownViewer XSS hardening (T-14, S-2)', () => {
   it('blocks raw <img> tags with onerror handlers', () => {
