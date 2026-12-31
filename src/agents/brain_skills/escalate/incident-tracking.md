@@ -233,3 +233,6 @@ Include the event id in every output: incident summary, maintainer notifications
 - **Control loop** → `always/03-control-theory.md`: the dual-gate (domain × phase) navigation
   applies during post-escalation verification. Re-entering VERIFY means re-evaluating both
   gates — domain may have shifted during the escalation window.
+- **Post-incident suppression refresh** → `close/when-to-close.md`: when closing a recurring
+  automated alert event under an open tracked incident, see `## Recurring Known Failures` for
+  `consolidated_incident` usage (never passed on recovered closures).

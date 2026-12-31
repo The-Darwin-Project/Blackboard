@@ -24,8 +24,15 @@ from ..iam.authz_tenancy import infer_tenant_stamp
 from ..iam.runtime import is_tenancy_enforced
 from ..models import ConversationTurn
 from ..utils.jarvis_ack import safe_score as _safe_score
+from ..utils.jira_context import is_valid_jira_key
 from ..utils.pii_redaction import redact_pii
-from ..utils.prompt_sanitize import PROMPT_NAME_MAX_LEN, sanitize_prompt_text, strip_xml_fences, _CALL_TAG_RE
+from ..utils.prompt_sanitize import (
+    PROMPT_NAME_MAX_LEN,
+    sanitize_prompt_text,
+    sanitize_untrusted_line,
+    strip_xml_fences,
+    _CALL_TAG_RE,
+)
 from .handler_utils import _safe_int
 from .tenant_tail import is_cross_event_visible
 
@@ -117,6 +124,40 @@ async def handle_lookup_service(
         if svc.escalation_flag:
             scope_label = f" ({svc.escalation_scope})" if svc.escalation_scope else ""
             rows.append(f"| Escalation | Escalated{scope_label}: {svc.escalation_flag} |")
+        suppression_targets: list[tuple[str, str]] = [
+            ("health", service_name),
+            ("kargo", service_name),
+            ("jenkins", service_name),
+        ]
+        if svc.argocd_app:
+            suppression_targets.append(("sync", svc.argocd_app))
+        suppression_targets.append(("sync", service_name))
+        seen_targets: set[tuple[str, str]] = set()
+        for scope, target in suppression_targets:
+            if (scope, target) in seen_targets:
+                continue
+            seen_targets.add((scope, target))
+            try:
+                val = await bb.get_incident_suppression(target, scope)
+            except Exception as exc:
+                logger.warning(
+                    "lookup_service get_incident_suppression failed for %s scope=%s (%s)",
+                    target, scope, type(exc).__name__,
+                )
+                continue
+            if not isinstance(val, str) or not val:
+                continue
+            parts = val.split("|", 2)
+            if len(parts) != 3 or len(parts[0]) > 64 or not is_valid_jira_key(parts[0]):
+                continue
+            safe_reason = (
+                sanitize_untrusted_line(parts[2], max_len=100, redact=True)
+                .replace("|", "-")
+                .replace("[", "(")
+                .replace("]", ")")
+            )
+            suffix = f" [untrusted note: {safe_reason}]" if safe_reason else ""
+            rows.append(f"| Incident Suppression | {scope}: {parts[0]}{suffix} |")
         result_text = f"## Service: {service_name}\n\n| Field | Value |\n|---|---|\n" + "\n".join(rows)
     else:
         known = await bb.get_services()

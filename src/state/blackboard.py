@@ -59,6 +59,7 @@ from redis.exceptions import ResponseError, WatchError
 
 
 from ..utils.jira_context import is_valid_jira_key
+from ..utils.prompt_sanitize import sanitize_prompt_text, sanitize_untrusted_line
 from ..utils.vcs_approval import HEX_SHA_RE, is_already_resolved_non_waiting
 from ..utils.attachment_limits import enforce_event_attachment_budget, AttachmentValidationError
 from .wip_meta import ActiveEventMeta
@@ -69,6 +70,7 @@ from . import archive_keys as _ak
 from .archive_lua import LUA_COALESCE_ARCHIVE
 
 from .approval_ops import sweep_dangling_approvals
+from .ports import VALID_SUPPRESSION_SCOPES
 from ..models import (
     ApprovalCommitResult,
     ApprovalEffect,
@@ -110,6 +112,68 @@ CONVERSATION_TTL_SECONDS = 86400
 ZOMBIE_THRESHOLD = float(os.getenv("ARGOCD_ZOMBIE_THRESHOLD", "360"))
 _UNSET = object()
 _WATCH_MAX_RETRIES = 10
+
+_SUPPRESSION_DEFAULT_TTL_S = 21600
+_SUPPRESSION_MAX_TTL_S = 86400
+_SUPPRESSION_BINDING_TTL_S = 604800
+_SUPPRESSION_KEY_PREFIX = "darwin:escalation:incident"
+_SUPPRESSION_BINDING_KEY_PREFIX = "darwin:escalation:incident_binding"
+_SUPPRESSION_INVALID_SERVICE_RE = re.compile(
+    r"[\x00-\x1f\x7f-\x9f\u2028\u2029\u202a-\u202e\u2066-\u2069*?\[\]:]"
+)
+
+
+def _incident_suppression_ttl_s() -> int:
+    """Read INCIDENT_SUPPRESSION_TTL_S dynamically; <=0 disables, invalid->21600, max 86400."""
+    raw = os.getenv("INCIDENT_SUPPRESSION_TTL_S", str(_SUPPRESSION_DEFAULT_TTL_S))
+    if not isinstance(raw, str) or not raw.strip():
+        return _SUPPRESSION_DEFAULT_TTL_S
+    try:
+        ttl = int(raw.strip())
+    except (ValueError, TypeError):
+        return _SUPPRESSION_DEFAULT_TTL_S
+    if ttl <= 0:
+        return 0
+    return min(ttl, _SUPPRESSION_MAX_TTL_S)
+
+
+def _resolve_suppression_ttl(ttl_s: int | None) -> int:
+    """Resolve and clamp suppression TTL seconds; returns 0 when disabled or invalid."""
+    if ttl_s is None:
+        effective_ttl = _incident_suppression_ttl_s()
+    else:
+        if isinstance(ttl_s, bool):
+            return 0
+        try:
+            effective_ttl = int(ttl_s)
+        except (ValueError, TypeError, OverflowError):
+            return 0
+    if effective_ttl <= 0:
+        return 0
+    return min(effective_ttl, _SUPPRESSION_MAX_TTL_S)
+
+
+def _valid_suppression_target(service: str, scope: str) -> bool:
+    """Validate scope allowlist and service key safety (preserving '/' and '|')."""
+    if not isinstance(scope, str) or scope not in VALID_SUPPRESSION_SCOPES:
+        return False
+    if not isinstance(service, str) or not service or len(service) > 256:
+        return False
+    if service != service.strip():
+        return False
+    if _SUPPRESSION_INVALID_SERVICE_RE.search(service):
+        return False
+    return True
+
+
+def _incident_suppression_key(service: str, scope: str) -> str:
+    """Canonical Redis string key for TTL-bounded incident suppression."""
+    return f"{_SUPPRESSION_KEY_PREFIX}:{scope}:{service}"
+
+
+def _incident_suppression_binding_key(service: str, scope: str) -> str:
+    """Canonical Redis string key for trusted-origin incident suppression binding."""
+    return f"{_SUPPRESSION_BINDING_KEY_PREFIX}:{scope}:{service}"
 
 
 def infer_node_type(service_name: str) -> NodeType:
@@ -346,6 +410,39 @@ end
 return deleted
 """
 
+    _LUA_TRANSITION_ESCALATION_TO_SUPPRESSION = """
+-- KEYS[1] = darwin:service:{service}
+-- KEYS[2] = darwin:escalation:incident:{scope}:{service}
+-- KEYS[3] = darwin:escalation:incident_binding:{scope}:{service}
+-- ARGV[1] = expected_event_id
+-- ARGV[2] = escalation_flag:{scope}
+-- ARGV[3] = escalation_flag
+-- ARGV[4] = suppression value ({issue_key}|{safe_event_id}|{safe_reason})
+-- ARGV[5] = suppression TTL seconds
+-- ARGV[6] = issue_key
+-- ARGV[7] = binding TTL seconds
+-- Atomically CAS-clears matching escalation flag field(s) and, only if deleted > 0,
+-- sets incident suppression and its trusted-origin binding.
+local deleted = 0
+for i = 2, 3 do
+    local field = ARGV[i]
+    local val = redis.call('HGET', KEYS[1], field)
+    if val and val ~= '' then
+        local delim = string.find(val, '|', 1, true)
+        local prefix = delim and string.sub(val, 1, delim - 1) or val
+        if prefix == ARGV[1] then
+            redis.call('HDEL', KEYS[1], field)
+            deleted = deleted + 1
+        end
+    end
+end
+if deleted > 0 then
+    redis.call('SET', KEYS[2], ARGV[4], 'EX', tonumber(ARGV[5]))
+    redis.call('SET', KEYS[3], ARGV[6], 'EX', tonumber(ARGV[7]))
+end
+return deleted
+"""
+
     _LUA_RENAME_OBS = """
 -- KEYS[1] = darwin:obs:{old_name}
 -- KEYS[2] = darwin:obs:{new_name}
@@ -407,6 +504,9 @@ return 1
         )
         self._clear_escalation_script = self.redis.register_script(
             self._LUA_CLEAR_ESCALATION
+        )
+        self._transition_escalation_script = self.redis.register_script(
+            self._LUA_TRANSITION_ESCALATION_TO_SUPPRESSION
         )
         self._rename_obs_script = self.redis.register_script(
             self._LUA_RENAME_OBS
@@ -1062,7 +1162,11 @@ return 1
         logger.info(f"Escalation flag SET for {service} scope={scope}: {event_id}")
 
     async def clear_escalation_flag(
-        self, service: str, scope: str = "health", expected_event_id: str | None = None,
+        self,
+        service: str,
+        scope: str = "health",
+        expected_event_id: str | None = None,
+        clear_suppression: bool = True,
     ) -> int:
         """Clear scoped escalation flag. Atomic compare-and-delete when expected_event_id given.
 
@@ -1084,11 +1188,185 @@ return 1
             # Unconditional clear (recovery paths): scoped field plus legacy unscoped field
             # (rolling deploy compat: prevents sticky pre-migration flags).
             result = await self.redis.hdel(key, field, "escalation_flag")
+            if expected_event_id is None and clear_suppression:
+                try:
+                    await self.clear_incident_suppression(service, scope)
+                except Exception as exc:
+                    logger.warning(
+                        "Incident suppression CLEAR failed for %s scope=%s (non-fatal): %s",
+                        service, scope, type(exc).__name__,
+                    )
         logger.info(
             f"Escalation flag CLEAR for {service} scope={scope}: "
             f"expected={expected_event_id}, result={result}"
         )
         return int(result)
+
+    # =========================================================================
+    # Incident Suppression (TTL-bounded post-Jira-creation suppression)
+    # =========================================================================
+
+    async def set_incident_suppression(
+        self,
+        service: str,
+        scope: str,
+        issue_key: str,
+        event_id: str = "",
+        reason: str = "",
+        ttl_s: int | None = None,
+        record_binding: bool = False,
+    ) -> bool:
+        """Set TTL-bounded incident suppression key for an open Jira incident.
+
+        Validates scope/service, Jira key syntax (len <= 64), and TTL bounds.
+        Returns True when stored, False when disabled (ttl <= 0) or rejected.
+        When record_binding=True, also writes the trusted-origin binding key.
+        """
+        if not _valid_suppression_target(service, scope):
+            logger.warning("Incident suppression SET rejected: invalid target scope=%r", scope)
+            return False
+        if not isinstance(issue_key, str) or len(issue_key) > 64 or not is_valid_jira_key(issue_key):
+            logger.warning("Incident suppression SET rejected: invalid issue key")
+            return False
+        effective_ttl = _resolve_suppression_ttl(ttl_s)
+        if effective_ttl <= 0:
+            return False
+        safe_event_id = sanitize_prompt_text(event_id, max_len=128).replace("|", "")
+        safe_reason = sanitize_untrusted_line(reason, max_len=100, redact=True).replace("|", "-")
+        key = _incident_suppression_key(service, scope)
+        value = f"{issue_key}|{safe_event_id}|{safe_reason}"
+        await self.redis.set(key, value, ex=effective_ttl)
+        if record_binding:
+            binding_key = _incident_suppression_binding_key(service, scope)
+            binding_ttl = max(effective_ttl, _SUPPRESSION_BINDING_TTL_S)
+            await self.redis.set(binding_key, issue_key, ex=binding_ttl)
+        logger.info(
+            "Incident suppression SET for %s scope=%s issue=%s event=%s ttl=%ds binding=%s",
+            service, scope, issue_key, safe_event_id, effective_ttl, record_binding,
+        )
+        return True
+
+    async def transition_escalation_to_suppression(
+        self,
+        service: str,
+        scope: str,
+        expected_event_id: str,
+        issue_key: str,
+        reason: str = "",
+        ttl_s: int | None = None,
+    ) -> tuple[int, bool]:
+        """Atomically CAS-clear escalation flag and write suppression + trusted-origin binding.
+
+        Falls back to CAS-clearing the escalation flag only when target/issue_key is invalid
+        or TTL is disabled (<=0). Returns (cleared_field_count, suppression_stored).
+        """
+        if not isinstance(expected_event_id, str) or not expected_event_id:
+            logger.warning(
+                "Incident suppression TRANSITION rejected: invalid event_id scope=%r", scope,
+            )
+            return 0, False
+        if (
+            not _valid_suppression_target(service, scope)
+            or not isinstance(issue_key, str)
+            or len(issue_key) > 64
+            or not is_valid_jira_key(issue_key)
+        ):
+            logger.warning(
+                "Incident suppression TRANSITION rejected: invalid target or issue key scope=%r",
+                scope,
+            )
+            cleared = await self.clear_escalation_flag(
+                service, scope=scope, expected_event_id=expected_event_id,
+            )
+            return cleared, False
+        effective_ttl = _resolve_suppression_ttl(ttl_s)
+        if effective_ttl <= 0:
+            logger.debug(
+                "Incident suppression TRANSITION disabled (ttl<=0) for %s scope=%s",
+                service, scope,
+            )
+            cleared = await self.clear_escalation_flag(
+                service, scope=scope, expected_event_id=expected_event_id,
+            )
+            return cleared, False
+        safe_event_id = sanitize_prompt_text(expected_event_id, max_len=128).replace("|", "")
+        safe_reason = sanitize_untrusted_line(reason, max_len=100, redact=True).replace("|", "-")
+        supp_value = f"{issue_key}|{safe_event_id}|{safe_reason}"
+        binding_ttl = max(effective_ttl, _SUPPRESSION_BINDING_TTL_S)
+        deleted = int(await self._transition_escalation_script(
+            keys=[
+                f"darwin:service:{service}",
+                _incident_suppression_key(service, scope),
+                _incident_suppression_binding_key(service, scope),
+            ],
+            args=[
+                expected_event_id,
+                f"escalation_flag:{scope}",
+                "escalation_flag",
+                supp_value,
+                str(effective_ttl),
+                issue_key,
+                str(binding_ttl),
+            ],
+        ))
+        if deleted > 0:
+            logger.info(
+                "Incident suppression TRANSITION for %s scope=%s issue=%s event=%s ttl=%ds deleted=%d",
+                service, scope, issue_key, safe_event_id, effective_ttl, deleted,
+            )
+            return deleted, True
+        logger.debug(
+            "Incident suppression TRANSITION skipped for %s scope=%s event=%s: "
+            "flag already cleared or replaced",
+            service, scope, safe_event_id,
+        )
+        return 0, False
+
+    async def has_incident_binding(self, service: str, scope: str, issue_key: str) -> bool:
+        """Return True iff the trusted-origin binding for (service, scope) equals issue_key."""
+        if not _valid_suppression_target(service, scope):
+            return False
+        if not isinstance(issue_key, str) or len(issue_key) > 64 or not is_valid_jira_key(issue_key):
+            return False
+        key = _incident_suppression_binding_key(service, scope)
+        raw = await self.redis.get(key)
+        if isinstance(raw, bytes):
+            text = raw.decode("utf-8", errors="replace")
+        elif isinstance(raw, str):
+            text = raw
+        else:
+            return False
+        return text == issue_key
+
+    async def get_incident_suppression(self, service: str, scope: str = "health") -> str | None:
+        """Return active incident suppression value string or None (decoding bytes)."""
+        if not _valid_suppression_target(service, scope):
+            return None
+        key = _incident_suppression_key(service, scope)
+        raw = await self.redis.get(key)
+        if isinstance(raw, bytes):
+            text = raw.decode("utf-8", errors="replace")
+        elif isinstance(raw, str):
+            text = raw
+        else:
+            return None
+        return text if text else None
+
+    async def clear_incident_suppression(self, service: str, scope: str = "health") -> int:
+        """Delete incident suppression key (and best-effort its origin binding); returns 0 or 1."""
+        if not _valid_suppression_target(service, scope):
+            return 0
+        key = _incident_suppression_key(service, scope)
+        deleted = int(await self.redis.delete(key))
+        binding_key = _incident_suppression_binding_key(service, scope)
+        try:
+            await self.redis.delete(binding_key)
+        except Exception as exc:
+            logger.warning(
+                "Incident suppression binding CLEAR failed for %s scope=%s (non-fatal): %s",
+                service, scope, type(exc).__name__,
+            )
+        return deleted
 
     # =========================================================================
     # Config-Only ArgoCD Apps (sibling node list)

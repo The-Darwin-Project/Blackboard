@@ -785,6 +785,16 @@ BRAIN_TOOL_SCHEMAS: list[dict] = [
                         "Include the root cause or resolution, not just 'closed' or 'resolved'."
                     ),
                 },
+                "consolidated_incident": {
+                    "type": "string",
+                    "description": (
+                        "Optional Jira issue key (e.g. 'VMER-1234') when closing a recurring "
+                        "automated alert event consolidated under an existing open tracked incident. "
+                        "Refreshes the bounded suppression window only after live tracker verification "
+                        "confirms the incident is still open. NEVER pass on recovered closures or "
+                        "user-initiated events."
+                    ),
+                },
             },
             "required": ["summary"],
         },

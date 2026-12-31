@@ -31,6 +31,8 @@ import time
 from typing import TYPE_CHECKING
 
 from ..models import ConversationTurn, EventStatus, EventType, WRITE_IN_OPTION_ID, _resolve_domain, _resolve_phase
+from ..state.ports import VALID_SUPPRESSION_SCOPES
+from ..utils.jira_context import is_valid_jira_key, normalize_jira_key
 from ..utils.prompt_sanitize import strip_xml_fences
 from .tool_gates import count_agent_waits_in_dispatch_epoch, find_unreturned_routed_agents, has_unevaluated_close_blocker
 
@@ -50,6 +52,89 @@ _THOUGHT_SIG_V2 = os.environ.get("BRAIN_THOUGHT_SIG_V2", "false").lower() in ("t
 # ---------------------------------------------------------------------------
 # close_event
 # ---------------------------------------------------------------------------
+async def _maybe_refresh_incident_suppression(
+    ctx: ToolContext, bb: object, fresh: object, event_id: str, args: dict, summary: str,
+) -> None:
+    """Best-effort TTL refresh when closing an aligner event under an open Jira incident."""
+    raw_key = args.get("consolidated_incident")
+    if not isinstance(raw_key, str):
+        return
+    if getattr(fresh, "source", None) != "aligner":
+        return
+    service = getattr(fresh, "service", None)
+    if not isinstance(service, str) or not service or service != service.strip() or len(service) > 256:
+        return
+    key = normalize_jira_key(raw_key)
+    if not is_valid_jira_key(key) or len(key) > 64:
+        return
+    from .handlers_dispatch import _resolve_escalation_scope
+
+    scope = _resolve_escalation_scope(fresh)
+    if scope not in VALID_SUPPRESSION_SCOPES:
+        return
+    adapter = ctx.get_incident_adapter()
+    if adapter is None:
+        return
+    if scope == "health":
+        try:
+            svc = await bb.get_service(service)
+        except Exception as exc:
+            logger.warning(
+                "close_event get_service failed for %s svc=%s (%s); skipping health suppression refresh",
+                event_id, service, type(exc).__name__,
+            )
+            return
+        health_status = str(getattr(svc, "health_status", "") or "").lower() if svc is not None else ""
+        if health_status in ("healthy", "progressing"):
+            logger.info(
+                "close_event skipped health suppression refresh for %s svc=%s key=%s: service is %s",
+                event_id, service, key, health_status,
+            )
+            return
+    try:
+        bound = await bb.has_incident_binding(service, scope, key)
+    except Exception as exc:
+        logger.warning(
+            "close_event binding check failed for %s svc=%s scope=%s key=%s (%s); skipping refresh",
+            event_id, service, scope, key, type(exc).__name__,
+        )
+        return
+    if bound is not True:
+        logger.info(
+            "close_event skipped incident suppression refresh for %s svc=%s scope=%s key=%s: no trusted binding",
+            event_id, service, scope, key,
+        )
+        return
+    try:
+        is_open = await asyncio.wait_for(adapter.is_incident_open(key), timeout=5.0)
+    except Exception as exc:
+        logger.warning(
+            "close_event suppression check failed for %s key=%s (%s); skipping refresh",
+            event_id, key, type(exc).__name__,
+        )
+        return
+    if is_open is not True:
+        return
+    try:
+        stored = await bb.set_incident_suppression(service, scope, key, event_id=event_id, reason=summary or "")
+    except Exception as exc:
+        logger.warning(
+            "close_event set_incident_suppression failed for %s svc=%s scope=%s key=%s (%s)",
+            event_id, service, scope, key, type(exc).__name__,
+        )
+        return
+    if stored is True:
+        logger.info(
+            "close_event refreshed incident suppression: event=%s service=%s scope=%s key=%s",
+            event_id, service, scope, key,
+        )
+    else:
+        logger.debug(
+            "close_event skipped incident suppression refresh (disabled or rejected): event=%s service=%s scope=%s key=%s",
+            event_id, service, scope, key,
+        )
+
+
 async def handle_close_event(
     ctx: ToolContext, event_id: str, args: dict, response_parts: list[dict] | None,
 ) -> bool:
@@ -78,6 +163,7 @@ async def handle_close_event(
         return True
     summary = args.get("summary", "Event closed.")
     await ctx.close_and_broadcast(event_id, summary)
+    await _maybe_refresh_incident_suppression(ctx, bb, fresh, event_id, args, summary)
     return False
 
 

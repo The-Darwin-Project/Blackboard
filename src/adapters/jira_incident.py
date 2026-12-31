@@ -21,18 +21,65 @@ and the /incidents/list API route.
 from __future__ import annotations
 
 import base64
+from collections import OrderedDict
 import logging
 import os
+import re
 import time
 
 import httpx
 import marklassian
 
 from ..utils.adf import adf_to_markdown
+from ..utils.jira_context import is_valid_jira_key, normalize_jira_key
 
 logger = logging.getLogger(__name__)
 
 _CACHE_TTL = 120
+_OPEN_CACHE_TTL = 60.0
+_OPEN_CACHE_MAX = 256
+_NOT_FOUND_CACHE_TTL = 10.0
+_NOT_FOUND_CACHE_MAX = 128
+_PROJECT_KEY_RE = re.compile(r"[A-Z][A-Z0-9_]+")
+_OPEN_STATUS_CATEGORIES = frozenset({"new", "indeterminate"})
+
+
+def _closed_statuses_with_flag() -> tuple[tuple[str, ...], bool]:
+    """Return (closed_statuses, is_explicit) preserving original casing.
+
+    Falls back to the last non-empty entry of JIRA_INCIDENT_STATUSES (default "Closed")
+    when JIRA_INCIDENT_CLOSED_STATUSES is unset, empty, or comma-only.
+    """
+    env_val = os.getenv("JIRA_INCIDENT_CLOSED_STATUSES", "")
+    parsed = tuple(s.strip() for s in env_val.split(",") if s.strip())
+    if parsed:
+        return parsed, True
+    statuses = [s.strip() for s in os.getenv("JIRA_INCIDENT_STATUSES", "New,Closed").split(",") if s.strip()]
+    return ((statuses[-1],) if statuses else ("Closed",)), False
+
+
+def _closed_statuses() -> tuple[str, ...]:
+    """Return configured closed Jira statuses preserving original casing."""
+    return _closed_statuses_with_flag()[0]
+
+
+def _lru_get(cache: OrderedDict, key: tuple, now: float, ttl: float) -> bool | None:
+    entry = cache.get(key)
+    if entry is None:
+        return None
+    val, ts = entry
+    if (now - ts) >= ttl:
+        cache.pop(key, None)
+        return None
+    cache.move_to_end(key)
+    return val
+
+
+def _lru_set(cache: OrderedDict, key: tuple, val: bool, now: float, max_size: int) -> None:
+    cache[key] = (val, now)
+    cache.move_to_end(key)
+    while len(cache) > max_size:
+        cache.popitem(last=False)
 
 
 def _adf_to_text(adf: dict) -> str:
@@ -69,6 +116,8 @@ class JiraIncidentAdapter:
         self._valid_platforms: list[str] = platforms or []
         self._rows_cache: list[dict] = []
         self._rows_cache_ts: float = 0.0
+        self._open_cache: OrderedDict[tuple[str, str, str, tuple[str, ...]], tuple[bool, float]] = OrderedDict()
+        self._not_found_cache: OrderedDict[tuple[str, str, str, tuple[str, ...]], tuple[bool, float]] = OrderedDict()
 
     def _issue_url(self, key: str) -> str:
         return f"{self._base_url}/browse/{key}"
@@ -196,17 +245,12 @@ class JiraIncidentAdapter:
 
     async def search_open_incidents(self) -> list[dict]:
         """Search for open (non-closed) incidents. No cache -- always live."""
-        label_filter = os.getenv("JIRA_INCIDENT_LABEL_FILTER", "")
-        closed_statuses_env = os.getenv("JIRA_INCIDENT_CLOSED_STATUSES", "")
-        # Filter empties BEFORE choosing the branch: a value like "," or " , " strips to an
-        # empty list, and `NOT IN ()` is invalid JQL (would fail every call). Fall back to the
-        # legacy single-status clause instead.
-        closed_statuses = [s.strip() for s in closed_statuses_env.split(",") if s.strip()]
-        if closed_statuses:
+        label_filter = os.getenv("JIRA_INCIDENT_LABEL_FILTER", "").strip()
+        closed_statuses, has_explicit_closed = _closed_statuses_with_flag()
+        if has_explicit_closed:
             status_clause = "status NOT IN (" + ", ".join(f'"{_escape_jql_string(s)}"' for s in closed_statuses) + ")"
         else:
-            closed_status = os.getenv("JIRA_INCIDENT_STATUSES", "New,Closed").split(",")[-1].strip()
-            status_clause = f'status != "{_escape_jql_string(closed_status)}"'
+            status_clause = f'status != "{_escape_jql_string(closed_statuses[0])}"'
 
         jql_parts = [f'project = "{_escape_jql_string(self._project_key)}"']
         if label_filter:
@@ -237,6 +281,98 @@ class JiraIncidentAdapter:
             raise RuntimeError(f"Jira search_open_incidents error: {e}") from e
 
         return [self._normalize_issue(iss) for iss in data.get("issues", [])]
+
+    @staticmethod
+    def _evaluate_incident_open(
+        data: dict, proj: str, label_filter: str, closed_lower: frozenset[str],
+    ) -> bool:
+        fields = data.get("fields")
+        if not isinstance(fields, dict):
+            return False
+        proj_obj = fields.get("project")
+        if not isinstance(proj_obj, dict) or str(proj_obj.get("key", "")).upper() != proj:
+            return False
+        if label_filter:
+            labels = fields.get("labels")
+            if not isinstance(labels, list) or label_filter not in labels:
+                return False
+        status = fields.get("status")
+        if not isinstance(status, dict):
+            return False
+        status_name = status.get("name")
+        if not isinstance(status_name, str) or not status_name.strip():
+            return False
+        if status_name.strip().lower() in closed_lower:
+            return False
+        cat = status.get("statusCategory")
+        cat_key = cat.get("key") if isinstance(cat, dict) else None
+        return isinstance(cat_key, str) and cat_key.lower() in _OPEN_STATUS_CATEGORIES
+
+    async def is_incident_open(self, issue_key: str) -> bool:
+        """Return True iff issue_key is verified open in this adapter's project.
+
+        Fails closed to False without raising on invalid keys, cross-project/moved
+        issues, missing labels, closed statuses, missing statusCategory, HTTP errors,
+        429s, or timeouts. Uses separate LRU caches for HTTP 200 (60s/256) and HTTP 404
+        (10s/128); never caches 429, 5xx, network errors, or timeouts.
+        """
+        proj = (self._project_key or "").strip().upper()
+        if not proj or not _PROJECT_KEY_RE.fullmatch(proj):
+            return False
+        key = normalize_jira_key(issue_key)
+        if not is_valid_jira_key(key) or len(key) > 64 or not key.startswith(f"{proj}-"):
+            return False
+        label_filter = os.getenv("JIRA_INCIDENT_LABEL_FILTER", "").strip()
+        closed_lower = frozenset(s.lower() for s in _closed_statuses())
+        cache_key = (key, proj, label_filter, tuple(sorted(closed_lower)))
+
+        now = time.monotonic()
+        cached_open = _lru_get(self._open_cache, cache_key, now, _OPEN_CACHE_TTL)
+        if cached_open is not None:
+            return cached_open
+        cached_404 = _lru_get(self._not_found_cache, cache_key, now, _NOT_FOUND_CACHE_TTL)
+        if cached_404 is not None:
+            return False
+
+        if not self._base_url:
+            return False
+        try:
+            async with httpx.AsyncClient(
+                timeout=httpx.Timeout(5.0, connect=2.0),
+                follow_redirects=False,
+            ) as client:
+                resp = await client.get(
+                    f"{self._base_url}/rest/api/3/issue/{key}",
+                    headers=self._headers,
+                    params={"fields": "status,project,labels"},
+                )
+        except Exception as exc:
+            logger.warning("Jira is_incident_open failed for %s (%s)", key, type(exc).__name__)
+            return False
+
+        if resp.status_code == 404:
+            self._open_cache.pop(cache_key, None)
+            _lru_set(self._not_found_cache, cache_key, False, now, _NOT_FOUND_CACHE_MAX)
+            return False
+        if resp.status_code == 429:
+            logger.warning("Jira is_incident_open rate-limited (429) for %s", key)
+            return False
+        if resp.status_code != 200:
+            logger.warning("Jira is_incident_open HTTP %d for %s", resp.status_code, key)
+            return False
+
+        try:
+            data = resp.json()
+        except Exception:
+            logger.warning("Jira is_incident_open invalid JSON for %s", key)
+            return False
+        if not isinstance(data, dict):
+            return False
+
+        is_open = self._evaluate_incident_open(data, proj, label_filter, closed_lower)
+        self._not_found_cache.pop(cache_key, None)
+        _lru_set(self._open_cache, cache_key, is_open, now, _OPEN_CACHE_MAX)
+        return is_open
 
     async def add_comment(self, issue_key: str, body_markdown: str) -> dict:
         """Post a comment to an existing Jira issue. Returns {"comment_id": ..., "issue_url": ...}."""

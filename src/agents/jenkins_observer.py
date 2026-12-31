@@ -62,6 +62,10 @@
 #     _is_duplicate_or_escalated() only drops a flag whose event is gone/closed AND that has
 #     no staged/in-flight Nightwatcher escalation (has_staged_escalation); otherwise the flag
 #     is still legitimately suppressing duplicate incidents. Never prune on event status alone.
+# 20. [Pattern]: TTL-bounded incident suppression gating (darwin:escalation:incident:jenkins:*)
+#     and SUCCESS recovery clear: _clear_flag_if_present() and _clear_recovered_group_flags()
+#     always best-effort clear suppression + 7-day origin binding even when no flag/suppression
+#     remains so expired bindings cannot be re-armed on close_event.
 """
 JenkinsObserver: CI gating reconciliation daemon.
 
@@ -91,6 +95,7 @@ from ..adapters.jenkins import _strip_pipeline_annotations
 from ..models import CIAnalysis, EventEvidence
 from ..skills_catalog import download_skill_md
 from ..state.wip_meta import fetch_active_events_meta, is_automated_wip_event
+from ..utils.jira_context import is_valid_jira_key
 from ..utils.pii_redaction import redact_pii
 from ..utils.prompt_sanitize import _CALL_TAG_RE
 
@@ -881,21 +886,35 @@ class JenkinsObserver:
                         "staged_at": time.time(),
                     }
                     await self.blackboard.stage_jenkins_signal(key, metadata)
+                elif job.result == "SUCCESS":
+                    await self._clear_flag_if_present(
+                        _service_key(job.job_name, self._extract_version_from_name(job.job_name)),
+                        "job recovered",
+                    )
 
         await self._clear_recovered_group_flags(scanned, all_views_ok)
 
-    async def _clear_flag_if_present(self, service_name: str, why: str) -> None:
-        """Best-effort unconditional clear of escalation_flag:jenkins (recovery paths).
+    async def _has_active_flag_or_suppression(self, service_name: str) -> bool:
+        """Return True if a jenkins escalation flag or active incident suppression exists."""
+        if await self.blackboard.get_escalation_flag(service_name, scope="jenkins"):
+            return True
+        supp = await self.blackboard.get_incident_suppression(service_name, scope="jenkins")
+        return isinstance(supp, str) and bool(supp)
 
-        Reads first so the steady state (no flag) costs two HGETs and no write/log noise.
+    async def _clear_flag_if_present(self, service_name: str, why: str) -> None:
+        """Best-effort unconditional clear of escalation_flag:jenkins and incident suppression.
+
+        Reads first so the steady state (no flag/suppression) avoids write/log noise.
         Skipped in dry-run (dry-run must not mutate Redis).
         """
         if self._dry_run:
             return
         try:
-            if await self.blackboard.get_escalation_flag(service_name, scope="jenkins"):
+            if await self._has_active_flag_or_suppression(service_name):
                 await self.blackboard.clear_escalation_flag(service_name, scope="jenkins")
                 logger.info("JenkinsObserver: cleared escalation flag for %s (%s)", service_name, why)
+            else:
+                await self.blackboard.clear_incident_suppression(service_name, scope="jenkins")
         except Exception:
             logger.warning(
                 "JenkinsObserver: failed to clear escalation flag for %s (%s)",
@@ -924,8 +943,15 @@ class JenkinsObserver:
             ):
                 outage_key = _outage_service_key(view)
                 if not self._dry_run:
-                    had_flag = bool(await self.blackboard.get_escalation_flag(outage_key, scope="jenkins"))
-                    had_fp = bool(await self.blackboard.get_jenkins_last_outage_fingerprint(view))
+                    try:
+                        had_flag = await self._has_active_flag_or_suppression(outage_key)
+                        had_fp = bool(await self.blackboard.get_jenkins_last_outage_fingerprint(view))
+                    except Exception as e:
+                        logger.warning(
+                            "Failed to read recovery state for view %s: %s",
+                            view, type(e).__name__,
+                        )
+                        continue
                     if had_flag or had_fp:
                         try:
                             await self.blackboard.commit_jenkins_signal(f"view-outage:{view}")
@@ -933,6 +959,14 @@ class JenkinsObserver:
                         except Exception as e:
                             logger.warning("Failed to clear recovery state for view %s: %s", view, e)
                         await self._clear_flag_if_present(outage_key, "board recovered")
+                    else:
+                        try:
+                            await self.blackboard.clear_incident_suppression(outage_key, scope="jenkins")
+                        except Exception as e:
+                            logger.warning(
+                                "Failed to clear stale outage suppression for view %s: %s",
+                                view, type(e).__name__,
+                            )
         if not all_views_ok:
             return
         active_by_version: dict[str, int] = {}
@@ -1095,6 +1129,20 @@ class JenkinsObserver:
                 if evt_status in _DEDUP_STATUSES or evt_status == "waiting_approval":
                     return True
 
+        supp = await self.blackboard.get_incident_suppression(service_name, scope="jenkins")
+        if isinstance(supp, str) and bool(supp):
+            raw_issue_key = supp.split("|", 1)[0]
+            issue_key = (
+                raw_issue_key
+                if is_valid_jira_key(raw_issue_key) and len(raw_issue_key) <= 64
+                else "<invalid>"
+            )
+            logger.info(
+                "JenkinsObserver: suppressing %s (active incident suppression %s)",
+                service_name, issue_key,
+            )
+            return True
+
         # Bounded loop: after pruning one field (scoped, then legacy) re-read so a different
         # flag that replaced it (lost CAS) or a leftover legacy flag is evaluated afresh.
         for _ in range(_FLAG_PRUNE_MAX_PASSES):
@@ -1114,6 +1162,7 @@ class JenkinsObserver:
                 return False
             cleared = await self.blackboard.clear_escalation_flag(
                 service_name, scope="jenkins", expected_event_id=eid or None,
+                clear_suppression=False,
             )
             if cleared > 0:
                 logger.info(

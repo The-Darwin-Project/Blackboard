@@ -42,6 +42,8 @@ if TYPE_CHECKING:
     from .archive_tenant_filter import ArchiveTenantFilter
     from .wip_meta import ActiveEventMeta
 
+VALID_SUPPRESSION_SCOPES = frozenset({"health", "sync", "kargo", "jenkins"})
+
 
 @runtime_checkable
 class ScheduleRepository(Protocol):
@@ -245,7 +247,44 @@ class TopologyRepository(Protocol):
     ) -> None: ...
 
     async def clear_escalation_flag(
-        self, service: str, scope: str = "health", expected_event_id: str | None = None,
+        self,
+        service: str,
+        scope: str = "health",
+        expected_event_id: str | None = None,
+        clear_suppression: bool = True,
+    ) -> int: ...
+
+    async def set_incident_suppression(
+        self,
+        service: str,
+        scope: str,
+        issue_key: str,
+        event_id: str = "",
+        reason: str = "",
+        ttl_s: int | None = None,
+        record_binding: bool = False,
+    ) -> bool: ...
+
+    async def transition_escalation_to_suppression(
+        self,
+        service: str,
+        scope: str,
+        expected_event_id: str,
+        issue_key: str,
+        reason: str = "",
+        ttl_s: int | None = None,
+    ) -> tuple[int, bool]: ...
+
+    async def has_incident_binding(
+        self, service: str, scope: str, issue_key: str,
+    ) -> bool: ...
+
+    async def get_incident_suppression(
+        self, service: str, scope: str = "health",
+    ) -> str | None: ...
+
+    async def clear_incident_suppression(
+        self, service: str, scope: str = "health",
     ) -> int: ...
 
     async def cleanup_stale_services(self) -> int: ...
