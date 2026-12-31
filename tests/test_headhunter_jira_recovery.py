@@ -1926,3 +1926,194 @@ class TestStep3TriStateReconcilerAndProbe:
         assert saved["phase"] == "stalled"
         assert saved["close_reason"] == "timeout"
         assert saved["event_status"] == "closed"
+
+    @pytest.mark.asyncio
+    async def test_m3_max_analyses_per_cycle_caps_fresh_planning_analyses_and_finishes_next_cycle(
+        self, step3_jira_head, fake_bb
+    ):
+        """M3: With 7 unanalyzed Planning issues and no bot comments, cycle 1 runs 5 LLM analyses and cycle 2 runs the remaining 2."""
+        issues = [_make_issue(key=f"PROJ-50{i}", status="Planning") for i in range(1, 8)]
+        analyzed_keys: list[str] = []
+
+        async def _fake_analysis(jira_content: str, _prompt: str) -> str:
+            for iss in issues:
+                if iss["key"] in jira_content:
+                    analyzed_keys.append(iss["key"])
+                    break
+            return "Fresh BA plan"
+
+        with (
+            patch.object(step3_jira_head, "poll_planning", new_callable=AsyncMock, return_value=issues),
+            patch.object(step3_jira_head, "poll_todo", new_callable=AsyncMock, return_value=[]),
+            patch.object(step3_jira_head, "poll_in_progress", new_callable=AsyncMock, return_value=[]),
+            patch.object(step3_jira_head, "_resolve_system_prompt", new_callable=AsyncMock, return_value="prompt"),
+            patch.object(step3_jira_head, "_run_claude_analysis", new_callable=AsyncMock, side_effect=_fake_analysis) as mock_llm,
+            patch.object(step3_jira_head, "post_comment", new_callable=AsyncMock, return_value="c-gen"),
+        ):
+            await step3_jira_head.poll_and_process()
+            assert mock_llm.await_count == step3_jira_head._MAX_ANALYSES_PER_CYCLE == 5
+            first_cycle_keys = list(analyzed_keys)
+            assert len(first_cycle_keys) == 5
+
+            await step3_jira_head.poll_and_process()
+            assert mock_llm.await_count == 7
+            assert len(set(analyzed_keys)) == 7
+
+        for i in range(1, 8):
+            st = await fake_bb.get_jira_mission_state(f"PROJ-50{i}")
+            assert st is not None
+            assert st["phase"] == "analyzed"
+
+    @pytest.mark.asyncio
+    async def test_m4_cold_start_anchors_all_12_issues_with_existing_bot_comments(
+        self, step3_jira_head, fake_bb
+    ):
+        """M4: Cold-start cap removed — 12 Planning issues with existing bot comments all anchor with 0 LLM calls."""
+        issues = []
+        for i in range(1, 13):
+            iss = _make_issue(key=f"PROJ-6{i:02d}", status="Planning")
+            iss["fields"]["comment"]["comments"] = [
+                {
+                    "id": f"c-bot-{i}",
+                    "author": {"accountId": "bot-acct-123"},
+                    "body": f"Existing bot analysis for PROJ-6{i:02d}",
+                }
+            ]
+            issues.append(iss)
+
+        with (
+            patch.object(step3_jira_head, "poll_planning", new_callable=AsyncMock, return_value=issues),
+            patch.object(step3_jira_head, "poll_todo", new_callable=AsyncMock, return_value=[]),
+            patch.object(step3_jira_head, "poll_in_progress", new_callable=AsyncMock, return_value=[]),
+            patch.object(step3_jira_head, "_run_claude_analysis", new_callable=AsyncMock) as mock_llm,
+            patch.object(step3_jira_head, "post_comment", new_callable=AsyncMock) as mock_post,
+        ):
+            await step3_jira_head.poll_and_process()
+
+        mock_llm.assert_not_awaited()
+        mock_post.assert_not_awaited()
+        for i in range(1, 13):
+            st = await fake_bb.get_jira_mission_state(f"PROJ-6{i:02d}")
+            assert st is not None
+            assert st["phase"] == "analyzed"
+            assert st["last_comment_id"] == f"c-bot-{i}"
+            assert st["analysis"] == f"Existing bot analysis for PROJ-6{i:02d}"
+
+    @pytest.mark.asyncio
+    async def test_m4_last_cycle_all_failed_distinguishes_non_auth_auth_and_partial_success(
+        self, step3_jira_head
+    ):
+        """M4: last_cycle_all_failed is True only when all attempted issues raise non-auth exceptions."""
+        import httpx
+
+        issues = [_make_issue(key="PROJ-701", status="Planning"), _make_issue(key="PROJ-702", status="Planning")]
+        req = httpx.Request("GET", "https://jira.example.com/rest/api/3/issue/PROJ-701")
+
+        # All non-auth exceptions -> True
+        with (
+            patch.object(step3_jira_head, "poll_planning", new_callable=AsyncMock, return_value=issues),
+            patch.object(step3_jira_head, "poll_todo", new_callable=AsyncMock, return_value=[]),
+            patch.object(step3_jira_head, "poll_in_progress", new_callable=AsyncMock, return_value=[]),
+            patch.object(step3_jira_head, "_process_planning_issue", new_callable=AsyncMock, side_effect=RuntimeError("boom")),
+        ):
+            await step3_jira_head.poll_and_process()
+        assert step3_jira_head.last_cycle_all_failed is True
+
+        # All HTTP 401/403 auth exceptions -> False
+        auth_errors = [
+            httpx.HTTPStatusError("unauth", request=req, response=httpx.Response(401, request=req)),
+            httpx.HTTPStatusError("forbidden", request=req, response=httpx.Response(403, request=req)),
+        ]
+        with (
+            patch.object(step3_jira_head, "poll_planning", new_callable=AsyncMock, return_value=issues),
+            patch.object(step3_jira_head, "poll_todo", new_callable=AsyncMock, return_value=[]),
+            patch.object(step3_jira_head, "poll_in_progress", new_callable=AsyncMock, return_value=[]),
+            patch.object(step3_jira_head, "_process_planning_issue", new_callable=AsyncMock, side_effect=auth_errors),
+        ):
+            await step3_jira_head.poll_and_process()
+        assert step3_jira_head.last_cycle_all_failed is False
+
+        # One fails, one succeeds -> False
+        with (
+            patch.object(step3_jira_head, "poll_planning", new_callable=AsyncMock, return_value=issues),
+            patch.object(step3_jira_head, "poll_todo", new_callable=AsyncMock, return_value=[]),
+            patch.object(step3_jira_head, "poll_in_progress", new_callable=AsyncMock, return_value=[]),
+            patch.object(
+                step3_jira_head,
+                "_process_planning_issue",
+                new_callable=AsyncMock,
+                side_effect=[RuntimeError("one failed"), (0, 0)],
+            ),
+        ):
+            await step3_jira_head.poll_and_process()
+        assert step3_jira_head.last_cycle_all_failed is False
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("initial_phase", ["stalled", "event_created"])
+    async def test_low2_planning_auto_reset_redacts_secrets_from_comment_analysis(
+        self, step3_jira_head, fake_bb, initial_phase
+    ):
+        """LOW #2: Auto-reset from stalled/event_created redacts secret tokens in comment-sourced analysis."""
+        gh_tok = "ghp_1234567890abcdefghijklmnopqrstuvwxyz1234"
+        gl_tok = "glpat-AutoResetSecret1234567890"
+        issue = _make_issue(key="PROJ-710", status="Planning")
+        issue["fields"]["comment"]["comments"] = [
+            {
+                "id": "c-bot-sec",
+                "author": {"accountId": "bot-acct-123"},
+                "body": f"Prior analysis leaked {gh_tok} and {gl_tok}.",
+            }
+        ]
+        await fake_bb.set_jira_mission_state(
+            "PROJ-710",
+            {"phase": initial_phase, "event_id": "evt-old-710"},
+        )
+
+        with (
+            patch.object(step3_jira_head, "poll_planning", new_callable=AsyncMock, return_value=[issue]),
+            patch.object(step3_jira_head, "poll_todo", new_callable=AsyncMock, return_value=[]),
+            patch.object(step3_jira_head, "poll_in_progress", new_callable=AsyncMock, return_value=[]),
+            patch.object(step3_jira_head, "_run_claude_analysis", new_callable=AsyncMock) as mock_llm,
+        ):
+            await step3_jira_head.poll_and_process()
+
+        mock_llm.assert_not_awaited()
+        state = await fake_bb.get_jira_mission_state("PROJ-710")
+        assert state is not None
+        assert state["phase"] == "analyzed"
+        assert state["last_comment_id"] == "c-bot-sec"
+        assert gh_tok not in state["analysis"]
+        assert gl_tok not in state["analysis"]
+        assert "Prior analysis leaked" in state["analysis"]
+
+    @pytest.mark.asyncio
+    async def test_m2_cas_clear_dismissed_false_preserves_tombstone(self):
+        """M2: cas_set_jira_mission_state(..., ignore_dismissed=True, clear_dismissed=False) keeps tombstone intact."""
+        from src.state.blackboard import BlackboardState
+
+        fake_redis = fakeredis.aioredis.FakeRedis(decode_responses=True)
+        bb = BlackboardState(redis=fake_redis)
+        s0 = {"phase": "stalled", "analysis": "cached", "op_nonce": "n0"}
+        s1 = {"phase": "stalled", "analysis": "cached", "op_nonce": "n1"}
+        s2 = {"phase": "analyzed", "analysis": "cached", "op_nonce": "n2"}
+        try:
+            await bb.set_jira_mission_state("PROJ-720", s0, ttl_seconds=604800)
+            await bb.set_jira_mission_dismissed("PROJ-720", ttl_seconds=1800)
+
+            # clear_dismissed=False writes state while preserving dismissed tombstone
+            ok_keep = await bb.cas_set_jira_mission_state(
+                "PROJ-720", "n0", s1, ignore_dismissed=True, clear_dismissed=False
+            )
+            assert ok_keep is True
+            assert await bb.is_jira_mission_dismissed("PROJ-720") is True
+            assert await bb.get_jira_mission_state("PROJ-720") == s1
+
+            # Default clear_dismissed=None with ignore_dismissed=True deletes tombstone
+            ok_clear = await bb.cas_set_jira_mission_state(
+                "PROJ-720", "n1", s2, ignore_dismissed=True
+            )
+            assert ok_clear is True
+            assert await bb.is_jira_mission_dismissed("PROJ-720") is False
+            assert await bb.get_jira_mission_state("PROJ-720") == s2
+        finally:
+            await fake_redis.aclose()

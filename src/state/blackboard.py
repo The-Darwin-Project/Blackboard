@@ -5543,15 +5543,17 @@ return 1
         *,
         forbid_phases: tuple[str, ...] = (),
         ignore_dismissed: bool = False,
+        clear_dismissed: bool | None = None,
         ttl_seconds: int = 604800,
     ) -> bool:
-        """Atomically write Jira mission state iff not dismissed (unless ignore_dismissed), not in forbid_phases, and op_nonce matches (WATCH/MULTI)."""
+        """Atomically write Jira mission state iff not dismissed (unless ignore_dismissed), not in forbid_phases, and op_nonce matches (WATCH/MULTI). Clears dismissed tombstone iff clear_dismissed (defaults to ignore_dismissed)."""
         if not is_valid_jira_key(issue_key):
             raise ValueError("Invalid Jira issue key format")
         state_key = f"{self.JIRA_MISSION_PREFIX}{issue_key}"
         dismissed_key = f"{self.JIRA_MISSION_DISMISSED_PREFIX}{issue_key}"
         payload = json.dumps(new_state)
         ttl = max(1, int(ttl_seconds))
+        should_clear = ignore_dismissed if clear_dismissed is None else clear_dismissed
         async with self.redis.pipeline(transaction=True) as pipe:
             try:
                 await pipe.watch(state_key, dismissed_key)
@@ -5580,7 +5582,7 @@ return 1
                         return False
                 pipe.multi()
                 pipe.set(state_key, payload, ex=ttl)
-                if ignore_dismissed:
+                if should_clear:
                     pipe.delete(dismissed_key)
                 await pipe.execute()
                 return True

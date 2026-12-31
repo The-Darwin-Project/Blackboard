@@ -877,6 +877,14 @@ spec:
             # Jira Integration (Headhunter Jira Head)
             - name: JIRA_URL
               value: {{ .Values.jira.url | quote }}
+            {{- if .Values.jira.allowedHosts }}
+            - name: JIRA_ALLOWED_HOSTS
+              value: {{ .Values.jira.allowedHosts | quote }}
+            {{- end }}
+            {{- if eq .Values.jira.headhunterEnabled false }}
+            - name: HEADHUNTER_JIRA_ENABLED
+              value: "false"
+            {{- end }}
             - name: JIRA_EMAIL
               valueFrom:
                 secretKeyRef:

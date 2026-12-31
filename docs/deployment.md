@@ -188,6 +188,8 @@ Helm block: `headhunter.github.enabled`, `headhunter.github.repos`, `headhunter.
 | Variable | Description | Default |
 | --- | --- | --- |
 | `JIRA_URL` | Jira Cloud base URL (validated by `validate_jira_base_url()`; invalid URL disables Jira head) | (required if enabled) |
+| `JIRA_ALLOWED_HOSTS` | Comma-separated allowed Jira hostnames for `validate_jira_base_url()` | (empty) |
+| `HEADHUNTER_JIRA_ENABLED` | Enable autonomous Jira mission polling; set `false` when `jira.enabled=true` is used solely for incident tracking | `true` |
 | `JIRA_EMAIL` | Jira API user email | (required if enabled) |
 | `JIRA_API_TOKEN` | Jira API token | (required if enabled) |
 | `HEADHUNTER_JIRA_LABEL` | Label filter for tracked issues | `darwin` |
@@ -197,11 +199,12 @@ Helm block: `headhunter.github.enabled`, `headhunter.github.repos`, `headhunter.
 **Startup & TLS notes:**
 
 - **Jira-only startup:** `should_start_headhunter()` returns `(should_start, gitlab_enabled, active_platforms)`. Headhunter starts whenever at least one of GitLab, GitHub, or Jira is validly configured (e.g., Jira alone without GitLab/GitHub logs `"Headhunter started (Jira)"`).
+- **Upgrade note:** Clusters enabling `jira.enabled=true` solely for incident tracking should set `jira.headhunterEnabled: false` (`HEADHUNTER_JIRA_ENABLED=false`) because Jira mission polling starts independently of `HEADHUNTER_ENABLED`.
 - **Global WIP cap:** `To Do` event creation uses `MAX_ACTIVE_EVENTS` (`app.maxActiveEvents`, default `20`); `Planning` analysis, snapshot updates, and `stalled` TTL refreshes continue when WIP is full. There is no `jira.maxActive` setting.
 - **TLS verification:** Headhunter, Jira Missions, and integration Jira HTTP paths (`src/agents/headhunter_jira.py`, `src/routes/jira.py`, `src/agents/handlers_integration.py`) verify TLS via `resolve_ca_bundle()` with `follow_redirects=False`; `verify=False` is forbidden and raises `ValueError` if `GITLAB_SSL_VERIFY` disables verification. Custom `GITLAB_SSL_VERIFY` CA bundles must include public CA roots for Jira Cloud.
 - **Rollback Note:** **Do NOT delete `darwin:headhunter:jira:*` keys before downgrading** (deleting them drops `event_created` holds and dismissal tombstones, causing duplicate comments/events on downgrade). Before rolling back, move any `stalled` Jira issues out of `To Do` or remove the mission label so pre-upgrade code does not re-spawn duplicate autonomous execution events.
 
-Helm block: `jira.enabled`, `jira.existingSecret` (keys: `email`, `api-token`, `bot-account-id`), `jira.url`, `jira.label`, `jira.model`, `jira.skills`.
+Helm block: `jira.enabled`, `jira.existingSecret` (keys: `email`, `api-token`, `bot-account-id`), `jira.url`, `jira.allowedHosts`, `jira.headhunterEnabled`, `jira.label`, `jira.model`, `jira.skills`.
 
 ### On Ice and Idle Timeout
 

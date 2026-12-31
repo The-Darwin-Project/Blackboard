@@ -1002,14 +1002,64 @@ class Headhunter:
                     last_poll_at = cached_ts if isinstance(cached_ts, (int, float)) else 0.0
                     cached_err = getattr(self, "_jira_last_partial_error", None)
                     resolved_partial_error = cached_err if isinstance(cached_err, str) else None
+                final_items = filtered_items
+                final_pending = raw_pending
+                if (
+                    not getattr(self, "_jira_poll_completed", False)
+                    and resolved_partial_error is not None
+                    and not filtered_items
+                ):
+                    existing_snap: Any = None
+                    get_snap = getattr(self.blackboard, "get_headhunter_snapshot", None)
+                    if get_snap is not None:
+                        try:
+                            existing_snap = await get_snap("jira")
+                        except Exception:
+                            existing_snap = None
+                    existing_raw_items = (
+                        existing_snap.get("items") if isinstance(existing_snap, dict) else None
+                    )
+                    preserved_items = [
+                        JiraMissionSnapshotItem(
+                            key=str(it.get("key") or ""),
+                            project_key=str(it.get("project_key") or ""),
+                            summary=str(it.get("summary") or ""),
+                            status=str(it.get("status") or ""),
+                            priority=str(it.get("priority") or ""),
+                            labels=list(it.get("labels") or []),
+                            mission_label=str(it.get("mission_label") or ""),
+                            issue_url=str(it.get("issue_url") or ""),
+                            wip_blocked=bool(it.get("wip_blocked", False)),
+                        )
+                        for it in (existing_raw_items if isinstance(existing_raw_items, list) else [])
+                        if isinstance(it, dict)
+                    ]
+                    if preserved_items:
+                        final_items = preserved_items
+                        ex_pending = existing_snap.get("pending_count")
+                        final_pending = (
+                            ex_pending
+                            if isinstance(ex_pending, int) and not isinstance(ex_pending, bool)
+                            else len(preserved_items)
+                        )
+                        ex_poll_at = existing_snap.get("last_poll_at")
+                        last_poll_at = (
+                            ex_poll_at
+                            if isinstance(ex_poll_at, (int, float)) and not isinstance(ex_poll_at, bool)
+                            else 0.0
+                        )
+                    else:
+                        last_poll_at = 0.0
+                    if refresh_poll_meta:
+                        self._jira_last_poll_at = last_poll_at
                 jira_snapshot = JiraPlatformSnapshot(
                     platform="jira",
                     enabled=bool(self._jira.enabled()),
-                    pending_count=raw_pending,
+                    pending_count=final_pending,
                     last_poll_at=last_poll_at,
                     partial_error=resolved_partial_error,
                     breaker=redacted_breaker,
-                    items=filtered_items,
+                    items=final_items,
                 )
                 ttl_seconds = max(60, 3 * int(self._poll_interval))
             await self.blackboard.save_headhunter_snapshot(
@@ -1146,9 +1196,23 @@ class Headhunter:
         else:
             try:
                 await poll_fn()
-                cb.record_success()
-                if key == "jira":
-                    self._jira_poll_completed = True
+                if key == "jira" and getattr(self._jira, "last_cycle_all_failed", False) is True:
+                    partial = getattr(getattr(self, "_jira", None), "last_cycle_partial_error", None)
+                    cycle_err = partial if isinstance(partial, str) and partial else "All Jira issues failed in cycle"
+                    opened = cb.record_failure(cycle_err)
+                    logger.error(
+                        f"Headhunter {label} poll failed "
+                        f"({cb.consecutive_failures}/{cb.max_failures}): {cycle_err}"
+                    )
+                    if opened:
+                        logger.critical(
+                            f"Headhunter {label} circuit breaker OPEN "
+                            f"(next_retry_at={cb.next_retry_at})"
+                        )
+                else:
+                    cb.record_success()
+                    if key == "jira":
+                        self._jira_poll_completed = True
             except Exception as e:
                 if cb.is_auth_exempt(e):
                     status_code = self._extract_auth_status(e)
@@ -2214,7 +2278,7 @@ class Headhunter:
                 await self._jira.post_interruption_feedback(event, close_reason)
             except Exception as exc:
                 status = getattr(getattr(exc, "response", None), "status_code", None)
-                if isinstance(status, int) and 400 <= status < 500 and status != 429:
+                if isinstance(status, int) and 400 <= status < 500 and status not in (401, 403, 429):
                     logger.warning(
                         "Headhunter Jira interruption note permanently rejected (%d) for %s; marking sent",
                         status,
