@@ -423,10 +423,10 @@ describe('AdminArgoCDTab platform admin CRUD, test connection & G1 secret pointe
   });
 
   it('C9-1 pending Test Connection on row A leaves row B enabled', async () => {
-    let resolveTest: (v: any) => void;
+    let resolveTest: ((v: Response) => void) | undefined;
     const fetchMock = stubAdminFetch(platformAdminMe, (url, opts) => {
       if (url === '/api/admin/argocd-instances/openshift-gitops/test' && opts?.method === 'POST') {
-        return new Promise(res => { resolveTest = res; });
+        return new Promise<Response>(res => { resolveTest = res; });
       }
       return jsonResp(SAMPLE_INSTANCES);
     });
@@ -444,7 +444,7 @@ describe('AdminArgoCDTab platform admin CRUD, test connection & G1 secret pointe
       expect(currentBtns[1].hasAttribute('disabled') || currentBtns[1].getAttribute('aria-disabled') === 'true').toBeFalsy();
     });
     
-    if (resolveTest!) resolveTest(jsonResp({ ok: true }));
+    resolveTest?.(jsonResp({ ok: true }));
   });
 
   it('C9-6 verify aria-label buttons', async () => {
@@ -454,10 +454,10 @@ describe('AdminArgoCDTab platform admin CRUD, test connection & G1 secret pointe
     await openArgoCDTab();
     await waitFor(() => expect(screen.getByText('openshift-gitops')).toBeTruthy());
     
-    const editBtns = screen.queryAllByRole('button', { name: /edit argocd instance/i });
-    const delBtns = screen.queryAllByRole('button', { name: /delete argocd instance/i });
-    // Since exact labels might differ based on UI, we just check that buttons exist or verify if accessible names are present
-    expect(screen.getAllByRole('button').length).toBeGreaterThan(0);
+    const editBtns = SAMPLE_INSTANCES.map(inst => screen.getByRole('button', { name: `Edit ${inst.slug}` }));
+    const delBtns = SAMPLE_INSTANCES.map(inst => screen.getByRole('button', { name: `Delete ${inst.slug}` }));
+    expect(editBtns).toHaveLength(SAMPLE_INSTANCES.length);
+    expect(delBtns).toHaveLength(SAMPLE_INSTANCES.length);
   });
 
   it('C9-8 dismissing load error hides ErrorBanner', async () => {
