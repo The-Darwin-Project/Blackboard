@@ -439,7 +439,7 @@ class ArgoCDRestClient:
                 async with self._client.stream(
                     "GET",
                     f"{base_url}/api/v1/applications",
-                    params={"fields": fields},
+                    params={"fields": fields} if fields else None,
                     headers={"Authorization": f"Bearer {jwt}"},
                     timeout=req_timeout,
                 ) as resp:
@@ -472,9 +472,17 @@ class ArgoCDRestClient:
     async def list_applications(
         self,
         *,
-        fields: str = LIST_APPLICATIONS_FIELDS,
+        fields: str = "",
     ) -> tuple[list[dict[str, Any]], str]:
-        """List ArgoCD applications using field projection with bounded 32 MiB JSON read."""
+        """List ArgoCD applications with bounded 32 MiB JSON read.
+
+        Defaults to no ``fields`` query parameter because ArgoCD's ``fields=``
+        parser (``RemoveMapFields``) silently drops ``status.sync``,
+        ``status.controllerNamespace``, ``status.operationState``,
+        ``status.history``, ``spec.destination``, and ``metadata.resourceVersion``
+        on live OpenShift GitOps / ArgoCD clusters (~8.6 MiB full payload for
+        524 apps stays well within ``MAX_LIST_RESPONSE_BYTES`` = 32 MiB).
+        """
         items, rv, _, _ = await self._fetch_applications_page(fields)
         return items, rv
 
