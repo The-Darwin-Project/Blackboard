@@ -1027,3 +1027,160 @@ async def test_progressing_to_healthy_with_expired_suppression_clears_lingering_
         _SVC_KEY, scope="health",
     )
     recovery_cb.assert_not_called()
+
+
+# =========================================================================
+# Test 12: Round-1 ai-review regressions (reconnect, 410 relist, post-restart G7)
+# =========================================================================
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("set_key,member", [
+    ("darwin:services", f"{_SLUG}/ns-a/svc-a"),
+    ("darwin:argocd_apps", f"{_SLUG}/cfg-app"),
+])
+async def test_post_restart_empty_relist_guard_protects_redis_topology(set_key: str, member: str):
+    """Post-restart (prev_apps empty): empty API response triggers G7 if Redis holds {slug}/... members."""
+    bb = AsyncMock()
+    bb.redis.smembers = AsyncMock(
+        side_effect=lambda k: {member} if k == set_key else set()
+    )
+    client = AsyncMock()
+    client.list_applications = AsyncMock(return_value=([], "10"))
+    obs = ArgoCDObserver(bb, client=client)
+
+    synced = await obs._initial_sync(suppress_callbacks=True)
+
+    assert synced is False
+    assert obs.get_runtime_status().status == "degraded"
+    assert obs.get_runtime_status().last_error == "empty_relist"
+    assert obs._has_synced is False
+    bb.remove_service.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_post_restart_empty_relist_ignores_other_instance_and_redis_errors():
+    """Post-restart empty relist allows sync when Redis only holds other instances or smembers fails."""
+    bb = AsyncMock()
+    bb.redis.smembers = AsyncMock(return_value={"other-slug/ns/svc"})
+    client = AsyncMock()
+    client.list_applications = AsyncMock(return_value=([], "10"))
+    obs = ArgoCDObserver(bb, client=client)
+
+    assert await obs._initial_sync(suppress_callbacks=True) is True
+    assert obs.get_runtime_status().status == "connected"
+    assert obs._has_synced is True
+
+    bb_err = AsyncMock()
+    bb_err.redis.smembers = AsyncMock(side_effect=RuntimeError("redis blip"))
+    obs_err = ArgoCDObserver(bb_err, client=client)
+    assert await obs_err._initial_sync(suppress_callbacks=True) is True
+
+
+@pytest.mark.asyncio
+async def test_watch_loop_reconnects_without_relist_and_410_relists_with_callbacks(monkeypatch):
+    """_watch_loop skips _initial_sync when rv is set; on 410 relists with suppress_callbacks=False."""
+    from src.observers.argocd_client import ArgoCDResourceVersionExpiredError
+
+    anomaly_cb = AsyncMock()
+    broadcast_cb = AsyncMock()
+    bb = AsyncMock()
+    bb.redis.smembers = AsyncMock(return_value=set())
+
+    healthy = _make_application(
+        resources=[_deployment_resource(health_status="Healthy")], resource_version="1"
+    )
+    degraded = _make_application(
+        app_health="Degraded",
+        resources=[_deployment_resource(health_status="Degraded")],
+        resource_version="2",
+    )
+
+    class _FakeClient:
+        def __init__(self) -> None:
+            self.list_calls = 0
+            self.stream_rvs: list[str] = []
+
+        async def list_applications(self):
+            self.list_calls += 1
+            if self.list_calls == 1:
+                return [healthy], "10"
+            return [degraded], "20"
+
+        async def stream_applications(self, rv: str):
+            self.stream_rvs.append(rv)
+            if len(self.stream_rvs) == 1:
+                yield {"type": "MODIFIED", "application": {**healthy, "metadata": {**healthy["metadata"], "resourceVersion": "11"}}}
+                return  # simulate idle stream close after receiving event
+            if len(self.stream_rvs) == 2:
+                raise ArgoCDResourceVersionExpiredError()
+            obs._running = False
+            if False:
+                yield {}
+
+    fake_client = _FakeClient()
+    obs = ArgoCDObserver(
+        bb,
+        anomaly_callback=anomaly_cb,
+        broadcast_callback=broadcast_cb,
+        client=fake_client,
+    )
+    obs._running = True
+    sleep_calls: list[float] = []
+
+    async def _spy_sleep(delay: float) -> None:
+        sleep_calls.append(delay)
+
+    monkeypatch.setattr("src.observers.argocd.asyncio.sleep", _spy_sleep)
+    await obs._watch_loop()
+
+    # Cold boot list (10) -> stream(10) yields rv=11 -> reconnect stream(11) WITHOUT relist -> 410 -> relist (20)
+    assert fake_client.list_calls == 2
+    assert fake_client.stream_rvs == ["10", "11", "20"]
+    assert sleep_calls == []
+    # 410 relist ran with suppress_callbacks=False so Healthy -> Degraded fired anomaly_callback!
+    anomaly_cb.assert_awaited_once()
+    assert anomaly_cb.await_args.args[0] == _SVC_KEY
+    assert anomaly_cb.await_args.args[1] == "argocd_health_degraded"
+    assert broadcast_cb.await_count >= 2
+
+
+@pytest.mark.asyncio
+async def test_watch_loop_instant_eof_backs_off_and_long_stream_resets_delay(monkeypatch):
+    """Instant empty EOF backs off exponentially; stream lasting >=30s resets retry_delay without sleep."""
+    bb = AsyncMock()
+    bb.redis.smembers = AsyncMock(return_value=set())
+    now = [0.0]
+
+    class _FakeClient:
+        def __init__(self) -> None:
+            self.list_calls = 0
+            self.stream_calls = 0
+
+        async def list_applications(self):
+            self.list_calls += 1
+            return [], "10"
+
+        async def stream_applications(self, rv: str):
+            self.stream_calls += 1
+            if self.stream_calls == 4:
+                now[0] += 35.0  # simulate long-lived idle stream (>=30s)
+            elif self.stream_calls >= 5:
+                obs._running = False
+            if False:
+                yield {}
+
+    fake_client = _FakeClient()
+    obs = ArgoCDObserver(bb, client=fake_client)
+    obs._running = True
+    sleep_calls: list[float] = []
+
+    async def _spy_sleep(delay: float) -> None:
+        sleep_calls.append(delay)
+
+    monkeypatch.setattr("src.observers.argocd.time.monotonic", lambda: now[0])
+    monkeypatch.setattr("src.observers.argocd.asyncio.sleep", _spy_sleep)
+    await obs._watch_loop()
+
+    assert fake_client.list_calls == 1
+    assert sleep_calls == [1, 2, 4]

@@ -1,7 +1,7 @@
 # BlackBoard/src/observers/argocd_secrets.py
 # @ai-rules:
 # 1. [Constraint]: AIR GAP -- lives in src/observers/, never imports src.agents.*.
-# 2. [Security]: Strictly read_namespaced_secret (never list), label darwin.io/secret-type=argocd (primary default exempt strictly for PRIMARY_ARGOCD_SLUG), uniform redacted ArgoCDSecretError (zero existence oracle, zero secret/name logging).
+# 2. [Security]: Strictly read_namespaced_secret (never list), label darwin.io/secret-type=argocd (primary default exempt strictly for PRIMARY_ARGOCD_SLUG), mandatory server key for fail-closed URL binding, uniform redacted ArgoCDSecretError (zero existence oracle, zero secret/name logging).
 # 3. [Gotcha]: BearerToken copy required for kubernetes client v36+ (mirrors src/adapters/k8s_nonce_secret.py).
 """Kubernetes Secret credential resolver for multi-instance ArgoCD observers."""
 from __future__ import annotations
@@ -126,7 +126,7 @@ class K8sArgoCDSecretResolver:
         )
 
     def _parse_credentials(self, data: Any) -> ArgoCDCredentials:
-        if not isinstance(data, dict) or "auth-token" not in data:
+        if not isinstance(data, dict) or "auth-token" not in data or "server" not in data:
             raise ArgoCDSecretError(ArgoCDSecretErrorReason.SECRET_UNAVAILABLE)
 
         auth_token = _reject_control_chars(_decode_b64_utf8(data["auth-token"]))
@@ -146,13 +146,15 @@ class K8sArgoCDSecretResolver:
                 raise ArgoCDSecretError(ArgoCDSecretErrorReason.INVALID_SECRET_PAYLOAD)
             token_type = raw_type  # type: ignore[assignment]
 
-        server_url = ""
-        if data.get("server") is not None:
-            raw_server = _decode_b64_utf8(data["server"])
-            try:
-                server_url = normalize_server_url(raw_server)
-            except ValueError as exc:
-                raise ArgoCDSecretError(ArgoCDSecretErrorReason.INVALID_SECRET_PAYLOAD) from exc
+        raw_server = _reject_control_chars(_decode_b64_utf8(data["server"]))
+        if not raw_server.strip():
+            raise ArgoCDSecretError(ArgoCDSecretErrorReason.INVALID_SECRET_PAYLOAD)
+        try:
+            server_url = normalize_server_url(raw_server)
+        except ValueError as exc:
+            raise ArgoCDSecretError(ArgoCDSecretErrorReason.INVALID_SECRET_PAYLOAD) from exc
+        if not server_url:
+            raise ArgoCDSecretError(ArgoCDSecretErrorReason.INVALID_SECRET_PAYLOAD)
 
         return ArgoCDCredentials(
             server_url=server_url,

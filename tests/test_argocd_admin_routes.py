@@ -635,6 +635,48 @@ class TestLifecycleObserversAndIamHook:
             assert await deps.get_argocd_observer() is None
 
     @pytest.mark.asyncio
+    async def test_lifecycle_invalid_argocd_server_warns_without_crashing(self, monkeypatch, caplog):
+        """Invalid ARGOCD_SERVER logs a warning and skips seeding at startup and on IAM recovery."""
+        import logging
+        from src import lifecycle_observers as lo
+        from src.iam import lifespan as iam_lifespan
+
+        monkeypatch.setenv("ARGOCD_DEFAULT_SECRET_NAME", "darwin-argocd-creds")
+        monkeypatch.setenv("ARGOCD_SERVER", "http://169.254.169.254/latest/meta-data")
+        monkeypatch.setenv("IAM_ENABLED", "false")
+        reset_iam_runtime()
+
+        callbacks: list = []
+        monkeypatch.setattr(iam_lifespan, "register_on_iam_healthy_callback", lambda cb: callbacks.append(cb))
+
+        blackboard = AsyncMock()
+        aligner = AsyncMock()
+        brain = MagicMock()
+        brain.agents = {}
+        brain.broadcast = AsyncMock()
+        dashboard_adapter = MagicMock()
+
+        try:
+            with caplog.at_level(logging.WARNING, logger="src.lifecycle_observers"):
+                mgr = await lo.start_argocd_manager(
+                    blackboard=blackboard,
+                    aligner=aligner,
+                    brain=brain,
+                    dashboard_adapter=dashboard_adapter,
+                    argocd_enabled=False,
+                )
+            assert mgr is None
+            assert len(callbacks) == 1
+            assert any("invalid" in r.getMessage().lower() for r in caplog.records if r.levelno >= logging.WARNING)
+
+            caplog.clear()
+            with caplog.at_level(logging.WARNING, logger="src.lifecycle_observers"):
+                await callbacks[0]()
+            assert any("invalid" in r.getMessage().lower() for r in caplog.records if r.levelno >= logging.WARNING)
+        finally:
+            await lo.stop_argocd_manager(None)
+
+    @pytest.mark.asyncio
     async def test_lifecycle_locked_boot_order_eliminates_cold_boot_recovery_race(self, monkeypatch):
         from src import dependencies as deps
         from src import lifecycle_observers as lo

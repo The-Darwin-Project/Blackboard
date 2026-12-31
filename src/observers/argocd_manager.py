@@ -14,6 +14,8 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
+import time
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Awaitable, Callable, Optional
 
@@ -130,6 +132,7 @@ class ArgoCDObserverManager:
             self._applied_seq = seq
             self._is_fallback_mode = False
             await self._reconcile_locked(configs)
+            self._warn_if_zero_enabled_upgrade(configs)
             self._ensure_cleanup_task()
             logger.info("ArgoCDObserverManager started (%d active instances)", len(self._entries))
 
@@ -170,6 +173,7 @@ class ArgoCDObserverManager:
             self._applied_seq = seq
             self._is_fallback_mode = False
             await self._reconcile_locked(configs)
+            self._warn_if_zero_enabled_upgrade(configs)
 
     async def on_db_ready(self) -> None:
         """Idempotently seed primary instance and transition from fallback mode to DB rows."""
@@ -223,6 +227,17 @@ class ArgoCDObserverManager:
                 await asyncio.shield(close_task)
             except Exception:
                 pass
+
+    def _warn_if_zero_enabled_upgrade(self, configs: list[ArgoCDInstanceConfig]) -> None:
+        if (
+            sum(1 for c in configs if c.enabled) == 0
+            and os.getenv("ARGOCD_DEFAULT_SECRET_NAME", "").strip() == ""
+        ):
+            logger.warning(
+                "ArgoCDObserverManager: 0 enabled ArgoCD instances and ARGOCD_DEFAULT_SECRET_NAME is unset. "
+                "PR-1 replaced K8s CRD watch with the REST/Stream API; set argocd.enabled=true "
+                "(with argocd.existingSecret/argocd.server) in Helm values or register an instance in Admin -> ArgoCD."
+            )
 
     def _ensure_cleanup_task(self) -> None:
         if self._cleanup_task is None or self._cleanup_task.done():
@@ -326,22 +341,25 @@ class ArgoCDObserverManager:
         retry_delay = 1.0
         while self._running and observer._running:
             try:
-                synced = await observer._initial_sync()
-                if not synced:
-                    if not (self._running and observer._running):
-                        break
-                    await asyncio.sleep(retry_delay)
-                    retry_delay = min(retry_delay * 2, 30.0)
-                    continue
+                if not observer._resource_version:
+                    synced = await observer._initial_sync(suppress_callbacks=not observer._has_synced)
+                    if not synced:
+                        if not (self._running and observer._running):
+                            break
+                        await asyncio.sleep(retry_delay)
+                        retry_delay = min(retry_delay * 2, 30.0)
+                        continue
+                    await self._maybe_migrate_legacy(cfg, observer)
+                    await observer._fire_broadcast()
 
-                await self._maybe_migrate_legacy(cfg, observer)
-                await observer._fire_broadcast()
-
+                stream_started = time.monotonic()
+                received_event = False
                 async for event in client.stream_applications(observer._resource_version):
                     if not (self._running and observer._running):
                         break
                     if not isinstance(event, dict):
                         continue
+                    received_event = True
                     retry_delay = 1.0
                     event_type = event.get("type", "")
                     obj = event.get("application") or event.get("object") or {}
@@ -356,6 +374,11 @@ class ArgoCDObserverManager:
                         await observer._process_application(obj)
                     elif event_type == "DELETED":
                         await observer._process_deleted(obj)
+                if not (self._running and observer._running):
+                    break
+                if received_event or (time.monotonic() - stream_started >= 30.0):
+                    retry_delay = 1.0
+                    continue
             except ArgoCDResourceVersionExpiredError:
                 logger.warning("ArgoCDObserverManager[%s] resourceVersion expired -- relisting", cfg.slug)
                 observer._resource_version = ""

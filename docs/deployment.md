@@ -152,12 +152,17 @@ See [helm/README.md](../helm/README.md) for full chart documentation, optional i
 
 #### Multi-Instance ArgoCD Secret Contract & Least-Privilege RBAC
 
+> **Upgrading ArgoCD Observer (Chart Default Behavior):** `argocdObserver.enabled` remains `true` by default, but K8s CRD watch has been replaced by REST/Stream discovery. Upgrades running with `argocdObserver.enabled: true` and `argocd.enabled: false` no longer discover ArgoCD applications automatically via CRD watch. Choose one of two upgrade paths:
+>
+> 1. Enable primary auto-seed by setting `argocd.enabled: true` with `argocd.existingSecret` and `argocd.server`.
+> 2. Register ArgoCD instances via the Admin UI (`Admin -> ArgoCD`) or `POST /api/admin/argocd-instances`.
+
 Additional ArgoCD instances registered via the Admin API/UI reference Kubernetes Secrets in `POD_NAMESPACE` (never plaintext tokens in PostgreSQL). Each Secret must carry the label `darwin.io/secret-type: argocd` and contain:
 
 | Key | Required | Description |
 | :--- | :--- | :--- |
 | `auth-token` | Yes | Static JWT Bearer token (`argocd account generate-token`) or account password |
-| `server` | Optional | Canonical ArgoCD server URL or `host:port`. When present, canonical `(scheme, host, port)` is pinned to this value (blocks host mismatch and `https -> http` downgrade) |
+| `server` | Yes | Canonical ArgoCD server URL or `host:port`. The Secret binds credentials to its own `server` endpoint; canonical `(scheme, host, port)` is pinned to this value (blocks host mismatch and `https -> http` downgrade), and an empty or missing `server` fails closed |
 | `username` | Optional | Login username for password-based `/api/v1/session` auth (defaults to `admin`) |
 | `token-type` | Optional | Explicit auth mode (`bearer` or `password`) |
 
@@ -576,7 +581,7 @@ Darwin sidecars and Brain components consume credentials via standard Kubernetes
 | :--- | :--- | :--- | :--- | :--- |
 | **GitHub App** | `github.existingSecret` | `app-id`, optional `installation-id`, `*.pem` | `/secrets/github` | Brain, Sidecars, Ephemeral |
 | **GitLab PAT** | `gitlab.existingSecret` | `token`, `host` | `/secrets/gitlab` | Brain, Sidecars, Ephemeral |
-| **ArgoCD** | `argocd.existingSecret` | Label `darwin.io/secret-type: argocd`; required `auth-token`; optional `server`, `username`, `token-type` | `/secrets/argocd` (single primary mount) & K8s API `get` (Brain multi-instance) | Brain, Architect, SysAdmin, Ephemeral |
+| **ArgoCD** | `argocd.existingSecret` | Label `darwin.io/secret-type: argocd`; required `auth-token`, `server`; optional `username`, `token-type` | `/secrets/argocd` (single primary mount) & K8s API `get` (Brain multi-instance) | Brain, Architect, SysAdmin, Ephemeral |
 | **Kargo** | `kargo.existingSecret` | `server`, `auth-token` | `/secrets/kargo` | Architect, SysAdmin, Ephemeral |
 | **Remote K8s Clusters** | `remoteClusters.<name>.existingSecret` | `kubeconfig` | `/secrets/remote-clusters/<name>` | Sidecars, Ephemeral |
 | **Jenkins** | `jenkinsObserver.jenkins.existingSecret` | `username`, `api-token` (URL via `JENKINS_URL` env var) | `/secrets/jenkins` | SysAdmin, Developer, Ephemeral |

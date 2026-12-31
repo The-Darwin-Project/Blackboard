@@ -146,18 +146,14 @@ def _resolve_and_pin_url(config_url: str, secret_url: str) -> str:
     except ValueError:
         raise ArgoCDClientError(ArgoCDErrorReason.INVALID_SERVER_URL) from None
 
-    if norm_cfg and norm_sec:
+    if not norm_sec:
+        raise ArgoCDClientError(ArgoCDErrorReason.SERVER_URL_MISMATCH)
+
+    if norm_cfg:
         if _canonical_endpoint(norm_cfg) != _canonical_endpoint(norm_sec):
             raise ArgoCDClientError(ArgoCDErrorReason.SERVER_URL_MISMATCH)
 
-    final_url = norm_sec or norm_cfg
-    if not final_url:
-        raise ArgoCDClientError(ArgoCDErrorReason.INVALID_SERVER_URL)
-
-    try:
-        return normalize_server_url(final_url)
-    except ValueError:
-        raise ArgoCDClientError(ArgoCDErrorReason.INVALID_SERVER_URL) from None
+    return norm_sec
 
 
 DnsResolverFn = Callable[[str, int], Awaitable[list[tuple[Any, ...]]]]

@@ -707,6 +707,9 @@ class TestT2PostgresArgoCDInstanceStore:
         assert delete_bindings_idx != -1
         assert delete_instance_idx != -1
         assert delete_bindings_idx < delete_instance_idx
-        delete_bindings_sql = executed_sqls[delete_bindings_idx]
+        delete_bindings_sql, delete_bindings_args, _ = conn.executed[delete_bindings_idx]
         assert "resource_key" in delete_bindings_sql
         assert "resource_id" not in delete_bindings_sql
+        assert "resource_type = 'argocd_app' AND LOWER(resource_key) LIKE $2" in delete_bindings_sql
+        assert "resource_type = 'service' AND LOWER(resource_key) LIKE $3" in delete_bindings_sql
+        assert delete_bindings_args == ("p02", "p02/%", "p02/%/%")

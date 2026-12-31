@@ -317,7 +317,10 @@ class TestK8sArgoCDSecretResolver:
         """Given unlabeled ARGOCD_DEFAULT_SECRET_NAME, When resolved for openshift-gitops it succeeds, When resolved for any non-primary slug it fails closed (F-1)."""
         from src.observers.argocd_secrets import ArgoCDSecretError, ArgoCDSecretErrorReason
 
-        unlabeled = _make_k8s_secret({"auth-token": _b64(_SECRET_PASSWORD)}, labels=None)
+        unlabeled = _make_k8s_secret(
+            {"auth-token": _b64(_SECRET_PASSWORD), "server": _b64("https://argocd.example.com")},
+            labels=None,
+        )
         core = _FakeCoreV1Api({_LEGACY_SECRET_NAME: unlabeled})
         resolver = _make_resolver(
             core, monkeypatch=monkeypatch, default_secret_name=_LEGACY_SECRET_NAME
@@ -341,13 +344,20 @@ class TestK8sArgoCDSecretResolver:
 
         caplog.set_level(logging.DEBUG)
         secrets = {
-            "unlabeled-sec": _make_k8s_secret({"auth-token": _b64(_SECRET_PASSWORD)}, labels={}),
+            "unlabeled-sec": _make_k8s_secret(
+                {"auth-token": _b64(_SECRET_PASSWORD), "server": _b64("https://argocd.example.com")},
+                labels={},
+            ),
             "wrong-label-sec": _make_k8s_secret(
-                {"auth-token": _b64(_SECRET_PASSWORD)},
+                {"auth-token": _b64(_SECRET_PASSWORD), "server": _b64("https://argocd.example.com")},
                 labels={_SECRET_LABEL_KEY: "jenkins"},
             ),
             "no-token-sec": _make_k8s_secret(
                 {"server": _b64("https://argocd.example.com")},
+                labels={_SECRET_LABEL_KEY: _SECRET_LABEL_VAL},
+            ),
+            "no-server-sec": _make_k8s_secret(
+                {"auth-token": _b64(_SECRET_PASSWORD)},
                 labels={_SECRET_LABEL_KEY: _SECRET_LABEL_VAL},
             ),
             "null-data-sec": _make_k8s_secret(
@@ -359,7 +369,14 @@ class TestK8sArgoCDSecretResolver:
         resolver = _make_resolver(core, monkeypatch=monkeypatch)
 
         messages: set[str] = set()
-        for name in ("missing-sec", "unlabeled-sec", "wrong-label-sec", "no-token-sec", "null-data-sec"):
+        for name in (
+            "missing-sec",
+            "unlabeled-sec",
+            "wrong-label-sec",
+            "no-token-sec",
+            "no-server-sec",
+            "null-data-sec",
+        ):
             with pytest.raises(ArgoCDSecretError) as exc_info:
                 await resolver.resolve(name, slug="p02")
             err = exc_info.value
@@ -402,8 +419,11 @@ class TestK8sArgoCDSecretResolver:
             {"auth-token": _b64("valid-tok"), "username": _b64("admin\nfake")},
             {"auth-token": _b64("valid-tok"), "username": _b64("admin\x7f")},
             {"auth-token": _b64("")},
-            {"auth-token": _b64("valid-tok"), "token-type": _b64("oauth")},
+            {"auth-token": _b64("valid-tok"), "token-type": _b64("oauth"), "server": _b64("https://argocd.example.com")},
             {"auth-token": _b64("valid-tok"), "server": _b64("http://169.254.169.254")},
+            {"auth-token": _b64("valid-tok"), "server": _b64("")},
+            {"auth-token": _b64("valid-tok"), "server": _b64("   ")},
+            {"auth-token": _b64("valid-tok"), "server": _b64("https://argocd.example.com\r\nX: 1")},
         ],
     )
     async def test_rejects_corrupt_base64_control_chars_invalid_type_and_ssrf_server(
@@ -427,6 +447,38 @@ class TestK8sArgoCDSecretResolver:
         assert "injected" not in str(exc_info.value)
         assert "valid-tok" not in str(exc_info.value)
         _assert_no_secret_in_logs(caplog, "injected", "valid-tok", "169.254.169.254")
+
+    async def test_missing_server_unavailable_and_empty_server_invalid_payload(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Fail-closed Secret server binding: missing -> SECRET_UNAVAILABLE; empty/whitespace -> INVALID_SECRET_PAYLOAD."""
+        from src.observers.argocd_secrets import ArgoCDSecretError, ArgoCDSecretErrorReason
+
+        secrets = {
+            "missing-server": _make_k8s_secret(
+                {"auth-token": _b64(_SECRET_PASSWORD)},
+                labels={_SECRET_LABEL_KEY: _SECRET_LABEL_VAL},
+            ),
+            "empty-server": _make_k8s_secret(
+                {"auth-token": _b64(_SECRET_PASSWORD), "server": _b64("")},
+                labels={_SECRET_LABEL_KEY: _SECRET_LABEL_VAL},
+            ),
+            "ws-server": _make_k8s_secret(
+                {"auth-token": _b64(_SECRET_PASSWORD), "server": _b64("   ")},
+                labels={_SECRET_LABEL_KEY: _SECRET_LABEL_VAL},
+            ),
+        }
+        core = _FakeCoreV1Api(secrets)
+        resolver = _make_resolver(core, monkeypatch=monkeypatch)
+
+        with pytest.raises(ArgoCDSecretError) as missing_exc:
+            await resolver.resolve("missing-server", slug="p02")
+        assert missing_exc.value.reason == ArgoCDSecretErrorReason.SECRET_UNAVAILABLE
+
+        for name in ("empty-server", "ws-server"):
+            with pytest.raises(ArgoCDSecretError) as empty_exc:
+                await resolver.resolve(name, slug="p02")
+            assert empty_exc.value.reason == ArgoCDSecretErrorReason.INVALID_SECRET_PAYLOAD
 
 
 # ===========================================================================
@@ -843,6 +895,27 @@ class TestArgoCDRestClientProbeScenarios:
                 await client.list_applications()
             assert isinstance(exc_info.value.reason, ArgoCDErrorReason)
             assert "evil.example.com" not in str(exc_info.value)
+        finally:
+            await client.aclose()
+
+    @pytest.mark.parametrize("sec_url", ["", "   "])
+    async def test_client_rejects_empty_secret_server_fail_closed(self, sec_url: str) -> None:
+        """Fail-closed: empty/whitespace Secret server_url raises SERVER_URL_MISMATCH even when config_url is set."""
+        from src.observers.argocd_client import ArgoCDClientError, ArgoCDErrorReason
+
+        async def _handler(req: httpx.Request) -> httpx.Response:
+            raise AssertionError("HTTP request must not execute when Secret server_url is empty")
+
+        creds = ArgoCDCredentials(server_url=sec_url, auth_token=_make_jwt(), token_type="bearer")
+        client = _make_client(
+            _make_config(server_url="https://argocd.example.com"),
+            _static_creds_fn(creds),
+            _handler,
+        )
+        try:
+            with pytest.raises(ArgoCDClientError) as exc_info:
+                await client.list_applications()
+            assert exc_info.value.reason == ArgoCDErrorReason.SERVER_URL_MISMATCH
         finally:
             await client.aclose()
 

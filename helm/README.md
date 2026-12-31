@@ -116,10 +116,15 @@ Background observers can be enabled independently:
 
 When `argocd.enabled: true`, the chart injects `ARGOCD_SERVER`, `ARGOCD_INSECURE`, and `ARGOCD_DEFAULT_SECRET_NAME` (defaulting to `<release>-argocd` when `argocd.existingSecret` is empty) plus unconditional `POD_NAMESPACE` into Brain so the primary `openshift-gitops` instance is seeded automatically.
 
+> **Upgrading ArgoCD Observer (Chart Default Behavior):** `argocdObserver.enabled` remains `true` by default, but K8s CRD watch has been replaced by REST/Stream discovery. Upgrades running with `argocdObserver.enabled: true` and `argocd.enabled: false` no longer discover ArgoCD applications automatically via CRD watch. Choose one of two upgrade paths:
+>
+> 1. Enable primary auto-seed by setting `argocd.enabled: true` with `argocd.existingSecret` and `argocd.server`.
+> 2. Register ArgoCD instances via the Admin UI (`Admin -> ArgoCD`) or `POST /api/admin/argocd-instances`.
+
 Every ArgoCD Secret referenced in the release namespace (`POD_NAMESPACE`) must carry the label `darwin.io/secret-type: argocd` and provide:
 
 - `auth-token` (required): JWT Bearer token or account password.
-- `server` (optional): ArgoCD API host/URL. When present, canonical `(scheme, host, port)` is pinned to this value to prevent host mismatches or `https -> http` downgrades.
+- `server` (required): ArgoCD API host/URL. The Secret binds credentials to its own `server` endpoint; canonical `(scheme, host, port)` is pinned to this value to prevent host mismatches or `https -> http` downgrades, and an empty or missing `server` fails closed.
 - `username` (optional): Account username for password login (defaults to `admin`).
 - `token-type` (optional): `bearer` or `password`.
 

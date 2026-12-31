@@ -90,10 +90,24 @@ async def start_argocd_manager(
         await seed_default_argocd_instance(store)
     except IAMDatabaseUnavailableError:
         logger.warning("ArgoCD store seed deferred: PG unavailable at boot")
+    except ValueError as exc:
+        logger.warning(
+            "ArgoCD store seed skipped due to invalid ARGOCD_SERVER/ARGOCD_DEFAULT_SECRET_NAME (%s)",
+            type(exc).__name__,
+        )
 
     if not argocd_enabled:
         async def _seed_on_iam_recovery() -> None:
-            await seed_default_argocd_instance(store)
+            try:
+                await seed_default_argocd_instance(store)
+            except IAMDatabaseUnavailableError:
+                logger.warning("ArgoCD store seed on IAM recovery deferred: PG unavailable")
+            except ValueError as exc:
+                logger.warning(
+                    "ArgoCD store seed on IAM recovery skipped due to invalid "
+                    "ARGOCD_SERVER/ARGOCD_DEFAULT_SECRET_NAME (%s)",
+                    type(exc).__name__,
+                )
 
         iam_lifespan.register_on_iam_healthy_callback(_seed_on_iam_recovery)
         set_argocd_manager(None)

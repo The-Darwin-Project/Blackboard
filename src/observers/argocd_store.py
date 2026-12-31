@@ -227,9 +227,11 @@ class PostgresArgoCDInstanceStore:
                     await conn.execute(
                         "DELETE FROM team_resource_bindings "
                         "WHERE (resource_type = 'argocd_instance' AND LOWER(resource_key) = $1) "
-                        "OR (resource_type IN ('argocd_app', 'service') AND LOWER(resource_key) LIKE $2)",
+                        "OR (resource_type = 'argocd_app' AND LOWER(resource_key) LIKE $2) "
+                        "OR (resource_type = 'service' AND LOWER(resource_key) LIKE $3)",
                         slug.lower(),
                         f"{slug.lower()}/%",
+                        f"{slug.lower()}/%/%",
                     )
                     res = await conn.execute("DELETE FROM argocd_instances WHERE slug = $1", slug)
                     if res == "DELETE 0":

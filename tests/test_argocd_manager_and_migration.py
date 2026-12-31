@@ -1291,3 +1291,115 @@ async def test_c4_2_stream_instant_eof_backs_off_exponentially():
         assert sleep_calls[0] < sleep_calls[1] < sleep_calls[2]
     finally:
         await drv.close()
+
+
+@pytest.mark.asyncio
+async def test_manager_warns_when_zero_enabled_instances_and_default_secret_unset(
+    monkeypatch, caplog
+):
+    """start() and reload() emit loud upgrade warning when 0 enabled instances and no default secret."""
+    from src.observers.argocd_manager import ArgoCDObserverManager
+
+    monkeypatch.delenv("ARGOCD_DEFAULT_SECRET_NAME", raising=False)
+    drv = NoKeysFakeRedisDriver(decode_responses=True)
+    try:
+        store = AsyncMock()
+        store.list_instances.return_value = []
+        mgr = ArgoCDObserverManager(
+            blackboard=drv.bb, store=store, secret_resolver=_FakeSecretResolver()
+        )
+
+        with caplog.at_level(logging.WARNING, logger="src.observers.argocd_manager"):
+            await mgr.start()
+        assert any(
+            "argocd.enabled=true" in r.getMessage() and "Admin -> ArgoCD" in r.getMessage()
+            for r in caplog.records
+            if r.levelno >= logging.WARNING
+        )
+
+        caplog.clear()
+        store.list_instances.return_value = [_make_config("disabled-one", enabled=False)]
+        with caplog.at_level(logging.WARNING, logger="src.observers.argocd_manager"):
+            await mgr.reload()
+        assert any(
+            "argocd.enabled=true" in r.getMessage() and "Admin -> ArgoCD" in r.getMessage()
+            for r in caplog.records
+            if r.levelno >= logging.WARNING
+        )
+
+        # Suppressed when ARGOCD_DEFAULT_SECRET_NAME is set
+        caplog.clear()
+        monkeypatch.setenv("ARGOCD_DEFAULT_SECRET_NAME", "darwin-argocd-creds")
+        with caplog.at_level(logging.WARNING, logger="src.observers.argocd_manager"):
+            await mgr.reload()
+        assert not any("argocd.enabled=true" in r.getMessage() for r in caplog.records)
+
+        await mgr.stop()
+    finally:
+        await drv.close()
+
+
+@pytest.mark.asyncio
+async def test_manager_run_instance_task_reconnects_without_relist_and_relists_on_410():
+    """ArgoCDObserverManager._run_instance_task skips _initial_sync on reconnect and relists with callbacks on 410."""
+    from src.observers.argocd_client import ArgoCDResourceVersionExpiredError
+    from src.observers.argocd_manager import ArgoCDObserverManager
+
+    drv = NoKeysFakeRedisDriver(decode_responses=True)
+    try:
+        cfg = _make_config("p02")
+        anomaly_cb = AsyncMock()
+        healthy = _make_app("web", resources=[_deployment(name="web", health_status="Healthy")], resource_version="1")
+        degraded = _make_app(
+            "web",
+            app_health="Degraded",
+            resources=[_deployment(name="web", health_status="Degraded")],
+            resource_version="2",
+        )
+
+        class _FakeClient:
+            def __init__(self) -> None:
+                self.list_calls = 0
+                self.stream_rvs: list[str] = []
+
+            async def list_applications(self):
+                self.list_calls += 1
+                if self.list_calls == 1:
+                    return [healthy], "10"
+                return [degraded], "20"
+
+            async def stream_applications(self, rv: str):
+                self.stream_rvs.append(rv)
+                if len(self.stream_rvs) == 1:
+                    yield {"type": "MODIFIED", "application": {**healthy, "metadata": {**healthy["metadata"], "resourceVersion": "11"}}}
+                    return
+                if len(self.stream_rvs) == 2:
+                    raise ArgoCDResourceVersionExpiredError()
+                obs._running = False
+                if False:
+                    yield {}
+
+        client = _FakeClient()
+        mgr = ArgoCDObserverManager(
+            blackboard=drv.bb,
+            store=AsyncMock(),
+            secret_resolver=_FakeSecretResolver(),
+            anomaly_callback=anomaly_cb,
+        )
+        obs = ArgoCDObserver(
+            drv.bb,
+            anomaly_callback=anomaly_cb,
+            instance_config=cfg,
+            client=client,
+        )
+        mgr._running = True
+        obs._running = True
+
+        await mgr._run_instance_task(cfg, obs, client)
+
+        assert client.list_calls == 2
+        assert client.stream_rvs == ["10", "11", "20"]
+        anomaly_cb.assert_awaited_once()
+        assert anomaly_cb.await_args.args[1] == "argocd_health_degraded"
+    finally:
+        await drv.close()

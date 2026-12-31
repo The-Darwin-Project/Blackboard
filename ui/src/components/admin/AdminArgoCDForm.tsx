@@ -1,7 +1,7 @@
 // BlackBoard/ui/src/components/admin/AdminArgoCDForm.tsx
 // @ai-rules:
 // 1. [Constraint]: <= 100L; K8s secret_name pointer only -- ZERO plaintext password/token inputs.
-// 2. [Pattern]: G1 inline guidance documents label darwin.io/secret-type: argocd and Secret keys in darwin namespace.
+// 2. [Pattern]: G1 inline guidance documents label darwin.io/secret-type: argocd and required keys auth-token and server in the Brain pod namespace.
 import { useState, useRef, type FormEvent } from 'react';
 import type { ArgoCDInstance, ArgoCDInstanceCreateInput, ArgoCDInstanceUpdateInput } from '../../api/types';
 import { AdminBtn, AdminInput, AdminSelect } from './AdminPrimitives';
@@ -51,9 +51,9 @@ export default function AdminArgoCDForm({ initial, busy, onSubmit, onCancel }: P
   return (
     <form onSubmit={handleSubmit} className="rounded border border-border bg-bg-primary p-3 space-y-3">
       <div className="rounded border border-indigo-700/40 bg-indigo-950/30 px-2.5 py-2 text-[11px] text-indigo-200">
-        Reference a Kubernetes Secret in the <code className="font-mono">darwin</code> namespace with label{' '}
-        <code className="font-mono">darwin.io/secret-type: argocd</code>, required key{' '}
-        <code className="font-mono">auth-token</code>, and optional <code className="font-mono">server</code> key.
+        Reference a Kubernetes Secret in the Brain pod namespace with label{' '}
+        <code className="font-mono">darwin.io/secret-type: argocd</code> and required keys{' '}
+        <code className="font-mono">auth-token</code> and <code className="font-mono">server</code>.
       </div>
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2">
         <AdminInput name="slug" placeholder="Slug (e.g. prod-eu-gitops)" value={slug} onChange={e => setSlug(e.target.value.toLowerCase())} disabled={isEdit} required />

@@ -134,6 +134,7 @@ class ArgoCDObserver:
         self._running = False
         self._task: Optional[asyncio.Task] = None
         self._resource_version: str = ""
+        self._has_synced: bool = False
         self._runtime_status = ArgoCDInstanceRuntimeStatus(status="starting")
 
         # app_key ("{slug}/{name}" or "{slug}/{app_ns}/{name}") -> state dict
@@ -198,7 +199,29 @@ class ArgoCDObserver:
         dest_ns = ((app.get("spec") or {}).get("destination") or {}).get("namespace") or ""
         return meta_ns in self._app_namespace_filter or dest_ns in self._app_namespace_filter
 
-    async def _initial_sync(self) -> bool:
+    async def _redis_has_instance_topology(self) -> bool:
+        """Check whether Redis already holds services or apps for this instance (post-restart G7)."""
+        prefix = f"{self._instance_slug}/"
+        for set_key in ("darwin:services", "darwin:argocd_apps"):
+            try:
+                members = await self.blackboard.redis.smembers(set_key)
+            except Exception as exc:
+                logger.debug(
+                    "ArgoCDObserver[%s] empty-relist topology check skipped for %s (%s)",
+                    self._instance_slug,
+                    set_key,
+                    type(exc).__name__,
+                )
+                continue
+            if not isinstance(members, (set, list, tuple, frozenset)):
+                continue
+            for raw in members:
+                name = raw.decode("utf-8", errors="replace") if isinstance(raw, bytes) else str(raw)
+                if name.startswith(prefix):
+                    return True
+        return False
+
+    async def _initial_sync(self, *, suppress_callbacks: bool = True) -> bool:
         """List all Applications via REST, apply G7/G8 guards, and reconcile instance-scoped orphans."""
         if self._client is None:
             return False
@@ -208,16 +231,20 @@ class ArgoCDObserver:
             prev_apps = dict(self._application_states)
 
             # G7: empty-relist guard evaluated on RAW UNFILTERED items BEFORE G8 filter
-            if len(prev_apps) > 0 and len(items) == 0:
-                logger.warning(
-                    "ArgoCDObserver[%s]: unexpected empty relist (prev_apps=%d) -- retaining topology",
-                    self._instance_slug,
-                    len(prev_apps),
-                )
-                self._runtime_status = self._runtime_status.model_copy(
-                    update={"status": "degraded", "last_error": "empty_relist"}
-                )
-                return False
+            if len(items) == 0:
+                has_existing_topology = len(prev_apps) > 0
+                if not has_existing_topology:
+                    has_existing_topology = await self._redis_has_instance_topology()
+                if has_existing_topology:
+                    logger.warning(
+                        "ArgoCDObserver[%s]: unexpected empty relist (prev_apps=%d) -- retaining topology",
+                        self._instance_slug,
+                        len(prev_apps),
+                    )
+                    self._runtime_status = self._runtime_status.model_copy(
+                        update={"status": "degraded", "last_error": "empty_relist"}
+                    )
+                    return False
 
             seen_app_keys: set[str] = set()
             seen_services: set[str] = set()
@@ -227,7 +254,9 @@ class ArgoCDObserver:
                 if not self._matches_namespace_filter(app):
                     continue
                 try:
-                    processed_key = await self._process_application(app, suppress_callbacks=True)
+                    processed_key = await self._process_application(
+                        app, suppress_callbacks=suppress_callbacks
+                    )
                     if processed_key:
                         seen_app_keys.add(processed_key)
                         state = self._application_states.get(processed_key)
@@ -250,6 +279,7 @@ class ArgoCDObserver:
                 service_count=svc_count,
                 last_error=None,
             )
+            self._has_synced = True
             logger.info(
                 "ArgoCDObserver[%s] initial sync: rv=%s, apps=%d, services=%d",
                 self._instance_slug,
@@ -318,26 +348,45 @@ class ArgoCDObserver:
         retry_delay = 1
         while self._running:
             try:
-                synced = await self._initial_sync()
-                if synced:
-                    await self._fire_broadcast()
-                    async for event in self._client.stream_applications(self._resource_version):
+                if not self._resource_version:
+                    synced = await self._initial_sync(suppress_callbacks=not self._has_synced)
+                    if not synced:
                         if not self._running:
                             break
-                        event_type = event.get("type", "")
-                        obj = event.get("application") or event.get("object") or {}
-                        if not isinstance(obj, dict):
-                            continue
-                        retry_delay = 1
-                        rv = (obj.get("metadata") or {}).get("resourceVersion", "")
-                        if rv:
-                            self._resource_version = str(rv)
-                        if not self._matches_namespace_filter(obj):
-                            continue
-                        if event_type in ("ADDED", "MODIFIED"):
-                            await self._process_application(obj)
-                        elif event_type == "DELETED":
-                            await self._process_deleted(obj)
+                        try:
+                            await asyncio.sleep(retry_delay)
+                        except asyncio.CancelledError:
+                            break
+                        retry_delay = min(retry_delay * 2, 30)
+                        continue
+                    await self._fire_broadcast()
+
+                stream_started = time.monotonic()
+                received_event = False
+                async for event in self._client.stream_applications(self._resource_version):
+                    if not self._running:
+                        break
+                    if not isinstance(event, dict):
+                        continue
+                    received_event = True
+                    retry_delay = 1
+                    event_type = event.get("type", "")
+                    obj = event.get("application") or event.get("object") or {}
+                    if not isinstance(obj, dict):
+                        continue
+                    rv = (obj.get("metadata") or {}).get("resourceVersion", "")
+                    if rv:
+                        self._resource_version = str(rv)
+                    if not self._matches_namespace_filter(obj):
+                        continue
+                    if event_type in ("ADDED", "MODIFIED"):
+                        await self._process_application(obj)
+                    elif event_type == "DELETED":
+                        await self._process_deleted(obj)
+                if not self._running:
+                    break
+                if received_event or (time.monotonic() - stream_started >= 30.0):
+                    retry_delay = 1
                     continue
             except ArgoCDResourceVersionExpiredError:
                 logger.warning("ArgoCDObserver[%s] stream resourceVersion expired -- re-listing", self._instance_slug)
