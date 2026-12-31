@@ -62,6 +62,10 @@
 #     _is_duplicate_or_escalated() only drops a flag whose event is gone/closed AND that has
 #     no staged/in-flight Nightwatcher escalation (has_staged_escalation); otherwise the flag
 #     is still legitimately suppressing duplicate incidents. Never prune on event status alone.
+# 20. [Pattern]: TTL-bounded incident suppression gating (darwin:escalation:incident:jenkins:*)
+#     and SUCCESS recovery clear: _clear_flag_if_present() and _clear_recovered_group_flags()
+#     always best-effort clear suppression + 7-day origin binding even when no flag/suppression
+#     remains so expired bindings cannot be re-armed on close_event.
 """
 JenkinsObserver: CI gating reconciliation daemon.
 
@@ -909,6 +913,8 @@ class JenkinsObserver:
             if await self._has_active_flag_or_suppression(service_name):
                 await self.blackboard.clear_escalation_flag(service_name, scope="jenkins")
                 logger.info("JenkinsObserver: cleared escalation flag for %s (%s)", service_name, why)
+            else:
+                await self.blackboard.clear_incident_suppression(service_name, scope="jenkins")
         except Exception:
             logger.warning(
                 "JenkinsObserver: failed to clear escalation flag for %s (%s)",
@@ -953,6 +959,14 @@ class JenkinsObserver:
                         except Exception as e:
                             logger.warning("Failed to clear recovery state for view %s: %s", view, e)
                         await self._clear_flag_if_present(outage_key, "board recovered")
+                    else:
+                        try:
+                            await self.blackboard.clear_incident_suppression(outage_key, scope="jenkins")
+                        except Exception as e:
+                            logger.warning(
+                                "Failed to clear stale outage suppression for view %s: %s",
+                                view, type(e).__name__,
+                            )
         if not all_views_ok:
             return
         active_by_version: dict[str, int] = {}

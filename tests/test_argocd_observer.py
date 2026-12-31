@@ -836,3 +836,77 @@ async def test_deleted_clears_unhealthy_services_set():
 
     await obs._process_deleted(app)
     assert "test-namespace/svc-a" not in obs._unhealthy_services
+
+
+# =========================================================================
+# Test 16: Restart/relist Healthy reconciliation & expired Progressing binding
+# =========================================================================
+
+@pytest.mark.asyncio
+async def test_suppress_callbacks_healthy_clears_pre_restart_suppression_and_expired_binding():
+    """Initial sync / watch relist (suppress_callbacks=True) on Healthy clears active
+    suppression + flag via clear_escalation_flag without firing recovery_callback, and
+    clears a lingering binding after suppression expiry via clear_incident_suppression."""
+    recovery_cb = AsyncMock()
+    obs = _make_observer(recovery_cb=recovery_cb)
+    obs.blackboard.get_incident_suppression = AsyncMock(return_value="VMER-3254|evt-1|degraded")
+    obs.blackboard.get_escalation_flag = AsyncMock(return_value=None)
+
+    healthy_app = _make_application(
+        app_health="Healthy",
+        resources=[_deployment_resource(health_status="Healthy")],
+        resource_version="1",
+    )
+    await obs._process_application(healthy_app, suppress_callbacks=True)
+
+    obs.blackboard.clear_escalation_flag.assert_awaited_once_with(
+        "test-namespace/my-service", scope="health",
+    )
+    obs.blackboard.clear_incident_suppression.assert_not_awaited()
+    recovery_cb.assert_not_called()
+
+    # Fresh observer restart/relist with expired suppression + no flag (only lingering 7-day binding remains)
+    obs2 = _make_observer(recovery_cb=recovery_cb)
+    obs2.blackboard.get_incident_suppression = AsyncMock(return_value=None)
+    obs2.blackboard.get_escalation_flag = AsyncMock(return_value=None)
+
+    await obs2._process_application(healthy_app, suppress_callbacks=True)
+
+    obs2.blackboard.clear_escalation_flag.assert_not_awaited()
+    obs2.blackboard.clear_incident_suppression.assert_awaited_once_with(
+        "test-namespace/my-service", scope="health",
+    )
+    recovery_cb.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_progressing_to_healthy_with_expired_suppression_clears_lingering_binding():
+    """Progressing -> Healthy with expired suppression and no flag clears lingering binding
+    via clear_incident_suppression without firing recovery_callback."""
+    recovery_cb = AsyncMock()
+    obs = _make_observer(recovery_cb=recovery_cb)
+    obs.blackboard.get_incident_suppression = AsyncMock(return_value=None)
+    obs.blackboard.get_escalation_flag = AsyncMock(return_value=None)
+
+    await obs._process_application(
+        _make_application(
+            app_health="Progressing",
+            resources=[_deployment_resource(health_status="Progressing")],
+            resource_version="1",
+        ),
+        suppress_callbacks=True,
+    )
+    obs.blackboard.clear_incident_suppression.reset_mock()
+
+    await obs._process_application(
+        _make_application(
+            app_health="Healthy",
+            resources=[_deployment_resource(health_status="Healthy")],
+            resource_version="2",
+        ),
+    )
+
+    obs.blackboard.clear_incident_suppression.assert_awaited_once_with(
+        "test-namespace/my-service", scope="health",
+    )
+    recovery_cb.assert_not_called()

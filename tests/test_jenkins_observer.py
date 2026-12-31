@@ -6118,3 +6118,64 @@ class TestStructuredSchemaAndCallSyntaxBypass:
         assert "[redacted-email]" in entry_email_keyed["job_name"]
         assert "supersecretvalue99" not in entry_email_keyed["job_name"]
 
+
+async def test_success_recovery_after_suppression_expiry_clears_incident_binding():
+    """SUCCESS recovery after 6h suppression TTL expired still deletes the 7-day
+    incident_binding so close_event cannot re-arm suppression (and same for outage group)."""
+    import os
+    import fakeredis.aioredis
+
+    from src.adapters.jenkins import JobResult, ViewScanResult
+    from src.agents.jenkins_observer import JenkinsObserver, _outage_service_key, _service_key
+    from src.state.blackboard import BlackboardState
+
+    redis = fakeredis.aioredis.FakeRedis()
+    try:
+        bb = BlackboardState(redis)
+        job = "verify-cnv-4.23.z-tier1"
+        job_key = _service_key(job, "4.23")
+        view = "Gating Wrappers"
+        outage_key = _outage_service_key(view)
+
+        # Stage flags and transition atomically to create both suppression + 7-day origin binding
+        await bb.set_escalation_flag(job_key, "evt-j1", "job failed", scope="jenkins")
+        await bb.transition_escalation_to_suppression(job_key, "jenkins", "evt-j1", "VMER-3254")
+        await bb.set_escalation_flag(outage_key, "evt-o1", "view red", scope="jenkins")
+        await bb.transition_escalation_to_suppression(outage_key, "jenkins", "evt-o1", "VMER-3255")
+
+        # Simulate 6h suppression TTL expiry while 7-day bindings persist
+        await redis.delete(f"darwin:escalation:incident:jenkins:{job_key}")
+        await redis.delete(f"darwin:escalation:incident:jenkins:{outage_key}")
+        assert await bb.get_incident_suppression(job_key, scope="jenkins") is None
+        assert await bb.get_escalation_flag(job_key, scope="jenkins") is None
+        assert await bb.has_incident_binding(job_key, "jenkins", "VMER-3254") is True
+        assert await bb.has_incident_binding(outage_key, "jenkins", "VMER-3255") is True
+
+        adapter = AsyncMock()
+        adapter.enabled = MagicMock(return_value=True)
+        adapter.scan_view = AsyncMock(
+            return_value=ViewScanResult(
+                status_code=200,
+                jobs=[
+                    JobResult(
+                        job_name=job,
+                        result="SUCCESS",
+                        build_number=42,
+                        url="https://jenkins.example/job/42/",
+                        timestamp=int(_REAL_TIME() * 1000),
+                        color="blue",
+                    ),
+                ],
+            ),
+        )
+        with patch.dict(os.environ, {"JENKINS_OBSERVER_DRY_RUN": "false"}):
+            obs = JenkinsObserver(blackboard=bb, jenkins_adapter=adapter)
+        obs._views = [view]
+
+        await obs._poll_and_stage()
+
+        assert await bb.has_incident_binding(job_key, "jenkins", "VMER-3254") is False
+        assert await bb.has_incident_binding(outage_key, "jenkins", "VMER-3255") is False
+    finally:
+        await redis.aclose()
+

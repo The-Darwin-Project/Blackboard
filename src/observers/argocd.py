@@ -486,19 +486,35 @@ class ArgoCDObserver:
                     or service_name in self._unhealthy_services
                 )
                 self._unhealthy_services.discard(service_name)
-                if (
-                    not suppress_callbacks
-                    and old_health is not None
-                    and old_health != r_health
-                ):
+                if suppress_callbacks:
+                    try:
+                        supp = await self.blackboard.get_incident_suppression(service_name, scope="health")
+                        flag = await self.blackboard.get_escalation_flag(service_name, scope="health")
+                        if (isinstance(supp, str) and bool(supp)) or (isinstance(flag, str) and bool(flag)):
+                            await self.blackboard.clear_escalation_flag(service_name, scope="health")
+                        else:
+                            await self.blackboard.clear_incident_suppression(service_name, scope="health")
+                    except Exception as exc:
+                        logger.warning(
+                            "ArgoCDObserver failed to reconcile health suppression for %s (%s)",
+                            service_name, type(exc).__name__,
+                        )
+                elif old_health is not None and old_health != r_health:
                     if not was_unhealthy and old_health == "Progressing":
                         try:
-                            was_unhealthy = bool(
-                                await self.blackboard.get_incident_suppression(service_name, scope="health")
-                                or await self.blackboard.get_escalation_flag(service_name, scope="health")
-                            )
+                            supp = await self.blackboard.get_incident_suppression(service_name, scope="health")
+                            flag = await self.blackboard.get_escalation_flag(service_name, scope="health")
+                            was_unhealthy = (isinstance(supp, str) and bool(supp)) or (isinstance(flag, str) and bool(flag))
                         except Exception:
                             was_unhealthy = False
+                        if not was_unhealthy:
+                            try:
+                                await self.blackboard.clear_incident_suppression(service_name, scope="health")
+                            except Exception as exc:
+                                logger.warning(
+                                    "ArgoCDObserver failed to clear stale health binding for %s (%s)",
+                                    service_name, type(exc).__name__,
+                                )
                     if was_unhealthy and self.recovery_callback:
                         recovery_msg = f"ArgoCD health recovered: {old_health} -> {r_health} for {service_name}"
                         try:
