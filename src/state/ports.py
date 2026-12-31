@@ -262,6 +262,21 @@ class TopologyRepository(Protocol):
         event_id: str = "",
         reason: str = "",
         ttl_s: int | None = None,
+        record_binding: bool = False,
+    ) -> bool: ...
+
+    async def transition_escalation_to_suppression(
+        self,
+        service: str,
+        scope: str,
+        expected_event_id: str,
+        issue_key: str,
+        reason: str = "",
+        ttl_s: int | None = None,
+    ) -> tuple[int, bool]: ...
+
+    async def has_incident_binding(
+        self, service: str, scope: str, issue_key: str,
     ) -> bool: ...
 
     async def get_incident_suppression(

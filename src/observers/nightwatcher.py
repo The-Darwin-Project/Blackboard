@@ -540,8 +540,8 @@ class NightwatcherObserver:
             await self.blackboard.commit_inflight(fresh_jsons)
         ctx.committed_event_ids |= fresh
 
-        # Map valid Jira issue keys to affected event IDs so TTL-bounded incident
-        # suppression is written BEFORE CAS-clearing the staged escalation flag.
+        # Map valid Jira issue keys to affected event IDs so staged escalation flags
+        # transition atomically to TTL-bounded incident suppression + origin binding.
         issue_by_eid: dict[str, str] = {}
         for inc in ctx.created_incidents:
             key = inc.jira_issue_key or ""
@@ -549,37 +549,75 @@ class NightwatcherObserver:
                 for inc_eid in inc.affected_events:
                     issue_by_eid[inc_eid] = key
 
-        # Clear escalation flags for newly committed services (best-effort:
-        # if clear fails, recovery or next escalation cycle will reset the flag)
+        # Clear or atomically transition escalation flags for newly committed services
         for eid in sorted(fresh):
             esc = ctx.escalations_by_id.get(eid)
             if esc and esc.service:
                 scope = esc.scope or "health"
                 issue_key = issue_by_eid.get(eid, "")
                 if issue_key:
+                    if scope == "health":
+                        svc = None
+                        try:
+                            svc = await self.blackboard.get_service(esc.service)
+                        except Exception as exc:
+                            logger.warning(
+                                "Failed to check health status for %s before suppression "
+                                "(eid=%s): %s",
+                                esc.service, eid, type(exc).__name__,
+                            )
+                        if (
+                            svc is not None
+                            and str(getattr(svc, "health_status", "") or "").lower()
+                            in ("healthy", "progressing")
+                        ):
+                            logger.info(
+                                "Skipping incident suppression for recovered service %s "
+                                "(health_status=%s, eid=%s, issue=%s)",
+                                esc.service, getattr(svc, "health_status", ""), eid, issue_key,
+                            )
+                            try:
+                                await self.blackboard.clear_escalation_flag(
+                                    esc.service, scope=scope,
+                                    expected_event_id=eid,
+                                )
+                            except Exception as exc:
+                                logger.warning(
+                                    "Failed to clear escalation flag for %s (eid=%s): %s",
+                                    esc.service, eid, type(exc).__name__,
+                                )
+                            continue
                     try:
-                        await self.blackboard.set_incident_suppression(
+                        _cleared, stored = await self.blackboard.transition_escalation_to_suppression(
                             esc.service,
                             scope,
+                            eid,
                             issue_key,
-                            event_id=eid,
                             reason=esc.summary or "",
+                        )
+                        if not stored:
+                            logger.debug(
+                                "Incident suppression not stored for %s scope=%s "
+                                "(eid=%s, issue=%s): disabled, rejected, or flag already cleared/replaced",
+                                esc.service, scope, eid, issue_key,
+                            )
+                    except Exception as exc:
+                        logger.warning(
+                            "Failed to transition escalation flag to suppression for %s "
+                            "scope=%s (eid=%s, issue=%s): %s — staged flag left intact",
+                            esc.service, scope, eid, issue_key, type(exc).__name__,
+                        )
+                else:
+                    try:
+                        await self.blackboard.clear_escalation_flag(
+                            esc.service, scope=scope,
+                            expected_event_id=eid,
                         )
                     except Exception:
                         logger.warning(
-                            f"Failed to set incident suppression for {esc.service} "
-                            f"scope={scope} (eid={eid}, issue={issue_key}), best-effort",
+                            f"Failed to clear escalation flag for {esc.service} "
+                            f"(eid={eid}), best-effort — recovery or next escalation will reset"
                         )
-                try:
-                    await self.blackboard.clear_escalation_flag(
-                        esc.service, scope=scope,
-                        expected_event_id=eid,
-                    )
-                except Exception:
-                    logger.warning(
-                        f"Failed to clear escalation flag for {esc.service} "
-                        f"(eid={eid}), best-effort — recovery or next escalation will reset"
-                    )
         return done_ids
 
     async def _settle_failed_batch(self, status, json_members, escalations, prior,

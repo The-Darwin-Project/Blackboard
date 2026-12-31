@@ -151,7 +151,7 @@ async def handle_lookup_service(
             if len(parts) != 3 or len(parts[0]) > 64 or not is_valid_jira_key(parts[0]):
                 continue
             safe_reason = sanitize_untrusted_line(parts[2], max_len=100, redact=True).replace("|", "-")
-            suffix = f" ({safe_reason})" if safe_reason else ""
+            suffix = f" [untrusted note: {safe_reason}]" if safe_reason else ""
             rows.append(f"| Incident Suppression | {scope}: {parts[0]}{suffix} |")
         result_text = f"## Service: {service_name}\n\n| Field | Value |\n|---|---|\n" + "\n".join(rows)
     else:

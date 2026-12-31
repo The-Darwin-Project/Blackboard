@@ -84,12 +84,27 @@ async def _maybe_refresh_incident_suppression(
                 event_id, service, type(exc).__name__,
             )
             return
-        if svc is not None and str(getattr(svc, "health_status", "") or "").lower() == "healthy":
+        health_status = str(getattr(svc, "health_status", "") or "").lower() if svc is not None else ""
+        if health_status in ("healthy", "progressing"):
             logger.info(
-                "close_event skipped health suppression refresh for %s svc=%s key=%s: service is healthy",
-                event_id, service, key,
+                "close_event skipped health suppression refresh for %s svc=%s key=%s: service is %s",
+                event_id, service, key, health_status,
             )
             return
+    try:
+        bound = await bb.has_incident_binding(service, scope, key)
+    except Exception as exc:
+        logger.warning(
+            "close_event binding check failed for %s svc=%s scope=%s key=%s (%s); skipping refresh",
+            event_id, service, scope, key, type(exc).__name__,
+        )
+        return
+    if bound is not True:
+        logger.info(
+            "close_event skipped incident suppression refresh for %s svc=%s scope=%s key=%s: no trusted binding",
+            event_id, service, scope, key,
+        )
+        return
     try:
         is_open = await asyncio.wait_for(adapter.is_incident_open(key), timeout=5.0)
     except Exception as exc:
@@ -147,8 +162,8 @@ async def handle_close_event(
         logger.info("close_event aborted for %s: late-arriving unevaluated message", event_id)
         return True
     summary = args.get("summary", "Event closed.")
-    await _maybe_refresh_incident_suppression(ctx, bb, fresh, event_id, args, summary)
     await ctx.close_and_broadcast(event_id, summary)
+    await _maybe_refresh_incident_suppression(ctx, bb, fresh, event_id, args, summary)
     return False
 
 

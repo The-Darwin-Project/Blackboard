@@ -210,6 +210,7 @@ class SuppressionDSL:
             reason="sync_drift", summary=summary, scope=scope,
             platform="kargo", description="drift", staged_at=1000.0,
         )
+        # Stage escalation flag first so Nightwatcher's atomic Lua transition commits suppression.
         await self.bb.set_escalation_flag(service, event_id, summary, scope=scope)
         await self.bb.stage_escalation(esc)
         raw = [esc.model_dump_json()]
@@ -321,11 +322,16 @@ class TestIncidentSuppressionLifecycle:
         assert await dsl.trigger_drift(svc, "sync") == "created"
 
     async def test_t4_close_refreshes_with_lru_cache_and_lookup_sanitizes_and_drops_poisoned(self, dsl):
-        """T-4: Verified close refreshes suppression before close_and_broadcast; repeated HTTP 200
-        hits LRU cache; lookup_service queries deduped pairs, sanitizes reason, drops poisoned keys;
+        """T-4: Verified close refreshes suppression after close_and_broadcast; repeated HTTP 200
+        hits LRU cache; lookup_service queries deduped pairs, marks reason untrusted, drops poisoned keys;
         close_event schema preserves top-level description verbatim."""
         svc = "ns/svc-a"
         argocd_app = "openshift-gitops/svc-a-app"
+        # Establish Nightwatcher-origin binding before testing close_event TTL renewal.
+        await dsl.file_or_extend_incident_via_nightwatcher(
+            svc, "sync", "VMER-3254", event_id="evt-nw-r1",
+        )
+        await dsl.expire_suppression(svc, "sync")
         transport = MockJiraTransportDriver()
         adapter = JiraIncidentAdapter(
             "https://jira.example", "bot@example", "tok", "VMER",
@@ -368,10 +374,10 @@ class TestIncidentSuppressionLifecycle:
             )
 
         assert len(transport.requests) == 1  # HTTP 200 coalesced via LRU cache
-        assert close_drv.order[0].startswith(f"set:{svc}:sync:VMER-3254")
-        assert close_drv.order[1] == "close:evt-r1"
-        assert close_drv.order[2].startswith(f"set:{svc}:sync:VMER-3254")
-        assert close_drv.order[3] == "close:evt-r2"
+        assert close_drv.order[0] == "close:evt-r1"
+        assert close_drv.order[1].startswith(f"set:{svc}:sync:VMER-3254")
+        assert close_drv.order[2] == "close:evt-r2"
+        assert close_drv.order[3].startswith(f"set:{svc}:sync:VMER-3254")
         assert await dsl.trigger_drift(svc, "sync") == "suppressed_escalation"
 
         # Lookup visibility: deduped pairs incl. argocd_app for sync, poisoned key dropped, reason re-sanitized
@@ -399,6 +405,7 @@ class TestIncidentSuppressionLifecycle:
         assert ("sync", svc) in queried
         assert len(queried) == len(set(queried))  # deduplicated
         assert "| Incident Suppression | sync:" in evidence
+        assert "[untrusted note: " in evidence
         assert "VMER-3254" in evidence
         assert "<event_state>" not in evidence
         assert "ghp_" not in evidence
@@ -535,6 +542,10 @@ class TestIncidentSuppressionLifecycle:
         assert await dsl.redis_driver.redis.keys("darwin:escalation:incident:review:*") == []
 
         # set_incident_suppression returning False must NOT log "refreshed" at INFO
+        await dsl.file_or_extend_incident_via_nightwatcher(
+            "svc-ok", "sync", "VMER-3254", event_id="evt-nw-ok",
+        )
+        await dsl.expire_suppression("svc-ok", "sync")
         orig_set_supp = dsl.bb.set_incident_suppression
         dsl.bb.set_incident_suppression = AsyncMock(return_value=False)
         ok_evt = _make_event("evt-norefresh", source="aligner", service="svc-ok", subject_type="system")
@@ -577,6 +588,7 @@ class TestIncidentSuppressionLifecycle:
         lk_evidence = lk_ctx.append_and_broadcast.call_args.args[1].evidence
         assert "| Incident Suppression | sync: VMER-42 |" in lk_evidence
         assert "()" not in lk_evidence
+        assert "[untrusted note:" not in lk_evidence
         assert oversized not in lk_evidence
 
         # Service key validation preserves / and | while rejecting controls, C1/bidi, glob, and :
@@ -598,6 +610,12 @@ class TestIncidentSuppressionLifecycle:
         assert await dsl.bb.get_incident_suppression("svc-h", scope="health") is None
         assert await dsl.bb.get_incident_suppression("stage@proj", scope="kargo") is None
 
+        # Seed trusted binding so Healthy / Progressing / get_service error guards are tested directly
+        await dsl.file_or_extend_incident_via_nightwatcher(
+            "svc-h", "health", "VMER-1", event_id="evt-nw-h1",
+        )
+        await dsl.expire_suppression("svc-h", "health")
+
         adapter = AsyncMock()
         adapter.is_incident_open = AsyncMock(return_value=True)
         close_drv = CloseHandlerDriver(dsl.bb, adapter=adapter)
@@ -610,7 +628,16 @@ class TestIncidentSuppressionLifecycle:
             close_drv.make_ctx(), "evt-h1",
             {"summary": "recovered", "consolidated_incident": "VMER-1"}, None,
         )
-        adapter.is_incident_open.assert_not_called()
+        adapter.is_incident_open.assert_not_awaited()
+        assert await dsl.bb.get_incident_suppression("svc-h", scope="health") is None
+
+        # Progressing -> skip refresh AND skip Jira HTTP call
+        dsl.bb.get_service = AsyncMock(return_value=Service(name="svc-h", health_status="Progressing"))
+        await handle_close_event(
+            close_drv.make_ctx(), "evt-h1",
+            {"summary": "rolling out", "consolidated_incident": "VMER-1"}, None,
+        )
+        adapter.is_incident_open.assert_not_awaited()
         assert await dsl.bb.get_incident_suppression("svc-h", scope="health") is None
 
         # get_service() raises -> skip refresh AND skip Jira HTTP call
@@ -619,7 +646,7 @@ class TestIncidentSuppressionLifecycle:
             close_drv.make_ctx(), "evt-h1",
             {"summary": "unknown", "consolidated_incident": "VMER-1"}, None,
         )
-        adapter.is_incident_open.assert_not_called()
+        adapter.is_incident_open.assert_not_awaited()
         assert await dsl.bb.get_incident_suppression("svc-h", scope="health") is None
 
     async def test_t7_sync_flicker_recovery_preserves_suppression(self, dsl):
@@ -692,14 +719,18 @@ class TestIncidentSuppressionLifecycle:
         assert await dsl.bb.get_incident_suppression(svc_blank, scope="sync") is None
 
         svc_fail = "argocd/app-fail"
-        await dsl.bb.set_escalation_flag(svc_fail, "evt-fail", "drift", scope="sync")
-        orig_set = dsl.bb.set_incident_suppression
-        dsl.bb.set_incident_suppression = AsyncMock(side_effect=RuntimeError("redis write failed"))
+        orig_transition = dsl.bb.transition_escalation_to_suppression
+        dsl.bb.transition_escalation_to_suppression = AsyncMock(
+            side_effect=RuntimeError("redis write failed"),
+        )
         try:
-            await dsl.file_or_extend_incident_via_nightwatcher(svc_fail, "sync", "VMER-91", event_id="evt-fail")
+            await dsl.file_or_extend_incident_via_nightwatcher(
+                svc_fail, "sync", "VMER-91", event_id="evt-fail",
+            )
         finally:
-            dsl.bb.set_incident_suppression = orig_set
-        assert await dsl.bb.get_escalation_flag(svc_fail, scope="sync") is None
+            dsl.bb.transition_escalation_to_suppression = orig_transition
+        assert await dsl.bb.get_escalation_flag(svc_fail, scope="sync") is not None
+        assert await dsl.bb.get_incident_suppression(svc_fail, scope="sync") is None
 
     async def test_t10_closed_legacy_missing_cat_429_timeout_404_flood_and_strict_bool(self, dsl):
         """T-10: Closed statuses (incl. legacy JIRA_INCIDENT_STATUSES fallback), missing/null
@@ -802,6 +833,10 @@ class TestIncidentSuppressionLifecycle:
             assert len(t_flood.requests) == req_count_before  # still cached!
 
         # 6. handle_close_event catches timeout AND enforces strict `is True`
+        await dsl.file_or_extend_incident_via_nightwatcher(
+            "argocd/app-t10", "sync", "VMER-3254", event_id="evt-nw-t10",
+        )
+        await dsl.expire_suppression("argocd/app-t10", "sync")
         slow_adapter = AsyncMock()
         slow_adapter.is_incident_open = AsyncMock(side_effect=asyncio.TimeoutError("jira hung"))
         close_drv = CloseHandlerDriver(dsl.bb, adapter=slow_adapter)
@@ -811,6 +846,7 @@ class TestIncidentSuppressionLifecycle:
             close_drv.make_ctx(), "evt-t10",
             {"summary": "closed anyway", "consolidated_incident": "VMER-3254"}, None,
         )
+        slow_adapter.is_incident_open.assert_awaited_once_with("VMER-3254")
         assert close_drv.order == ["close:evt-t10"]
         assert await dsl.bb.get_incident_suppression("argocd/app-t10", scope="sync") is None
 
@@ -823,8 +859,140 @@ class TestIncidentSuppressionLifecycle:
                 cd.make_ctx(), "evt-t10",
                 {"summary": "closed", "consolidated_incident": "VMER-3254"}, None,
             )
+            weird_adapter.is_incident_open.assert_awaited_once_with("VMER-3254")
             assert cd.order == ["close:evt-t10"]
             assert await dsl.bb.get_incident_suppression("argocd/app-t10", scope="sync") is None
+
+    async def test_close_event_runs_suppression_after_close_and_broadcast(self, dsl):
+        """close_event must invoke close_and_broadcast strictly before refreshing suppression;
+        a failed close_and_broadcast must never query Jira or write suppression."""
+        svc = "ns/svc-order"
+        await dsl.file_or_extend_incident_via_nightwatcher(svc, "sync", "VMER-3254", event_id="evt-nw-ord")
+        await dsl.expire_suppression(svc, "sync")
+        adapter = AsyncMock()
+        adapter.is_incident_open = AsyncMock(return_value=True)
+        close_drv = CloseHandlerDriver(dsl.bb, adapter=adapter)
+        orig_set_supp = dsl.bb.set_incident_suppression
+
+        async def _spy_set_supp(*args, **kwargs):
+            close_drv.order.append(f"set:{args[0]}:{args[1]}:{args[2]}")
+            return await orig_set_supp(*args, **kwargs)
+
+        dsl.bb.set_incident_suppression = AsyncMock(side_effect=_spy_set_supp)
+        evt = _make_event("evt-ord", source="aligner", service=svc, subject_type="system")
+        dsl.bb.get_event = AsyncMock(return_value=evt)
+
+        ctx = close_drv.make_ctx()
+        await handle_close_event(
+            ctx, "evt-ord", {"summary": "done", "consolidated_incident": "VMER-3254"}, None,
+        )
+        assert close_drv.order == ["close:evt-ord", f"set:{svc}:sync:VMER-3254"]
+
+        # Aborted/failing close_and_broadcast must skip Jira and suppression writes entirely
+        await dsl.expire_suppression(svc, "sync")
+        adapter.is_incident_open.reset_mock()
+        fail_ctx = close_drv.make_ctx()
+        fail_ctx.close_and_broadcast = AsyncMock(side_effect=RuntimeError("close failed"))
+        with pytest.raises(RuntimeError, match="close failed"):
+            await handle_close_event(
+                fail_ctx, "evt-ord", {"summary": "done", "consolidated_incident": "VMER-3254"}, None,
+            )
+        adapter.is_incident_open.assert_not_awaited()
+        assert await dsl.bb.get_incident_suppression(svc, scope="sync") is None
+
+    async def test_trusted_binding_gate_allows_renewal_and_rejects_unbound_ticket(self, dsl):
+        """Nightwatcher-written binding allows close_event renewal after TTL expiry;
+        an unbound open ticket VMER-999 is rejected with zero Jira HTTP call."""
+        svc = "ns/svc-bind"
+        await dsl.file_or_extend_incident_via_nightwatcher(svc, "sync", "VMER-3254", event_id="evt-nw-bind")
+        await dsl.expire_suppression(svc, "sync")
+        assert await dsl.bb.get_incident_suppression(svc, scope="sync") is None
+        assert await dsl.bb.has_incident_binding(svc, "sync", "VMER-3254") is True
+
+        adapter = AsyncMock()
+        adapter.is_incident_open = AsyncMock(return_value=True)
+        close_drv = CloseHandlerDriver(dsl.bb, adapter=adapter)
+        evt = _make_event("evt-bind", source="aligner", service=svc, subject_type="system")
+        dsl.bb.get_event = AsyncMock(return_value=evt)
+
+        # Unbound ticket VMER-999 -> rejected with zero Jira call
+        await handle_close_event(
+            close_drv.make_ctx(), "evt-bind",
+            {"summary": "unbound", "consolidated_incident": "VMER-999"}, None,
+        )
+        adapter.is_incident_open.assert_not_awaited()
+        assert await dsl.bb.get_incident_suppression(svc, scope="sync") is None
+
+        # Bound ticket VMER-3254 -> allowed to renew after 6h TTL expiry
+        await handle_close_event(
+            close_drv.make_ctx(), "evt-bind",
+            {"summary": "renewed", "consolidated_incident": "VMER-3254"}, None,
+        )
+        adapter.is_incident_open.assert_awaited_once_with("VMER-3254")
+        renewed = await dsl.bb.get_incident_suppression(svc, scope="sync")
+        assert renewed is not None and renewed.startswith("VMER-3254|evt-bind|renewed")
+
+    async def test_recovery_before_sweep_prevents_atomic_transition(self, dsl):
+        """If handle_recovery clears the staged flag before Nightwatcher commits,
+        transition_escalation_to_suppression returns (0, False) with no suppression or binding."""
+        svc = "ns/svc-race"
+        await dsl.bb.set_escalation_flag(svc, "evt-rbs", "degraded", scope="health")
+        await dsl.recover(svc, "health")
+        assert await dsl.bb.get_escalation_flag(svc, scope="health") is None
+
+        cleared, stored = await dsl.bb.transition_escalation_to_suppression(
+            svc, "health", "evt-rbs", "VMER-777", reason="late sweep",
+        )
+        assert (cleared, stored) == (0, False)
+        assert await dsl.bb.get_incident_suppression(svc, scope="health") is None
+        assert await dsl.bb.has_incident_binding(svc, "health", "VMER-777") is False
+
+    async def test_kargo_recovery_clears_binding_blocking_close_event_rearm(self, dsl):
+        """Kargo promotion recovery clears both suppression and origin binding so a subsequent
+        close_event(consolidated_incident=...) cannot re-arm suppression."""
+        svc = "stage@proj"
+        await dsl.file_or_extend_incident_via_nightwatcher(svc, "kargo", "VMER-888", event_id="evt-nw-k")
+        assert await dsl.bb.get_incident_suppression(svc, scope="kargo") is not None
+        assert await dsl.bb.has_incident_binding(svc, "kargo", "VMER-888") is True
+
+        await dsl.recover(svc, "kargo")
+        assert await dsl.bb.get_incident_suppression(svc, scope="kargo") is None
+        assert await dsl.bb.has_incident_binding(svc, "kargo", "VMER-888") is False
+
+        adapter = AsyncMock()
+        adapter.is_incident_open = AsyncMock(return_value=True)
+        close_drv = CloseHandlerDriver(dsl.bb, adapter=adapter)
+        evt = _make_event(
+            "evt-k-close", source="aligner", service=svc, subject_type="kargo_stage",
+            kargo_context={"project": "proj", "stage": "stage", "promotion": "p1"},
+        )
+        dsl.bb.get_event = AsyncMock(return_value=evt)
+        await handle_close_event(
+            close_drv.make_ctx(), "evt-k-close",
+            {"summary": "late close", "consolidated_incident": "VMER-888"}, None,
+        )
+        adapter.is_incident_open.assert_not_awaited()
+        assert await dsl.bb.get_incident_suppression(svc, scope="kargo") is None
+
+    async def test_close_event_skips_progressing_health_without_jira_call(self, dsl):
+        """Progressing health status skips close_event refresh with zero Jira HTTP call."""
+        svc = "ns/svc-prog"
+        await dsl.file_or_extend_incident_via_nightwatcher(svc, "health", "VMER-555", event_id="evt-nw-prog")
+        await dsl.expire_suppression(svc, "health")
+
+        adapter = AsyncMock()
+        adapter.is_incident_open = AsyncMock(return_value=True)
+        close_drv = CloseHandlerDriver(dsl.bb, adapter=adapter)
+        evt = _make_event("evt-prog", source="aligner", service=svc, subject_type="service")
+        dsl.bb.get_event = AsyncMock(return_value=evt)
+        dsl.bb.get_service = AsyncMock(return_value=Service(name=svc, health_status="Progressing"))
+
+        await handle_close_event(
+            close_drv.make_ctx(), "evt-prog",
+            {"summary": "rolling out", "consolidated_incident": "VMER-555"}, None,
+        )
+        adapter.is_incident_open.assert_not_awaited()
+        assert await dsl.bb.get_incident_suppression(svc, scope="health") is None
 
 
 class TestJiraIncidentOpenCacheContracts:

@@ -341,3 +341,94 @@ class TestIncidentSuppressionFakeRedis:
         assert await bb.clear_escalation_flag("svc-a", scope="sync", expected_event_id="evt-other") == 0
         assert await bb.get_incident_suppression("svc-a", scope="sync") == "VMER-3254|evt-1|drift"
 
+    async def test_transition_matching_flag_sets_suppression_and_binding(self, real_bb):
+        bb, redis = real_bb
+        await bb.set_escalation_flag("svc-a", "evt-1", "sync drift", scope="sync")
+
+        cleared, stored = await bb.transition_escalation_to_suppression(
+            "svc-a", "sync", "evt-1", "VMER-3254", reason="drift", ttl_s=3600,
+        )
+        assert (cleared, stored) == (1, True)
+        assert await bb.get_escalation_flag("svc-a", scope="sync") is None
+        assert await bb.get_incident_suppression("svc-a", scope="sync") == "VMER-3254|evt-1|drift"
+        supp_ttl = await redis.ttl("darwin:escalation:incident:sync:svc-a")
+        binding_ttl = await redis.ttl("darwin:escalation:incident_binding:sync:svc-a")
+        assert 3580 <= supp_ttl <= 3600
+        assert 604780 <= binding_ttl <= 604800
+        assert await bb.has_incident_binding("svc-a", "sync", "VMER-3254") is True
+        assert await bb.has_incident_binding("svc-a", "sync", "VMER-9999") is False
+
+    async def test_transition_missing_or_mismatched_flag_writes_neither(self, real_bb):
+        bb, redis = real_bb
+        # Missing flag
+        assert await bb.transition_escalation_to_suppression(
+            "svc-a", "health", "evt-1", "VMER-100", reason="down",
+        ) == (0, False)
+        assert await bb.get_incident_suppression("svc-a", scope="health") is None
+        assert await redis.get("darwin:escalation:incident_binding:health:svc-a") is None
+
+        # Mismatched newer flag preserved, nothing written
+        await bb.set_escalation_flag("svc-a", "evt-2", "newer issue", scope="health")
+        assert await bb.transition_escalation_to_suppression(
+            "svc-a", "health", "evt-1", "VMER-100", reason="old",
+        ) == (0, False)
+        assert await bb.get_escalation_flag("svc-a", scope="health") == b"evt-2|newer issue"
+        assert await bb.get_incident_suppression("svc-a", scope="health") is None
+        assert await redis.get("darwin:escalation:incident_binding:health:svc-a") is None
+
+    async def test_transition_ttl_disabled_clears_flag_and_writes_neither(self, real_bb):
+        bb, redis = real_bb
+        await bb.set_escalation_flag("svc-a", "evt-1", "drift", scope="sync")
+
+        cleared, stored = await bb.transition_escalation_to_suppression(
+            "svc-a", "sync", "evt-1", "VMER-3254", reason="drift", ttl_s=0,
+        )
+        assert (cleared, stored) == (1, False)
+        assert await bb.get_escalation_flag("svc-a", scope="sync") is None
+        assert await bb.get_incident_suppression("svc-a", scope="sync") is None
+        assert await redis.get("darwin:escalation:incident_binding:sync:svc-a") is None
+
+    async def test_transition_empty_event_id_does_not_unconditionally_clear(self, real_bb):
+        bb, _ = real_bb
+        await bb.set_escalation_flag("svc-a", "evt-live", "active", scope="health")
+        assert await bb.transition_escalation_to_suppression(
+            "svc-a", "health", "", "VMER-100", reason="bad",
+        ) == (0, False)
+        assert await bb.get_escalation_flag("svc-a", scope="health") == b"evt-live|active"
+
+    async def test_clear_incident_suppression_removes_binding_and_returns_supp_count(self, real_bb):
+        bb, redis = real_bb
+        await bb.set_escalation_flag("svc-a", "evt-1", "drift", scope="sync")
+        assert await bb.transition_escalation_to_suppression(
+            "svc-a", "sync", "evt-1", "VMER-3254", reason="drift",
+        ) == (1, True)
+
+        assert await bb.clear_incident_suppression("svc-a", scope="sync") == 1
+        assert await bb.get_incident_suppression("svc-a", scope="sync") is None
+        assert await redis.get("darwin:escalation:incident_binding:sync:svc-a") is None
+        assert await bb.has_incident_binding("svc-a", "sync", "VMER-3254") is False
+
+        # Binding alone deleted cleanly, returns 0 (no suppression key)
+        await redis.set("darwin:escalation:incident_binding:sync:svc-a", "VMER-3254")
+        assert await bb.clear_incident_suppression("svc-a", scope="sync") == 0
+        assert await redis.get("darwin:escalation:incident_binding:sync:svc-a") is None
+
+    async def test_set_incident_suppression_record_binding_flag(self, real_bb):
+        bb, redis = real_bb
+        assert await bb.set_incident_suppression(
+            "svc-a", "sync", "VMER-100", event_id="evt-1", record_binding=False,
+        ) is True
+        assert await redis.get("darwin:escalation:incident_binding:sync:svc-a") is None
+        assert await bb.has_incident_binding("svc-a", "sync", "VMER-100") is False
+
+        assert await bb.set_incident_suppression(
+            "svc-b", "sync", "VMER-101", event_id="evt-2", record_binding=True,
+        ) is True
+        assert await bb.has_incident_binding("svc-b", "sync", "VMER-101") is True
+
+    async def test_non_bytes_str_redis_get_fails_closed(self):
+        bb, _, _ = _bb()
+        # redis.get is an unstubbed AsyncMock (not bytes/str)
+        assert await bb.get_incident_suppression("svc-a", scope="health") is None
+        assert await bb.has_incident_binding("svc-a", "health", "VMER-100") is False
+

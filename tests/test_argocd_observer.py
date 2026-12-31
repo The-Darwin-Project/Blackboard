@@ -719,3 +719,120 @@ async def test_deleted_cleans_pending_entries():
     obs.blackboard.remove_aligner_pending.assert_any_call("argocd/test-app|sync")
     # App sync hash deleted
     obs.blackboard.redis.delete.assert_any_call("darwin:argocd_app_sync:argocd/test-app")
+
+
+# =========================================================================
+# Test 15: Degraded -> Progressing -> Healthy recovery tracking
+# =========================================================================
+
+@pytest.mark.asyncio
+async def test_degraded_progressing_healthy_fires_recovery_callback():
+    """Service transitioning Degraded -> Progressing -> Healthy still fires recovery_callback."""
+    recovery_cb = AsyncMock()
+    obs = _make_observer(recovery_cb=recovery_cb)
+    obs.blackboard.get_incident_suppression = AsyncMock(return_value=None)
+    obs.blackboard.get_escalation_flag = AsyncMock(return_value=None)
+
+    await obs._process_application(
+        _make_application(
+            app_health="Degraded",
+            resources=[_deployment_resource(health_status="Degraded")],
+            resource_version="1",
+        ),
+        suppress_callbacks=True,
+    )
+    await obs._process_application(
+        _make_application(
+            app_health="Progressing",
+            resources=[_deployment_resource(health_status="Progressing")],
+            resource_version="2",
+        ),
+    )
+    recovery_cb.assert_not_called()
+
+    await obs._process_application(
+        _make_application(
+            app_health="Healthy",
+            resources=[_deployment_resource(health_status="Healthy")],
+            resource_version="3",
+        ),
+    )
+    recovery_cb.assert_called_once()
+    assert recovery_cb.call_args[0][0] == "test-namespace/my-service"
+    assert recovery_cb.call_args[0][2] == "health"
+    assert "test-namespace/my-service" not in obs._unhealthy_services
+
+
+@pytest.mark.asyncio
+async def test_progressing_to_healthy_after_restart_with_active_suppression_recovers():
+    """Post-restart Progressing -> Healthy fires recovery_callback when suppression is active in Redis."""
+    recovery_cb = AsyncMock()
+    obs = _make_observer(recovery_cb=recovery_cb)
+    obs.blackboard.get_incident_suppression = AsyncMock(return_value="VMER-3254|evt-1|degraded")
+    obs.blackboard.get_escalation_flag = AsyncMock(return_value=None)
+
+    await obs._process_application(
+        _make_application(
+            app_health="Progressing",
+            resources=[_deployment_resource(health_status="Progressing")],
+            resource_version="1",
+        ),
+        suppress_callbacks=True,
+    )
+    await obs._process_application(
+        _make_application(
+            app_health="Healthy",
+            resources=[_deployment_resource(health_status="Healthy")],
+            resource_version="2",
+        ),
+    )
+    recovery_cb.assert_called_once()
+    assert recovery_cb.call_args[0][0] == "test-namespace/my-service"
+    assert recovery_cb.call_args[0][2] == "health"
+
+
+@pytest.mark.asyncio
+async def test_benign_healthy_progressing_healthy_does_not_fire_recovery():
+    """Benign deploy Healthy -> Progressing -> Healthy with no flag/suppression skips recovery."""
+    recovery_cb = AsyncMock()
+    obs = _make_observer(recovery_cb=recovery_cb)
+    obs.blackboard.get_incident_suppression = AsyncMock(return_value=None)
+    obs.blackboard.get_escalation_flag = AsyncMock(return_value=None)
+
+    await obs._process_application(
+        _make_application(
+            app_health="Healthy",
+            resources=[_deployment_resource(health_status="Healthy")],
+            resource_version="1",
+        ),
+        suppress_callbacks=True,
+    )
+    await obs._process_application(
+        _make_application(
+            app_health="Progressing",
+            resources=[_deployment_resource(health_status="Progressing")],
+            resource_version="2",
+        ),
+    )
+    await obs._process_application(
+        _make_application(
+            app_health="Healthy",
+            resources=[_deployment_resource(health_status="Healthy")],
+            resource_version="3",
+        ),
+    )
+    recovery_cb.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_deleted_clears_unhealthy_services_set():
+    obs = _make_observer()
+    app = _make_application(
+        app_health="Degraded",
+        resources=[_deployment_resource(name="svc-a", health_status="Degraded")],
+    )
+    await obs._process_application(app, suppress_callbacks=True)
+    assert "test-namespace/svc-a" in obs._unhealthy_services
+
+    await obs._process_deleted(app)
+    assert "test-namespace/svc-a" not in obs._unhealthy_services

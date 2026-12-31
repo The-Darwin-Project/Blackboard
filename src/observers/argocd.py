@@ -101,6 +101,8 @@ class ArgoCDObserver:
 
         # app_key ("namespace/name") -> {fingerprint, resource_health, sync, health, automated, namespace}
         self._application_states: dict[str, dict] = {}
+        # Services observed Degraded/Missing so Degraded -> Progressing -> Healthy still recovers.
+        self._unhealthy_services: set[str] = set()
 
     async def start(self) -> None:
         if self._running:
@@ -476,33 +478,54 @@ class ArgoCDObserver:
                 logger.error(f"ArgoCDObserver failed to update service {service_name}: {e}")
 
             old_health = prev_resource_health.get(service_name)
-            if (
-                not suppress_callbacks
-                and old_health is not None
-                and old_health != r_health
-            ):
-                if r_health in ("Degraded", "Missing") and old_health not in ("Degraded", "Missing"):
-                    if self.anomaly_callback:
-                        severity = "critical" if r_health == "Degraded" else "warning"
-                        display_text = (
-                            f"ArgoCD health: {old_health} -> {r_health} "
-                            f"(service={service_name}, namespace={svc_ns}, app={app_key})"
-                        )
+            if r_health in ("Degraded", "Missing"):
+                self._unhealthy_services.add(service_name)
+            elif r_health == "Healthy":
+                was_unhealthy = (
+                    old_health in ("Degraded", "Missing")
+                    or service_name in self._unhealthy_services
+                )
+                self._unhealthy_services.discard(service_name)
+                if (
+                    not suppress_callbacks
+                    and old_health is not None
+                    and old_health != r_health
+                ):
+                    if not was_unhealthy and old_health == "Progressing":
                         try:
-                            anomaly_type = "argocd_health_degraded" if r_health == "Degraded" else "argocd_health_missing"
-                            await self.anomaly_callback(service_name, anomaly_type, {
-                                "display_text": display_text, "severity": severity, "domain": "complicated",
-                                "argocd_app": app_key, "namespace": svc_ns, "subject_type": "service",
-                            })
-                        except Exception as e:
-                            logger.error(f"ArgoCDObserver anomaly_callback error for {service_name}: {e}")
-                elif r_health == "Healthy" and old_health in ("Degraded", "Missing"):
-                    if self.recovery_callback:
+                            was_unhealthy = bool(
+                                await self.blackboard.get_incident_suppression(service_name, scope="health")
+                                or await self.blackboard.get_escalation_flag(service_name, scope="health")
+                            )
+                        except Exception:
+                            was_unhealthy = False
+                    if was_unhealthy and self.recovery_callback:
                         recovery_msg = f"ArgoCD health recovered: {old_health} -> {r_health} for {service_name}"
                         try:
                             await self.recovery_callback(service_name, recovery_msg, "health")
                         except Exception as e:
                             logger.error(f"ArgoCDObserver recovery_callback error for {service_name}: {e}")
+            if (
+                not suppress_callbacks
+                and old_health is not None
+                and old_health != r_health
+                and r_health in ("Degraded", "Missing")
+                and old_health not in ("Degraded", "Missing")
+            ):
+                if self.anomaly_callback:
+                    severity = "critical" if r_health == "Degraded" else "warning"
+                    display_text = (
+                        f"ArgoCD health: {old_health} -> {r_health} "
+                        f"(service={service_name}, namespace={svc_ns}, app={app_key})"
+                    )
+                    try:
+                        anomaly_type = "argocd_health_degraded" if r_health == "Degraded" else "argocd_health_missing"
+                        await self.anomaly_callback(service_name, anomaly_type, {
+                            "display_text": display_text, "severity": severity, "domain": "complicated",
+                            "argocd_app": app_key, "namespace": svc_ns, "subject_type": "service",
+                        })
+                    except Exception as e:
+                        logger.error(f"ArgoCDObserver anomaly_callback error for {service_name}: {e}")
         return resource_health
 
     async def _touch_last_seen(self, resource_health: dict[str, str]) -> None:
@@ -530,6 +553,7 @@ class ArgoCDObserver:
         if not prev:
             return
         for service_name in prev.get("resource_health", {}):
+            self._unhealthy_services.discard(service_name)
             try:
                 await self.blackboard.remove_service(service_name)
             except Exception as e:
