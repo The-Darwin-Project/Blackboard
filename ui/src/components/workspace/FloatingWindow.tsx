@@ -47,6 +47,7 @@ export function FloatingWindow({
   const [size, setSize] = useState(initial.size);
   const [copied, setCopied] = useState(false);
 
+  const rootRef = useRef<HTMLDivElement>(null);
   const dragRef = useRef<{ startX: number; startY: number; origX: number; origY: number } | null>(null);
   const resizeRef = useRef<{ startX: number; startY: number; origW: number; origH: number } | null>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
@@ -67,8 +68,29 @@ export function FloatingWindow({
     onCloseRef.current = onClose;
   }, [pos, size, onClose]);
 
-  // Shared LIFO Escape closes only the topmost overlay instead of deselecting the Workspace session
-  useEffect(() => pushOverlayEscape(() => onCloseRef.current()), []);
+  // Shared LIFO Escape closes only the topmost overlay instead of deselecting the Workspace session;
+  // do not steal Escape from text controls focused outside this non-modal floating window.
+  useEffect(() => pushOverlayEscape(
+    () => onCloseRef.current(),
+    0,
+    () => {
+      const active = document.activeElement;
+      if (
+        active instanceof HTMLElement &&
+        !rootRef.current?.contains(active) &&
+        (
+          active.tagName === 'INPUT' ||
+          active.tagName === 'TEXTAREA' ||
+          active.tagName === 'SELECT' ||
+          active.isContentEditable ||
+          Boolean(active.closest('[contenteditable=""], [contenteditable="true"], [contenteditable="plaintext-only"]'))
+        )
+      ) {
+        return false;
+      }
+      return true;
+    },
+  ), []);
 
   // Auto-scroll when messages update (identity changes even when the capped buffer length does not)
   useEffect(() => {
@@ -222,6 +244,7 @@ export function FloatingWindow({
 
   return (
     <div
+      ref={rootRef}
       data-testid="floating-window"
       role="dialog"
       aria-label={`${agentName} live stream`}

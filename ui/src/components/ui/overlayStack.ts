@@ -2,7 +2,7 @@
 // @ai-rules:
 // 1. [Constraint]: <= 100L; module-level LIFO Escape stack shared by modals, viewers, menus, and popovers.
 // 2. [Pattern]: Higher depth entries always sit above lower depth entries (handles nested React bottom-up effects).
-type OverlayEntry = { token: symbol; depth: number; onEscape: () => void };
+type OverlayEntry = { token: symbol; depth: number; onEscape: () => void; shouldHandle?: (e: KeyboardEvent) => boolean };
 const stack: OverlayEntry[] = [];
 let attached = false;
 
@@ -10,6 +10,7 @@ function handleKeyDown(e: KeyboardEvent) {
   if (e.key !== 'Escape' || stack.length === 0) return;
   if (e.isComposing || (e.target as HTMLElement | null)?.tagName === 'SELECT') return;
   const top = stack[stack.length - 1];
+  if (top.shouldHandle && !top.shouldHandle(e)) return;
   e.preventDefault();
   e.stopImmediatePropagation();
   top.onEscape();
@@ -19,9 +20,13 @@ export function getTopOverlayDepth(): number {
   return stack.length > 0 ? stack[stack.length - 1].depth : -1;
 }
 
-export function pushOverlayEscape(onEscape: () => void, depth = 0): () => void {
+export function pushOverlayEscape(
+  onEscape: () => void,
+  depth = 0,
+  shouldHandle?: (e: KeyboardEvent) => boolean,
+): () => void {
   const token = Symbol('overlay');
-  const entry: OverlayEntry = { token, depth, onEscape };
+  const entry: OverlayEntry = { token, depth, onEscape, shouldHandle };
   let insertAt = stack.length;
   while (insertAt > 0 && stack[insertAt - 1].depth > depth) insertAt -= 1;
   stack.splice(insertAt, 0, entry);

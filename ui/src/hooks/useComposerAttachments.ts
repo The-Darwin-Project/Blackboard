@@ -26,19 +26,17 @@ export function useComposerAttachments(draftKey = '__default__') {
   }, []);
 
   const commitFor = useCallback((key: string, next: TurnAttachment[]) => {
-    setByKey((prev) => {
-      const map = new Map(prev);
-      map.delete(key);
-      if (next.length > 0) {
-        map.set(key, next);
-        if (map.size > MAX_KEYS) {
-          const oldest = map.keys().next().value;
-          if (oldest !== undefined) map.delete(oldest);
-        }
+    const map = new Map(byKeyRef.current);
+    map.delete(key);
+    if (next.length > 0) {
+      map.set(key, next);
+      if (map.size > MAX_KEYS) {
+        const oldest = map.keys().next().value;
+        if (oldest !== undefined) map.delete(oldest);
       }
-      byKeyRef.current = map;
-      return map;
-    });
+    }
+    byKeyRef.current = map;
+    setByKey(map);
   }, []);
 
   const setAttachments = useCallback((next: TurnAttachment[] | ((prev: TurnAttachment[]) => TurnAttachment[])) => {

@@ -829,5 +829,51 @@ describe('WorkspaceInspector (T-8 & Tabs)', () => {
       );
       expect(screen.queryByRole('textbox', { name: 'Edit Event Title' })).not.toBeInTheDocument();
     });
+
+    it('resets inline rename state, draft, and error when switching selectedEventId', async () => {
+      vi.spyOn(WorkspaceScopeContext, 'useWorkspaceScope').mockReturnValue({
+        iamEnabled: false,
+        isPlatformAdmin: false,
+        scope: 'private',
+        teamSlug: null,
+        scopeKey: 'private',
+        queryScopeKey: undefined,
+        isReadOnlyGlobal: false,
+        availableTeams: [],
+        setScopeSelection: vi.fn(),
+      });
+      vi.spyOn(clientApi, 'updateEventTitle').mockRejectedValueOnce(new Error('network error'));
+      vi.spyOn(console, 'error').mockImplementation(() => {});
+
+      const { rerender } = render(
+        <QueryClientProvider client={queryClient}>
+          <WorkspaceInspector isOpen onClose={vi.fn()} selectedEventId="evt-123" />
+        </QueryClientProvider>,
+      );
+
+      fireEvent.click(screen.getByRole('button', { name: 'Rename Event' }));
+      const input = screen.getByRole('textbox', { name: 'Edit Event Title' });
+      fireEvent.change(input, { target: { value: 'Stale Draft' } });
+      fireEvent.keyDown(input, { key: 'Enter' });
+
+      await waitFor(() => {
+        expect(screen.getByRole('alert').textContent).toBe('Failed to rename');
+      });
+
+      rerender(
+        <QueryClientProvider client={queryClient}>
+          <WorkspaceInspector isOpen onClose={vi.fn()} selectedEventId="evt-456" />
+        </QueryClientProvider>,
+      );
+
+      expect(screen.queryByRole('textbox', { name: 'Edit Event Title' })).not.toBeInTheDocument();
+      expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+
+      // Re-opening rename must not leak the previous draft or error
+      fireEvent.click(screen.getByRole('button', { name: 'Rename Event' }));
+      const nextInput = screen.getByRole('textbox', { name: 'Edit Event Title' }) as HTMLInputElement;
+      expect(nextInput.value).toBe('');
+      expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+    });
   });
 });

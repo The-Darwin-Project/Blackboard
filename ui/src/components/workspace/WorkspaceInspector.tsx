@@ -103,10 +103,17 @@ export default function WorkspaceInspector({ isOpen, onClose, selectedEventId }:
   const [activeTab, setActiveTab] = useState<TabType>('plan');
   const [isOverviewOpen, setIsOverviewOpen] = useState(true);
   const [floatingTarget, setFloatingTarget] = useState<{ agentName: string; eventId: string } | null>(null);
+  const [isEditingTitle, setIsEditingTitle] = useState(false);
+  const [draftTitle, setDraftTitle] = useState('');
+  const [isSubmittingTitle, setIsSubmittingTitle] = useState(false);
+  const [titleError, setTitleError] = useState<string | null>(null);
   const [prevEventId, setPrevEventId] = useState<string | null>(selectedEventId);
   if (prevEventId !== selectedEventId) {
     setPrevEventId(selectedEventId);
     if (floatingTarget !== null) setFloatingTarget(null);
+    if (isEditingTitle) setIsEditingTitle(false);
+    if (draftTitle !== '') setDraftTitle('');
+    if (titleError !== null) setTitleError(null);
   }
 
   const { size: width, isResizing, startResize, panelRef } = useResizablePanel({
@@ -185,11 +192,6 @@ export default function WorkspaceInspector({ isOpen, onClose, selectedEventId }:
 
     return stream?.messages ?? EMPTY_MESSAGES;
   }, [effectiveFloatingTarget, activeStreams]);
-
-  const [isEditingTitle, setIsEditingTitle] = useState(false);
-  const [draftTitle, setDraftTitle] = useState('');
-  const [isSubmittingTitle, setIsSubmittingTitle] = useState(false);
-  const [titleError, setTitleError] = useState<string | null>(null);
 
   const startEditingTitle = () => {
     if (isReadOnlyGlobal) return;
