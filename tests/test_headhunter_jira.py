@@ -195,6 +195,214 @@ class TestFormatJiraForLLM:
         assert "Test VM boot" in text
         assert "kubevirt-ui" in text
 
+    def test_renders_type_priority_and_omits_subtasks_when_absent(self):
+        issue = {
+            "key": "PROJ-1",
+            "fields": {
+                "summary": "Parent story",
+                "issuetype": {"name": "Story"},
+                "status": {"name": "In Progress"},
+                "priority": {"name": "High"},
+            },
+        }
+        text = format_jira_for_llm(issue)
+        assert "**Type:** Story" in text
+        assert "**Priority:** High" in text
+        assert "Subtasks" not in text
+
+    def test_renders_subtasks_none_when_empty_list(self):
+        issue = {
+            "key": "PROJ-1",
+            "fields": {
+                "summary": "Task with no subtasks",
+                "issuetype": {"name": "Task"},
+                "status": {"name": "To Do"},
+                "priority": {"name": "Medium"},
+                "subtasks": [],
+            },
+        }
+        text = format_jira_for_llm(issue)
+        assert "**Subtasks:** None" in text
+
+    def test_renders_non_empty_subtasks_with_status(self):
+        issue = {
+            "key": "PROJ-1",
+            "fields": {
+                "summary": "Parent task",
+                "issuetype": {"name": "Story"},
+                "status": {"name": "In Progress"},
+                "priority": {"name": "High"},
+                "subtasks": [
+                    {
+                        "key": "PROJ-2",
+                        "fields": {"summary": "First child", "status": {"name": "Done"}},
+                    },
+                    {
+                        "key": "PROJ-3",
+                        "fields": {"summary": "Second child", "status": None},
+                    },
+                ],
+            },
+        }
+        text = format_jira_for_llm(issue)
+        assert "## Subtasks" in text
+        assert "- PROJ-2 [Done] - First child" in text
+        assert "- PROJ-3 [Unknown] - Second child" in text
+
+    def test_handles_null_fields_without_raising(self):
+        issue = {
+            "key": "PROJ-1",
+            "fields": {
+                "summary": "Sparse issue",
+                "issuetype": None,
+                "status": None,
+                "priority": None,
+                "components": None,
+                "fixVersions": None,
+                "labels": None,
+                "parent": None,
+                "comment": None,
+                "issuelinks": None,
+                "subtasks": None,
+            },
+        }
+        text = format_jira_for_llm(issue)
+        assert "**Type:** N/A" in text
+        assert "**Status:** N/A" in text
+        assert "**Priority:** N/A" in text
+        assert "Subtasks" not in text
+
+    def test_subtasks_none_in_header_before_untrusted_sections(self):
+        issue = {
+            "key": "PROJ-1",
+            "fields": {
+                "summary": "Header ordering check",
+                "issuetype": {"name": "Task"},
+                "status": {"name": "Planning"},
+                "priority": {"name": "Medium"},
+                "parent": {"key": "PROJ-0", "fields": {"summary": "Epic"}},
+                "subtasks": [],
+                "description": "Untrusted description body",
+                "comment": {
+                    "comments": [
+                        {"author": {"displayName": "Alice"}, "body": "Last comment line"},
+                    ]
+                },
+                "issuelinks": [
+                    {
+                        "type": {"name": "Relates"},
+                        "outwardIssue": {"key": "PROJ-9", "fields": {"summary": "Peer"}},
+                    }
+                ],
+            },
+        }
+        text = format_jira_for_llm(issue)
+        subtasks_pos = text.index("**Subtasks:** None")
+        assert text.index("**Parent:** PROJ-0 - Epic") < subtasks_pos
+        assert subtasks_pos < text.index("## Description")
+        assert subtasks_pos < text.index("## Comments")
+        assert subtasks_pos < text.index("## Linked Issues")
+        assert "Last comment line\n**Subtasks:** None" not in text
+
+    def test_non_empty_subtasks_before_description(self):
+        issue = {
+            "key": "PROJ-1",
+            "fields": {
+                "summary": "Non-empty header ordering check",
+                "issuetype": {"name": "Story"},
+                "status": {"name": "In Progress"},
+                "priority": {"name": "High"},
+                "subtasks": [
+                    {"key": "PROJ-2", "fields": {"summary": "Child", "status": {"name": "To Do"}}},
+                ],
+                "description": "Story description",
+            },
+        }
+        text = format_jira_for_llm(issue)
+        assert text.index("## Subtasks") < text.index("## Description")
+        assert "- PROJ-2 [To Do] - Child" in text
+
+    def test_linked_issues_inward_outward_and_malformed(self):
+        issue = {
+            "key": "PROJ-1",
+            "fields": {
+                "summary": "Links check",
+                "issuelinks": [
+                    {
+                        "type": {"name": "Blocks"},
+                        "inwardIssue": {"key": "PROJ-2", "fields": {"summary": "Inward item"}},
+                    },
+                    {
+                        "type": {"name": "Relates"},
+                        "outwardIssue": {"key": "PROJ-4", "fields": {"summary": "Outward item"}},
+                    },
+                    None,
+                    {
+                        "type": None,
+                        "inwardIssue": {"key": "PROJ-3", "fields": None},
+                    },
+                ],
+            },
+        }
+        text = format_jira_for_llm(issue)
+        assert "## Linked Issues" in text
+        assert "- Blocks: PROJ-2 - Inward item" in text
+        assert "- Relates: PROJ-4 - Outward item" in text
+        assert "- : PROJ-3 - " in text
+
+    def test_non_dict_list_elements_and_null_author_handled(self):
+        issue = {
+            "key": "PROJ-1",
+            "fields": {
+                "summary": "Malformed list entries",
+                "components": [None, {"name": "api"}],
+                "fixVersions": [None, {"name": "1.0"}],
+                "comment": {
+                    "comments": [
+                        None,
+                        {"author": None, "body": "Anonymous note"},
+                    ]
+                },
+                "subtasks": [
+                    None,
+                    {"key": "PROJ-2", "fields": {"summary": "Valid child", "status": {"name": "Done"}}},
+                ],
+            },
+        }
+        text = format_jira_for_llm(issue)
+        assert "**Components:** api" in text
+        assert "**Fix Versions:** 1.0" in text
+        assert "**Unknown:**\nAnonymous note" in text
+        assert "- PROJ-2 [Done] - Valid child" in text
+
+    def test_subtasks_null_values_and_non_dict_fields(self):
+        issue = {
+            "key": "PROJ-1",
+            "fields": {
+                "summary": "Malformed subtasks",
+                "subtasks": [
+                    {"key": "PROJ-2", "fields": {"summary": None, "status": {"name": None}}},
+                    {"key": "PROJ-3", "fields": "bad"},
+                ],
+            },
+        }
+        text = format_jira_for_llm(issue)
+        assert "- PROJ-2 [Unknown] - " in text
+        assert "- PROJ-3 [Unknown] - " in text
+        assert "None" not in text
+
+    @pytest.mark.asyncio
+    async def test_jql_search_requests_issuetype_priority_and_subtasks(self, jira_head):
+        resp = MagicMock()
+        resp.json.return_value = {"issues": [], "total": 0}
+        with patch.object(jira_head, "_get", AsyncMock(return_value=resp)) as mock_get:
+            result = await jira_head._jql_search("project = PROJ")
+        assert result == []
+        fields_param = mock_get.call_args.kwargs["params"]["fields"].split(",")
+        assert "issuetype" in fields_param
+        assert "priority" in fields_param
+        assert "subtasks" in fields_param
+
 
 # =========================================================================
 # Event Creation
@@ -234,6 +442,43 @@ class TestEventCreation:
         evidence = stub_blackboard.create_event.call_args.kwargs["evidence"]
         assert evidence.display_text == "Jira mission: CNV-85192 - Test VM boot"
         assert "(" not in evidence.display_text
+
+    @pytest.mark.asyncio
+    async def test_create_jira_event_null_fields(self, jira_head, stub_blackboard):
+        issue = {
+            "key": "CNV-85199",
+            "fields": {
+                "summary": "Issue with null metadata",
+                "status": None,
+                "priority": None,
+                "components": None,
+                "labels": None,
+            },
+        }
+        event_id = await jira_head.create_jira_event(issue, "---\nplan: test\n---")
+        assert event_id == "evt-jira-001"
+        ctx = stub_blackboard.create_event.call_args.kwargs["evidence"].jira_context
+        assert ctx["status"] == ""
+        assert ctx["priority"] == ""
+        assert ctx["components"] == []
+        assert ctx["labels"] == []
+
+    @pytest.mark.asyncio
+    async def test_create_jira_event_skips_non_dict_components(self, jira_head, stub_blackboard):
+        issue = {
+            "key": "PROJ-42",
+            "fields": {
+                "summary": "Component filtering",
+                "status": {"name": "To Do"},
+                "priority": {"name": "Low"},
+                "components": [None, {"name": "api"}],
+                "labels": ["darwin"],
+            },
+        }
+        event_id = await jira_head.create_jira_event(issue, "---\nplan: test\n---")
+        assert event_id == "evt-jira-001"
+        ctx = stub_blackboard.create_event.call_args.kwargs["evidence"].jira_context
+        assert ctx["components"] == ["api"]
 
 
 # =========================================================================
@@ -2123,6 +2368,39 @@ class TestRound2JiraRegressionChecks:
         assert mock_client.get.call_args.args[0] == "https://jira.example.com/rest/api/3/issue/PROJ-200"
         assert mock_client_cls.call_args.kwargs["follow_redirects"] is False
         assert "PROJ-200" in ctx.append_and_broadcast.call_args[0][1].thoughts
+
+    @pytest.mark.asyncio
+    async def test_fetch_jira_issue_requests_metadata_and_subtasks_fields(self, monkeypatch):
+        from src.agents.handlers_integration import handle_fetch_jira_issue
+
+        _set_jira_env(monkeypatch)
+        ctx = _make_jira_ctx(event=_make_jira_event("PROJ-1"))
+        with patch("src.agents.handlers_integration.httpx.AsyncClient") as mock_client_cls:
+            mock_client = AsyncMock()
+            mock_client.get = AsyncMock(return_value=MagicMock(
+                status_code=200,
+                json=lambda: {
+                    "key": "PROJ-2",
+                    "fields": {
+                        "summary": "Sibling",
+                        "issuetype": {"name": "Task"},
+                        "priority": {"name": "High"},
+                        "status": {"name": "Open"},
+                        "subtasks": [],
+                    },
+                },
+            ))
+            mock_client_cls.return_value.__aenter__.return_value = mock_client
+            ret = await handle_fetch_jira_issue(ctx, "evt-fetch-fields", {"issue_key": "PROJ-2"}, None)
+
+        assert ret is True
+        fields_param = mock_client.get.call_args.kwargs["params"]["fields"].split(",")
+        for field_name in ("issuetype", "priority", "subtasks", "parent", "components"):
+            assert field_name in fields_param
+        thoughts = ctx.append_and_broadcast.call_args[0][1].thoughts
+        assert "**Type:** Task" in thoughts
+        assert "**Priority:** High" in thoughts
+        assert "**Subtasks:** None" in thoughts
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(

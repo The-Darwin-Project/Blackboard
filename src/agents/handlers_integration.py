@@ -545,7 +545,7 @@ async def handle_fetch_jira_issue(
                     resp = await client.get(
                         f"{safe_jira_url}/rest/api/3/issue/{safe_key}",
                         headers={"Authorization": auth_header},
-                        params={"fields": "summary,description,status,comment,issuelinks,subtasks,labels,fixVersions"},
+                        params={"fields": "summary,description,issuetype,priority,status,comment,issuelinks,subtasks,parent,labels,components,fixVersions"},
                     )
                 if resp.status_code == 404:
                     result_text = f"Jira issue {safe_key} not found."
