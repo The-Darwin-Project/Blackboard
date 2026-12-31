@@ -461,7 +461,12 @@ class Aligner:
 
         create_kwargs: dict[str, Any] = {}
         if is_tenancy_enforced():
-            candidates = ([("argocd_app", argocd_app)] if argocd_app else []) + [("argocd_app", service), ("service", service)]
+            if argocd_app:
+                candidates = [("argocd_app", argocd_app), ("service", service)]
+            elif scope == "sync":
+                candidates = [("argocd_app", service), ("service", service)]
+            else:
+                candidates = [("service", service)]
             stamp = await resolve_automated_stamp(candidates)
             create_kwargs = {"workspace_scope": stamp.workspace_scope, "team_id": stamp.team_id, "workspace_id": stamp.workspace_id}
 

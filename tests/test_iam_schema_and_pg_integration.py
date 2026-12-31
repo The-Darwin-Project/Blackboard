@@ -37,7 +37,8 @@ class PostgresIAMDriver:
         await repo.ensure_schema()
         async with pool.acquire() as conn:
             await conn.execute(
-                "TRUNCATE TABLE iam_audit_log, team_resource_bindings, assistance_requests, "
+                "TRUNCATE TABLE iam_audit_log, argocd_instance_seed_meta, argocd_instances, "
+                "team_resource_bindings, assistance_requests, "
                 "team_join_requests, team_memberships, workspaces, teams, users CASCADE"
             )
         return pool, repo

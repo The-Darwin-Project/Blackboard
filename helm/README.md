@@ -60,7 +60,7 @@ Each integration is disabled by default and enabled via a flag + secret referenc
 | Registry Pull (runtime) | `registry.enabled: true` | `registry.existingSecret` (dockerconfigjson for agent CLIs) |
 | Remote Clusters (MCP) | `remoteClusters.<name>.enabled: true` | Per-cluster kubeconfig Secret |
 | Trusted Proxy (Generic WS / BFF) | Set `trustedProxy.existingSecret` | `trustedProxy.existingSecret` (key `secret` -- see [deployment.md](../docs/deployment.md)) |
-| ArgoCD Observer | `argocdObserver.enabled: true` | Requires `observer.enabled: true` (shared RBAC) |
+| ArgoCD Observer | `argocdObserver.enabled: true` | Uses `metrics-reader` when `observer.enabled: true`, else least-privilege `argocd-secret-reader` (`secrets: get`) |
 | Jenkins Observer & MCP | `jenkinsObserver.enabled: true` | `jenkinsObserver.jenkins.existingSecret` (keys `username`, `api-token`; URL via `JENKINS_URL` env var) |
 | Closed-Event Archivist Worker | `archivistWorker.enabled: true` | Uses `postgres` / `archive.roles` credentials (requires PG backend) |
 | Archive Cold Reads | `archive.readEnabled: true` | Uses `archive.roles.ro.existingSecret` when `archive.roles.enabled: true`, else shared PG Secret |
@@ -102,7 +102,7 @@ default (`claude` for sidecars).
 
 ## Observers
 
-Four background observers can be enabled independently:
+Background observers can be enabled independently:
 
 | Observer | Purpose | Enable Flag |
 | :--- | :--- | :--- |
@@ -111,6 +111,21 @@ Four background observers can be enabled independently:
 | TimeKeeper | Scheduled task execution | `timekeeper.enabled: true` |
 | Nightwatcher | Shift consolidation (cron-based) | `nightwatcher.enabled: true` |
 | Headhunter Jira | Jira mission polling | `jira.enabled: true` |
+
+### Multi-Instance ArgoCD Secrets & RBAC
+
+When `argocd.enabled: true`, the chart injects `ARGOCD_SERVER`, `ARGOCD_INSECURE`, and `ARGOCD_DEFAULT_SECRET_NAME` (defaulting to `<release>-argocd` when `argocd.existingSecret` is empty) plus unconditional `POD_NAMESPACE` into Brain so the primary `openshift-gitops` instance is seeded automatically.
+
+Every ArgoCD Secret referenced in the release namespace (`POD_NAMESPACE`) must carry the label `darwin.io/secret-type: argocd` and provide:
+
+- `auth-token` (required): JWT Bearer token or account password.
+- `server` (optional): ArgoCD API host/URL. When present, canonical `(scheme, host, port)` is pinned to this value to prevent host mismatches or `https -> http` downgrades.
+- `username` (optional): Account username for password login (defaults to `admin`).
+- `token-type` (optional): `bearer` or `password`.
+
+Only the Helm-seeded `ARGOCD_DEFAULT_SECRET_NAME` is auto-exempt from the label check, and strictly for the primary `openshift-gitops` instance slug. All other instances must reference a labeled Secret (the chart's generated `<release>-argocd` placeholder includes the label).
+
+When `argocdObserver.enabled` or `argocd.enabled` is `true` and `observer.enabled: false`, the chart creates the release `ServiceAccount` (`<release>-brain`) and renders a dedicated namespace `Role` and `RoleBinding` named `<release>-argocd-secret-reader` granting only `secrets: ["get"]` in the release namespace (without rendering cluster-wide `cluster-reader` / `pods: delete`). When `observer.enabled: true`, `metrics-reader` and `cluster-reader` are retained and the standalone `argocd-secret-reader` resources are omitted. See [deployment.md](../docs/deployment.md#multi-instance-argocd-secret-contract--least-privilege-rbac) for the Secret manifest example.
 
 ## Behavioral Tuning
 

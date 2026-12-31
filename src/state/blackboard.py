@@ -842,6 +842,7 @@ return 1
                     "sync_status": sync_status,
                     "namespace": metadata.namespace if metadata else None,
                     "argocd_app": metadata.argocd_app if metadata else None,
+                    "argocd_instance": metadata.argocd_instance if metadata else None,
                     "last_seen": last_seen,
                     "source_repo_url": metadata.source_repo_url if metadata else None,
                     "gitops_repo": metadata.gitops_repo if metadata else None,
@@ -1042,6 +1043,7 @@ return 1
         argocd_app: str,
         namespace: str,
         last_operations: Optional[list] = None,
+        argocd_instance: Optional[str] = None,
     ) -> None:
         """Update service health/sync state from ArgoCDObserver. Also refreshes last_seen.
 
@@ -1055,6 +1057,8 @@ return 1
             "namespace": namespace,
             "last_seen": str(time.time()),
         }
+        if argocd_instance is not None:
+            mapping["argocd_instance"] = argocd_instance
         if last_operations is not None:
             mapping["last_operations"] = json.dumps(last_operations)
         await self.redis.hset(key, mapping=mapping)
@@ -1116,6 +1120,7 @@ return 1
             health_status=data.get("health_status"),
             sync_status=data.get("sync_status"),
             argocd_app=data.get("argocd_app"),
+            argocd_instance=data.get("argocd_instance"),
             last_operations=last_operations,
         )
     
@@ -1430,6 +1435,270 @@ return 1
         if removed:
             logger.info(f"cleanup_stale_services: removed {removed} orphan entries")
         return removed
+
+    @staticmethod
+    def _as_redis_str(val: Any) -> str:
+        return val.decode("utf-8", errors="replace") if isinstance(val, bytes) else ("" if val is None else str(val))
+
+    @classmethod
+    def _decode_redis_hash(cls, raw: Any) -> dict[str, str]:
+        if not isinstance(raw, dict):
+            return {}
+        return {cls._as_redis_str(k): cls._as_redis_str(v) for k, v in raw.items()}
+
+    async def purge_argocd_instance_state(
+        self,
+        instance_slug: str,
+        *,
+        clear_suppressions: bool = False,
+    ) -> dict[str, int]:
+        """Purge Redis state owned by one ArgoCD instance using exact '{slug}/' prefix and scan_iter."""
+        if not instance_slug or "/" in instance_slug:
+            return {"services": 0, "apps": 0, "sync_hashes": 0, "pending": 0, "suppressions": 0}
+        prefix = f"{instance_slug}/"
+        counts = {"services": 0, "apps": 0, "sync_hashes": 0, "pending": 0, "suppressions": 0}
+
+        svc_members = [
+            s for s in (self._as_redis_str(m) for m in (await self.redis.smembers("darwin:services") or set()))
+            if s.startswith(prefix)
+        ]
+        app_members = [
+            a for a in (self._as_redis_str(m) for m in (await self.redis.smembers("darwin:argocd_apps") or set()))
+            if a.startswith(prefix)
+        ]
+        svc_keys = [self._as_redis_str(k) async for k in self.redis.scan_iter(match=f"darwin:service:{prefix}*")]
+        app_keys = [self._as_redis_str(k) async for k in self.redis.scan_iter(match=f"darwin:argocd_app:{prefix}*")]
+        sync_keys = [self._as_redis_str(k) async for k in self.redis.scan_iter(match=f"darwin:argocd_app_sync:{prefix}*")]
+
+        supp_keys: list[str] = []
+        if clear_suppressions:
+            for base in (
+                f"{_SUPPRESSION_KEY_PREFIX}:health:{prefix}*",
+                f"{_SUPPRESSION_KEY_PREFIX}:sync:{prefix}*",
+                f"{_SUPPRESSION_BINDING_KEY_PREFIX}:health:{prefix}*",
+                f"{_SUPPRESSION_BINDING_KEY_PREFIX}:sync:{prefix}*",
+            ):
+                async for k in self.redis.scan_iter(match=base):
+                    supp_keys.append(self._as_redis_str(k))
+
+        pending_zmembers: list[str] = []
+        async for item in self.redis.zscan_iter(self.ALIGNER_PENDING):
+            m = self._as_redis_str(item[0])
+            if m.startswith(prefix) and (m.endswith("|health") or m.endswith("|sync")):
+                pending_zmembers.append(m)
+        pending_hfields: list[str] = []
+        async for item in self.redis.hscan_iter(self.ALIGNER_PENDING_META):
+            f = self._as_redis_str(item[0])
+            if f.startswith(prefix) and (f.endswith("|health") or f.endswith("|sync")):
+                pending_hfields.append(f)
+
+        pipe = self.redis.pipeline(transaction=False)
+        for s in svc_members:
+            pipe.srem("darwin:services", s)
+        for k in svc_keys:
+            pipe.delete(k)
+        for a in app_members:
+            pipe.srem("darwin:argocd_apps", a)
+        for k in app_keys:
+            pipe.delete(k)
+        for k in sync_keys:
+            pipe.delete(k)
+        for m in pending_zmembers:
+            pipe.zrem(self.ALIGNER_PENDING, m)
+        for f in pending_hfields:
+            pipe.hdel(self.ALIGNER_PENDING_META, f)
+        for k in supp_keys:
+            pipe.delete(k)
+
+        counts["services"] = max(len(svc_members), len(svc_keys))
+        counts["apps"] = max(len(app_members), len(app_keys))
+        counts["sync_hashes"] = len(sync_keys)
+        counts["pending"] = len(set(pending_zmembers) | set(pending_hfields))
+        counts["suppressions"] = len(supp_keys)
+
+        if any(counts.values()):
+            await pipe.execute()
+        return counts
+
+    async def migrate_legacy_argocd_keys(
+        self,
+        primary_slug: str,
+        registered_slugs: set[str] | None = None,
+    ) -> dict[str, int]:
+        """One-shot idempotent migration from pre-PR-1 unprefixed ArgoCD Redis keys to '{slug}/...'."""
+        sentinel_key = "darwin:argocd:legacy_migrated_v1"
+        lock_key = "darwin:argocd:legacy_migrated_v1:lock"
+        if self._as_redis_str(await self.redis.get(sentinel_key)) == "1":
+            return {"skipped": 1, "migrated_suppressions": 0, "removed_services": 0, "removed_apps": 0}
+        if not await self.redis.set(lock_key, "1", nx=True, ex=60):
+            return {"locked": 1, "migrated_suppressions": 0, "removed_services": 0, "removed_apps": 0}
+
+        try:
+            allowed_slugs = set(registered_slugs) if registered_slugs is not None else {primary_slug}
+            non_primary_slugs = allowed_slugs - {primary_slug}
+
+            raw_svcs = await self.redis.smembers("darwin:services") or set()
+            svc_names = [self._as_redis_str(m) for m in raw_svcs]
+            svc_data_map: dict[str, dict[str, str]] = {}
+            if svc_names:
+                rpipe = self.redis.pipeline(transaction=False)
+                for s in svc_names:
+                    rpipe.hgetall(f"darwin:service:{s}")
+                results = await rpipe.execute()
+                for s, raw_hash in zip(svc_names, results):
+                    svc_data_map[s] = self._decode_redis_hash(raw_hash)
+
+            # Discriminate legacy vs post-PR-1 darwin:services SOLELY by argocd_instance
+            legacy_services: list[tuple[str, dict[str, str], bool]] = []
+            for s, data in svc_data_map.items():
+                if data.get("argocd_instance"):
+                    continue
+                app_val = data.get("argocd_app", "")
+                if not app_val:
+                    continue
+                app_prefix = app_val.split("/", 1)[0] if "/" in app_val else ""
+                belongs_primary = (
+                    app_val.startswith(f"{primary_slug}/")
+                    or app_prefix not in non_primary_slugs
+                )
+                legacy_services.append((s, data, belongs_primary))
+
+            legacy_supp_reads: dict[str, tuple[Any, int, Any, int]] = {}
+            primary_legacy = [item for item in legacy_services if item[2]]
+            if primary_legacy:
+                spipe = self.redis.pipeline(transaction=False)
+                for s, _data, _bp in primary_legacy:
+                    skey = _incident_suppression_key(s, "health")
+                    bkey = _incident_suppression_binding_key(s, "health")
+                    spipe.get(skey)
+                    spipe.pttl(skey)
+                    spipe.get(bkey)
+                    spipe.pttl(bkey)
+                sres = await spipe.execute()
+                for idx, (s, _data, _bp) in enumerate(primary_legacy):
+                    base = idx * 4
+                    legacy_supp_reads[s] = (
+                        sres[base],
+                        int(sres[base + 1]),
+                        sres[base + 2],
+                        int(sres[base + 3]),
+                    )
+
+            # Scan config-only apps & sync hashes; retain registered_slugs allowlist guard
+            app_members = [
+                self._as_redis_str(m)
+                for m in (await self.redis.smembers("darwin:argocd_apps") or set())
+            ]
+            app_hash_keys = [
+                self._as_redis_str(k)[len("darwin:argocd_app:"):]
+                async for k in self.redis.scan_iter(match="darwin:argocd_app:*")
+            ]
+            sync_hash_keys = [
+                self._as_redis_str(k)[len("darwin:argocd_app_sync:"):]
+                async for k in self.redis.scan_iter(match="darwin:argocd_app_sync:*")
+            ]
+            all_app_keys = sorted(set(app_members) | set(app_hash_keys))
+            app_hashes: dict[str, dict[str, str]] = {}
+            if all_app_keys:
+                apipe = self.redis.pipeline(transaction=False)
+                for ak in all_app_keys:
+                    apipe.hgetall(f"darwin:argocd_app:{ak}")
+                ares = await apipe.execute()
+                for ak, raw_h in zip(all_app_keys, ares):
+                    app_hashes[ak] = self._decode_redis_hash(raw_h)
+
+            sync_hashes: dict[str, dict[str, str]] = {}
+            if sync_hash_keys:
+                ykpipe = self.redis.pipeline(transaction=False)
+                for ak in sync_hash_keys:
+                    ykpipe.hgetall(f"darwin:argocd_app_sync:{ak}")
+                ykres = await ykpipe.execute()
+                for ak, raw_h in zip(sync_hash_keys, ykres):
+                    sync_hashes[ak] = self._decode_redis_hash(raw_h)
+
+            wpipe = self.redis.pipeline(transaction=True)
+            migrated_suppressions = 0
+            removed_services = 0
+            removed_apps = 0
+            queued_ops = 0
+
+            for s, data, belongs_primary in legacy_services:
+                skey = _incident_suppression_key(s, "health")
+                bkey = _incident_suppression_binding_key(s, "health")
+                if belongs_primary:
+                    target = f"{primary_slug}/{s}"
+                    target_data = svc_data_map.get(target)
+                    target_degraded = target_data is not None and target_data.get("health_status", "") != "Healthy"
+                    if target_degraded:
+                        legacy_flag = data.get("escalation_flag:health") or data.get("escalation_flag")
+                        if legacy_flag:
+                            wpipe.hsetnx(f"darwin:service:{target}", "escalation_flag:health", legacy_flag)
+                            queued_ops += 1
+                            migrated_suppressions += 1
+                        supp_val, supp_pttl, bind_val, bind_pttl = legacy_supp_reads.get(s, (None, -2, None, -2))
+                        if supp_val is not None:
+                            t_skey = _incident_suppression_key(target, "health")
+                            if supp_pttl > 0:
+                                wpipe.set(t_skey, supp_val, nx=True, px=supp_pttl)
+                                queued_ops += 1
+                                migrated_suppressions += 1
+                            elif supp_pttl == -1:
+                                wpipe.set(t_skey, supp_val, nx=True)
+                                queued_ops += 1
+                                migrated_suppressions += 1
+                        if bind_val is not None:
+                            t_bkey = _incident_suppression_binding_key(target, "health")
+                            if bind_pttl > 0:
+                                wpipe.set(t_bkey, bind_val, nx=True, px=bind_pttl)
+                                queued_ops += 1
+                            elif bind_pttl == -1:
+                                wpipe.set(t_bkey, bind_val, nx=True)
+                                queued_ops += 1
+                wpipe.delete(skey, bkey)
+                wpipe.srem("darwin:services", s)
+                wpipe.delete(f"darwin:service:{s}")
+                wpipe.zrem(self.ALIGNER_PENDING, f"{s}|health")
+                wpipe.hdel(self.ALIGNER_PENDING_META, f"{s}|health")
+                queued_ops += 5
+                removed_services += 1
+
+            for ak in all_app_keys:
+                if app_hashes.get(ak, {}).get("argocd_instance"):
+                    continue
+                prefix = ak.split("/", 1)[0] if "/" in ak else ""
+                if prefix == primary_slug or prefix in allowed_slugs:
+                    continue
+                wpipe.srem("darwin:argocd_apps", ak)
+                wpipe.delete(f"darwin:argocd_app:{ak}")
+                wpipe.delete(f"darwin:argocd_app_sync:{ak}")
+                wpipe.zrem(self.ALIGNER_PENDING, f"{ak}|sync")
+                wpipe.hdel(self.ALIGNER_PENDING_META, f"{ak}|sync")
+                queued_ops += 5
+                removed_apps += 1
+
+            for ak in sync_hash_keys:
+                if sync_hashes.get(ak, {}).get("argocd_instance"):
+                    continue
+                prefix = ak.split("/", 1)[0] if "/" in ak else ""
+                if prefix == primary_slug or prefix in allowed_slugs:
+                    continue
+                wpipe.delete(f"darwin:argocd_app_sync:{ak}")
+                wpipe.zrem(self.ALIGNER_PENDING, f"{ak}|sync")
+                wpipe.hdel(self.ALIGNER_PENDING_META, f"{ak}|sync")
+                queued_ops += 3
+
+            if queued_ops > 0:
+                await wpipe.execute()
+
+            await self.redis.set(sentinel_key, "1")
+            return {
+                "skipped": 0,
+                "migrated_suppressions": migrated_suppressions,
+                "removed_services": removed_services,
+                "removed_apps": removed_apps,
+            }
+        finally:
+            await self.redis.delete(lock_key)
 
     # =========================================================================
     # Architecture Events (for correlation)
@@ -2711,6 +2980,7 @@ return 1
                 sync_status=data.get("sync_status", "Unknown"),
                 namespace=data.get("namespace", ""),
                 argocd_app=data.get("argocd_app", ""),
+                argocd_instance=data.get("argocd_instance"),
                 last_seen=last_seen,
             ))
         return nodes

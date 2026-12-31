@@ -86,7 +86,7 @@ async def handle_lookup_service(
         return False
 
     svc = await bb.get_service(service_name)
-    if not svc and "/" not in service_name:
+    if not svc and service_name.count("/") < 2:
         known = await bb.get_services()
         matches = [k for k in known if k.endswith(f"/{service_name}")]
         if len(matches) == 1:
@@ -97,7 +97,7 @@ async def handle_lookup_service(
                 f"## Service: {service_name}\n\n"
                 f"Ambiguous — found in {len(matches)} namespaces:\n"
                 + "\n".join(f"- `{m}`" for m in sorted(matches))
-                + "\n\nSpecify the full `namespace/name` to disambiguate."
+                + "\n\nSpecify the full `instance/namespace/name` to disambiguate."
             )
             turn = ConversationTurn(
                 turn=(await ctx.next_turn_number(event_id)),
@@ -121,6 +121,8 @@ async def handle_lookup_service(
         rows.append(f"| Sync | {svc.sync_status or 'unknown'} |")
         if svc.argocd_app:
             rows.append(f"| ArgoCD App | {svc.argocd_app} |")
+        if svc.argocd_instance:
+            rows.append(f"| ArgoCD Instance | {svc.argocd_instance} |")
         if svc.escalation_flag:
             scope_label = f" ({svc.escalation_scope})" if svc.escalation_scope else ""
             rows.append(f"| Escalation | Escalated{scope_label}: {svc.escalation_flag} |")

@@ -26,6 +26,8 @@ if TYPE_CHECKING:
     from .memory.knowledge_graph import KnowledgeGraphStore
     from .observers.kargo import KargoObserver
     from .observers.argocd import ArgoCDObserver
+    from .observers.argocd_manager import ArgoCDObserverManager
+    from .observers.argocd_store import ArgoCDInstanceStorePort
 
 # Global instances (initialized in main.py lifespan)
 _blackboard: Optional[BlackboardState] = None
@@ -137,19 +139,43 @@ async def get_kargo_observer() -> Optional["KargoObserver"]:
     return _kargo_observer
 
 
-# ArgoCDObserver (canonical accessor for REST route -- also on dashboard_adapter and brain.agents)
-_argocd_observer: Optional["ArgoCDObserver"] = None
+# ArgoCDObserver / ArgoCDObserverManager / ArgoCDInstanceStore
+_argocd_observer: Optional["ArgoCDObserver | ArgoCDObserverManager"] = None
+_argocd_manager: Optional["ArgoCDObserverManager"] = None
+_argocd_store: Optional["ArgoCDInstanceStorePort"] = None
 
 
-def set_argocd_observer(observer: "ArgoCDObserver") -> None:
-    """Set the global ArgoCDObserver instance."""
+def set_argocd_observer(observer: Optional["ArgoCDObserver | ArgoCDObserverManager"]) -> None:
+    """Set the global ArgoCDObserver (or ArgoCDObserverManager) instance."""
     global _argocd_observer
     _argocd_observer = observer
 
 
-async def get_argocd_observer() -> Optional["ArgoCDObserver"]:
-    """Get the ArgoCDObserver instance. Returns None when ARGOCD_OBSERVER_ENABLED=false."""
+async def get_argocd_observer() -> Optional["ArgoCDObserver | ArgoCDObserverManager"]:
+    """Get the ArgoCDObserver/Manager instance. Returns None when ARGOCD_OBSERVER_ENABLED=false."""
     return _argocd_observer
+
+
+def set_argocd_manager(manager: Optional["ArgoCDObserverManager"]) -> None:
+    """Set the global ArgoCDObserverManager instance."""
+    global _argocd_manager
+    _argocd_manager = manager
+
+
+async def get_argocd_manager() -> Optional["ArgoCDObserverManager"]:
+    """Get the ArgoCDObserverManager instance. Returns None when ARGOCD_OBSERVER_ENABLED=false."""
+    return _argocd_manager
+
+
+def set_argocd_store(store: Optional["ArgoCDInstanceStorePort"]) -> None:
+    """Set the global ArgoCDInstanceStorePort instance."""
+    global _argocd_store
+    _argocd_store = store
+
+
+async def get_argocd_store() -> Optional["ArgoCDInstanceStorePort"]:
+    """Get the ArgoCDInstanceStorePort instance."""
+    return _argocd_store
 
 
 # KnowledgeGraphStore (set by main.py lifespan when KG_POSTGRES_URL is configured)

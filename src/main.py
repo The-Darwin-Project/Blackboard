@@ -30,9 +30,18 @@ from fastapi import Depends, FastAPI, Request, WebSocket
 from fastapi.staticfiles import StaticFiles
 
 from .brain_signal_hooks import install as install_shutdown_hooks, restore as restore_signal_handlers
-from .dependencies import set_agents, set_archivist, set_blackboard, set_brain, set_argocd_observer, set_infra_notify, set_kargo_observer, set_kg_store, set_pulse_tracker, set_registry_and_bridge
+from .dependencies import set_agents, set_archivist, set_blackboard, set_brain, set_infra_notify, set_kg_store, set_pulse_tracker, set_registry_and_bridge
+from .lifecycle_observers import (
+    start_argocd_manager,
+    start_jenkins_observer,
+    start_kargo_observer,
+    start_nightwatcher_observer,
+    start_timekeeper_observer,
+    stop_argocd_manager,
+)
 from .models import HealthResponse
 from .routes import (
+    argocd_instances_router,
     chat_router,
     cognitive_graph_router,
     dex_proxy_router,
@@ -71,9 +80,9 @@ from .adapters.task_token_redis import TaskTokenRedisAdapter
 from .oidc_prewarm import OIDCKeyPrewarmMiddleware
 from .state.blackboard import BlackboardState
 from .state.redis_client import RedisClient, close_redis
-from .observers.kargo import KargoObserver, KARGO_OBSERVER_ENABLED
-from .observers.argocd import ArgoCDObserver, ARGOCD_OBSERVER_ENABLED
-from .observers.timekeeper import TimeKeeperObserver, TIMEKEEPER_ENABLED
+from .observers.kargo import KARGO_OBSERVER_ENABLED
+from .observers.argocd import ARGOCD_OBSERVER_ENABLED
+from .observers.timekeeper import TIMEKEEPER_ENABLED
 from .agents.agent_registry import AgentRegistry
 from .agents.task_bridge import TaskBridge
 from .agents.agent_ws_handler import agent_websocket_handler
@@ -403,82 +412,18 @@ async def lifespan(app: FastAPI):
                 else:
                     logger.info("Headhunter disabled (HEADHUNTER_ENABLED=false and HEADHUNTER_GITHUB_ENABLED=false)")
 
-            # === KARGO OBSERVER ===
-            kargo_observer = None
-            if KARGO_OBSERVER_ENABLED:
-                async def kargo_failure_callback(**kwargs) -> Optional[str]:
-                    return await aligner.handle_failed_promotion(**kwargs)
-
-                async def kargo_recovery_callback(**kwargs) -> None:
-                    await aligner.handle_promotion_recovery(**kwargs)
-
-                async def kargo_broadcast_callback() -> None:
-                    await brain.broadcast({
-                        "type": "kargo_stages_update",
-                        "stages": kargo_observer.get_failed_stages(),
-                    })
-
-                kargo_observer = KargoObserver(
-                    blackboard=blackboard,
-                    failure_callback=kargo_failure_callback,
-                    recovery_callback=kargo_recovery_callback,
-                    broadcast_callback=kargo_broadcast_callback,
-                )
-                brain.agents["_kargo_observer"] = kargo_observer
-                await kargo_observer.start()
-                dashboard_adapter.set_kargo_observer(kargo_observer)
-                set_kargo_observer(kargo_observer)
-                logger.info("KargoObserver started for promotion state watching")
-            else:
-                logger.info("KargoObserver disabled (KARGO_OBSERVER_ENABLED=false)")
-
-            # === ARGOCD OBSERVER ===
-            # Sole discovery, health, and sync source -- replaces KubernetesObserver.
-            argocd_observer = None
-            if ARGOCD_OBSERVER_ENABLED:
-                async def argocd_anomaly_callback(
-                    target: str, anomaly_type: str, metadata: dict,
-                ) -> None:
-                    scope = "sync" if metadata.get("subject_type") == "system" else "health"
-                    key = f"{target}|{scope}"
-                    await blackboard.stage_aligner_signal(key, {**metadata, "anomaly_type": anomaly_type})
-
-                async def argocd_recovery_callback(
-                    target: str, message: str, scope: str,
-                ) -> None:
-                    await aligner.handle_recovery(target, message, scope)
-
-                async def argocd_broadcast_callback() -> None:
-                    await brain.broadcast({
-                        "type": "argocd_health_update",
-                        "applications": argocd_observer.get_degraded_applications(),
-                    })
-
-                argocd_observer = ArgoCDObserver(
-                    blackboard=blackboard,
-                    anomaly_callback=argocd_anomaly_callback,
-                    recovery_callback=argocd_recovery_callback,
-                    broadcast_callback=argocd_broadcast_callback,
-                )
-                brain.agents["_argocd_observer"] = argocd_observer
-                await argocd_observer.start()
-                await aligner.start()
-                dashboard_adapter.set_argocd_observer(argocd_observer)
-                set_argocd_observer(argocd_observer)
-                logger.info("ArgoCDObserver + Aligner poll loop started")
-            else:
-                logger.info("ArgoCDObserver disabled (ARGOCD_OBSERVER_ENABLED=false)")
-
-            # === TIMEKEEPER OBSERVER ===
-            timekeeper_observer = None
-            if is_auth_enabled() and TIMEKEEPER_ENABLED:
-                timekeeper_observer = TimeKeeperObserver(blackboard=blackboard)
-                await timekeeper_observer.start()
-                logger.info("TimeKeeperObserver started (Auth + TIMEKEEPER enabled)")
-            elif TIMEKEEPER_ENABLED and not is_auth_enabled():
-                logger.warning("TIMEKEEPER_ENABLED=true but auth is disabled -- TimeKeeper requires auth, disabled")
-            else:
-                logger.info("TimeKeeperObserver disabled (TIMEKEEPER_ENABLED=false)")
+            # === KARGO / ARGOCD / TIMEKEEPER OBSERVERS ===
+            kargo_observer = await start_kargo_observer(
+                blackboard=blackboard, aligner=aligner, brain=brain,
+                dashboard_adapter=dashboard_adapter, kargo_enabled=KARGO_OBSERVER_ENABLED,
+            )
+            argocd_manager = await start_argocd_manager(
+                blackboard=blackboard, aligner=aligner, brain=brain,
+                dashboard_adapter=dashboard_adapter, argocd_enabled=ARGOCD_OBSERVER_ENABLED,
+            )
+            timekeeper_observer = await start_timekeeper_observer(
+                blackboard=blackboard, timekeeper_enabled=TIMEKEEPER_ENABLED,
+            )
 
             # === JIRA INCIDENT ADAPTER ===
             incident_adapter = None
@@ -502,58 +447,14 @@ async def lifespan(app: FastAPI):
             app.state.incident_adapter = incident_adapter
 
             # === NIGHTWATCHER OBSERVER ===
-            nightwatcher_enabled = os.getenv("NIGHTWATCHER_ENABLED", "false").lower() == "true"
-            nightwatcher_observer = None
-            if nightwatcher_enabled:
-                from .observers.nightwatcher import NightwatcherObserver
-                slack_inst = getattr(app.state, 'slack', None)
-                nightwatcher_observer = NightwatcherObserver(
-                    blackboard=blackboard,
-                    registry=agent_registry,
-                    bridge=task_bridge,
-                    provisioner=brain.get_ephemeral_provisioner(),
-                    incident_adapter=incident_adapter,
-                    archivist=archivist,
-                    slack_notify=slack_inst.post_nightwatcher_summary if slack_inst else None,
-                    broadcast=brain.broadcast,
-                )
-                await nightwatcher_observer.start()
-                logger.info("NightwatcherObserver started")
-            else:
-                logger.info("NightwatcherObserver disabled (NIGHTWATCHER_ENABLED=false)")
+            nightwatcher_observer = await start_nightwatcher_observer(
+                app_state=app.state, blackboard=blackboard, agent_registry=agent_registry,
+                task_bridge=task_bridge, brain=brain, incident_adapter=incident_adapter,
+                archivist=archivist,
+            )
 
             # === JENKINS OBSERVER (CI gating reconcile) ===
-            jenkins_observer = None
-            if os.getenv("JENKINS_OBSERVER_ENABLED", "false").lower() == "true":
-                from .agents.jenkins_observer import JenkinsObserver
-                from .adapters.jenkins import JenkinsAdapter
-
-                jenkins_url = os.getenv("JENKINS_URL", "")
-                jenkins_user = os.getenv("JENKINS_USER", "")
-                jenkins_token = os.getenv("JENKINS_TOKEN", "")
-                jenkins_adapter = None
-                if jenkins_url and jenkins_user and jenkins_token:
-                    jenkins_adapter = JenkinsAdapter(
-                        base_url=jenkins_url,
-                        user=jenkins_user,
-                        token=jenkins_token,
-                        timeout=float(os.getenv("JENKINS_TIMEOUT", "15")),
-                        verify_tls=os.getenv("JENKINS_INSECURE_TLS", "false").lower() != "true",
-                        breaker_threshold=int(os.getenv("JENKINS_CIRCUIT_BREAKER_THRESHOLD", "3")),
-                        breaker_cooldown_seconds=float(os.getenv("JENKINS_CIRCUIT_BREAKER_COOLDOWN", "300")),
-                    )
-                jenkins_observer = JenkinsObserver(
-                    blackboard=blackboard,
-                    jenkins_adapter=jenkins_adapter,
-                )
-                jenkins_observer.set_wip_counter(brain.count_global_wip)
-                if not jenkins_adapter:
-                    logger.warning("JenkinsObserver started WITHOUT adapter (missing JENKINS_URL/USER/TOKEN) — will no-op until config is complete")
-                await jenkins_observer.start()
-                brain.agents["_jenkins_observer"] = jenkins_observer
-                logger.info("JenkinsObserver started")
-            else:
-                logger.info("JenkinsObserver disabled (JENKINS_OBSERVER_ENABLED=false)")
+            jenkins_observer = await start_jenkins_observer(blackboard=blackboard, brain=brain)
 
             # Start Brain event loop (after channels, IAM, observers, and incident adapter)
             asyncio.create_task(brain.start_event_loop())
@@ -631,10 +532,11 @@ async def lifespan(app: FastAPI):
     except Exception as e:
         logger.warning(f"Failed to close shared GitHub installation manager: {e}")
     
-    # Stop ArgoCD observer
-    if redis and argocd_observer:
-        await argocd_observer.stop()
-        logger.info("ArgoCDObserver stopped")
+    # Stop ArgoCD observer manager (always clears DI globals)
+    if redis:
+        await stop_argocd_manager(argocd_manager)
+    else:
+        await stop_argocd_manager(None)
 
     # Stop Aligner poll loop (idempotent when never started)
     if redis:
@@ -885,6 +787,7 @@ app.include_router(reports_router)
 app.include_router(incidents_router)
 app.include_router(kargo_router)
 app.include_router(jira_router)
+app.include_router(argocd_instances_router)
 app.include_router(iam_router)
 app.include_router(auth_me_router)
 if DEX_ENABLED:

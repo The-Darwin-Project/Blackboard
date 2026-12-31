@@ -25,7 +25,7 @@ spec:
     spec:
       terminationGracePeriodSeconds: {{ .Values.terminationGracePeriodSeconds | default 75 }}
       {{- $ghSecret := trim (toString ((.Values.github | default dict).existingSecret | default "")) }}
-      {{- if or .Values.observer.enabled .Values.slackAccess.enabled .Values.ephemeralAgents.enabled (and .Values.iam.enabled .Values.iam.ocpGroupSync.enabled) }}
+      {{- if or .Values.observer.enabled .Values.slackAccess.enabled .Values.ephemeralAgents.enabled (and .Values.iam.enabled .Values.iam.ocpGroupSync.enabled) .Values.argocdObserver.enabled .Values.argocd.enabled }}
       serviceAccountName: {{ .Release.Name }}-brain
       {{- end }}
       securityContext:
@@ -408,12 +408,25 @@ spec:
                 configMapKeyRef:
                   name: {{ .Release.Name }}-config
                   key: LLM_CACHE_CONTROL_HEADHUNTER_OFF
+            # Pod namespace (used by ephemeral agents and ArgoCD Secret resolution)
+            - name: POD_NAMESPACE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
             # ArgoCD Application Observer (sole discovery, health, and sync source)
             {{- if .Values.argocdObserver.enabled }}
             - name: ARGOCD_OBSERVER_ENABLED
               value: "true"
             - name: ARGOCD_NAME_MAPPING
               value: {{ .Values.argocdObserver.nameMapping | default "" | quote }}
+            {{- end }}
+            {{- if .Values.argocd.enabled }}
+            - name: ARGOCD_SERVER
+              value: {{ .Values.argocd.server | default "" | quote }}
+            - name: ARGOCD_INSECURE
+              value: {{ .Values.argocd.insecure | quote }}
+            - name: ARGOCD_DEFAULT_SECRET_NAME
+              value: {{ .Values.argocd.existingSecret | default (printf "%s-argocd" .Release.Name) | quote }}
             {{- end }}
             # Kargo Stage Observer
             {{- if .Values.kargoObserver.enabled }}
@@ -538,10 +551,6 @@ spec:
               value: {{ .Values.ephemeralAgents.roleEffort.explorer | quote }}
             - name: EPHEMERAL_CLI_EXPLORER
               value: {{ .Values.ephemeralAgents.roleCli.explorer | default "claude" | quote }}
-            - name: POD_NAMESPACE
-              valueFrom:
-                fieldRef:
-                  fieldPath: metadata.namespace
             {{- end }}
             {{- if .Values.dex.enabled }}
             - name: DEX_ENABLED

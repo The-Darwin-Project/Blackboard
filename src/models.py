@@ -75,6 +75,7 @@ class Service(BaseModel):
     health_status: Optional[str] = Field(None, description="ArgoCD resource health.status: Healthy, Progressing, Degraded, Missing, Unknown")
     sync_status: Optional[str] = Field(None, description="ArgoCD resource sync status: Synced, OutOfSync, Unknown")
     argocd_app: Optional[str] = Field(None, description="Owning ArgoCD Application key: '{namespace}/{name}'")
+    argocd_instance: Optional[str] = Field(None, description="Owning ArgoCD instance slug")
     last_operations: Optional[list] = Field(None, description="Recent ArgoCD operation history (current + last 5 sync history entries)")
 
 
@@ -146,6 +147,7 @@ class AppNode(BaseModel):
     sync_status: str = Field(..., description="ArgoCD sync status: Synced, OutOfSync, Unknown")
     namespace: str = Field(..., description="ArgoCD Application namespace")
     argocd_app: str = Field(..., description="Full app key: namespace/name")
+    argocd_instance: Optional[str] = Field(None, description="Owning ArgoCD instance slug")
     last_seen: Optional[float] = Field(None, description="Unix timestamp of last observer tick")
 
 

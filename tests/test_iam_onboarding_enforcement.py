@@ -26,7 +26,7 @@ EXEMPT_ROUTES: frozenset[tuple[str, str]] = frozenset({
     ("WS", "/ws"), ("GET", "/{path:path}"), ("GET", "/docs"), ("GET", "/docs/oauth2-redirect"), ("GET", "/openapi.json"), ("GET", "/redoc"), ("GET", "/reports"), ("GET", "/reports/"),
     ("GET", "/events/{event_id}/document"), ("POST", "/events/{event_id}/tamper"), ("GET", "/queue/{event_id}/turns"), ("GET", "/queue/{event_id}/approval"),
     ("POST", "/queue/{event_id}/plan-step"), ("GET", "/queue/active"), ("GET", "/queue/active/sidecar"), ("GET", "/api/journal/"), ("GET", "/api/journal/{service_name}"),
-    ("GET", "/topology/service/{service_name}"), ("GET", "/topology/mermaid"), ("WS", "/agent/ws"), ("POST", "/telemetry/"),
+    ("GET", "/topology/service/{service_name:path}"), ("GET", "/topology/mermaid"), ("WS", "/agent/ws"), ("POST", "/telemetry/"),
     ("GET", "/auth/me"), ("GET", "/api/iam/me"), ("GET", "/api/iam/teams"), ("GET", "/api/iam/me/requests"), ("POST", "/api/iam/onboarding"), ("GET", "/api/iam/inbox/count"), ("GET", "/api/iam/health"),
     ("GET", "/api/notebook"), ("GET", "/api/observations"),
 })
@@ -44,6 +44,8 @@ PRIVILEGE_GATED_ROUTES: frozenset[tuple[str, str]] = frozenset({
     ("PATCH", "/api/observations/manage/{name}"), ("POST", "/api/observations/manage/bulk-delete"),
     ("POST", "/queue/headhunter/poll"), ("POST", "/queue/headhunter/breaker/{platform}/reset"), ("POST", "/queue/headhunter/items/{action}"),
     ("PATCH", "/api/notebook/{note_id}"), ("DELETE", "/api/notebook/{note_id}"), ("POST", "/api/cortex/proposals/dismiss"),
+    ("GET", "/api/admin/argocd-instances"), ("POST", "/api/admin/argocd-instances"), ("PATCH", "/api/admin/argocd-instances/{slug}"),
+    ("DELETE", "/api/admin/argocd-instances/{slug}"), ("POST", "/api/admin/argocd-instances/{slug}/test"),
 })
 USER_GATED_ROUTES: frozenset[tuple[str, str]] = frozenset({
     ("POST", "/api/timekeeper"), ("PUT", "/api/timekeeper/{sched_id}"), ("DELETE", "/api/timekeeper/{sched_id}"), ("PATCH", "/api/timekeeper/{sched_id}/toggle"),
@@ -114,6 +116,7 @@ def _build_seeded_mocks(owner_email: str = "member@example.com"):
         conversation=[ConversationTurn(turn=1, actor="brain", action="request_approval", thoughts="Plan ready", pendingApproval=True, approval_id="ap-g")],
     )
     mock_bb = AsyncMock()
+    mock_bb.cold_events_enabled = MagicMock(return_value=False)
     mock_bb.get_event = AsyncMock(side_effect=lambda eid: owned_event if eid == "evt-owned" else (global_event if eid == "evt-global" else None))
     mock_bb.resolve_approval_decision = AsyncMock(return_value=SimpleNamespace(code="ok", request_turn=owned_event.conversation[0], user_turn=owned_event.conversation[0]))
     for m, val in (
@@ -178,13 +181,15 @@ def _request_kwargs(method: str, path: str) -> dict:
         ("PATCH", "/api/iam/bindings/{binding_id}"): {"team_slug": "t1"}, ("PATCH", "/api/iam/users/{email}/platform-admin"): {"is_platform_admin": True},
         ("POST", "/api/iam/join-requests"): {"team_slug": "t1", "requested_role": "member"}, ("POST", "/api/iam/join-requests/{request_id}/decision"): {"approve": True, "role": "member"},
         ("POST", "/api/iam/assistance-request"): {"message": "help"}, ("POST", "/api/iam/assistance-requests/{request_id}/resolve"): {"assigned_team_slug": "t1", "role": "member"},
+        ("POST", "/api/admin/argocd-instances"): {"slug": "t1", "display_name": "Test ArgoCD", "server_url": "https://argocd.example.com", "secret_name": "argocd-creds"},
+        ("PATCH", "/api/admin/argocd-instances/{slug}"): {"display_name": "Updated ArgoCD", "enabled": True},
     }
     b = bodies.get((method, path))
     return {"json": b} if b is not None else {}
 
 
 def _concrete_path(path: str, *, event_id: str = "evt-owned") -> str:
-    for k, v in (("{event_id}", event_id), ("{sched_id}", "sched-1"), ("{note_id}", "note-1"), ("{name}", "obs-1"), ("{date}", "2026-12-01"), ("{window}", "day"), ("{entity_id}", "ent-1"), ("{lesson_id}", "l-1"), ("{knowledge_id}", "k-1"), ("{platform}", "gitlab"), ("{action}", "dismiss"), ("{key}", "VMER-1"), ("{slug}", "t1"), ("{email}", "member@example.com"), ("{binding_id}", "b-1"), ("{request_id}", "jr-1"), ("{service_name}", "general")):
+    for k, v in (("{event_id}", event_id), ("{sched_id}", "sched-1"), ("{note_id}", "note-1"), ("{name}", "obs-1"), ("{date}", "2026-12-01"), ("{window}", "day"), ("{entity_id}", "ent-1"), ("{lesson_id}", "l-1"), ("{knowledge_id}", "k-1"), ("{platform}", "gitlab"), ("{action}", "dismiss"), ("{key}", "VMER-1"), ("{slug}", "t1"), ("{email}", "member@example.com"), ("{binding_id}", "b-1"), ("{request_id}", "jr-1"), ("{service_name:path}", "general"), ("{service_name}", "general")):
         path = path.replace(k, v)
     return path
 
@@ -246,7 +251,30 @@ class TestT9RouteInventoryAndEnforcementPerimeter:
         orig_app_overrides = dict(app.dependency_overrides)
         deps.set_blackboard(mock_bb); deps.set_brain(mock_brain); deps.set_archivist(mock_arch)
         monkeypatch.setattr(deps, "_pulse_tracker", mock_pt)
-        overrides = {deps.get_blackboard: lambda: mock_bb, deps.get_brain: lambda: mock_brain, deps.get_archivist: lambda: mock_arch, deps.get_redis: lambda: redis, deps.get_report_client: lambda: MagicMock()}
+        from src.observers.argocd_models import ArgoCDInstanceConfig
+
+        _stub_inst = ArgoCDInstanceConfig(
+            slug="t1", display_name="Test ArgoCD", server_url="https://argocd.example.com", secret_name="argocd-creds",
+        )
+        mock_argocd_store = AsyncMock()
+        mock_argocd_store.list_instances = AsyncMock(return_value=[_stub_inst])
+        mock_argocd_store.get_instance = AsyncMock(return_value=_stub_inst)
+        mock_argocd_store.create_instance = AsyncMock(return_value=_stub_inst)
+        mock_argocd_store.update_instance = AsyncMock(return_value=_stub_inst)
+        mock_argocd_store.delete_instance = AsyncMock(return_value=None)
+        mock_argocd_store.record_test_audit = AsyncMock(return_value=None)
+        mock_argocd_mgr = AsyncMock()
+        mock_argocd_mgr.reload = AsyncMock(return_value=None)
+        mock_argocd_mgr.test_instance = AsyncMock(return_value={
+            "ok": True, "latency_ms": 1.0, "server_version": "v2.13.0",
+            "app_count": 0, "auth_mode": "bearer", "error": None,
+        })
+        mock_argocd_mgr.get_runtime_statuses = MagicMock(return_value={})
+        overrides = {
+            deps.get_blackboard: lambda: mock_bb, deps.get_brain: lambda: mock_brain, deps.get_archivist: lambda: mock_arch,
+            deps.get_redis: lambda: redis, deps.get_report_client: lambda: MagicMock(),
+            deps.get_argocd_store: lambda: mock_argocd_store, deps.get_argocd_manager: lambda: mock_argocd_mgr,
+        }
         for target in (app, test_app): target.dependency_overrides.update(overrides)
         monkeypatch.setattr(chat_routes, "spawn_event_namer_task", lambda *a, **kw: None)
         monkeypatch.setattr(dashboard_ws, "spawn_event_namer_task", lambda *a, **kw: None)
@@ -312,7 +340,7 @@ class TestT9RouteInventoryAndEnforcementPerimeter:
                 for method, path in (
                     ("GET", "/info"), ("GET", "/config"), ("GET", "/skills/version"), ("GET", "/events/{event_id}/document"), ("POST", "/events/{event_id}/tamper"),
                     ("GET", "/queue/{event_id}/turns"), ("GET", "/queue/{event_id}/approval"), ("POST", "/queue/{event_id}/plan-step"), ("GET", "/queue/active"), ("GET", "/queue/active/sidecar"),
-                    ("GET", "/api/journal/"), ("GET", "/api/journal/{service_name}"), ("GET", "/topology/service/{service_name}"), ("GET", "/topology/mermaid"),
+                    ("GET", "/api/journal/"), ("GET", "/api/journal/{service_name}"), ("GET", "/topology/service/{service_name:path}"), ("GET", "/topology/mermaid"),
                     ("POST", "/telemetry/"), ("GET", "/auth/me"), ("GET", "/api/iam/me"), ("GET", "/api/iam/teams"), ("GET", "/api/iam/me/requests"), ("GET", "/api/iam/inbox/count"), ("GET", "/api/iam/health"),
                 ):
                     r = await client.request(method, _concrete_path(path), headers=(hdr_admin if path in ("/api/iam/inbox/count", "/api/iam/health") else hdr_member), **_request_kwargs(method, path))

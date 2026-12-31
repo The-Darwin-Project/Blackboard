@@ -39,7 +39,7 @@ CREATE TABLE IF NOT EXISTS team_resource_bindings (
     resource_type TEXT NOT NULL CHECK (
         resource_type IN (
             'service', 'gitlab_repo', 'github_repo',
-            'kargo_project', 'argocd_app', 'ci_job', 'jira_project'
+            'kargo_project', 'argocd_app', 'argocd_instance', 'ci_job', 'jira_project'
         )
     ),
     resource_key TEXT NOT NULL,

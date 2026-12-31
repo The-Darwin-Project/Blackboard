@@ -11,7 +11,7 @@ import type {
 
 export const TEAM_ROLES: readonly TeamRole[] = ['viewer', 'member', 'maintainer', 'team_admin'];
 export const RESOURCE_TYPES: readonly ResourceType[] = [
-  'service', 'gitlab_repo', 'github_repo', 'kargo_project', 'argocd_app', 'ci_job', 'jira_project',
+  'service', 'gitlab_repo', 'github_repo', 'kargo_project', 'argocd_app', 'argocd_instance', 'ci_job', 'jira_project',
 ];
 const formatValidation = (d: unknown): string | null => {
   if (!Array.isArray(d)) return null;
