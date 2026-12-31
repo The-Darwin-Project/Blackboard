@@ -49,7 +49,9 @@ def test_build_live_tools_blocking():
 
 # T-2: LiveConnectConfig construction (fresh)
 @pytest.mark.asyncio
-async def test_connect_fresh():
+async def test_connect_fresh(monkeypatch):
+    monkeypatch.delenv("SYSTEM2_TEMPERATURE", raising=False)
+    monkeypatch.delenv("SYSTEM2_MAX_TOKENS", raising=False)
     adapter = LiveAPIAdapter.__new__(LiveAPIAdapter)
     adapter._project = "test"
     adapter._location = "us-central1"
@@ -82,13 +84,18 @@ async def test_connect_fresh():
     assert "TEXT" in [m.name for m in config.response_modalities]
     assert config.session_resumption is None
     assert config.thinking_config.include_thoughts is True
+    assert config.generation_config is None
+    assert config.temperature is None
+    assert config.max_output_tokens == 4096
     
     # Wait for the mocked tasks to complete
     await asyncio.sleep(0.01)
 
 
 @pytest.mark.asyncio
-async def test_connect_fresh_gemini_3_8_live():
+async def test_connect_fresh_gemini_3_8_live(monkeypatch):
+    monkeypatch.delenv("SYSTEM2_TEMPERATURE", raising=False)
+    monkeypatch.delenv("SYSTEM2_MAX_TOKENS", raising=False)
     adapter = LiveAPIAdapter.__new__(LiveAPIAdapter)
     adapter._project = "test"
     adapter._location = "eu"
@@ -123,7 +130,90 @@ async def test_connect_fresh_gemini_3_8_live():
     assert config.session_resumption is None
     assert config.thinking_config.include_thoughts is True
     assert config.context_window_compression is not None
+    assert config.generation_config is None
+    assert config.temperature is None
+    assert config.max_output_tokens == 4096
     
+    await asyncio.sleep(0.01)
+
+
+@pytest.mark.asyncio
+async def test_connect_explicit_system2_temperature_override(monkeypatch):
+    monkeypatch.setenv("SYSTEM2_TEMPERATURE", "0.7")
+    monkeypatch.setenv("SYSTEM2_MAX_TOKENS", "8192")
+    adapter = LiveAPIAdapter.__new__(LiveAPIAdapter)
+    adapter._project = "test"
+    adapter._location = "eu"
+    adapter._model = "gemini-3.8-live"
+
+    mock_ctx = AsyncMock()
+    mock_ctx.__aenter__.return_value = MagicMock()
+    adapter._client = MagicMock()
+    adapter._client.aio.live.connect.return_value = mock_ctx
+
+    adapter._connect_lock = asyncio.Lock()
+    adapter._resumption_handle = None
+    adapter._idle_watchdog_task = None
+    adapter._receive_task = None
+    adapter._blackboard = MagicMock()
+    adapter._blackboard.find_active_event_by_source = AsyncMock(return_value=None)
+    adapter._broadcast_status = AsyncMock()
+    adapter._load_neuron_labels = AsyncMock()
+    adapter._shadow = False
+    adapter._neuron_labels = {}
+    adapter._build_live_tools = MagicMock(return_value=[])
+
+    adapter._receive_loop = AsyncMock()
+    adapter._idle_watchdog = AsyncMock()
+
+    await adapter._connect()
+
+    adapter._client.aio.live.connect.assert_called_once()
+    config = adapter._client.aio.live.connect.call_args.kwargs["config"]
+    assert config.generation_config is None
+    assert config.temperature == 0.7
+    assert config.max_output_tokens == 8192
+
+    await asyncio.sleep(0.01)
+
+
+@pytest.mark.asyncio
+async def test_connect_invalid_system2_temperature_uses_default(monkeypatch):
+    monkeypatch.setenv("SYSTEM2_TEMPERATURE", "not-a-float")
+    monkeypatch.delenv("SYSTEM2_MAX_TOKENS", raising=False)
+    adapter = LiveAPIAdapter.__new__(LiveAPIAdapter)
+    adapter._project = "test"
+    adapter._location = "eu"
+    adapter._model = "gemini-3.8-live"
+
+    mock_ctx = AsyncMock()
+    mock_ctx.__aenter__.return_value = MagicMock()
+    adapter._client = MagicMock()
+    adapter._client.aio.live.connect.return_value = mock_ctx
+
+    adapter._connect_lock = asyncio.Lock()
+    adapter._resumption_handle = None
+    adapter._idle_watchdog_task = None
+    adapter._receive_task = None
+    adapter._blackboard = MagicMock()
+    adapter._blackboard.find_active_event_by_source = AsyncMock(return_value=None)
+    adapter._broadcast_status = AsyncMock()
+    adapter._load_neuron_labels = AsyncMock()
+    adapter._shadow = False
+    adapter._neuron_labels = {}
+    adapter._build_live_tools = MagicMock(return_value=[])
+
+    adapter._receive_loop = AsyncMock()
+    adapter._idle_watchdog = AsyncMock()
+
+    await adapter._connect()
+
+    adapter._client.aio.live.connect.assert_called_once()
+    config = adapter._client.aio.live.connect.call_args.kwargs["config"]
+    assert config.generation_config is None
+    assert config.temperature is None
+    assert config.max_output_tokens == 4096
+
     await asyncio.sleep(0.01)
 
 # T-3: LiveConnectConfig resumption
