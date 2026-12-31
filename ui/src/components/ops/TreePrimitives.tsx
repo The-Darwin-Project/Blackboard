@@ -12,6 +12,7 @@ import { ACTOR_COLORS, STATUS_COLORS, DOMAIN_COLORS } from '../../constants/colo
 import SourceIcon from '../SourceIcon';
 import DeferCountdownBar from '../DeferCountdownBar';
 
+// eslint-disable-next-line react-refresh/only-export-components
 export function relativeAge(isoDate: string | undefined): string {
   if (!isoDate) return '';
   const ms = Date.now() - new Date(isoDate).getTime();
@@ -46,16 +47,35 @@ export function TreeGroup({ icon, label, count, countColor, children, nested, fo
   );
 }
 
+function openContextMenuFromKey(e: React.KeyboardEvent<HTMLElement>) {
+  e.preventDefault();
+  const rect = e.currentTarget.getBoundingClientRect();
+  e.currentTarget.dispatchEvent(new MouseEvent('contextmenu', {
+    bubbles: true,
+    cancelable: true,
+    clientX: rect.left + Math.min(24, rect.width / 2),
+    clientY: rect.bottom,
+  }));
+}
+
 export function TreeNode({ icon, label, labelColor, sublabel, sublabelColor, badge, statusDot, onClick, onContextMenu, style }: {
   icon: ReactNode; label: string; labelColor?: string; sublabel?: string; sublabelColor?: string;
   badge?: ReactNode; statusDot?: { color: string; title: string };
   onClick?: () => void; onContextMenu?: (e: React.MouseEvent) => void; style?: React.CSSProperties;
 }) {
+  const isInteractive = Boolean(onClick || onContextMenu);
   return (
-    <div className="flex items-center gap-2 px-3 py-1 rounded text-[14px] hover:bg-bg-tertiary cursor-pointer transition-colors group focus-visible:outline focus-visible:outline-2 focus-visible:outline-accent/50 focus-visible:outline-offset-[-2px]"
-      role="button" tabIndex={onClick ? 0 : undefined}
+    <div className={`flex items-center gap-2 px-3 py-1 rounded text-[14px] hover:bg-bg-tertiary transition-colors group focus-visible:outline focus-visible:outline-2 focus-visible:outline-accent/50 focus-visible:outline-offset-[-2px]${isInteractive ? ' cursor-pointer' : ''}`}
+      role={isInteractive ? 'button' : undefined} tabIndex={isInteractive ? 0 : undefined}
       onClick={onClick} onContextMenu={onContextMenu} style={style}
-      onKeyDown={onClick ? (e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); onClick(); } } : undefined}>
+      onKeyDown={isInteractive ? (e) => {
+        if (onClick && (e.key === 'Enter' || e.key === ' ')) {
+          e.preventDefault();
+          onClick();
+        } else if (onContextMenu && (e.key === 'ContextMenu' || (e.shiftKey && e.key === 'F10'))) {
+          openContextMenuFromKey(e);
+        }
+      } : undefined}>
       <span className="flex-shrink-0">{icon}</span>
       {statusDot && (
         <span
@@ -64,7 +84,7 @@ export function TreeNode({ icon, label, labelColor, sublabel, sublabelColor, bad
           title={statusDot.title}
         />
       )}
-      <span className="truncate font-medium" style={labelColor ? { color: labelColor } : { color: 'var(--text-secondary)' }}>{label}</span>
+      <span className="truncate font-medium text-text-secondary" style={labelColor ? { color: labelColor } : undefined}>{label}</span>
       {badge != null && badge !== '' && (
         <span className="text-[10px] font-semibold px-1.5 py-0 rounded-full bg-bg-tertiary text-text-muted flex-shrink-0">
           {badge}
@@ -116,7 +136,14 @@ export function EventNode({ evt, isSelected, onClick, onContextMenu }: {
           : undefined
       }
       onClick={onClick} onContextMenu={onContextMenu}
-      onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); onClick(); } }}>
+      onKeyDown={(e) => {
+        if (e.key === 'Enter' || e.key === ' ') {
+          e.preventDefault();
+          onClick();
+        } else if (e.key === 'ContextMenu' || (e.shiftKey && e.key === 'F10')) {
+          openContextMenuFromKey(e);
+        }
+      }}>
       {/* Row 1: status + source + service name + domain pill + agent badge */}
       <div className="flex items-center gap-1.5 px-3 pt-1.5 pb-0.5 min-w-0">
         <span className={`w-2 h-2 rounded-full flex-shrink-0 ${isWaiting ? 'animate-pulse' : ''}`}

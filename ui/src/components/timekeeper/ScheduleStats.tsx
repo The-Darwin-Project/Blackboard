@@ -3,12 +3,13 @@ import type { ScheduleItem } from '../../api/client';
 
 interface Props {
   schedules: ScheduleItem[];
+  nowMs: number;
 }
 
-export default function ScheduleStats({ schedules }: Props) {
+export default function ScheduleStats({ schedules, nowMs }: Props) {
   const active = schedules.filter((s) => s.enabled).length;
   const paused = schedules.filter((s) => !s.enabled).length;
-  const now = Date.now() / 1000;
+  const now = nowMs / 1000;
   const firedToday = schedules.filter(
     (s) => s.last_fired && now - s.last_fired < 86400,
   ).length;

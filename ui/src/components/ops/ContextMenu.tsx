@@ -4,7 +4,8 @@
 // 2. [Pattern]: Each item has icon (lucide), label, color, and optional danger flag for destructive actions.
 // 3. [Constraint]: Dismissed on outside click, Esc, or item click. Keyboard accessible (arrow keys + Enter).
 // 4. [Pattern]: Separators rendered as thin horizontal lines between action groups.
-import { useEffect, useRef, useCallback, type ReactNode } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useRef, type ReactNode } from 'react';
+import { pushOverlayEscape } from '../ui/overlayStack';
 
 export interface ContextMenuItem {
   id: string;
@@ -24,63 +25,84 @@ interface ContextMenuProps {
   onClose: () => void;
 }
 
+const ENABLED_MENUITEM_SELECTOR = '[role="menuitem"]:not([disabled])';
+
 export default function ContextMenu({ x, y, items, onClose }: ContextMenuProps) {
   const menuRef = useRef<HTMLDivElement>(null);
   const focusIdx = useRef(0);
   const onCloseRef = useRef(onClose);
-  const itemsRef = useRef(items);
+  const triggerRef = useRef<HTMLElement | null>(null);
 
   useEffect(() => {
     onCloseRef.current = onClose;
-    itemsRef.current = items;
-  }, [onClose, items]);
+  }, [onClose]);
 
   const clampPosition = useCallback(() => {
-    if (!menuRef.current) return { left: x, top: y };
-    const rect = menuRef.current.getBoundingClientRect();
-    const left = Math.min(x, window.innerWidth - rect.width - 8);
-    const top = Math.min(y, window.innerHeight - rect.height - 8);
-    return { left: Math.max(4, left), top: Math.max(4, top) };
+    const el = menuRef.current;
+    if (!el) return;
+    el.style.left = '0px';
+    el.style.top = '0px';
+    const rect = el.getBoundingClientRect();
+    const left = Math.max(4, Math.min(x, window.innerWidth - rect.width - 8));
+    const top = Math.max(4, Math.min(y, window.innerHeight - rect.height - 8));
+    el.style.left = `${left}px`;
+    el.style.top = `${top}px`;
   }, [x, y]);
 
+  useLayoutEffect(() => {
+    clampPosition();
+  }, [clampPosition, items]);
+
   useEffect(() => {
+    window.addEventListener('resize', clampPosition);
+    return () => window.removeEventListener('resize', clampPosition);
+  }, [clampPosition]);
+
+  useEffect(() => {
+    const popEscape = pushOverlayEscape(() => onCloseRef.current());
     const onClick = (e: MouseEvent) => {
       if (menuRef.current && !menuRef.current.contains(e.target as Node)) onCloseRef.current();
     };
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') { onCloseRef.current(); return; }
-      const actionItems = itemsRef.current.filter(i => !i.separator && !i.disabled);
-      if (actionItems.length === 0) return;
-      if (e.key === 'ArrowDown') {
+      const enabledItems = Array.from(menuRef.current?.querySelectorAll<HTMLElement>(ENABLED_MENUITEM_SELECTOR) ?? []);
+      if (enabledItems.length === 0) return;
+      if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
         e.preventDefault();
-        focusIdx.current = (focusIdx.current + 1) % actionItems.length;
-        (menuRef.current?.querySelectorAll('[role="menuitem"]')[focusIdx.current] as HTMLElement)?.focus();
-      }
-      if (e.key === 'ArrowUp') {
-        e.preventDefault();
-        focusIdx.current = (focusIdx.current - 1 + actionItems.length) % actionItems.length;
-        (menuRef.current?.querySelectorAll('[role="menuitem"]')[focusIdx.current] as HTMLElement)?.focus();
+        const activeIdx = enabledItems.indexOf(document.activeElement as HTMLElement);
+        const baseIdx = activeIdx >= 0 ? activeIdx : focusIdx.current;
+        const delta = e.key === 'ArrowDown' ? 1 : -1;
+        focusIdx.current = (baseIdx + delta + enabledItems.length) % enabledItems.length;
+        enabledItems[focusIdx.current]?.focus();
       }
     };
     document.addEventListener('mousedown', onClick);
     document.addEventListener('keydown', onKey);
     return () => {
+      popEscape();
       document.removeEventListener('mousedown', onClick);
       document.removeEventListener('keydown', onKey);
     };
   }, []);
 
   useEffect(() => {
-    const first = menuRef.current?.querySelector('[role="menuitem"]') as HTMLElement;
+    triggerRef.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    const menuEl = menuRef.current;
+    const first = menuEl?.querySelector<HTMLElement>(ENABLED_MENUITEM_SELECTOR);
     first?.focus();
+    focusIdx.current = 0;
+    return () => {
+      const prev = triggerRef.current;
+      const active = document.activeElement;
+      if (prev && prev.isConnected && (active === document.body || active === null || menuEl?.contains(active))) {
+        prev.focus();
+      }
+    };
   }, []);
 
-  const pos = clampPosition();
-
   return (
-    <div ref={menuRef} role="menu"
+    <div ref={menuRef} role="menu" aria-orientation="vertical"
       className="fixed z-50 min-w-[200px] max-w-[280px] rounded-lg border border-border bg-bg-secondary shadow-2xl overflow-hidden"
-      style={{ left: pos.left, top: pos.top, backdropFilter: 'blur(8px)' }}>
+      style={{ left: 0, top: 0, backdropFilter: 'blur(8px)' }}>
       {items.map((item) => {
         if (item.separator) {
           return <div key={item.id} className="h-px bg-border mx-2 my-1" />;

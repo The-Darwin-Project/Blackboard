@@ -1,10 +1,11 @@
 // BlackBoard/ui/src/components/timekeeper/ScheduleForm.tsx
-import { useState } from 'react';
-import { createPortal } from 'react-dom';
-import { X, Sparkles, Loader2 } from 'lucide-react';
+import { useId, useState } from 'react';
+import { Sparkles, Loader2 } from 'lucide-react';
 import { useRefineInstructions } from '../../hooks/useTimeKeeper';
 import { useAuth } from '../../contexts/AuthContext';
 import type { ScheduleCreatePayload, ScheduleItem } from '../../api/client';
+import { parseHttpUrl } from '../../utils/safeOpen';
+import Modal from '../ui/Modal';
 
 interface Props {
   onClose: () => void;
@@ -21,17 +22,20 @@ const TEMPLATES = [
   { label: 'Custom', service: '', instructions: '' },
 ] as const;
 
+type ApprovalMode = 'autonomous' | 'notify_and_wait';
+
 export default function ScheduleForm({ onClose, onSubmit, editItem, isSubmitting }: Props) {
   const { user } = useAuth();
   const userEmail = user?.profile?.email || '';
+  const formId = useId();
 
   const [name, setName] = useState(editItem?.name ?? '');
   const [scheduleType, setScheduleType] = useState<'one_shot' | 'recurring'>(editItem?.schedule_type ?? 'one_shot');
   const [cron, setCron] = useState(editItem?.cron ?? '');
   const [fireAt, setFireAt] = useState(() => {
-    if (editItem?.fire_at) {
+    if (typeof editItem?.fire_at === 'number' && Number.isFinite(editItem.fire_at)) {
       const d = new Date(editItem.fire_at * 1000);
-      return d.toISOString().slice(0, 16);
+      if (Number.isFinite(d.getTime())) return d.toISOString().slice(0, 16);
     }
     return '';
   });
@@ -44,6 +48,7 @@ export default function ScheduleForm({ onClose, onSubmit, editItem, isSubmitting
   const [notifyEmails, setNotifyEmails] = useState(
     editItem?.notify_emails?.join(', ') || userEmail,
   );
+  const [formError, setFormError] = useState<string | null>(null);
 
   const refineMutation = useRefineInstructions();
   const [refinedText, setRefinedText] = useState<string | null>(null);
@@ -66,14 +71,45 @@ export default function ScheduleForm({ onClose, onSubmit, editItem, isSubmitting
         service: service || null,
       });
       setRefinedText(res.refined);
-    } catch (err: any) {
-      const msg = err?.detail || err?.message || 'Refine failed. Check backend connection.';
-      setRefineError(String(msg));
+    } catch (err: unknown) {
+      const rawDetail = err && typeof err === 'object' && 'detail' in err ? (err as { detail?: unknown }).detail : undefined;
+      const msg =
+        (typeof rawDetail === 'string' && rawDetail.trim() ? rawDetail : undefined) ||
+        (err instanceof Error && err.message ? err.message : undefined) ||
+        'Refine failed. Check backend connection.';
+      setRefineError(msg);
     }
   }
 
   function handleSubmit(e: React.FormEvent) {
     e.preventDefault();
+    setFormError(null);
+    const trimmedRepo = repoUrl.trim();
+    const trimmedMr = mrUrl.trim();
+    if (trimmedRepo && !parseHttpUrl(trimmedRepo)) {
+      setFormError('Repository URL must be a valid http:// or https:// URL.');
+      return;
+    }
+    if (trimmedMr && !parseHttpUrl(trimmedMr)) {
+      setFormError('MR URL must be a valid http:// or https:// URL.');
+      return;
+    }
+    let fireAtEpoch: number | null = null;
+    if (scheduleType === 'one_shot') {
+      const trimmedFireAt = fireAt.trim();
+      if (!trimmedFireAt) {
+        setFormError('Date and time (UTC) are required for one-shot schedules.');
+        return;
+      }
+      const hasTz = /(?:Z|[+-]\d{2}:?\d{2})$/i.test(trimmedFireAt);
+      const fireAtIso = hasTz ? trimmedFireAt : `${trimmedFireAt}Z`;
+      const ms = Date.parse(fireAtIso);
+      if (!Number.isFinite(ms)) {
+        setFormError('Please provide a valid date and time.');
+        return;
+      }
+      fireAtEpoch = ms / 1000;
+    }
     const emails = notifyEmails
       .split(',')
       .map((s) => s.trim())
@@ -82,9 +118,9 @@ export default function ScheduleForm({ onClose, onSubmit, editItem, isSubmitting
       name,
       schedule_type: scheduleType,
       cron: scheduleType === 'recurring' ? cron : null,
-      fire_at: scheduleType === 'one_shot' ? new Date(fireAt).getTime() / 1000 : null,
-      repo_url: repoUrl || null,
-      mr_url: mrUrl || null,
+      fire_at: fireAtEpoch,
+      repo_url: trimmedRepo || null,
+      mr_url: trimmedMr || null,
       service: service || null,
       instructions,
       approval_mode: approvalMode,
@@ -98,19 +134,20 @@ export default function ScheduleForm({ onClose, onSubmit, editItem, isSubmitting
   const inputClass = selectClass;
   const labelClass = 'block text-xs font-semibold text-text-secondary mb-1';
 
-  const modal = (
-    <div className="fixed inset-0 z-50 flex items-center justify-center" style={{ background: 'rgba(0,0,0,0.6)' }}>
-      <div className="bg-bg-secondary border border-border rounded-xl w-full max-w-2xl max-h-[90vh] overflow-y-auto shadow-2xl">
-        <div className="flex items-center justify-between px-5 py-4 border-b border-border">
-          <h2 className="text-lg font-bold text-text-primary">
-            {editItem ? 'Edit Schedule' : 'Create New Schedule'}
-          </h2>
-          <button onClick={onClose} className="text-text-secondary hover:text-text-primary cursor-pointer">
-            <X className="w-5 h-5" />
-          </button>
-        </div>
-
-        <form onSubmit={handleSubmit} className="p-5 space-y-5">
+  return (
+    <Modal
+      open
+      onClose={onClose}
+      title={editItem ? 'Edit Schedule' : 'Create New Schedule'}
+      maxWidthClass="max-w-2xl"
+      closeDisabled={Boolean(isSubmitting)}
+    >
+      <form onSubmit={handleSubmit} className="space-y-5">
+        {formError && (
+          <div role="alert" className="rounded-lg bg-red-500/10 border border-red-500/30 px-3 py-2 text-xs text-red-400">
+            {formError}
+          </div>
+        )}
           {/* Templates */}
           {!editItem && (
             <div>
@@ -146,8 +183,9 @@ export default function ScheduleForm({ onClose, onSubmit, editItem, isSubmitting
             {scheduleType === 'one_shot' ? (
               <div className="grid grid-cols-2 gap-3">
                 <div>
-                  <label className={labelClass}>Date *</label>
+                  <label htmlFor={`${formId}-date`} className={labelClass}>Date *</label>
                   <input
+                    id={`${formId}-date`}
                     type="date"
                     value={fireAt.split('T')[0] || ''}
                     onChange={(e) => {
@@ -160,8 +198,9 @@ export default function ScheduleForm({ onClose, onSubmit, editItem, isSubmitting
                   />
                 </div>
                 <div>
-                  <label className={labelClass}>Time (UTC) *</label>
+                  <label htmlFor={`${formId}-time`} className={labelClass}>Time (UTC) *</label>
                   <input
+                    id={`${formId}-time`}
                     type="time"
                     value={fireAt.split('T')[1] || ''}
                     onChange={(e) => {
@@ -176,7 +215,8 @@ export default function ScheduleForm({ onClose, onSubmit, editItem, isSubmitting
               </div>
             ) : (
               <div>
-                <input type="text" value={cron} onChange={(e) => setCron(e.target.value)} placeholder="0 9 * * MON" className={inputClass} required />
+                <label htmlFor={`${formId}-cron`} className={labelClass}>Cron Expression *</label>
+                <input id={`${formId}-cron`} type="text" value={cron} onChange={(e) => setCron(e.target.value)} placeholder="0 9 * * MON" className={inputClass} required />
                 <span className="text-xs text-text-secondary mt-1 block">Cron expression (min: hourly)</span>
               </div>
             )}
@@ -186,29 +226,31 @@ export default function ScheduleForm({ onClose, onSubmit, editItem, isSubmitting
           <fieldset className="border border-border/50 rounded-lg p-4 space-y-3">
             <legend className="text-xs font-bold text-text-secondary px-2">WHAT</legend>
             <div>
-              <label className={labelClass}>Schedule Name *</label>
-              <input type="text" value={name} onChange={(e) => setName(e.target.value)} className={inputClass} required minLength={5} maxLength={120} />
+              <label htmlFor={`${formId}-name`} className={labelClass}>Schedule Name *</label>
+              <input id={`${formId}-name`} type="text" value={name} onChange={(e) => setName(e.target.value)} className={inputClass} required minLength={5} maxLength={120} />
             </div>
             <div className="grid grid-cols-2 gap-3">
               <div>
-                <label className={labelClass}>Service</label>
-                <input type="text" value={service} onChange={(e) => setService(e.target.value)} placeholder="general" className={inputClass} />
+                <label htmlFor={`${formId}-service`} className={labelClass}>Service</label>
+                <input id={`${formId}-service`} type="text" value={service} onChange={(e) => setService(e.target.value)} placeholder="general" className={inputClass} />
               </div>
               <div>
-                <label className={labelClass}>Repository URL</label>
-                <input type="url" value={repoUrl} onChange={(e) => setRepoUrl(e.target.value)} placeholder="https://..." className={inputClass} />
+                <label htmlFor={`${formId}-repo`} className={labelClass}>Repository URL</label>
+                <input id={`${formId}-repo`} type="url" value={repoUrl} onChange={(e) => setRepoUrl(e.target.value)} placeholder="https://..." className={inputClass} />
               </div>
             </div>
             <div>
-              <label className={labelClass}>MR URL</label>
-              <input type="url" value={mrUrl} onChange={(e) => setMrUrl(e.target.value)} placeholder="https://..." className={inputClass} />
+              <label htmlFor={`${formId}-mr`} className={labelClass}>MR URL</label>
+              <input id={`${formId}-mr`} type="url" value={mrUrl} onChange={(e) => setMrUrl(e.target.value)} placeholder="https://..." className={inputClass} />
             </div>
           </fieldset>
 
           {/* DESIRED OUTCOME */}
           <fieldset className="border border-border/50 rounded-lg p-4 space-y-3">
             <legend className="text-xs font-bold text-text-secondary px-2">DESIRED OUTCOME</legend>
+            <label htmlFor={`${formId}-instructions`} className={labelClass}>Instructions *</label>
             <textarea
+              id={`${formId}-instructions`}
               value={instructions}
               onChange={(e) => setInstructions(e.target.value)}
               className={`${inputClass} h-28 resize-y`}
@@ -277,15 +319,15 @@ export default function ScheduleForm({ onClose, onSubmit, editItem, isSubmitting
             <legend className="text-xs font-bold text-text-secondary px-2">GUARDRAILS</legend>
             <div className="grid grid-cols-2 gap-3">
               <div>
-                <label className={labelClass}>Approval Mode</label>
-                <select value={approvalMode} onChange={(e) => setApprovalMode(e.target.value as any)} className={selectClass}>
+                <label htmlFor={`${formId}-approval`} className={labelClass}>Approval Mode</label>
+                <select id={`${formId}-approval`} value={approvalMode} onChange={(e) => setApprovalMode(e.target.value as ApprovalMode)} className={selectClass}>
                   <option value="autonomous">Autonomous</option>
                   <option value="notify_and_wait">Notify &amp; Wait</option>
                 </select>
               </div>
               <div>
-                <label className={labelClass}>On Failure</label>
-                <select value={onFailure} onChange={(e) => setOnFailure(e.target.value)} className={selectClass}>
+                <label htmlFor={`${formId}-failure`} className={labelClass}>On Failure</label>
+                <select id={`${formId}-failure`} value={onFailure} onChange={(e) => setOnFailure(e.target.value)} className={selectClass}>
                   <option value="notify">Notify humans</option>
                   <option value="close_event">Close event</option>
                   <option value="retry_once">Retry once</option>
@@ -294,14 +336,14 @@ export default function ScheduleForm({ onClose, onSubmit, editItem, isSubmitting
               </div>
             </div>
             <div>
-              <label className={labelClass}>Notify Emails (comma-separated)</label>
-              <input type="text" value={notifyEmails} onChange={(e) => setNotifyEmails(e.target.value)} placeholder="alice@example.com, bob@example.com" className={inputClass} />
+              <label htmlFor={`${formId}-emails`} className={labelClass}>Notify Emails (comma-separated)</label>
+              <input id={`${formId}-emails`} type="text" value={notifyEmails} onChange={(e) => setNotifyEmails(e.target.value)} placeholder="alice@example.com, bob@example.com" className={inputClass} />
             </div>
           </fieldset>
 
           {/* Submit */}
           <div className="flex justify-end gap-3 pt-2">
-            <button type="button" onClick={onClose} className="px-4 py-2 rounded-lg text-sm text-text-secondary hover:text-text-primary transition-colors cursor-pointer">
+            <button type="button" onClick={onClose} disabled={isSubmitting} className="px-4 py-2 rounded-lg text-sm text-text-secondary hover:text-text-primary disabled:opacity-40 transition-colors cursor-pointer">
               Cancel
             </button>
             <button
@@ -309,13 +351,10 @@ export default function ScheduleForm({ onClose, onSubmit, editItem, isSubmitting
               disabled={isSubmitting}
               className="px-5 py-2 rounded-lg bg-accent text-white text-sm font-semibold hover:bg-accent/80 disabled:opacity-50 transition-colors cursor-pointer"
             >
-              {isSubmitting ? 'Creating...' : editItem ? 'Save Changes' : 'Create Schedule'}
+              {isSubmitting ? (editItem ? 'Saving...' : 'Creating...') : editItem ? 'Save Changes' : 'Create Schedule'}
             </button>
           </div>
-        </form>
-      </div>
-    </div>
+      </form>
+    </Modal>
   );
-
-  return createPortal(modal, document.body);
 }

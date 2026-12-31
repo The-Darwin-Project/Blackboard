@@ -14,7 +14,7 @@
  * Event-aware chat input with multi-file attachment, smart paste, and resilient error feedback.
  * Handles both "reply to event" (WS) and "create new event" (REST) modes.
  */
-import { useState, useEffect, useRef, useCallback, type FormEvent, type KeyboardEvent } from 'react';
+import { useState, useRef, useCallback, type FormEvent, type KeyboardEvent } from 'react';
 import { Send, Loader2, AlertCircle, Paperclip, X } from 'lucide-react';
 import { useChat, useEventDocument } from '../hooks';
 import type { TurnAttachment } from '../api/types';
@@ -30,11 +30,6 @@ interface ChatInputProps {
   onEventCreated?: (eventId: string) => void;
 }
 
-interface Draft {
-  text: string;
-  attachments: TurnAttachment[];
-}
-
 interface LastSubmission {
   text: string;
   attachments: TurnAttachment[];
@@ -45,8 +40,11 @@ interface LastSubmission {
 const MIN_INPUT_HEIGHT = 80;
 const MAX_INPUT_HEIGHT = 400;
 const DEFAULT_INPUT_HEIGHT = 120;
+const MAX_DRAFTS = 20;
+const NEW_EVENT_DRAFT_KEY = '__new__';
 
 function ChatInput({ eventId, wsSend, hideReplyBadge, onEventCreated }: ChatInputProps) {
+  const draftKey = eventId || NEW_EVENT_DRAFT_KEY;
   const { data: eventDoc } = useEventDocument(eventId ?? null);
   const isWaitingApproval = Boolean(eventId) && eventDoc?.status === 'waiting_approval';
   const [message, setMessage] = useState('');
@@ -55,33 +53,29 @@ function ChatInput({ eventId, wsSend, hideReplyBadge, onEventCreated }: ChatInpu
   const {
     attachments, setAttachments, error: attachmentError, setError: setAttachmentError,
     isDragging, addFiles, removeAttachment, clearAttachments, handlePaste, dragHandlers,
-  } = useComposerAttachments();
-  const draftsRef = useRef<Map<string, Draft>>(new Map());
-  const prevEventIdRef = useRef<string | null | undefined>(eventId);
+  } = useComposerAttachments(draftKey);
+  const [drafts, setDrafts] = useState<Map<string, string>>(() => new Map());
+  const [prevDraftKey, setPrevDraftKey] = useState(draftKey);
   const lastSubmissionRef = useRef<LastSubmission | null>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
 
-  // Per-event draft isolation: save draft for old event, restore for new event
-  useEffect(() => {
-    const prevId = prevEventIdRef.current;
-    if (prevId === eventId) return;
-
-    if (prevId) {
-      const currentMsg = message.trim();
-      if (currentMsg || attachments.length > 0) {
-        draftsRef.current.set(prevId, { text: currentMsg, attachments });
-      } else {
-        draftsRef.current.delete(prevId);
+  // Per-event text draft isolation during render (pure state; attachments are isolated per draftKey in useComposerAttachments).
+  if (prevDraftKey !== draftKey) {
+    const nextDrafts = new Map(drafts);
+    nextDrafts.delete(prevDraftKey);
+    if (message.trim()) {
+      nextDrafts.set(prevDraftKey, message);
+      if (nextDrafts.size > MAX_DRAFTS) {
+        const oldest = nextDrafts.keys().next().value;
+        if (oldest !== undefined) nextDrafts.delete(oldest);
       }
     }
-
-    const draft = eventId ? draftsRef.current.get(eventId) : null;
-    setMessage(draft?.text ?? '');
-    setAttachments(draft?.attachments ?? []);
+    setDrafts(nextDrafts);
+    setPrevDraftKey(draftKey);
+    setMessage(nextDrafts.get(draftKey) ?? '');
     setErrorMessage(null);
     setAttachmentError(null);
-    prevEventIdRef.current = eventId;
-  }, [eventId]); // eslint-disable-line react-hooks/exhaustive-deps -- message & attachments read intentionally excluded
+  }
 
   // Listen for WS error envelopes (Step 9)
   useWSMessage(useCallback((msg) => {
@@ -108,8 +102,7 @@ function ChatInput({ eventId, wsSend, hideReplyBadge, onEventCreated }: ChatInpu
     direction: 'vertical', min: MIN_INPUT_HEIGHT, max: MAX_INPUT_HEIGHT, defaultSize: DEFAULT_INPUT_HEIGHT,
   });
 
-  const handleSubmit = (e: FormEvent) => {
-    e.preventDefault();
+  const submitMessage = () => {
     const trimmed = message.trim();
     if (!trimmed && attachments.length === 0) return;
 
@@ -120,7 +113,12 @@ function ChatInput({ eventId, wsSend, hideReplyBadge, onEventCreated }: ChatInpu
       timestamp: Date.now(),
     };
 
-    if (eventId) draftsRef.current.delete(eventId);
+    setDrafts((prev) => {
+      if (!prev.has(draftKey)) return prev;
+      const next = new Map(prev);
+      next.delete(draftKey);
+      return next;
+    });
     setErrorMessage(null);
     setAttachmentError(null);
 
@@ -142,10 +140,15 @@ function ChatInput({ eventId, wsSend, hideReplyBadge, onEventCreated }: ChatInpu
     clearAttachments();
   };
 
+  const handleSubmit = (e: FormEvent) => {
+    e.preventDefault();
+    submitMessage();
+  };
+
   const handleKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {
     if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing && e.keyCode !== 229) {
       e.preventDefault();
-      handleSubmit(e);
+      submitMessage();
     }
   };
 

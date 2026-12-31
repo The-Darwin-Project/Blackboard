@@ -1,4 +1,5 @@
-import { render, screen, within, waitFor } from '@testing-library/react';
+// BlackBoard/ui/src/components/TokenUtilizationPage.test.tsx
+import { render, screen, within, waitFor, fireEvent } from '@testing-library/react';
 import { beforeEach, afterEach, describe, it, expect, vi } from 'vitest';
 import type { ReactNode } from 'react';
 import TokenUtilizationPage from './TokenUtilizationPage';
@@ -17,6 +18,18 @@ vi.mock('recharts', async (importOriginal) => {
 
 vi.mock('../hooks/useFlowHistory', () => ({ useFlowHistory: vi.fn() }));
 import { useFlowHistory } from '../hooks/useFlowHistory';
+
+type FlowHistoryResult = ReturnType<typeof useFlowHistory>;
+
+function mockFlowHistory(partial: Partial<FlowHistoryResult>) {
+  vi.mocked(useFlowHistory).mockReturnValue({
+    data: [],
+    isLoading: false,
+    error: null,
+    refetch: vi.fn(),
+    ...partial,
+  } as FlowHistoryResult);
+}
 
 function makeSnapshot(overrides: Partial<FlowSnapshot> = {}): FlowSnapshot {
   return {
@@ -46,8 +59,7 @@ describe('TokenUtilizationPage', () => {
   });
 
   it('renders correctly with populated FlowSnapshot entries (calculates aggregate and Brain hit percentages)', () => {
-    const mockUseFlowHistory = vi.mocked(useFlowHistory);
-    mockUseFlowHistory.mockReturnValue({
+    mockFlowHistory({
       data: [
         makeSnapshot({
           token_input_delta: 1000,
@@ -56,10 +68,7 @@ describe('TokenUtilizationPage', () => {
           brain_token_cached_delta: 900,
         }),
       ],
-      isLoading: false,
-      error: null,
-      refetch: vi.fn(),
-    } as any);
+    });
 
     render(<TokenUtilizationPage />);
     
@@ -67,8 +76,7 @@ describe('TokenUtilizationPage', () => {
   });
 
   it('handles pre-rollout/partial entries gracefully (undefined brain tokens)', () => {
-    const mockUseFlowHistory = vi.mocked(useFlowHistory);
-    mockUseFlowHistory.mockReturnValue({
+    mockFlowHistory({
       data: [
         makeSnapshot({
           token_input_delta: 1000,
@@ -77,10 +85,7 @@ describe('TokenUtilizationPage', () => {
           brain_token_cached_delta: undefined,
         }),
       ],
-      isLoading: false,
-      error: null,
-      refetch: vi.fn(),
-    } as any);
+    });
 
     render(<TokenUtilizationPage />);
     
@@ -88,8 +93,7 @@ describe('TokenUtilizationPage', () => {
   });
 
   it('handles zero-input snapshots safely (avoids division by zero/NaN)', () => {
-    const mockUseFlowHistory = vi.mocked(useFlowHistory);
-    mockUseFlowHistory.mockReturnValue({
+    mockFlowHistory({
       data: [
         makeSnapshot({
           token_input_delta: 0,
@@ -98,10 +102,7 @@ describe('TokenUtilizationPage', () => {
           brain_token_cached_delta: 0,
         }),
       ],
-      isLoading: false,
-      error: null,
-      refetch: vi.fn(),
-    } as any);
+    });
 
     render(<TokenUtilizationPage />);
     
@@ -109,39 +110,29 @@ describe('TokenUtilizationPage', () => {
   });
 
   it('handles loading state', () => {
-    const mockUseFlowHistory = vi.mocked(useFlowHistory);
-    mockUseFlowHistory.mockReturnValue({
+    mockFlowHistory({
       data: [],
       isLoading: true,
-      error: null,
-      refetch: vi.fn(),
-    } as any);
+    });
 
     const { container } = render(<TokenUtilizationPage />);
     expect(container.querySelector('.animate-pulse')).toBeInTheDocument();
   });
 
   it('handles error state', () => {
-    const mockUseFlowHistory = vi.mocked(useFlowHistory);
-    mockUseFlowHistory.mockReturnValue({
+    mockFlowHistory({
       data: [],
-      isLoading: false,
       error: new Error('Failed to fetch'),
-      refetch: vi.fn(),
-    } as any);
+    });
 
     render(<TokenUtilizationPage />);
     expect(screen.getByText(/Token data unavailable/)).toBeInTheDocument();
   });
 
   it('handles empty snapshot state', () => {
-    const mockUseFlowHistory = vi.mocked(useFlowHistory);
-    mockUseFlowHistory.mockReturnValue({
+    mockFlowHistory({
       data: [],
-      isLoading: false,
-      error: null,
-      refetch: vi.fn(),
-    } as any);
+    });
 
     render(<TokenUtilizationPage />);
     expect(screen.getByText('Collecting data... first snapshot in ~60s.')).toBeInTheDocument();
@@ -167,7 +158,7 @@ describe('TokenUtilizationPage', () => {
     });
     vi.stubGlobal('fetch', fetchMock);
 
-    vi.mocked(useFlowHistory).mockReturnValue({
+    mockFlowHistory({
       data: [
         makeSnapshot({
           token_input_delta: 1000,
@@ -176,10 +167,7 @@ describe('TokenUtilizationPage', () => {
           sidecar_token_total_delta: 800,
         } as Partial<FlowSnapshot>),
       ],
-      isLoading: false,
-      error: null,
-      refetch: vi.fn(),
-    } as any);
+    });
 
     render(<TokenUtilizationPage />);
 
@@ -219,12 +207,9 @@ describe('TokenUtilizationPage', () => {
 
   it('T-23: stays fail-open when /telemetry/llm fetch rejects', async () => {
     vi.stubGlobal('fetch', vi.fn().mockRejectedValue(new Error('network down')));
-    vi.mocked(useFlowHistory).mockReturnValue({
+    mockFlowHistory({
       data: [makeSnapshot({ claude_token_total_delta: 100, sidecar_token_total_delta: 50 } as Partial<FlowSnapshot>)],
-      isLoading: false,
-      error: null,
-      refetch: vi.fn(),
-    } as any);
+    });
 
     render(<TokenUtilizationPage />);
     expect(screen.getByText('Total Tokens')).toBeInTheDocument();
@@ -307,12 +292,9 @@ describe('TokenUtilizationPage', () => {
     });
     vi.stubGlobal('fetch', fetchMock);
 
-    vi.mocked(useFlowHistory).mockReturnValue({
+    mockFlowHistory({
       data: [makeSnapshot()],
-      isLoading: false,
-      error: null,
-      refetch: vi.fn(),
-    } as any);
+    });
 
     render(<TokenUtilizationPage />);
 
@@ -384,12 +366,9 @@ describe('TokenUtilizationPage', () => {
     });
     vi.stubGlobal('fetch', fetchMock);
 
-    vi.mocked(useFlowHistory).mockReturnValue({
+    mockFlowHistory({
       data: [makeSnapshot()],
-      isLoading: false,
-      error: null,
-      refetch: vi.fn(),
-    } as any);
+    });
 
     render(<TokenUtilizationPage />);
 
@@ -407,8 +386,8 @@ describe('TokenUtilizationPage', () => {
   });
 
   it('handles unmount safely without state updates on pending requests', async () => {
-    let resolveLlm: (val: any) => void;
-    let resolveTokens: (val: any) => void;
+    let resolveLlm: (val?: unknown) => void;
+    let resolveTokens: (val?: unknown) => void;
 
     const fetchMock = vi.fn().mockImplementation(async (url: string) => {
       if (url.startsWith('/telemetry/llm')) {
@@ -425,12 +404,9 @@ describe('TokenUtilizationPage', () => {
     });
     vi.stubGlobal('fetch', fetchMock);
 
-    vi.mocked(useFlowHistory).mockReturnValue({
+    mockFlowHistory({
       data: [makeSnapshot()],
-      isLoading: false,
-      error: null,
-      refetch: vi.fn(),
-    } as any);
+    });
 
     const consoleErrorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
     const consoleWarnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
@@ -451,6 +427,14 @@ describe('TokenUtilizationPage', () => {
     consoleWarnSpy.mockRestore();
   });
 
+  it('clicks Retry button to call refetch() when flow history errors', () => {
+    const refetch = vi.fn();
+    mockFlowHistory({ data: undefined, error: new Error('boom'), refetch });
+    render(<TokenUtilizationPage />);
+    fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
+    expect(refetch).toHaveBeenCalledTimes(1);
+  });
+
   it('T-6: stays fail-open when /telemetry/tokens rejects', async () => {
     const fetchMock = vi.fn().mockImplementation(async (url: string) => {
       if (url.startsWith('/telemetry/tokens')) {
@@ -459,12 +443,9 @@ describe('TokenUtilizationPage', () => {
       return { ok: false };
     });
     vi.stubGlobal('fetch', fetchMock);
-    vi.mocked(useFlowHistory).mockReturnValue({
+    mockFlowHistory({
       data: [makeSnapshot()],
-      isLoading: false,
-      error: null,
-      refetch: vi.fn(),
-    } as any);
+    });
 
     render(<TokenUtilizationPage />);
     await waitFor(() => {

@@ -1,10 +1,14 @@
 // BlackBoard/ui/src/__tests__/useResizablePanel.test.ts
-import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { renderHook, act } from '@testing-library/react';
 import { useResizablePanel } from '../hooks/useResizablePanel';
 
 beforeEach(() => {
   vi.clearAllMocks();
+  localStorage.clear();
+});
+
+afterEach(() => {
   localStorage.clear();
 });
 

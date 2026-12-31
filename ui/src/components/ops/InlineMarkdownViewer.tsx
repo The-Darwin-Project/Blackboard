@@ -1,9 +1,9 @@
 // BlackBoard/ui/src/components/ops/InlineMarkdownViewer.tsx
 // @ai-rules:
 // 1. [Pattern]: Lightweight inline markdown renderer for grid content tiles. No drag/resize/maximize.
-// 2. [Pattern]: Shares the MarkdownPreview + MermaidBlock rendering core with MarkdownViewer.tsx.
+// 2. [Pattern]: Shares the SafeMarkdownPreview + MermaidBlock rendering core with MarkdownViewer.tsx.
 // 3. [Constraint]: Renders inline (no position:fixed). Used inside GridTile content-viewer mode.
-import MarkdownPreview from '@uiw/react-markdown-preview';
+import SafeMarkdownPreview from '../ui/SafeMarkdownPreview';
 import { getCodeString } from 'rehype-rewrite';
 import MermaidBlock from '../MermaidBlock';
 
@@ -14,7 +14,7 @@ interface InlineMarkdownViewerProps {
 export default function InlineMarkdownViewer({ content }: InlineMarkdownViewerProps) {
   return (
     <div className="h-full overflow-auto">
-      <MarkdownPreview
+      <SafeMarkdownPreview
         source={content}
         style={{ padding: 12, background: 'transparent', fontSize: 15, lineHeight: 1.6 }}
         wrapperElement={{ 'data-color-mode': 'dark' }}

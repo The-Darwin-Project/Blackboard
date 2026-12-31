@@ -171,7 +171,7 @@ export default function EventHistory() {
 
             {/* Load more */}
             {hasNextPage && (
-              <div className="p-3 border-t border-border-primary text-center">
+              <div className="p-3 border-t border-border text-center">
                 <button
                   onClick={() => fetchNextPage()}
                   disabled={isFetchingNextPage}
@@ -210,12 +210,14 @@ function CompactCardStrip({ reports, selectedId, onSelect, onClose }: {
   }, [selectedId]);
 
   return (
-    <div className="flex-shrink-0 border-b border-border-primary bg-bg-secondary">
+    <div className="flex-shrink-0 border-b border-border bg-bg-secondary">
       <div className="flex items-center gap-2 px-2 py-1.5">
         <button
+          type="button"
           onClick={onClose}
           className="flex-shrink-0 text-xs bg-accent text-white rounded-md px-2.5 py-1 font-medium hover:bg-accent/80"
           title="Back to full list"
+          aria-label="Back to full list"
         >
           &#x2190;
         </button>

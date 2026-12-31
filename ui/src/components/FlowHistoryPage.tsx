@@ -67,12 +67,12 @@ function SparkCard({ title, data, dataKey, color, unit = '' }: SparkCardProps) {
 export default function FlowHistoryPage() {
   const [rangeIdx, setRangeIdx] = useState(0);
   const range = RANGES[rangeIdx];
-  const { data, isLoading, error } = useFlowHistory(range.seconds);
+  const { data, isLoading, error, refetch } = useFlowHistory(range.seconds);
 
   if (error) {
     return (
       <div className="p-6 text-text-muted">
-        Flow history unavailable. <button className="underline" onClick={() => window.location.reload()}>Retry</button>
+        Flow history unavailable. <button type="button" className="underline" onClick={() => void refetch()}>Retry</button>
       </div>
     );
   }

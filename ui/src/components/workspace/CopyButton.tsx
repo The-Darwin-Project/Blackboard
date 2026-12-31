@@ -7,7 +7,7 @@
 // 3. [Pattern]: Feedback ('copied') is transient (2000ms) and is reset, with its timer, whenever the `text` prop changes or the component unmounts.
 //    A copy that resolves after `text` changed must not flag the new value as copied (guarded by textRef).
 // 4. [Gotcha]: execCommand('copy') returning false is a failure (no 'copied' state); the temporary textarea is always removed in finally.
-import { useState, useRef, useEffect } from 'react';
+import { useState, useRef, useEffect, useLayoutEffect } from 'react';
 import type { MouseEvent } from 'react';
 import { Copy, Check } from 'lucide-react';
 import { sanitizeClipboardText } from '../../utils/clipboard';
@@ -20,11 +20,21 @@ export interface CopyButtonProps {
 }
 
 export function CopyButton({ text, label = 'Copy Event ID', className = '', iconSize = 12 }: CopyButtonProps) {
-  const [copied, setCopied] = useState(false);
+  const [copiedState, setCopiedState] = useState<{ text: string; seq: number } | null>(null);
   const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const mountedRef = useRef(true);
   const textRef = useRef(text);
-  textRef.current = text;
+  const copySeqRef = useRef(0);
+  const [prevText, setPrevText] = useState(text);
+  if (prevText !== text) {
+    setPrevText(text);
+    if (copiedState !== null) setCopiedState(null);
+  }
+  const copied = Boolean(text && copiedState?.text === text);
+
+  useLayoutEffect(() => {
+    textRef.current = text;
+  }, [text]);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -35,32 +45,33 @@ export function CopyButton({ text, label = 'Copy Event ID', className = '', icon
     };
   }, []);
 
-  // A different value must never inherit the previous value's "Copied" feedback.
+  // Cancel any pending reset timer and bump sequence when the bound value changes.
   useEffect(() => {
+    copySeqRef.current += 1;
     if (timerRef.current) clearTimeout(timerRef.current);
     timerRef.current = null;
-    setCopied(false);
   }, [text]);
 
-  const triggerCopySuccess = (copiedText: string) => {
-    if (!mountedRef.current || textRef.current !== copiedText) return;
+  const triggerCopySuccess = (copiedText: string, seq: number) => {
+    if (!mountedRef.current || textRef.current !== copiedText || copySeqRef.current !== seq) return;
     if (timerRef.current) clearTimeout(timerRef.current);
-    setCopied(true);
+    setCopiedState({ text: copiedText, seq });
     timerRef.current = setTimeout(() => {
       timerRef.current = null;
-      if (mountedRef.current) setCopied(false);
+      if (mountedRef.current) setCopiedState(null);
     }, 2000);
   };
 
   const handleCopy = async () => {
     if (!text) return;
     const requested = text;
+    const seq = ++copySeqRef.current;
     const sanitized = sanitizeClipboardText(requested);
 
     if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
       try {
         await navigator.clipboard.writeText(sanitized);
-        triggerCopySuccess(requested);
+        triggerCopySuccess(requested, seq);
         return;
       } catch {
         // Fall back to execCommand
@@ -80,7 +91,7 @@ export function CopyButton({ text, label = 'Copy Event ID', className = '', icon
       document.body.appendChild(textarea);
       textarea.select();
       const success = document.execCommand('copy');
-      if (success) triggerCopySuccess(requested);
+      if (success) triggerCopySuccess(requested, seq);
     } catch {
       // Both failed; safely suppress without toggling copied feedback
     } finally {

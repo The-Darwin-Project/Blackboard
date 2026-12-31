@@ -400,4 +400,52 @@ describe('FloatingWindow Component', () => {
       }
     });
   });
+
+  describe('Escape handling with external text controls', () => {
+    it('does not intercept Escape when an external input is focused, letting the input handler run', () => {
+      const onClose = vi.fn();
+      const inputEscape = vi.fn();
+      render(
+        <div>
+          <input aria-label="External Title Input" onKeyDown={(e) => { if (e.key === 'Escape') inputEscape(); }} />
+          <FloatingWindow agentName="developer" eventId="evt-123" messages={['log']} onClose={onClose} />
+        </div>,
+      );
+
+      const input = screen.getByLabelText('External Title Input');
+      input.focus();
+      fireEvent.keyDown(input, { key: 'Escape' });
+
+      expect(onClose).not.toHaveBeenCalled();
+      expect(inputEscape).toHaveBeenCalledTimes(1);
+    });
+
+    it('does not close on Escape when an external textarea or contentEditable is focused', () => {
+      const onClose = vi.fn();
+      render(
+        <div>
+          <textarea aria-label="External Note" />
+          <div data-testid="editable" contentEditable suppressContentEditableWarning />
+          <FloatingWindow agentName="developer" eventId="evt-123" messages={['log']} onClose={onClose} />
+        </div>,
+      );
+
+      const textarea = screen.getByLabelText('External Note');
+      textarea.focus();
+      fireEvent.keyDown(textarea, { key: 'Escape' });
+      expect(onClose).not.toHaveBeenCalled();
+
+      const editable = screen.getByTestId('editable');
+      editable.focus();
+      fireEvent.keyDown(editable, { key: 'Escape' });
+      expect(onClose).not.toHaveBeenCalled();
+    });
+
+    it('closes on Escape when focus is outside text controls', () => {
+      const onClose = vi.fn();
+      render(<FloatingWindow agentName="developer" eventId="evt-123" messages={['log']} onClose={onClose} />);
+      fireEvent.keyDown(window, { key: 'Escape' });
+      expect(onClose).toHaveBeenCalledTimes(1);
+    });
+  });
 });

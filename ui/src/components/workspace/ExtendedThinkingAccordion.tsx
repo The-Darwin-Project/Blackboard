@@ -1,14 +1,14 @@
 // BlackBoard/ui/src/components/workspace/ExtendedThinkingAccordion.tsx
 // @ai-rules:
 // 1. [Pattern]: Renders nothing when there are no thoughts and no stream; collapsed by default.
-// 2. [Constraint]: Thought text is rendered via MarkdownPreview only; never inject it as raw HTML.
+// 2. [Constraint]: Thought text is rendered via SafeMarkdownPreview only; never inject it as raw HTML.
 /**
  * Collapsible extended thinking/reasoning accordion for agent turns.
  * Displays step counts, streaming indicator, and formatted Markdown reasoning.
  */
 import { useState } from 'react';
 import { ChevronRight, BrainCircuit } from 'lucide-react';
-import MarkdownPreview from '@uiw/react-markdown-preview';
+import SafeMarkdownPreview from '../ui/SafeMarkdownPreview';
 
 interface ExtendedThinkingAccordionProps {
   thoughts?: string;
@@ -59,7 +59,7 @@ export default function ExtendedThinkingAccordion({
 
       {isExpanded && thoughts && (
         <div className="mt-2 p-2.5 rounded-lg bg-bg-secondary/90 border border-border/80 text-text-secondary overflow-x-auto shadow-inner">
-          <MarkdownPreview
+          <SafeMarkdownPreview
             source={thoughts}
             style={{ fontSize: 12, background: 'transparent', color: '#94a3b8' }}
             wrapperElement={{ 'data-color-mode': 'dark' }}

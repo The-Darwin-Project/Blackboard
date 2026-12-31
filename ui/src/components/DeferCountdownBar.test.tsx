@@ -1,5 +1,5 @@
 // BlackBoard/ui/src/components/DeferCountdownBar.test.tsx
-import { render, screen, cleanup } from '@testing-library/react';
+import { render, screen, cleanup, renderHook, act } from '@testing-library/react';
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import DeferCountdownBar from './DeferCountdownBar';
 
@@ -141,5 +141,37 @@ describe('DeferCountdownBar', () => {
 
       expect(mockHook).toHaveBeenCalledWith(123, 100, [], true);
     });
+  });
+});
+
+describe('useDeferCountdown real hook ticks cleanly', () => {
+  it('ticks immediately and every second without synchronous setState-in-effect', async () => {
+    vi.useFakeTimers();
+    const baseSec = 1_700_000_000;
+    vi.setSystemTime(baseSec * 1000);
+    try {
+      const { useDeferCountdown: realHook } = await vi.importActual<typeof import('../hooks/useDeferCountdown')>('../hooks/useDeferCountdown');
+      const { result, unmount } = renderHook(() => realHook(baseSec + 60, baseSec, undefined, true));
+      expect(result.current.remainingLabel).toBe('1m');
+      expect(result.current.expired).toBe(false);
+
+      act(() => {
+        vi.advanceTimersByTime(10_000);
+      });
+      expect(result.current.remainingLabel).toBe('50s');
+      expect(result.current.ariaValueNow).toBe(83);
+
+      // Advance past expiry -> interval stops automatically
+      act(() => {
+        vi.advanceTimersByTime(51_000);
+      });
+      expect(result.current.expired).toBe(true);
+      expect(vi.getTimerCount()).toBe(0);
+
+      unmount();
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

@@ -11,6 +11,7 @@ import { useMemo, useState, useRef, useEffect } from 'react';
 import { LineChart, Line, ResponsiveContainer, Tooltip, YAxis } from 'recharts';
 import { TrendingUp, TrendingDown, Minus, MoreVertical, Pencil, Trash2, Download } from 'lucide-react';
 import type { ObservationSeries } from '../api/types';
+import { useDismissOnOutsideOrEscape } from '../hooks/useDismissOnOutsideOrEscape';
 
 const TREND_CONFIG = {
   rising: { icon: TrendingUp, color: '#f59e0b', label: 'Rising' },
@@ -62,14 +63,7 @@ export default function ObservationCard({
     if (renaming) inputRef.current?.focus();
   }, [renaming]);
 
-  useEffect(() => {
-    if (!menuOpen) return;
-    const handler = (e: MouseEvent) => {
-      if (menuRef.current && !menuRef.current.contains(e.target as Node)) setMenuOpen(false);
-    };
-    document.addEventListener('mousedown', handler);
-    return () => document.removeEventListener('mousedown', handler);
-  }, [menuOpen]);
+  useDismissOnOutsideOrEscape(menuOpen, menuRef, () => setMenuOpen(false));
 
   const commitRename = () => {
     const trimmed = renameValue.trim();
@@ -110,7 +104,7 @@ export default function ObservationCard({
                 onChange={e => { setRenameValue(e.target.value); setRenameError(''); }}
                 onKeyDown={e => { if (e.key === 'Enter') commitRename(); if (e.key === 'Escape') setRenaming(false); }}
                 onBlur={commitRename}
-                className="text-sm font-medium text-text-primary bg-bg-tertiary border border-border-primary rounded px-1.5 py-0.5 w-full"
+                className="text-sm font-medium text-text-primary bg-bg-tertiary border border-border rounded px-1.5 py-0.5 w-full"
               />
               {renameError && <span className="text-xs text-red-400 mt-0.5">{renameError}</span>}
             </div>
@@ -128,8 +122,14 @@ export default function ObservationCard({
           {(onDelete || onRename || onExport) && (
             <div className="relative" ref={menuRef}>
               <button
+                type="button"
                 onClick={() => setMenuOpen(o => !o)}
-                className="p-1 rounded hover:bg-bg-tertiary text-text-muted opacity-0 group-hover:opacity-100 transition-opacity"
+                aria-label={`Actions for ${series.name}`}
+                aria-expanded={menuOpen}
+                aria-haspopup="menu"
+                className={`p-1 rounded hover:bg-bg-tertiary text-text-muted transition-opacity ${
+                  menuOpen ? 'opacity-100' : 'opacity-0 group-hover:opacity-100 focus-visible:opacity-100 focus:opacity-100'
+                }`}
               >
                 <MoreVertical size={14} />
               </button>

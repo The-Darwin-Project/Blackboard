@@ -64,6 +64,11 @@ const BrainCore: FC<{ className?: string }> = ({ className }) => {
     let isFocused = typeof document.hasFocus === 'function' ? document.hasFocus() : true;
     let animId: number | null = null;
     let lastFrameMs: number | null = null;
+    const mq =
+      typeof window !== 'undefined' && typeof window.matchMedia === 'function'
+        ? window.matchMedia('(prefers-reduced-motion: reduce)')
+        : null;
+    let reducedMotion = Boolean(mq?.matches);
 
     let renderer: RendererLike | null = null;
     let composer: Disposable | null = null;
@@ -292,7 +297,16 @@ const BrainCore: FC<{ className?: string }> = ({ className }) => {
           }
         };
 
+        const renderStaticFrame = () => {
+          if (disposed || contextLost) return;
+          effectComposer.render();
+        };
+
         const startRaf = () => {
+          if (reducedMotion) {
+            renderStaticFrame();
+            return;
+          }
           if (disposed || contextLost || document.hidden || !isFocused || animId !== null) return;
           animId = requestAnimationFrame(animate);
         };
@@ -329,12 +343,24 @@ const BrainCore: FC<{ className?: string }> = ({ className }) => {
           startRaf();
         };
 
+        const onMotionChange = (e: MediaQueryListEvent) => {
+          reducedMotion = e.matches;
+          if (reducedMotion) {
+            stopRaf();
+            renderStaticFrame();
+          } else {
+            timer?.reset?.();
+            startRaf();
+          }
+        };
+
         const canvas = webglRenderer.domElement;
         document.addEventListener('visibilitychange', onVisibilityChange);
         window.addEventListener('blur', onBlur);
         window.addEventListener('focus', onFocus);
         canvas.addEventListener('webglcontextlost', onContextLost);
         canvas.addEventListener('webglcontextrestored', onContextRestored);
+        mq?.addEventListener?.('change', onMotionChange);
 
         detachListeners = () => {
           document.removeEventListener('visibilitychange', onVisibilityChange);
@@ -342,6 +368,7 @@ const BrainCore: FC<{ className?: string }> = ({ className }) => {
           window.removeEventListener('focus', onFocus);
           canvas.removeEventListener('webglcontextlost', onContextLost);
           canvas.removeEventListener('webglcontextrestored', onContextRestored);
+          mq?.removeEventListener?.('change', onMotionChange);
         };
 
         const onResize = () => {
@@ -353,6 +380,7 @@ const BrainCore: FC<{ className?: string }> = ({ className }) => {
           camera.updateProjectionMatrix();
           webglRenderer.setSize(nw, nh);
           effectComposer.setSize(nw, nh);
+          if (reducedMotion) renderStaticFrame();
         };
 
         ro = new ResizeObserver(onResize);
@@ -383,6 +411,7 @@ const BrainCore: FC<{ className?: string }> = ({ className }) => {
           });
           loadedBrain.scale.setScalar(1.0);
           scene.add(loadedBrain);
+          if (reducedMotion) renderStaticFrame();
         } catch {
           // brain.glb not available -- render orbs only
         }

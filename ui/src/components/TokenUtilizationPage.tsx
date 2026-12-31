@@ -77,7 +77,7 @@ export default function TokenUtilizationPage() {
   const [breakdown, setBreakdown] = useState<LlmTelemetryBreakdown | null>(null);
   const [rollup, setRollup] = useState<HourlyTokenRollupResponse | null>(null);
   const range = RANGES[rangeIdx];
-  const { data, isLoading, error } = useFlowHistory(range.seconds);
+  const { data, isLoading, error, refetch } = useFlowHistory(range.seconds);
 
   useEffect(() => {
     let cancelled = false;
@@ -111,7 +111,7 @@ export default function TokenUtilizationPage() {
   if (error) {
     return (
       <div className="p-6 text-text-muted">
-        Token data unavailable. <button className="underline" onClick={() => window.location.reload()}>Retry</button>
+        Token data unavailable. <button type="button" className="underline" onClick={() => void refetch()}>Retry</button>
       </div>
     );
   }
@@ -141,7 +141,7 @@ export default function TokenUtilizationPage() {
   const brainHitPct = brainInput > 0 ? ((brainCached / brainInput) * 100).toFixed(1) : '0.0';
 
   return (
-    <div className="p-6 space-y-6">
+    <div className="h-full overflow-y-auto p-6 space-y-6">
       <div className="flex items-center justify-between">
         <div>
           <h2 className="text-lg font-semibold text-text-primary">Token Utilization</h2>
