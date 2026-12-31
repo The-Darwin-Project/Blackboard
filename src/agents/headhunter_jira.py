@@ -166,6 +166,19 @@ def format_jira_for_llm(issue: dict) -> str:
         parent_fields = parent.get("fields") or {}
         parts.append(f"**Parent:** {parent.get('key', '')} - {parent_fields.get('summary', '')}")
 
+    if isinstance(fields.get("subtasks"), list):
+        subtasks = [st for st in fields["subtasks"] if isinstance(st, dict)]
+        if not subtasks:
+            parts.append("**Subtasks:** None")
+        else:
+            parts.append("\n## Subtasks")
+            for st in subtasks:
+                st_fields = st.get("fields") if isinstance(st.get("fields"), dict) else {}
+                st_status_obj = st_fields.get("status") if isinstance(st_fields.get("status"), dict) else {}
+                st_status = st_status_obj.get("name") or "Unknown"
+                st_summary = st_fields.get("summary") or ""
+                parts.append(f"- {st.get('key') or '?'} [{st_status}] - {st_summary}")
+
     desc = fields.get("description", "")
     if desc:
         if isinstance(desc, dict):
@@ -197,18 +210,6 @@ def format_jira_for_llm(issue: dict) -> str:
             if target:
                 target_fields = target.get("fields") or {}
                 parts.append(f"- {link_type}: {target.get('key', '')} - {target_fields.get('summary', '')}")
-
-    if "subtasks" in fields and isinstance(fields.get("subtasks"), list):
-        subtasks = [st for st in fields["subtasks"] if isinstance(st, dict)]
-        if not subtasks:
-            parts.append("**Subtasks:** None")
-        else:
-            parts.append("\n## Subtasks")
-            for st in subtasks:
-                st_fields = st.get("fields") or {}
-                parts.append(
-                    f"- {st.get('key', '?')} [{(st_fields.get('status') or {}).get('name', 'Unknown')}] - {st_fields.get('summary', '')}"
-                )
 
     return "\n".join(parts)
 
