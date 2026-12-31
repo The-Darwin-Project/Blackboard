@@ -268,13 +268,13 @@ def _parse_plan_targets(plan_yaml: str) -> tuple[str | None, str | None]:
         return None, None
     if not isinstance(doc, dict):
         return None, None
-    raw_service = doc.get("target_service")
+    raw_service = doc.get("target_service") or doc.get("service")
     target_service: str | None = None
     if isinstance(raw_service, str):
         cleaned_svc = sanitize_untrusted_line(raw_service, max_len=120).strip()
         if cleaned_svc:
             target_service = cleaned_svc
-    target_repo = _validate_target_repo(doc.get("target_repo"))
+    target_repo = _validate_target_repo(doc.get("target_repo") or doc.get("repository"))
     return target_service, target_repo
 
 
@@ -1166,7 +1166,9 @@ class HeadhunterJira:
             logger.info(f"Jira analysis posted for {issue['key']}, comment_id={comment_id}")
             return comment_id, analysis
         except Exception as e:
-            logger.warning(f"Jira analysis failed for {issue['key']}: {e}")
+            issue_key = issue.get("key", "?") if isinstance(issue, dict) else "?"
+            self._record_cycle_error(str(issue_key), e)
+            logger.warning(f"Jira analysis failed for {issue_key}: {e}")
             return None
 
     async def _analyze_and_comment_guarded(
@@ -1511,6 +1513,7 @@ class HeadhunterJira:
         *,
         event_id: str | None,
         close_reason: str,
+        event_status: str | None = None,
     ) -> dict[str, Any]:
         """Build durable stalled state preserving analysis, anchor, and retry flag."""
         stalled: dict[str, Any] = {
@@ -1519,6 +1522,8 @@ class HeadhunterJira:
             "close_reason": close_reason,
             "stalled_at": (prior_state or {}).get("stalled_at") or self._utc_now_iso(),
         }
+        if isinstance(event_status, str) and event_status:
+            stalled["event_status"] = event_status
         if prior_state:
             if prior_state.get("analysis"):
                 stalled["analysis"] = prior_state["analysis"]
@@ -1589,7 +1594,10 @@ class HeadhunterJira:
             ):
                 return True, event_id
             stalled = self._build_stalled_state(
-                state, event_id=event_id, close_reason=close_evidence or "closed"
+                state,
+                event_id=event_id,
+                close_reason=close_evidence or "closed",
+                event_status=ev_status,
             )
             await self._commit_issue_state(key, expected_nonce, stalled)
             return False, None
@@ -1695,7 +1703,7 @@ class HeadhunterJira:
             return cold_start_checks, comment_hydrations
         state = await self._get_issue_state(key)
         needs_comments = state is None or state.get("phase") is None or (
-            state.get("phase") in ("analyzed", "event_created", "stalled")
+            state.get("phase") in ("analyzed", "event_created", "stalled", "reanalyze_requested")
         )
         if needs_comments and comment_hydrations < self._MAX_COMMENT_HYDRATIONS_PER_CYCLE:
             c_block = _as_dict(_as_dict(issue.get("fields")).get("comment"))
@@ -1961,7 +1969,7 @@ class HeadhunterJira:
             expected_nonce = (state or {}).get("op_nonce")
             analyzed_state_written = bool(state and state.get("phase") == "analyzed")
             current_analysis = state.get("analysis", "") if state else ""
-            event_created_claimed = False
+            event_created_ok = False
             try:
                 if recovering_event_id:
                     logger.info(
@@ -1987,7 +1995,9 @@ class HeadhunterJira:
                     analysis_text = self._find_bot_comment_text(issue)
                 if not analysis_text:
                     system_prompt = await self._resolve_system_prompt(issue)
-                    analysis_text = await self._run_claude_analysis(jira_content, system_prompt)
+                    analysis_text = redact_secrets_only(
+                        await self._run_claude_analysis(jira_content, system_prompt)
+                    )
                     committed = await self._record_analysis(
                         key,
                         state.get("last_comment_id", "") if state else "",
@@ -2014,7 +2024,9 @@ class HeadhunterJira:
                 mission_label = self._resolve_mission_label(issue)
                 last_comment_id = (state or {}).get("last_comment_id", "")
                 capped_analysis = (
-                    self._cap_utf8_bytes(analysis_text, self._MAX_ANALYSIS_BYTES)
+                    self._cap_utf8_bytes(
+                        redact_secrets_only(analysis_text), self._MAX_ANALYSIS_BYTES
+                    )
                     if analysis_text
                     else ""
                 )
@@ -2032,8 +2044,8 @@ class HeadhunterJira:
                         preclaim["op_nonce"] = expected_nonce
                     if not await self._commit_issue_state(key, expected_nonce, preclaim):
                         continue
-                    event_created_claimed = True
                 event_id = await self.create_jira_event(issue, plan_yaml, mission_label=mission_label)
+                event_created_ok = True
                 new_state: dict[str, Any] = {"phase": "event_created", "event_id": event_id}
                 if capped_analysis:
                     new_state["analysis"] = capped_analysis
@@ -2054,7 +2066,7 @@ class HeadhunterJira:
             except Exception as e:
                 self._record_cycle_error(str(key), e)
                 logger.warning(f"Jira event creation failed for {key}: {e}")
-                if retrying_dup and analyzed_state_written and not event_created_claimed:
+                if retrying_dup and analyzed_state_written and not event_created_ok:
                     try:
                         failures = int((state or {}).get("plan_failures", 0)) + 1
                         failed_state: dict[str, Any] = {
@@ -2066,7 +2078,9 @@ class HeadhunterJira:
                         if expected_nonce is not None:
                             failed_state["op_nonce"] = expected_nonce
                         if current_analysis:
-                            failed_state["analysis"] = current_analysis
+                            failed_state["analysis"] = self._cap_utf8_bytes(
+                                redact_secrets_only(current_analysis), self._MAX_ANALYSIS_BYTES
+                            )
                         await self._commit_issue_state(key, expected_nonce, failed_state)
                     except Exception as state_err:
                         logger.warning(f"Jira {key}: failed to record recovery plan failure count: {state_err}")

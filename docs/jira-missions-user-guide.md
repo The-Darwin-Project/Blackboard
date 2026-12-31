@@ -197,7 +197,10 @@ operator runs `Retry`, moves the issue back to `Planning`, or dismisses it.
 
 - **Progressive click:** Clicking a mission row opens the linked **Event**
   (`event_id`) if one exists; otherwise opens the inline **Plan** preview
-  (rendered with raw HTML stripped and unsafe URL schemes blocked); otherwise
+  (rendered via `SafeMarkdownPreview`: `rehype-sanitize` sanitizes raw HTML,
+  forbidding `script`/`iframe`/`object`/`embed`/`form`/`style` tags and event
+  handlers, and a strict `http:`/`https:`/`mailto:` URL allowlist blocks
+  `//`, `/\`, `\/`, and `\\` prefixes alongside unsafe schemes); otherwise
   opens the **Jira** issue directly.
 - **Degraded circuit-breaker banner:** When the Jira circuit breaker is `open`
   or `half_open`, a banner surfaces **Reset** (resets the breaker via
@@ -216,9 +219,9 @@ operator runs `Retry`, moves the issue back to `Planning`, or dismisses it.
   - **Retry** (`stalled` only): aligns bot assignment and transitions to
     `To Do`, preserves cached analysis, clears Redis and in-memory tombstones,
     and wakes the poller.
-  - **Dismiss**: removes the mission label in Jira, clears Redis state, writes
-    a 300-second dismissed tombstone, and removes the mission from the
-    snapshot.
+  - **Dismiss**: removes the mission label in Jira, writes an 1800-second
+    (30-minute) dismissed tombstone before clearing Redis state, and removes
+    the mission from the snapshot.
 
 ### Re-steering mid-execution
 

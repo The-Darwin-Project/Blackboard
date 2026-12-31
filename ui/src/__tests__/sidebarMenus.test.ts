@@ -900,6 +900,17 @@ describe('jiraMissionMenuItems Open Event & phase-aware disabled guards (T-14)',
     expect(!openEvt || Boolean(openEvt.disabled)).toBe(true);
   });
 
+  it('disables Open Event when phase is stalled and close_reason is event_missing even with event_id', () => {
+    const items = buildMenu(
+      makeMission({ phase: 'stalled', close_reason: 'event_missing', event_id: 'evt-missing-9' }),
+      makeActions(),
+      vi.fn(),
+    );
+    const openEvt = items.find(i => i.label === 'Open Event' || i.id === 'open-event');
+    expect(openEvt).toBeDefined();
+    expect(openEvt?.disabled).toBe(true);
+  });
+
   const phaseMatrix: Array<{
     phase: string;
     approve: boolean;

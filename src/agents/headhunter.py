@@ -123,6 +123,7 @@ from .headhunter_utils import _COMMENT_LIMIT, _DESC_SAFETY_CAP, _safe_int  # noq
 _SYSTEMIC_FAILURE_MIN_BATCH = 2
 _PLAN_MAX_CHARS = 65_536
 _DISMISSED_KEY_TTL_S = 300.0
+_JIRA_DISMISSED_KEY_TTL_S = 1800.0
 _PROMOTED_KEY_MAX_ENTRIES = 100
 _OPEN_FENCE_RE = re.compile(r"^```[A-Za-z0-9_-]*\s*$")
 _RECOGNIZED_PLAN_KEYS = frozenset({"plan", "steps", "action", "summary", "verdict", "reply"})
@@ -389,6 +390,9 @@ class Headhunter:
         self._github_queued: int = 0
         self._github_issue_queued: int = 0
         self._github_feedback_pending: int = 0
+        self._jira_poll_completed: bool = False
+        self._jira_last_poll_at: float | None = None
+        self._jira_last_partial_error: str | None = None
 
         # Platform adapters
         self._gitlab = GitLabPlatform(blackboard, enabled=gitlab_enabled)
@@ -846,12 +850,13 @@ class Headhunter:
         dismissed = self._prune_dismissed_keys(now)
         dismissed[key] = now + ttl_s
 
-    def record_dismissed(self, platform: str, key: str, ttl_s: float = _DISMISSED_KEY_TTL_S) -> None:
+    def record_dismissed(self, platform: str, key: str, ttl_s: float | None = None) -> None:
         """Public facade to record a dismissed item key in the in-memory tombstone cache."""
         if platform == "jira":
             norm = str(key or "").strip().upper()
             if norm:
-                self._record_dismissed_key(("jira", norm), ttl_s=ttl_s)
+                effective_ttl = _JIRA_DISMISSED_KEY_TTL_S if ttl_s is None else ttl_s
+                self._record_dismissed_key(("jira", norm), ttl_s=effective_ttl)
 
     def clear_dismissed(self, platform: str, key: str) -> None:
         """Public facade to clear a dismissed item key from the in-memory tombstone cache."""
@@ -866,7 +871,7 @@ class Headhunter:
         async with self._with_poll_lock():
             patched = self._jira.patch_snapshot_item(key, **fields)
         if patched:
-            await self._persist_snapshot_nonfatal("jira")
+            await self._persist_snapshot_nonfatal("jira", refresh_poll_meta=False)
         return patched
 
     async def dismiss_jira_mission_in_snapshot(self, key: str) -> bool:
@@ -874,7 +879,8 @@ class Headhunter:
         async with self._with_poll_lock():
             self.record_dismissed("jira", key)
             removed = self._jira.remove_snapshot_item(key)
-        await self._persist_snapshot_nonfatal("jira")
+        if removed or getattr(self, "_jira_poll_completed", False):
+            await self._persist_snapshot_nonfatal("jira", refresh_poll_meta=False)
         return removed
 
     def _is_dismissed(self, platform: str, item: Any) -> bool:
@@ -946,6 +952,7 @@ class Headhunter:
         platform: str,
         *,
         partial_error: str | None = None,
+        refresh_poll_meta: bool = True,
     ) -> None:
         """Persist redacted per-platform pending/queued snapshot & breaker telemetry to Redis."""
         if not hasattr(self.blackboard, "save_headhunter_snapshot"):
@@ -985,12 +992,22 @@ class Headhunter:
                     for it in raw_items
                     if isinstance(it, dict) and not self._is_dismissed("jira", it)
                 ]
+                if refresh_poll_meta:
+                    last_poll_at = time.time()
+                    resolved_partial_error = self._redact_snapshot_err(partial_error)
+                    self._jira_last_poll_at = last_poll_at
+                    self._jira_last_partial_error = resolved_partial_error
+                else:
+                    cached_ts = getattr(self, "_jira_last_poll_at", None)
+                    last_poll_at = cached_ts if isinstance(cached_ts, (int, float)) else 0.0
+                    cached_err = getattr(self, "_jira_last_partial_error", None)
+                    resolved_partial_error = cached_err if isinstance(cached_err, str) else None
                 jira_snapshot = JiraPlatformSnapshot(
                     platform="jira",
                     enabled=bool(self._jira.enabled()),
                     pending_count=raw_pending,
-                    last_poll_at=time.time(),
-                    partial_error=self._redact_snapshot_err(partial_error),
+                    last_poll_at=last_poll_at,
+                    partial_error=resolved_partial_error,
                     breaker=redacted_breaker,
                     items=filtered_items,
                 )
@@ -1045,10 +1062,15 @@ class Headhunter:
         platform: str,
         *,
         partial_error: str | None = None,
+        refresh_poll_meta: bool = True,
     ) -> None:
         """Persist platform snapshot to Redis; log redacted error and swallow failures."""
         try:
-            await self._persist_platform_snapshot(platform, partial_error=partial_error)
+            await self._persist_platform_snapshot(
+                platform,
+                partial_error=partial_error,
+                refresh_poll_meta=refresh_poll_meta,
+            )
         except Exception as snap_err:
             logger.debug(
                 "Headhunter %s snapshot persistence failed (non-fatal) (%s): %s",
@@ -1125,6 +1147,8 @@ class Headhunter:
             try:
                 await poll_fn()
                 cb.record_success()
+                if key == "jira":
+                    self._jira_poll_completed = True
             except Exception as e:
                 if cb.is_auth_exempt(e):
                     status_code = self._extract_auth_status(e)

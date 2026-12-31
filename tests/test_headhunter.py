@@ -2632,6 +2632,73 @@ class TestStep4HeadhunterJiraCoordinator:
         assert hh._poll_wake_signal.is_set()
 
     @pytest.mark.asyncio
+    async def test_dismiss_jira_mission_skips_redis_save_when_unpolled_and_empty(self):
+        """dismiss_jira_mission_in_snapshot never overwrites Redis with [] before first poll."""
+        bb = StubBlackboard()
+        bb.save_headhunter_snapshot = AsyncMock()
+        hh = _make_headhunter(blackboard=bb)
+        hh._jira.enabled = MagicMock(return_value=True)
+        hh._jira._last_snapshot_items = []
+        hh._jira._last_snapshot_pending_count = 0
+
+        removed = await hh.dismiss_jira_mission_in_snapshot("PROJ-99")
+
+        assert removed is False
+        assert hh._is_dismissed("jira", {"key": "PROJ-99"}) is True
+        bb.save_headhunter_snapshot.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_patch_jira_mission_preserves_prior_last_poll_at_and_partial_error(self):
+        """patch_jira_mission_in_snapshot preserves prior last_poll_at and partial_error."""
+        bb = StubBlackboard()
+        bb.save_headhunter_snapshot = AsyncMock()
+        hh = _make_headhunter(blackboard=bb)
+        hh._jira.enabled = MagicMock(return_value=True)
+        hh._jira._last_snapshot_items = [
+            {"key": "PROJ-10", "project_key": "PROJ", "summary": "Alpha", "status": "Planning"},
+        ]
+        hh._jira._last_snapshot_pending_count = 1
+
+        clock = {"now": 1700000100.0}
+        with patch("src.agents.headhunter.time.time", side_effect=lambda: clock["now"]):
+            await hh._persist_platform_snapshot("jira", partial_error="prior jira glitch")
+            first_payload = bb.save_headhunter_snapshot.await_args_list[0].args[1]
+            clock["now"] = 1700000999.0
+            patched = await hh.patch_jira_mission_in_snapshot("PROJ-10", status="To Do")
+
+        assert patched is True
+        assert bb.save_headhunter_snapshot.await_count == 2
+        second_payload = bb.save_headhunter_snapshot.await_args_list[1].args[1]
+        assert second_payload["last_poll_at"] == first_payload["last_poll_at"] == 1700000100.0
+        assert second_payload["partial_error"] == first_payload["partial_error"] == "prior jira glitch"
+        assert second_payload["items"][0]["status"] == "To Do"
+
+    @pytest.mark.asyncio
+    async def test_f3_run_platform_head_jira_forwards_last_cycle_partial_error(self):
+        """F3: _run_platform_head('jira', ...) forwards last_cycle_partial_error into snapshot even when poll_fn does not raise."""
+        bb = StubBlackboard()
+        bb.save_headhunter_snapshot = AsyncMock()
+        hh = _make_headhunter(blackboard=bb)
+        hh._jira.enabled = MagicMock(return_value=True)
+        hh._jira._last_snapshot_items = [
+            {"key": "PROJ-50", "project_key": "PROJ", "summary": "Alpha", "status": "Planning"},
+        ]
+        hh._jira._last_snapshot_pending_count = 1
+        hh._jira._last_cycle_errors = []
+        hh._jira._record_cycle_error("PROJ-50", RuntimeError("analysis failed"))
+        expected_partial = hh._jira.last_cycle_partial_error
+        assert isinstance(expected_partial, str) and expected_partial.strip()
+        poll_fn = AsyncMock(return_value=None)
+
+        await hh._run_platform_head("jira", "Jira", True, poll_fn)
+
+        poll_fn.assert_awaited_once()
+        bb.save_headhunter_snapshot.assert_awaited_once()
+        plat, payload = bb.save_headhunter_snapshot.await_args.args[:2]
+        assert plat == "jira"
+        assert payload["partial_error"] == expected_partial
+
+    @pytest.mark.asyncio
     async def test_step4_startup_delay_wakes_immediately_on_poll_signal_without_warnings(self):
         """Given a long HEADHUNTER_STARTUP_DELAY
         When _poll_wake_signal is set before the startup delay expires

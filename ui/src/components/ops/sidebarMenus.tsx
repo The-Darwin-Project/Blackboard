@@ -294,11 +294,15 @@ export function jiraMissionMenuItems(
   const canRetry = !pending && phase === 'stalled';
   const canDismiss = !pending && !isActiveExec;
   const eventId = mission.event_id;
+  const isEventNavigable = Boolean(
+    eventId && !(phase === 'stalled' && mission.close_reason === 'event_missing'),
+  );
 
   return [
-    ...(eventId && selectEvent ? [
+    ...(selectEvent ? [
       { id: 'open-event', label: 'Open Event', icon: <MessageSquare size={18} />, color: '#3b82f6',
-        onClick: () => selectEvent(eventId) },
+        disabled: !isEventNavigable,
+        onClick: () => { if (isEventNavigable && eventId) selectEvent(eventId); } },
     ] : []),
     { id: 'view-plan', label: 'View Plan', icon: <FileText size={18} />, color: '#8b5cf6',
       disabled: !mission.analysis,

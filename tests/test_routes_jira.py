@@ -1454,6 +1454,149 @@ class TestStep5T9HardenedMutations:
         assert saved_state["last_comment_id"] == "c-761"
         assert "event_id" not in saved_state
 
+    def test_dismiss_sets_tombstone_before_clearing_state(self, monkeypatch):
+        """dismiss_mission calls set_jira_mission_dismissed before clear_jira_mission_state."""
+        monkeypatch.setattr(auth, "DEX_ENABLED", False)
+        monkeypatch.setattr(auth, "TRUSTED_PROXY_ENABLED", False)
+        call_order: list[str] = []
+        bb = _make_mock_bb(state={"phase": "analyzed"})
+        bb.set_jira_mission_dismissed = AsyncMock(side_effect=lambda *_a, **_kw: call_order.append("set_dismissed"))
+        bb.clear_jira_mission_state = AsyncMock(side_effect=lambda *_a, **_kw: call_order.append("clear_state"))
+        hh = _make_fake_hh()
+        client = _make_test_client(bb, hh=hh)
+        http_client = _mock_jira_http_client(status_name="Planning", labels=["darwin"])
+
+        with patch.dict(os.environ, _ENV, clear=True), patch("httpx.AsyncClient", return_value=http_client):
+            resp = client.post("/jira/missions/PROJ-502/dismiss")
+
+        assert resp.status_code == 200
+        assert call_order == ["set_dismissed", "clear_state"]
+
+    @pytest.mark.parametrize("terminal_status", ("Done", "Closed"))
+    def test_retry_rejects_terminal_jira_status_even_when_stalled(self, monkeypatch, terminal_status: str):
+        """retry_mission rejects terminal Jira statuses with 409 even when Redis phase is stalled."""
+        monkeypatch.setattr(auth, "DEX_ENABLED", False)
+        monkeypatch.setattr(auth, "TRUSTED_PROXY_ENABLED", False)
+        bb = _make_mock_bb(state={"phase": "stalled", "analysis": "cached"})
+        hh = _make_fake_hh()
+        client = _make_test_client(bb, hh=hh)
+        http_client = _mock_jira_http_client(status_name=terminal_status, assignee_id="bot-acct-123")
+
+        with patch.dict(os.environ, _ENV, clear=True), patch("httpx.AsyncClient", return_value=http_client):
+            resp = client.post("/jira/missions/PROJ-602/retry")
+
+        assert resp.status_code == 409
+        assert resp.json().get("detail") == "invalid_mission_status"
+        http_client.put.assert_not_awaited()
+        http_client.post.assert_not_awaited()
+        hh.patch_jira_mission_in_snapshot.assert_not_awaited()
+        hh.trigger_poll.assert_not_called()
+
+    def test_retry_returns_409_without_waking_when_cas_returns_false(self, monkeypatch):
+        """retry_mission returns 409 without patching snapshot or waking poller when CAS fails."""
+        monkeypatch.setattr(auth, "DEX_ENABLED", False)
+        monkeypatch.setattr(auth, "TRUSTED_PROXY_ENABLED", False)
+        bb = _make_mock_bb(state={"phase": "stalled", "analysis": "cached", "op_nonce": "n1"})
+        bb.cas_set_jira_mission_state = AsyncMock(return_value=False)
+        hh = _make_fake_hh()
+        client = _make_test_client(bb, hh=hh)
+        http_client = _mock_jira_http_client(status_name="To Do", assignee_id="bot-acct-123")
+
+        with patch.dict(os.environ, _ENV, clear=True), patch("httpx.AsyncClient", return_value=http_client):
+            resp = client.post("/jira/missions/PROJ-603/retry")
+
+        assert resp.status_code == 409
+        bb.cas_set_jira_mission_state.assert_awaited_once()
+        bb.clear_jira_mission_dismissed.assert_not_awaited()
+        hh.patch_jira_mission_in_snapshot.assert_not_awaited()
+        hh.trigger_poll.assert_not_called()
+
+    def test_retry_returns_409_on_op_nonce_mismatch_with_unchanged_phase(self, monkeypatch):
+        """F7a: retry_mission returns 409 mission_state_changed when op_nonce mismatches with unchanged phase."""
+        monkeypatch.setattr(auth, "DEX_ENABLED", False)
+        monkeypatch.setattr(auth, "TRUSTED_PROXY_ENABLED", False)
+        pre_state = {"phase": "stalled", "analysis": "cached", "op_nonce": "n1"}
+        post_state = {"phase": "stalled", "analysis": "cached", "op_nonce": "n2"}
+        bb = _make_mock_bb(state=pre_state)
+        bb.get_jira_mission_state = AsyncMock(side_effect=[dict(pre_state), dict(post_state)])
+        bb.cas_set_jira_mission_state = AsyncMock(return_value=True)
+        hh = _make_fake_hh()
+        client = _make_test_client(bb, hh=hh)
+        http_client = _mock_jira_http_client(status_name="To Do", assignee_id="bot-acct-123")
+
+        with patch.dict(os.environ, _ENV, clear=True), patch("httpx.AsyncClient", return_value=http_client):
+            resp = client.post("/jira/missions/PROJ-605/retry")
+
+        assert resp.status_code == 409
+        assert resp.json().get("detail") == "mission_state_changed"
+        bb.set_jira_mission_state.assert_not_awaited()
+        bb.cas_set_jira_mission_state.assert_not_awaited()
+        bb.clear_jira_mission_dismissed.assert_not_awaited()
+        hh.patch_jira_mission_in_snapshot.assert_not_awaited()
+        hh.trigger_poll.assert_not_called()
+
+    def test_retry_with_cached_analysis_writes_fresh_op_nonce(self, monkeypatch):
+        """F7b: retry_mission with cached analysis writes a non-empty fresh op_nonce distinct from old-nonce."""
+        monkeypatch.setattr(auth, "DEX_ENABLED", False)
+        monkeypatch.setattr(auth, "TRUSTED_PROXY_ENABLED", False)
+        prior_state = {
+            "phase": "stalled",
+            "analysis": "cached plan",
+            "op_nonce": "old-nonce",
+            "last_comment_id": "c-606",
+        }
+        bb = _make_mock_bb(state=prior_state)
+        bb.get_jira_mission_state = AsyncMock(side_effect=[dict(prior_state), dict(prior_state)])
+        hh = _make_fake_hh()
+        client = _make_test_client(bb, hh=hh)
+        http_client = _mock_jira_http_client(status_name="To Do", assignee_id="bot-acct-123")
+
+        with patch.dict(os.environ, _ENV, clear=True), patch("httpx.AsyncClient", return_value=http_client):
+            resp = client.post("/jira/missions/PROJ-606/retry")
+
+        assert resp.status_code == 200
+        assert resp.json() == {"status": "retried", "key": "PROJ-606"}
+        bb.set_jira_mission_state.assert_awaited_once()
+        saved_state = bb.set_jira_mission_state.await_args.args[1]
+        assert saved_state["phase"] == "analyzed"
+        assert saved_state["analysis"] == "cached plan"
+        assert saved_state["last_comment_id"] == "c-606"
+        assert isinstance(saved_state["op_nonce"], str) and bool(saved_state["op_nonce"].strip())
+        assert saved_state["op_nonce"] != "old-nonce"
+
+    @pytest.mark.parametrize("action", ("approve", "retry"))
+    def test_fetch_live_jira_issue_returns_404_on_mismatched_key(self, monkeypatch, action: str):
+        """approve/retry return 404 when Jira response body['key'] mismatches requested key."""
+        monkeypatch.setattr(auth, "DEX_ENABLED", False)
+        monkeypatch.setattr(auth, "TRUSTED_PROXY_ENABLED", False)
+        bb = _make_mock_bb(state={"phase": "analyzed", "analysis": "cached"})
+        hh = _make_fake_hh()
+        client = _make_test_client(bb, hh=hh)
+
+        async def _moved_get(_url, **_kwargs):
+            r = MagicMock(is_success=True, status_code=200)
+            r.json.return_value = {
+                "key": "OTHER-999",
+                "fields": {
+                    "labels": ["darwin"],
+                    "status": {"name": _action_status(action)},
+                    "assignee": {"accountId": "bot-acct-123"},
+                },
+            }
+            return r
+
+        http_client = AsyncMock(get=AsyncMock(side_effect=_moved_get), put=AsyncMock(), post=AsyncMock())
+        http_client.__aenter__ = AsyncMock(return_value=http_client)
+        http_client.__aexit__ = AsyncMock(return_value=False)
+
+        with patch.dict(os.environ, _ENV, clear=True), patch("httpx.AsyncClient", return_value=http_client):
+            resp = client.post(f"/jira/missions/PROJ-604/{action}")
+
+        assert resp.status_code == 404
+        http_client.put.assert_not_awaited()
+        http_client.post.assert_not_awaited()
+        bb.set_jira_mission_state.assert_not_awaited()
+
 
 # =============================================================================
 # Step 5 ATDD Tests — T-10 (Live Ownership Gate, Null-Safety, 502 Redaction, RBAC)

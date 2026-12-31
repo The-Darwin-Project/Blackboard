@@ -1638,6 +1638,42 @@ class TestStep3TriStateReconcilerAndProbe:
             await fake_redis.aclose()
 
     @pytest.mark.asyncio
+    async def test_f8_cas_set_jira_mission_state_returns_false_on_watch_error(self):
+        """F8: Concurrent write during WATCH raises WatchError; CAS returns False and preserves concurrent value."""
+        from src.state.blackboard import BlackboardState
+
+        fake_redis = fakeredis.aioredis.FakeRedis(decode_responses=True)
+        bb = BlackboardState(redis=fake_redis)
+        state_key = f"{bb.JIRA_MISSION_PREFIX}PROJ-306"
+        concurrent_state = {"phase": "event_created", "event_id": "evt-concurrent", "op_nonce": "n2"}
+        orig_pipeline = fake_redis.pipeline
+
+        def _racing_pipeline(*args, **kwargs):
+            pipe = orig_pipeline(*args, **kwargs)
+            orig_execute = pipe.execute
+
+            async def _execute_with_concurrent_write(*e_args, **e_kwargs):
+                await fake_redis.set(state_key, json.dumps(concurrent_state))
+                return await orig_execute(*e_args, **e_kwargs)
+
+            pipe.execute = _execute_with_concurrent_write
+            return pipe
+
+        try:
+            await bb.set_jira_mission_state(
+                "PROJ-306", {"phase": "stalled", "analysis": "old", "op_nonce": "n1"}, ttl_seconds=604800
+            )
+            with patch.object(fake_redis, "pipeline", side_effect=_racing_pipeline):
+                committed = await bb.cas_set_jira_mission_state(
+                    "PROJ-306", "n1", {"phase": "analyzed", "analysis": "retry", "op_nonce": "n3"}
+                )
+
+            assert committed is False
+            assert await bb.get_jira_mission_state("PROJ-306") == concurrent_state
+        finally:
+            await fake_redis.aclose()
+
+    @pytest.mark.asyncio
     @pytest.mark.parametrize("initial_phase", ["stalled", "event_created"])
     async def test_m3_planning_return_with_only_interruption_note_runs_fresh_analysis(
         self, step3_jira_head, fake_bb, initial_phase
@@ -1752,3 +1788,102 @@ class TestStep3TriStateReconcilerAndProbe:
         assert gl_tok not in state["analysis"]
         assert gh_tok not in state["analysis"]
         assert "Summary uses" in state["analysis"]
+
+    @pytest.mark.asyncio
+    async def test_poll_event_created_state_redacts_secrets_in_analysis(
+        self, step3_jira_head, fake_bb
+    ):
+        """Secret tokens in cached analysis are redacted when carried into event_created state."""
+        gl_tok = "glpat-CarryOverSecret1234567890"
+        gh_tok = "ghp_0987654321abcdefghijklmnopqrstuvwxyz1234"
+        issue = _make_issue(key="PROJ-401", status="To Do")
+        await fake_bb.set_jira_mission_state(
+            "PROJ-401",
+            {
+                "phase": "analyzed",
+                "analysis": f"Auth uses {gl_tok} and {gh_tok}.",
+                "last_comment_id": "c-401",
+            },
+        )
+
+        with (
+            patch.object(step3_jira_head, "poll_planning", new_callable=AsyncMock, return_value=[]),
+            patch.object(step3_jira_head, "poll_todo", new_callable=AsyncMock, return_value=[issue]),
+            patch.object(step3_jira_head, "poll_in_progress", new_callable=AsyncMock, return_value=[]),
+            patch.object(step3_jira_head, "check_flow_gate", new_callable=AsyncMock, return_value=True),
+            patch.object(step3_jira_head, "_run_brain_plan", new_callable=AsyncMock, return_value="plan: ok"),
+            patch.object(step3_jira_head, "create_jira_event", new_callable=AsyncMock, return_value="evt-401"),
+        ):
+            await step3_jira_head.poll_and_process()
+
+        state = await fake_bb.get_jira_mission_state("PROJ-401")
+        assert state is not None
+        assert state["phase"] == "event_created"
+        assert state["event_id"] == "evt-401"
+        assert gl_tok not in state["analysis"]
+        assert gh_tok not in state["analysis"]
+        assert "Auth uses" in state["analysis"]
+
+    @pytest.mark.asyncio
+    async def test_reanalyze_requested_hydrates_comment_tail_when_truncated(
+        self, step3_jira_head, fake_bb
+    ):
+        """reanalyze_requested triggers _hydrate_comment_tail when total > len(comments)."""
+        issue = _make_issue(key="PROJ-402", status="Planning")
+        issue["fields"]["comment"] = {
+            "total": 40,
+            "comments": [{"id": "1", "author": {"accountId": "u1"}, "body": "old"}],
+        }
+        await fake_bb.set_jira_mission_state(
+            "PROJ-402", {"phase": "reanalyze_requested", "op_nonce": "n-402"}
+        )
+
+        with (
+            patch.object(step3_jira_head, "poll_planning", new_callable=AsyncMock, return_value=[issue]),
+            patch.object(step3_jira_head, "poll_todo", new_callable=AsyncMock, return_value=[]),
+            patch.object(step3_jira_head, "poll_in_progress", new_callable=AsyncMock, return_value=[]),
+            patch.object(step3_jira_head, "_hydrate_comment_tail", new_callable=AsyncMock, return_value=True) as mock_hydrate,
+            patch.object(step3_jira_head, "_analyze_and_comment_guarded", new_callable=AsyncMock, return_value=("c-402", "Fresh analysis")),
+        ):
+            await step3_jira_head.poll_and_process()
+
+        mock_hydrate.assert_awaited_once_with(issue)
+
+    @pytest.mark.asyncio
+    async def test_analyze_and_comment_failure_records_cycle_error(self, step3_jira_head):
+        """analyze_and_comment exception calls _record_cycle_error and populates last_cycle_partial_error."""
+        issue = _make_issue(key="PROJ-403", status="Planning")
+        step3_jira_head._last_cycle_errors = []
+
+        with (
+            patch.object(step3_jira_head, "_resolve_system_prompt", new_callable=AsyncMock, return_value="prompt"),
+            patch.object(step3_jira_head, "_run_claude_analysis", new_callable=AsyncMock, side_effect=RuntimeError("claude timeout")),
+        ):
+            result = await step3_jira_head.analyze_and_comment(issue)
+
+        assert result is None
+        partial_err = step3_jira_head.last_cycle_partial_error
+        assert isinstance(partial_err, str) and partial_err.strip()
+        assert "PROJ-403" in partial_err
+
+    @pytest.mark.asyncio
+    async def test_reconcile_event_created_stores_event_status_closed_when_stalling(
+        self, step3_jira_head, fake_bb
+    ):
+        """Stalling from a closed event records event_status='closed' in stalled state."""
+        closed_evt = _make_stub_jira_event(status="closed", issue_key="PROJ-405", close_evidence="timeout")
+        fake_bb.events_by_id["evt-405"] = closed_evt
+        state = {"phase": "event_created", "event_id": "evt-405"}
+        await fake_bb.set_jira_mission_state("PROJ-405", state)
+
+        allow_retry, recovering_id = await step3_jira_head._reconcile_event_created(
+            "PROJ-405", state, allow_duplicate_retry=False
+        )
+
+        assert allow_retry is False
+        assert recovering_id is None
+        saved = await fake_bb.get_jira_mission_state("PROJ-405")
+        assert saved is not None
+        assert saved["phase"] == "stalled"
+        assert saved["close_reason"] == "timeout"
+        assert saved["event_status"] == "closed"

@@ -12,6 +12,7 @@ from __future__ import annotations
 import asyncio
 import base64
 from datetime import datetime, timezone
+import inspect
 import logging
 import os
 import uuid
@@ -48,6 +49,9 @@ logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/jira", tags=["jira"])
 
 _ACTIVE_EVENT_STATUSES = frozenset({"new", "active", "deferred", "waiting_approval"})
+_TERMINAL_JIRA_STATUSES = frozenset(
+    {"done", "closed", "resolved", "released", "cancelled", "canceled", "won't do"}
+)
 _LOOKUP_CONCURRENCY = 16
 _JIRA_TIMEOUT_S = 15
 _jira_last_action_ts: dict[tuple[str, str], float] = {}
@@ -497,6 +501,10 @@ async def _fetch_live_jira_issue(client: httpx.AsyncClient, base_url: str, heade
     )
     payload = _parse_json_or_502(resp, label="live issue check", key=key)
     body = payload if isinstance(payload, dict) else {}
+    raw_body_key = body.get("key")
+    if isinstance(raw_body_key, str) and raw_body_key.strip():
+        if normalize_jira_key(raw_body_key) != normalize_jira_key(key):
+            raise HTTPException(404, f"Jira issue {key} key mismatch")
     fields = body.get("fields") if isinstance(body.get("fields"), dict) else {}
     labels = fields.get("labels") if isinstance(fields.get("labels"), list) else []
     status_obj = fields.get("status")
@@ -625,8 +633,11 @@ async def _guard_and_check_state(
         if has_conflict:
             return state, None, _conflict_event_response(conflict_eid)
         if action == "retry":
+            norm_status = live_status.strip().lower()
+            if norm_status in _TERMINAL_JIRA_STATUSES:
+                return state, None, _invalid_status_response(live_status, "To Do, In Progress, or stalled")
             is_stalled = isinstance(state, dict) and state.get("phase") == "stalled"
-            if live_status.lower() not in ("to do", "in progress") and not is_stalled:
+            if norm_status not in ("to do", "in progress") and not is_stalled:
                 return state, None, _invalid_status_response(live_status, "To Do, In Progress, or stalled")
         check_and_record_debounce(_jira_last_action_ts, (action, key))
         reserved_ts = _jira_last_action_ts.get((action, key))
@@ -768,9 +779,9 @@ async def dismiss_mission(
             raise
     acquired, lock = await _acquire_hh_poll_lock(hh)
     try:
-        await blackboard.clear_jira_mission_state(key)
         if getattr(blackboard, "set_jira_mission_dismissed", None) is not None:
             await blackboard.set_jira_mission_dismissed(key, ttl_seconds=1800)
+        await blackboard.clear_jira_mission_state(key)
     finally:
         if acquired and lock is not None:
             lock.release()
@@ -835,11 +846,24 @@ async def retry_mission(
             }
             if "last_comment_id" in state:
                 clean_state["last_comment_id"] = state["last_comment_id"]
-            await blackboard.set_jira_mission_state(key, clean_state)
         else:
-            await blackboard.set_jira_mission_state(
-                key, {"op_nonce": op_nonce, "updated_at": _utc_now_iso()}
+            clean_state = {"op_nonce": op_nonce, "updated_at": _utc_now_iso()}
+        cas_fn = getattr(blackboard, "cas_set_jira_mission_state", None)
+        if inspect.iscoroutinefunction(cas_fn):
+            forbid_phases = () if expected_phase == "event_created" else ("event_created",)
+            committed = bool(
+                await cas_fn(
+                    key,
+                    expected_nonce,
+                    clean_state,
+                    forbid_phases=forbid_phases,
+                )
             )
+            if not committed:
+                logger.warning("Skipping retry Redis commit for %s: CAS rejected concurrent update", key)
+                return JSONResponse(status_code=409, content={"detail": "mission_state_changed"})
+        else:
+            await blackboard.set_jira_mission_state(key, clean_state)
         if getattr(blackboard, "clear_jira_mission_dismissed", None) is not None:
             await blackboard.clear_jira_mission_dismissed(key)
     finally:

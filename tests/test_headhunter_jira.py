@@ -3615,3 +3615,28 @@ class TestStep2HeadhunterJiraContract:
         for org_term in ("kubevirt", "playwright", "virtualmachinesstepdriver", "virtctlclient", "openshift console plugin", "acm"):
             assert org_term not in prompt_lower, f"Org-specific term '{org_term}' still in BUSINESS_ANALYST_SYSTEM_PROMPT"
 
+    def test_parse_plan_targets_reads_service_and_repository_fallbacks_and_validates(self):
+        """_parse_plan_targets falls back to service/repository keys and validates repository URLs."""
+        from src.agents.headhunter_jira import _parse_plan_targets
+
+        svc, repo = _parse_plan_targets(
+            "service: billing-api\nrepository: https://gitlab.example.com/org/billing-api\n"
+        )
+        assert svc == "billing-api"
+        assert repo == "https://gitlab.example.com/org/billing-api"
+
+        svc_pref, repo_pref = _parse_plan_targets(
+            "target_service: primary-svc\nservice: fallback-svc\n"
+            "target_repo: https://gitlab.example.com/org/primary\n"
+            "repository: https://gitlab.example.com/org/fallback\n"
+        )
+        assert svc_pref == "primary-svc"
+        assert repo_pref == "https://gitlab.example.com/org/primary"
+
+        for bad_repo in ("javascript:alert(1)", "http://insecure.example/org/repo", "../escape"):
+            bad_svc, validated_repo = _parse_plan_targets(
+                f"service: valid-svc\nrepository: '{bad_repo}'\n"
+            )
+            assert bad_svc == "valid-svc"
+            assert validated_repo is None
+

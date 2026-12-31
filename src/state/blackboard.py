@@ -5617,7 +5617,7 @@ return 1
                 result[key] = None
         return result
 
-    async def set_jira_mission_dismissed(self, issue_key: str, ttl_seconds: int = 300) -> None:
+    async def set_jira_mission_dismissed(self, issue_key: str, ttl_seconds: int = 1800) -> None:
         """Set a short-lived dismissed tombstone for a Jira issue."""
         if not is_valid_jira_key(issue_key):
             raise ValueError("Invalid Jira issue key format")

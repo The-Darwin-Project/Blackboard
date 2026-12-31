@@ -199,7 +199,7 @@ Helm block: `headhunter.github.enabled`, `headhunter.github.repos`, `headhunter.
 - **Jira-only startup:** `should_start_headhunter()` returns `(should_start, gitlab_enabled, active_platforms)`. Headhunter starts whenever at least one of GitLab, GitHub, or Jira is validly configured (e.g., Jira alone without GitLab/GitHub logs `"Headhunter started (Jira)"`).
 - **Global WIP cap:** `To Do` event creation uses `MAX_ACTIVE_EVENTS` (`app.maxActiveEvents`, default `20`); `Planning` analysis, snapshot updates, and `stalled` TTL refreshes continue when WIP is full. There is no `jira.maxActive` setting.
 - **TLS verification:** Headhunter, Jira Missions, and integration Jira HTTP paths (`src/agents/headhunter_jira.py`, `src/routes/jira.py`, `src/agents/handlers_integration.py`) verify TLS via `resolve_ca_bundle()` with `follow_redirects=False`; `verify=False` is forbidden and raises `ValueError` if `GITLAB_SSL_VERIFY` disables verification. Custom `GITLAB_SSL_VERIFY` CA bundles must include public CA roots for Jira Cloud.
-- **Rollback Note:** Downgrading below this release requires clearing `darwin:headhunter:jira:*` keys in Redis because pre-release code does not recognize `phase="stalled"`.
+- **Rollback Note:** **Do NOT delete `darwin:headhunter:jira:*` keys before downgrading** (deleting them drops `event_created` holds and dismissal tombstones, causing duplicate comments/events on downgrade). Before rolling back, move any `stalled` Jira issues out of `To Do` or remove the mission label so pre-upgrade code does not re-spawn duplicate autonomous execution events.
 
 Helm block: `jira.enabled`, `jira.existingSecret` (keys: `email`, `api-token`, `bot-account-id`), `jira.url`, `jira.label`, `jira.model`, `jira.skills`.
 
