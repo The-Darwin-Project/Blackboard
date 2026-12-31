@@ -1,7 +1,7 @@
 // BlackBoard/ui/src/components/admin/AdminPage.tsx
 // @ai-rules:
 // 1. [Constraint]: <= 100L; root uses h-full overflow-y-auto inside Layout's overflow-hidden Outlet.
-// 2. [Pattern]: 5-tab IAM console using shared WAI-ARIA Tabs synced to ?tab= search param.
+// 2. [Pattern]: 6-tab IAM console (Inbox, Teams, Bindings, Users, Health, ArgoCD) using shared WAI-ARIA Tabs synced to ?tab= search param.
 import { useSearchParams } from 'react-router-dom';
 import { Shield } from 'lucide-react';
 import { useIamMe, useInboxCount } from '../../hooks/useIam';
@@ -12,9 +12,10 @@ import AdminTeamsTab from './AdminTeamsTab';
 import AdminBindingsTab from './AdminBindingsTab';
 import AdminUsersTab from './AdminUsersTab';
 import AdminHealthTab from './AdminHealthTab';
+import AdminArgoCDTab from './AdminArgoCDTab';
 
-type AdminTab = 'inbox' | 'teams' | 'bindings' | 'users' | 'health';
-const VALID_TABS = new Set<AdminTab>(['inbox', 'teams', 'bindings', 'users', 'health']);
+type AdminTab = 'inbox' | 'teams' | 'bindings' | 'users' | 'health' | 'argocd';
+const VALID_TABS = new Set<AdminTab>(['inbox', 'teams', 'bindings', 'users', 'health', 'argocd']);
 
 export default function AdminPage() {
   const [searchParams, setSearchParams] = useSearchParams();
@@ -25,6 +26,7 @@ export default function AdminPage() {
   const canPollInbox = iamEnabled && Boolean(me?.is_platform_admin || (me?.managed_team_slugs?.length ?? 0) > 0);
   const { data: inboxCount } = useInboxCount(canPollInbox);
   const isPlatformAdmin = Boolean(me?.is_platform_admin);
+  const canManageArgoCD = !isLoading && Boolean(me) && (isPlatformAdmin || (Boolean(me?.iam_degraded) && Boolean(me?.break_glass_eligible)));
 
   const tabs: ReadonlyArray<TabItem<AdminTab>> = [
     { id: 'inbox', label: 'Inbox', badge: inboxCount?.count },
@@ -32,6 +34,7 @@ export default function AdminPage() {
     { id: 'bindings', label: 'Bindings' },
     { id: 'users', label: 'Users' },
     { id: 'health', label: 'Health' },
+    { id: 'argocd', label: 'ArgoCD' },
   ];
 
   const onTabChange = (next: AdminTab) => {
@@ -74,6 +77,7 @@ export default function AdminPage() {
           {tab === 'bindings' && <AdminBindingsTab isPlatformAdmin={isPlatformAdmin} enabled={iamEnabled} />}
           {tab === 'users' && <AdminUsersTab isPlatformAdmin={isPlatformAdmin} currentEmail={me?.email ?? null} enabled={iamEnabled} />}
           {tab === 'health' && <AdminHealthTab isPlatformAdmin={isPlatformAdmin} />}
+          {tab === 'argocd' && <AdminArgoCDTab canManage={canManageArgoCD} />}
         </TabPanel>
       </Tabs>
     </div>

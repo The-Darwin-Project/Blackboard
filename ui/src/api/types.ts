@@ -77,6 +77,7 @@ export interface Service {
   health_status?: string | null;
   sync_status?: string | null;
   argocd_app?: string | null;
+  argocd_instance?: string | null;
   last_operations?: ArgoCDOperation[] | null;
   source_repo_url?: string | null;
   gitops_repo?: string | null;
@@ -115,6 +116,7 @@ export interface GraphNode {
     sync_status?: string | null;
     namespace?: string | null;
     argocd_app?: string | null;
+    argocd_instance?: string | null;
     last_seen: number;
     source_repo_url?: string | null;
     gitops_repo?: string;
@@ -160,6 +162,7 @@ export interface AppNode {
   sync_status: string;
   namespace: string;
   argocd_app: string;
+  argocd_instance?: string | null;
   last_seen?: number | null;
 }
 
@@ -757,8 +760,66 @@ export type ResourceType =
   | 'github_repo'
   | 'kargo_project'
   | 'argocd_app'
+  | 'argocd_instance'
   | 'ci_job'
   | 'jira_project';
+
+export type ArgoCDRuntimeState = 'connected' | 'degraded' | 'starting' | 'stopped';
+
+export interface ArgoCDInstanceRuntime {
+  status: ArgoCDRuntimeState | string;
+  last_sync_ts: number | null;
+  app_count: number;
+  service_count: number;
+  last_error: string | null;
+}
+
+export interface ArgoCDInstance {
+  slug: string;
+  display_name: string;
+  server_url: string;
+  secret_name: string;
+  insecure_tls: boolean;
+  access_mode: 'readonly' | 'readwrite';
+  enabled: boolean;
+  alerting_enabled: boolean;
+  app_namespace_filter: string;
+  created_at?: string | null;
+  updated_at?: string | null;
+  runtime: ArgoCDInstanceRuntime;
+}
+
+export interface ArgoCDInstanceCreateInput {
+  slug: string;
+  display_name?: string;
+  server_url?: string;
+  secret_name: string;
+  insecure_tls?: boolean;
+  access_mode?: 'readonly' | 'readwrite';
+  enabled?: boolean;
+  alerting_enabled?: boolean;
+  app_namespace_filter?: string;
+}
+
+export interface ArgoCDInstanceUpdateInput {
+  display_name?: string;
+  server_url?: string;
+  secret_name?: string;
+  insecure_tls?: boolean;
+  access_mode?: 'readonly' | 'readwrite';
+  enabled?: boolean;
+  alerting_enabled?: boolean;
+  app_namespace_filter?: string;
+}
+
+export interface ArgoCDTestResult {
+  ok: boolean;
+  latency_ms: number;
+  server_version: string | null;
+  app_count: number;
+  auth_mode: string | null;
+  error: string | null;
+}
 
 export interface TeamMembershipClaim {
   team_slug: string;

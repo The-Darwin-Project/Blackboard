@@ -100,8 +100,13 @@ def _cache_gen() -> tuple[int, int]:
     return fn() if callable(fn) else (0, 0)
 
 
-def _split_bindings(bindings: dict[tuple[str, str], str]) -> tuple[dict[str, str], dict[str, str], dict[str, str]]:
-    return {k: v for (rt, k), v in bindings.items() if rt == "argocd_app"}, {k: v for (rt, k), v in bindings.items() if rt == "kargo_project"}, {k: v for (rt, k), v in bindings.items() if rt == "service"}
+def _split_bindings(bindings: dict[tuple[str, str], str]) -> tuple[dict[str, str], dict[str, str], dict[str, str], dict[str, str]]:
+    return (
+        {k: v for (rt, k), v in bindings.items() if rt == "argocd_app"},
+        {k: v for (rt, k), v in bindings.items() if rt == "kargo_project"},
+        {k: v for (rt, k), v in bindings.items() if rt == "service"},
+        {k: v for (rt, k), v in bindings.items() if rt == "argocd_instance"},
+    )
 
 
 class DashboardWSAdapter:
@@ -126,7 +131,7 @@ class DashboardWSAdapter:
         self._sessions: dict[WebSocket, WSClientSession] = {}; self._session_meta: dict[WebSocket, dict[str, Any]] = {}
         self._hydrating_eids: set[str] = set(); self._refreshing_ws: set[WebSocket] = set()
         self._reverify_cooldowns: dict[WebSocket, float] = {}
-        self._argocd_app_teams: dict[str, str] = {}; self._kargo_project_teams: dict[str, str] = {}; self._service_teams: dict[str, str] = {}
+        self._argocd_app_teams: dict[str, str] = {}; self._kargo_project_teams: dict[str, str] = {}; self._service_teams: dict[str, str] = {}; self._argocd_instance_teams: dict[str, str] = {}
         reg = getattr(blackboard, "register_stamp_listener", None)
         if callable(reg) and not inspect.iscoroutinefunction(reg): reg(self._stamp_cache.put_from_event)
     def _on_bg_task_done(self, task: asyncio.Task[Any]) -> None:
@@ -199,18 +204,18 @@ class DashboardWSAdapter:
         scope = raw_scope if raw_scope in ("private", "team", "global") else None
         raw_team = (q.get("team_id") or "").strip() or None
         return scope, (raw_team if scope == "team" and raw_team else None)
-    def _current_binding_maps(self) -> tuple[dict[str, str] | None, dict[str, str] | None, dict[str, str] | None]:
+    def _current_binding_maps(self) -> tuple[dict[str, str] | None, dict[str, str] | None, dict[str, str] | None, dict[str, str] | None]:
         snap = getattr(_binding_resolver, "_CACHE", None)
         if snap is not None: return _split_bindings(snap.bindings)
         get_cached = getattr(_binding_resolver, "get_cached_bindings", None)
         if callable(get_cached) and (cached := get_cached()): return _split_bindings(cached)
-        if self._argocd_app_teams or self._kargo_project_teams or self._service_teams: return self._argocd_app_teams, self._kargo_project_teams, self._service_teams
-        return None, None, None
+        if self._argocd_app_teams or self._kargo_project_teams or self._service_teams or self._argocd_instance_teams: return self._argocd_app_teams, self._kargo_project_teams, self._service_teams, self._argocd_instance_teams
+        return None, None, None, None
     async def _refresh_kargo_bindings(self, session: WSClientSession | None = None) -> tuple[dict[str, str] | None, dict[str, str] | None]:
         if not (is_iam_enabled() and self._auth_enabled): return {}, {}
         snap = await _binding_resolver._load_snapshot()
-        if snap is not None: self._argocd_app_teams, self._kargo_project_teams, self._service_teams = _split_bindings(snap.bindings)
-        elif not (self._argocd_app_teams or self._kargo_project_teams or self._service_teams): return None, None
+        if snap is not None: self._argocd_app_teams, self._kargo_project_teams, self._service_teams, self._argocd_instance_teams = _split_bindings(snap.bindings)
+        elif not (self._argocd_app_teams or self._kargo_project_teams or self._service_teams or self._argocd_instance_teams): return None, None
         kargo_teams, svc_teams = self._kargo_project_teams, self._service_teams
         if session is not None:
             p, is_pa = session.principal, getattr(session.principal, "is_platform_admin", False) is True
@@ -275,7 +280,7 @@ class DashboardWSAdapter:
                 self._spawn_bg(self._reverify_recovered_clients(due))
         iam_active, msg_type = bool(is_iam_enabled() and self._auth_enabled), message.get("type")
         is_bound_frame = msg_type in ("kargo_stages_update", "argocd_health_update")
-        argocd_teams, kargo_teams, svc_teams = self._current_binding_maps() if (iam_active and is_bound_frame) else (None, None, None)
+        argocd_teams, kargo_teams, svc_teams, argocd_inst_teams = self._current_binding_maps() if (iam_active and is_bound_frame) else (None, None, None, None)
         if iam_active and not is_bound_frame:
             eid = extract_event_id_from_frame(message)
             if eid and not eid.startswith("nw-sweep-") and self._stamp_cache.get(eid) is None and eid not in self._hydrating_eids and len(self._hydrating_eids) < 64:
@@ -296,7 +301,7 @@ class DashboardWSAdapter:
                 if session is None: continue
                 if (meta := self._session_meta.get(client)) is not None and client not in self._refreshing_ws and (cur_gen != meta["gen"] or (now_mono - meta["resolved_at"]) >= 60.0):
                     self._refreshing_ws.add(client); self._spawn_bg(self._refresh_session(client))
-                if (filtered := filter_ws_frame_for_client(session, message, self._stamp_cache, iam_enabled=True, kargo_project_teams=kargo_teams, service_teams=svc_teams, argocd_app_teams=argocd_teams)) is None: continue
+                if (filtered := filter_ws_frame_for_client(session, message, self._stamp_cache, iam_enabled=True, kargo_project_teams=kargo_teams, service_teams=svc_teams, argocd_app_teams=argocd_teams, argocd_instance_teams=argocd_inst_teams)) is None: continue
                 if filtered is message:
                     if default_json is None: default_json = json.dumps(message)
                     payload_json = default_json

@@ -1638,7 +1638,10 @@ async def update_knowledge(knowledge_id: str, req: KnowledgeUpdateRequest, _user
 
 def _aligner_candidates(row: dict) -> list[tuple[str, str]]:
     cands: list[tuple[str, str]] = [("argocd_app", a)] if (a := str(row.get("argocd_app") or "").strip()) else []
-    if t := str(row.get("target") or "").strip(): cands.extend([("argocd_app", t), ("service", t)])
+    is_sync = str(row.get("key") or "").endswith("|sync") or row.get("subject_type") == "system"
+    if t := str(row.get("target") or "").strip():
+        if not cands and is_sync: cands.append(("argocd_app", t))
+        cands.append(("service", t))
     return cands
 
 

@@ -290,9 +290,10 @@ class TestT10T11WsZeroIOIsolationAndF1Recovery:
             assert filter_ws_frame_for_client(sess_a, {"type": "cortex_session_report", "report": "x"}, cache) is None
             res_argo = filter_ws_frame_for_client(sess_a, {"type": "argocd_health_update", "applications": [{"argocd_app": "alpha-app"}, {"argocd_app": "beta-app"}]}, cache, argocd_app_teams={"alpha-app": "alpha", "beta-app": "beta"})
             assert res_argo is not None and res_argo["applications"] == [{"argocd_app": "alpha-app"}]
-            monkeypatch.setattr(binding_resolver, "_CACHE", None); am, km, sm = DashboardWSAdapter(brain=_mock_brain(), blackboard=drv.bb, auth_enabled=True)._current_binding_maps()  # M2 cold cache + unknown eventless
+            monkeypatch.setattr(binding_resolver, "_CACHE", None); am, km, sm, im = DashboardWSAdapter(brain=_mock_brain(), blackboard=drv.bb, auth_enabled=True)._current_binding_maps()  # M2 cold cache + unknown eventless
             assert filter_ws_frame_for_client(sess_a, {"type": "kargo_stages_update", "stages": [{"project": "proj-alpha"}]}, cache, kargo_project_teams=km, service_teams=sm) == {"type": "kargo_stages_update", "stages": []}
-            assert filter_ws_frame_for_client(sess_a, {"type": "argocd_health_update", "applications": [{"argocd_app": "alpha-app"}]}, cache, argocd_app_teams=am, service_teams=sm) == {"type": "argocd_health_update", "applications": []}
+            assert filter_ws_frame_for_client(sess_a, {"type": "argocd_health_update", "applications": [{"argocd_app": "alpha-app"}]}, cache, argocd_app_teams=am, service_teams=sm, argocd_instance_teams=im) == {"type": "argocd_health_update", "applications": []}
+            assert filter_ws_frame_for_client(sess_a, {"type": "argocd_health_update", "applications": [{"argocd_app": "cnv-eng-gitops/app-1"}, {"argocd_app": "other-gitops/app-2"}]}, cache, argocd_app_teams=None, service_teams=None, argocd_instance_teams={"cnv-eng-gitops": "alpha", "other-gitops": "beta"}) == {"type": "argocd_health_update", "applications": [{"argocd_app": "cnv-eng-gitops/app-1"}]}  # F-6 instance-only
             assert filter_ws_frame_for_client(sess_a, {"type": "unknown_free_text", "text": "x"}, cache) is None and filter_ws_frame_for_client(sess_a, {"type": "cortex_status", "status": "ok"}, cache) == {"type": "cortex_status", "status": "ok"}
 
     @pytest.mark.asyncio

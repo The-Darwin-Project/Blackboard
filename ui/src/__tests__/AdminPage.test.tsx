@@ -1,6 +1,6 @@
 // BlackBoard/ui/src/__tests__/AdminPage.test.tsx
 // @ai-rules:
-// 1. [Constraint]: Typed React Testing Library + QueryClient specs for the 5-tab IAM Admin Console.
+// 1. [Constraint]: Typed React Testing Library + QueryClient specs for the 6-tab IAM Admin Console.
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { render, screen, fireEvent, waitFor, cleanup, within } from '@testing-library/react';
 import { createElement, type ReactNode } from 'react';
@@ -102,13 +102,13 @@ describe('ui/src/api/iam.ts wire client (T-16)', () => {
   });
 });
 
-describe('AdminPage 5-tab console and IdP >=member guard (T-16)', () => {
+describe('AdminPage 6-tab console and IdP >=member guard (T-16)', () => {
   afterEach(() => {
     cleanup();
     vi.unstubAllGlobals();
   });
 
-  it('renders 5 tabs (Inbox, Teams, Bindings, Users, Health) and disables Remove/viewer on source=idp rows', async () => {
+  it('renders 6 tabs (Inbox, Teams, Bindings, Users, Health, ArgoCD) and disables Remove/viewer on source=idp rows', async () => {
     vi.stubGlobal('fetch', vi.fn(async (url: string) => {
       if (url.startsWith('/api/iam/me')) {
         return jsonResp({
@@ -137,6 +137,7 @@ describe('AdminPage 5-tab console and IdP >=member guard (T-16)', () => {
       if (url.startsWith('/api/iam/users')) return jsonResp([]);
       if (url.startsWith('/api/iam/health')) return jsonResp({ healthy: true, pool: { healthy: true }, redis: { healthy: true } });
       if (url.startsWith('/api/iam/audit')) return jsonResp([]);
+      if (url.startsWith('/api/admin/argocd-instances')) return jsonResp([]);
       return jsonResp({});
     }));
 
@@ -144,7 +145,7 @@ describe('AdminPage 5-tab console and IdP >=member guard (T-16)', () => {
     render(createElement(AdminPage), { wrapper: makeQcWrapper() });
 
     await waitFor(() => {
-      for (const tab of ['Inbox', 'Teams', 'Bindings', 'Users', 'Health']) {
+      for (const tab of ['Inbox', 'Teams', 'Bindings', 'Users', 'Health', 'ArgoCD']) {
         expect(screen.getByRole('tab', { name: new RegExp(tab, 'i') })).toBeTruthy();
       }
     });

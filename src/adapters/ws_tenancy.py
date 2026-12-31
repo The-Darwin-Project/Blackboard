@@ -8,7 +8,7 @@ from collections import OrderedDict
 from dataclasses import dataclass
 from typing import Any, Mapping
 from src.iam.authz_tenancy import TenantStamp, can_view_tenant_item, infer_tenant_stamp, matches_active_scope_filter
-from src.iam.binding_resolver import normalize_resource_key
+from src.iam.binding_match import match_argocd_health_team, normalize_resource_key
 _GLOBAL_STAMP = TenantStamp("global", None, "global", None)
 _PUBLIC_EVENTLESS_WS_TYPES = frozenset({"cortex_status", "cortex_heartbeat", "skills_reloaded", "pong"})
 @dataclass
@@ -57,27 +57,26 @@ def _filter_kargo_stages(session: WSClientSession, message: dict, kargo_project_
             bound = (proj and proj in session.bound_kargo_projects) or (svc and svc in session.bound_kargo_projects)
             if is_pa or (bound and session.active_scope != "global"): filtered.append(stage)
     return {"type": "kargo_stages_update", "stages": filtered}
-def _filter_argocd_health(session: WSClientSession, message: dict, argocd_app_teams: Mapping[str, str] | None, *, service_teams: Mapping[str, str] | None = None) -> dict:
+def _filter_argocd_health(session: WSClientSession, message: dict, argocd_app_teams: Mapping[str, str] | None, *, service_teams: Mapping[str, str] | None = None, argocd_instance_teams: Mapping[str, str] | None = None) -> dict:
     apps = message.get("applications")
     if not isinstance(apps, list): return message
     is_pa = getattr(session.principal, "is_platform_admin", False) is True
     if is_pa and session.active_scope in (None, "global"): return {"type": "argocd_health_update", "applications": list(apps)}
     if session.active_scope == "private": return {"type": "argocd_health_update", "applications": []}
-    if argocd_app_teams is None and service_teams is None: return {"type": "argocd_health_update", "applications": (list(apps) if is_pa else [])}
-    a_map, s_map, filtered = argocd_app_teams or {}, service_teams or {}, []
+    if argocd_app_teams is None and service_teams is None and argocd_instance_teams is None: return {"type": "argocd_health_update", "applications": (list(apps) if is_pa else [])}
+    a_map, s_map, i_map, filtered = argocd_app_teams or {}, service_teams or {}, argocd_instance_teams or {}, []
     for app in apps:
         if not isinstance(app, dict): continue
-        ak, sk = normalize_resource_key("argocd_app", str(app.get("argocd_app") or app.get("name") or "")), normalize_resource_key("service", str(app.get("service") or ""))
-        team = a_map.get(ak) or (a_map.get(ak.rsplit("/", 1)[-1]) if "/" in ak else None) or s_map.get(sk)
+        team = match_argocd_health_team(str(app.get("argocd_app") or app.get("name") or ""), str(app.get("service") or ""), app_teams=a_map, service_teams=s_map, instance_teams=i_map)
         stamp = TenantStamp("team", team, f"team:{team}", None) if team else _GLOBAL_STAMP
         if matches_active_scope_filter(session.principal, stamp, scope=session.active_scope, team_id=session.active_team): filtered.append(app)
     return {"type": "argocd_health_update", "applications": filtered}
-def filter_ws_frame_for_client(session: WSClientSession, message: dict, stamp_cache: BoundedEventStampCache, *, iam_enabled: bool = True, kargo_project_teams: Mapping[str, str] | None = None, service_teams: Mapping[str, str] | None = None, argocd_app_teams: Mapping[str, str] | None = None) -> dict | None:
+def filter_ws_frame_for_client(session: WSClientSession, message: dict, stamp_cache: BoundedEventStampCache, *, iam_enabled: bool = True, kargo_project_teams: Mapping[str, str] | None = None, service_teams: Mapping[str, str] | None = None, argocd_app_teams: Mapping[str, str] | None = None, argocd_instance_teams: Mapping[str, str] | None = None) -> dict | None:
     """Filter outbound WS broadcast frame in O(1) without I/O or input mutation."""
     if not iam_enabled: return message
     msg_type = message.get("type")
     if msg_type == "kargo_stages_update": return _filter_kargo_stages(session, message, kargo_project_teams, service_teams=service_teams)
-    if msg_type == "argocd_health_update": return _filter_argocd_health(session, message, argocd_app_teams, service_teams=service_teams)
+    if msg_type == "argocd_health_update": return _filter_argocd_health(session, message, argocd_app_teams, service_teams=service_teams, argocd_instance_teams=argocd_instance_teams)
     eid = extract_event_id_from_frame(message)
     is_pa_global = getattr(session.principal, "is_platform_admin", False) is True and session.active_scope in (None, "global")
     if eid is None: return message if (msg_type in _PUBLIC_EVENTLESS_WS_TYPES or is_pa_global) else None
