@@ -9,7 +9,7 @@
 - Token cost: 0 input · 0 output
 
 ## Graph Freshness
-- Built from commit: `5c61db85`
+- Built from commit: `8bcd9e2a`
 - Run `git rev-parse HEAD` and compare to check if the graph is stale.
 - Run `graphify update .` after code changes (no API cost).
 
@@ -891,7 +891,7 @@ Nodes (3): parseHttpUrl(), safeHttpUrl(), safeOpen()
 _Questions this graph is uniquely positioned to answer:_
 
 - **Why does `BlackboardState` connect `BlackboardState` to `tenant_http_helpers.py`, `queue.py`, `Brain`, `brain.py`, `os`, `auth.py`, `typing`, `main.py`, `live_api_adapter.py`, `SlackChannel`, `EventDocument`, `nightwatcher.py`, `blackboard.py`, `TopologyRepository`, `infer_tenant_stamp`, `slack.py`, `dashboard_ws.py`, `math`, `DashboardWSAdapter`, `KargoObserver`, `handlers_state.py`, `agent_ws_handler.py`, `ConversationTurn`, `jira.py`, `Any`, `is_tenancy_enforced`, `LiveAPIAdapter`, `._write_event_in_pipe`, `_filter_journal_entries_for_caller`, `flow.py`, `archive_models.py`, `BrainSkillLoader`, `tool_router.py`, `ArchiveAlertEvaluator`, `ColdLookupResult`, `ArchiveQueueConsumer`, `generate_observations_report`, `PulseBatch`, `ZsetKeysetCursor`, `.transition_escalation_to_suppression`, `create_schedule`, `HeadhunterJira`, `ArchitectureEvent`, `._validate_gitlab_ids`, `ScheduleRepository`, `event_namer.py`, `ArchiveReportWriter`, `ConversationMessage`, `._update_event_vcs_context`, `update_notebook_note`, `._restage_pending_signal`, `._stage_pending_signal`, `._count_pending`, `._downsample_snapshots`, `.is_github_pr_feedback_seen`, `delete_notebook_note`, `.cleanup_stale_services`, `._commit_pending_signal`, `._drain_pending`, `.drain_notes`, `.get_edge_metadata`, `.add_edge`, `.commit_inflight`, `.count_user_schedules`, `.create_conversation`, `.get_closed_event_ids`, `.get_github_pr_feedback_cursor`, `.get_github_pr_feedback_rounds`, `.get_or_set_github_review_response_watermark`, `.get_proposals`, `.has_staged_escalation`, `.increment_digest_retries`, `.is_feedback_note_sent`, `.is_wakeup_note_seen`, `.list_shift_reports`, `.mark_feedback_sent`, `.mark_github_pr_feedback_cap_notified`, `.persist_flow_snapshot`, `.persist_shift_report`, `.refresh_inflight_ttl`, `.register_service_ips`, `.requeue_schedule`, `.set_escalation_flag`, `.set_event_anchor_nx`, `.set_jenkins_last_outage_fingerprint`, `.update_service_argocd_status`, `.update_service_discovery`?**
-  _High betweenness centrality (0.123) - this node is a cross-community bridge._
+  _High betweenness centrality (0.122) - this node is a cross-community bridge._
 - **Are the 104 inferred relationships involving `BlackboardState` (e.g. with `DashboardWSAdapter` and `LiveAPIAdapter`) actually correct?**
   _`BlackboardState` has 104 INFERRED edges - model-reasoned connections that need verification._
 - **Should `tenant_http_helpers.py` be split into smaller, more focused modules?**
@@ -903,4 +903,4 @@ _Questions this graph is uniquely positioned to answer:_
 - **Should `queue.py` be split into smaller, more focused modules?**
   _Cohesion score 0.02735587130491589 - nodes in this community are weakly interconnected._
 - **Why does `ConversationTurn` connect `ConversationTurn` to `queue.py`, `Brain`, `brain.py`, `os`, `BlackboardState`, `GitHubPlatform`, `auth.py`, `GitLabPlatform`, `live_api_adapter.py`, `SlackChannel`, `BrainLifecyclePort`, `EventDocument`, `EventRepository`, `blackboard.py`, `handlers_planning.py`, `handlers_integration.py`, `._process_with_llm`, `ToolContext`, `slack.py`, `dashboard_ws.py`, `DashboardWSAdapter`, `Any`, `reconcile.py`, `handlers_state.py`, `Any`, `formatter.py`, `approval_decision.py`, `is_tenancy_enforced`, `LiveAPIAdapter`, `_compute_processed_up_to`, `._write_event_in_pipe`, `Aligner`, `._cleanup_stale_events`, `tool_router.py`, `approval_blocks.py`?**
-  _High betweenness centrality (0.051) - this node is a cross-community bridge._
+  _High betweenness centrality (0.050) - this node is a cross-community bridge._
