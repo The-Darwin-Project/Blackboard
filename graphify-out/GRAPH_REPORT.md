@@ -9,7 +9,7 @@
 - Token cost: 0 input · 0 output
 
 ## Graph Freshness
-- Built from commit: `e656b3df`
+- Built from commit: `a2c46d02`
 - Run `git rev-parse HEAD` and compare to check if the graph is stale.
 - Run `graphify update .` after code changes (no API cost).
 
@@ -910,7 +910,7 @@ Nodes (3): parseHttpUrl(), safeHttpUrl(), safeOpen()
 _Questions this graph is uniquely positioned to answer:_
 
 - **Why does `BlackboardState` connect `BlackboardState` to `PrincipalContext`, `Brain`, `tool_router.py`, `re`, `typing`, `queue.py`, `state/ports.py`, `src/models.py`, `is_tenancy_enforced`, `auth.py`, `brain.py`, `main.py`, `jira.py`, `nightwatcher.py`, `blackboard.py`, `create_schedule`, `EventEvidence`, `ScheduleRepository`, `LiveAPIAdapter`, `DashboardWSAdapter`, `spawn_event_namer_task`, `agent_ws_handler.py`, `KargoObserver`, `observations_reporter.py`, `BrainSkillLoader`, `attachments.py`, `live_api_adapter.py`, `.append_and_broadcast`, `ArchiveItemProcessor`, `ArchiveReportWriter`, `MemoryRelief`, `HeadhunterJira`, `.poll_and_process`, `update_notebook_note`, `ConversationTurn`, `build`, `PulseBatch`, `ArchiveBackfillSweeper`, `observations_mgmt.py`, `._downsample_snapshots`, `delete_notebook_note`?**
-  _High betweenness centrality (0.133) - this node is a cross-community bridge._
+  _High betweenness centrality (0.132) - this node is a cross-community bridge._
 - **Are the 107 inferred relationships involving `BlackboardState` (e.g. with `DashboardWSAdapter` and `LiveAPIAdapter`) actually correct?**
   _`BlackboardState` has 107 INFERRED edges - model-reasoned connections that need verification._
 - **Should `BlackboardState` be split into smaller, more focused modules?**
