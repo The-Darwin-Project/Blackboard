@@ -74,7 +74,7 @@ POST /queue/headhunter/items/{action} # Operator-gated item action (promote -> 2
 
 * `GET /queue/headhunter/pending` reads exclusively from Redis (`darwin:headhunter:snapshot:{platform}` plus active/`waiting_approval` Blackboard Headhunter events) with zero live VCS HTTP calls per UI poll, preserving `list[dict]` rows with additive `check_status`, `pipeline_status`, `queue_position`, and `status` fields.
 * `GET /queue/headhunter/status` returns `{platforms: {gitlab: {...}, github: {...}}}` with per-platform `enabled`, `pending_count`, `queued_count`, `last_poll_at`, PII-redacted `partial_error` (`<= 200` chars), and `breaker: {state, consecutive_failures, next_retry_at, last_error}`.
-* Operator endpoints (`POST /queue/headhunter/poll`, `POST /queue/headhunter/breaker/{platform}/reset`, `POST /queue/headhunter/items/{promote,dismiss,requeue}`) require RBAC authorization (`is_platform_admin` or bound team `maintainer` under active IAM; `OBS_ADMIN_GROUPS` ∪ `APPROVER_GROUPS` when IAM is off or degraded `iam_degraded=true`, fail-closed `401`/`403`) and acquire `hh._poll_lock` with a 5s timeout (all three return `409 Conflict` with `Retry-After: 5` if busy; `/items/{action}` also returns `409` on concurrent Redis `WatchError`).
+* Operator endpoints (`POST /queue/headhunter/poll`, `POST /queue/headhunter/breaker/{platform}/reset`, `POST /queue/headhunter/items/{promote,dismiss,requeue}`) require RBAC authorization (`is_platform_admin` or bound team `maintainer` under active IAM; `OBS_ADMIN_GROUPS` ∪ `APPROVER_GROUPS` when IAM is disabled; `OBS_ADMIN_GROUPS`-only break-glass when IAM is degraded `iam_degraded=true` — `APPROVER_GROUPS` receives `503 iam_unavailable`; fail-closed `401`/`403`) and acquire `hh._poll_lock` with a 5s timeout (all three return `409 Conflict` with `Retry-After: 5` if busy; `/items/{action}` also returns `409` on concurrent Redis `WatchError`).
 * **Debounce & Error Semantics:** `/poll` uses a **global** 10s debounce; `/breaker/{platform}/reset` uses a **per-platform** 10s cooldown; `/items/{action}` uses a **per-`(action, platform, item_number)`** 10s cooldown. Common errors: `404` (item missing from active snapshot on `/items/{action}`), `409` (`_poll_lock` busy with `Retry-After: 5` on `/poll`, `/breaker/{platform}/reset`, and `/items/{action}`, or concurrent queue mutation on `/items/{action}`), `422` (invalid `platform`/`action` or request payload), `502` (upstream VCS/gateway error), `503` (Brain/Headhunter/Blackboard unavailable).
 
 ```json
@@ -289,7 +289,7 @@ Exposes Jira issues tracked by Headhunter (`source="headhunter"`, `subject_type=
 GET  /jira/missions                   # Pure-Redis read (0 Jira HTTP calls)
 POST /jira/missions/{key}/approve     # Assign bot (if needed) + transition Planning -> To Do
 POST /jira/missions/{key}/reanalyze   # Zero-comment Redis reanalyze_requested + op_nonce + wake
-POST /jira/missions/{key}/dismiss     # Remove label in Jira, clear state, 300s tombstone, evict snapshot
+POST /jira/missions/{key}/dismiss     # Remove label in Jira, clear state, 1800s tombstone, evict snapshot
 POST /jira/missions/{key}/retry       # Align bot assignee + To Do, preserve analysis, clear tombstones, wake
 ```
 
@@ -307,14 +307,14 @@ Each item returns:
 
 Shared auth/guards (`src/routes/headhunter_operator_helpers.py` + `src/routes/jira.py`):
 
-- **Auth & onboarding:** When auth is enabled, `assert_onboarded` runs **unconditionally** before RBAC or key validation (`400`). Degraded IAM break-glass is restricted strictly to `OBS_ADMIN_GROUPS` (`APPROVER_GROUPS` receive `503 iam_unavailable` during `iam_degraded`). IAM `maintainer` role is checked via `check_bound_item_mutate_or_403` when IAM is active; stateless `APPROVER_GROUPS`/`OBS_ADMIN_GROUPS` apply when IAM is disabled.
+- **Auth & onboarding:** When onboarding is enforced (`IAM_ENFORCE_ONBOARDING=true`), `assert_onboarded` runs before RBAC or key validation (`400`). Degraded IAM break-glass is restricted strictly to `OBS_ADMIN_GROUPS` (`APPROVER_GROUPS` receive `503 iam_unavailable` during `iam_degraded`). IAM `maintainer` role is checked via `check_bound_item_mutate_or_403` when IAM is active; stateless `APPROVER_GROUPS`/`OBS_ADMIN_GROUPS` apply when IAM is disabled.
 - **Live ownership & status gate:** Every mutation fetches live `GET /rest/api/3/issue/{key}?fields=labels,status,assignee` (with `validate_jira_base_url()`, `resolve_ca_bundle()`, `follow_redirects=False`). Missing `HEADHUNTER_JIRA_LABEL` returns `404`. `approve` and `reanalyze` require live `Planning` status (`reanalyze` also checks bot assignee); `retry` requires live `To Do`, `In Progress`, or `phase == "stalled"`.
 - **Conflict, lock & debounce responses:**
   - `202 Accepted` (`{"status": "debounced", "key": key, "debounced": true}`): bounded per-`(action, key)` 10s debounce (TTL-pruned, LRU max 1024 entries).
   - `409 Conflict` with `Retry-After: 5`: `_poll_lock` busy beyond 5s.
   - `409 Conflict` flat JSON: `{"detail": "active_event_in_progress", "event_id": "..."}` or `{"detail": "invalid_mission_status", "current_status": "...", "expected": "..."}` (plus `invalid_mission_assignee` on `reanalyze`).
   - `502 Bad Gateway`: redacted generic `"Upstream Jira request failed"` on Jira `401`/`403`/`5xx`/transport errors (upstream body is never echoed).
-- **Action semantics:** `approve` and `retry` execute `PUT /assignee` (handling `204 No Content`) **before** transitioning to `To Do` (requiring `HEADHUNTER_JIRA_BOT_ACCOUNT_ID`, else `503`). `reanalyze` posts **zero** Jira self-comments (stamps `phase="reanalyze_requested"` + `op_nonce` preserving prior `analysis`/`last_comment_id` and wakes the poller). `dismiss` removes the mission label, clears Redis state, sets a 300s tombstone, and evicts from the Headhunter snapshot. `retry` aligns assignee + `To Do`, keeps cached `analysis`/`last_comment_id` (clearing `event_id`/`close_reason`/`stalled_at`/retry counters), clears both Redis and in-memory tombstones, and wakes the poller.
+- **Action semantics:** `approve` and `retry` execute `PUT /assignee` (handling `204 No Content`) **before** transitioning to `To Do` (requiring `HEADHUNTER_JIRA_BOT_ACCOUNT_ID`, else `503`). `reanalyze` posts **zero** Jira self-comments (stamps `phase="reanalyze_requested"` + `op_nonce` preserving prior `analysis`/`last_comment_id` and wakes the poller). `dismiss` removes the mission label, clears Redis state, sets an 1800s (30 min) tombstone, and evicts from the Headhunter snapshot. `retry` aligns assignee + `To Do`, keeps cached `analysis`/`last_comment_id` (clearing `event_id`/`close_reason`/`stalled_at`/retry counters), clears both Redis and in-memory tombstones, and wakes the poller.
 
 ### Headhunter Status, Breaker Reset & Flow Fields
 

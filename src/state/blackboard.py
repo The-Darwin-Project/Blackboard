@@ -5535,6 +5535,60 @@ return 1
             ex=max(1, int(ttl_seconds)),
         )
 
+    async def cas_set_jira_mission_state(
+        self,
+        issue_key: str,
+        expected_nonce: str | None,
+        new_state: dict,
+        *,
+        forbid_phases: tuple[str, ...] = (),
+        ttl_seconds: int = 604800,
+    ) -> bool:
+        """Atomically write Jira mission state iff not dismissed, not in forbid_phases, and op_nonce matches (WATCH/MULTI)."""
+        if not is_valid_jira_key(issue_key):
+            raise ValueError("Invalid Jira issue key format")
+        state_key = f"{self.JIRA_MISSION_PREFIX}{issue_key}"
+        dismissed_key = f"{self.JIRA_MISSION_DISMISSED_PREFIX}{issue_key}"
+        payload = json.dumps(new_state)
+        ttl = max(1, int(ttl_seconds))
+        async with self.redis.pipeline(transaction=True) as pipe:
+            try:
+                await pipe.watch(state_key, dismissed_key)
+                if await pipe.exists(dismissed_key):
+                    await pipe.unwatch()
+                    return False
+                raw = await pipe.get(state_key)
+                current: dict | None = None
+                if raw:
+                    text = raw.decode("utf-8", errors="replace") if isinstance(raw, bytes) else str(raw)
+                    try:
+                        parsed = json.loads(text)
+                        current = parsed if isinstance(parsed, dict) else None
+                    except (TypeError, ValueError):
+                        current = None
+                if current is None:
+                    if expected_nonce is not None:
+                        await pipe.unwatch()
+                        return False
+                else:
+                    if forbid_phases and current.get("phase") in forbid_phases:
+                        await pipe.unwatch()
+                        return False
+                    if current.get("op_nonce") != expected_nonce:
+                        await pipe.unwatch()
+                        return False
+                pipe.multi()
+                pipe.set(state_key, payload, ex=ttl)
+                await pipe.execute()
+                return True
+            except WatchError:
+                return False
+            finally:
+                try:
+                    await pipe.reset()
+                except Exception:
+                    pass
+
     async def get_jira_mission_states(self, issue_keys: list[str]) -> dict[str, dict | None]:
         """Batch-load cached mission state dicts for Jira issues via MGET."""
         if not issue_keys:

@@ -705,7 +705,7 @@ class TestStep5T8PureRedisAndTruthTable:
         pool = SimpleNamespace(is_healthy=True, health_snapshot=lambda: {"healthy": True})
         set_iam_runtime(pool=pool, repo=repo, cache=RedisAuthzCache(redis, JITIdentityReconciler(repo), pool=pool, ttl_s=60, micro_ttl_s=5.0))
 
-        foreign_evt = _make_event_doc("evt-beta-secret", issue_key="BETA-9", status=EventStatus.CLOSED, workspace_scope="team", workspace_id="team:beta", team_id="beta", close_reason="secret_reason")
+        foreign_evt = _make_event_doc("evt-beta-secret", issue_key="ALPH-2", status=EventStatus.CLOSED, workspace_scope="team", workspace_id="team:beta", team_id="beta", close_reason="secret_reason")
         bb = _StubJiraBlackboard(
             snapshot=_make_snapshot([_make_snapshot_item("ALPH-2", status="To Do")]),
             states={"ALPH-2": {"phase": "event_created", "event_id": "evt-beta-secret"}},
@@ -729,9 +729,213 @@ class TestStep5T8PureRedisAndTruthTable:
         assert resp.status_code == 200
         rows = resp.json()
         assert len(rows) == 1
+        assert rows[0]["phase"] == "queued_wip"
         assert rows[0]["event_id"] is None
         assert rows[0]["event_status"] is None
         assert rows[0]["close_reason"] is None
+
+    @pytest.mark.asyncio
+    async def test_h2_list_missions_tenancy_stalled_and_lookup_visibility(self, monkeypatch):
+        """Given ALPH-* items under IAM tenancy with matching issue keys:
+        stalled foreign event hides event fields; stalled own-team event exposes them;
+        event_created + UNAVAILABLE hides event_id while holding executing;
+        event_created + ABSENT hides event_id while stalling with event_missing."""
+        from src.iam.cache import RedisAuthzCache
+        from src.iam.memory_repo import InMemoryIAMRepository
+        from src.iam.onboarding_models import OnboardingInput
+        from src.iam.reconciler import JITIdentityReconciler
+        from src.iam.runtime import reset_iam_runtime, set_iam_runtime
+
+        monkeypatch.setenv("IAM_ENABLED", "true")
+        monkeypatch.setenv("IAM_ENFORCE_ONBOARDING", "true")
+        monkeypatch.setattr(auth, "DEX_ENABLED", True)
+        monkeypatch.setattr(auth, "TRUSTED_PROXY_ENABLED", False)
+        monkeypatch.setattr(
+            auth,
+            "_validate_jwt",
+            lambda _tok: {"sub": "a@example.com", "email": "a@example.com", "name": "Alpha", "groups": []},
+        )
+
+        repo = InMemoryIAMRepository()
+        await repo.upsert_jit_user(email="pa@example.com", display_name="PA", full_name="PA", is_platform_admin=True, is_platform_admin_source="bootstrap")
+        await repo.upsert_jit_user(email="a@example.com", display_name="Alpha", full_name="Alpha")
+        await repo.complete_onboarding(email="a@example.com", data=OnboardingInput(display_name="Alpha", ai_governance_ack=True))
+        await repo.create_team(slug="alpha", name="Alpha", idp_groups=[], actor_email="pa@example.com")
+        await repo.upsert_membership(team_slug="alpha", user_email="a@example.com", role="member", source="manual", actor_email="pa@example.com")
+        await repo.create_binding(team_slug="alpha", resource_type="jira_project", resource_key="ALPH", actor_email="pa@example.com")
+
+        redis = fakeredis.aioredis.FakeRedis(decode_responses=True)
+        pool = SimpleNamespace(is_healthy=True, health_snapshot=lambda: {"healthy": True})
+        set_iam_runtime(pool=pool, repo=repo, cache=RedisAuthzCache(redis, JITIdentityReconciler(repo), pool=pool, ttl_s=60, micro_ttl_s=5.0))
+
+        foreign_stalled = _make_event_doc(
+            "evt-beta-stalled", issue_key="ALPH-2", status=EventStatus.CLOSED,
+            workspace_scope="team", workspace_id="team:beta", team_id="beta", close_reason="secret_reason",
+        )
+        own_stalled = _make_event_doc(
+            "evt-alpha-stalled", issue_key="ALPH-3", status=EventStatus.CLOSED,
+            workspace_scope="team", workspace_id="team:alpha", team_id="alpha", close_reason="idle_timeout",
+        )
+        bb = _StubJiraBlackboard(
+            snapshot=_make_snapshot([
+                _make_snapshot_item("ALPH-2", status="To Do"),
+                _make_snapshot_item("ALPH-3", status="To Do"),
+                _make_snapshot_item("ALPH-4", status="To Do"),
+                _make_snapshot_item("ALPH-5", status="To Do"),
+            ]),
+            states={
+                "ALPH-2": {"phase": "stalled", "event_id": "evt-beta-stalled", "event_status": "closed", "close_reason": "secret_reason"},
+                "ALPH-3": {"phase": "stalled", "event_id": "evt-alpha-stalled", "event_status": "closed", "close_reason": "idle_timeout"},
+                "ALPH-4": {"phase": "event_created", "event_id": "evt-unavail-4"},
+                "ALPH-5": {"phase": "event_created", "event_id": "evt-absent-5"},
+            },
+            lookup_map={
+                "evt-beta-stalled": _found(foreign_stalled),
+                "evt-alpha-stalled": _found(own_stalled),
+                "evt-unavail-4": UNAVAILABLE_RESULT,
+                "evt-absent-5": ABSENT_RESULT,
+            },
+        )
+        app = FastAPI()
+        app.include_router(router)
+        app.dependency_overrides[get_blackboard] = lambda: bb
+
+        iam_env = {**_ENV, "IAM_ENABLED": "true", "IAM_ENFORCE_ONBOARDING": "true"}
+        try:
+            with patch.dict(os.environ, iam_env, clear=True), patch(
+                "httpx.AsyncClient", side_effect=AssertionError("GET /jira/missions must make 0 outbound HTTP calls")
+            ):
+                async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+                    resp = await client.get("/jira/missions", headers={"Authorization": "Bearer valid"})
+        finally:
+            await redis.aclose()
+            reset_iam_runtime()
+
+        assert resp.status_code == 200
+        by_key = {r["key"]: r for r in resp.json()}
+
+        assert by_key["ALPH-2"]["phase"] == "stalled"
+        assert by_key["ALPH-2"]["event_id"] is None
+        assert by_key["ALPH-2"]["event_status"] is None
+        assert by_key["ALPH-2"]["close_reason"] is None
+
+        assert by_key["ALPH-3"]["phase"] == "stalled"
+        assert by_key["ALPH-3"]["event_id"] == "evt-alpha-stalled"
+        assert by_key["ALPH-3"]["event_status"] == "closed"
+        assert by_key["ALPH-3"]["close_reason"] == "idle_timeout"
+
+        assert by_key["ALPH-4"]["phase"] == "executing"
+        assert by_key["ALPH-4"]["event_id"] is None
+
+        assert by_key["ALPH-5"]["phase"] == "stalled"
+        assert by_key["ALPH-5"]["event_id"] is None
+        assert by_key["ALPH-5"]["close_reason"] == "event_missing"
+
+    def test_m8_list_missions_truth_table_edge_cases(self, monkeypatch):
+        """Truth-table edges: Planning overrides stalled/event_created, waiting_approval overrides stalled,
+        and empty event_id resolves with/without a live event."""
+        monkeypatch.setattr(auth, "DEX_ENABLED", False)
+        monkeypatch.setattr(auth, "TRUSTED_PROXY_ENABLED", False)
+
+        ev_wait = _make_event_doc("evt-wait-edge", issue_key="PROJ-E3", status=EventStatus.WAITING_APPROVAL)
+        ev_live = _make_event_doc("evt-live-empty", issue_key="PROJ-E5", status=EventStatus.ACTIVE)
+
+        bb = _StubJiraBlackboard(
+            snapshot=_make_snapshot([
+                _make_snapshot_item("PROJ-E1", status="Planning"),
+                _make_snapshot_item("PROJ-E2", status="Planning"),
+                _make_snapshot_item("PROJ-E3", status="To Do"),
+                _make_snapshot_item("PROJ-E4", status="To Do"),
+                _make_snapshot_item("PROJ-E5", status="To Do"),
+            ]),
+            states={
+                "PROJ-E1": {"phase": "stalled", "close_reason": "timeout"},
+                "PROJ-E2": {"phase": "event_created", "event_id": "evt-old"},
+                "PROJ-E3": {"phase": "stalled", "close_reason": "timeout"},
+                "PROJ-E4": {"phase": "event_created", "event_id": ""},
+                "PROJ-E5": {"phase": "event_created", "event_id": ""},
+            },
+            active_events={"evt-wait-edge": ev_wait, "evt-live-empty": ev_live},
+        )
+        client = _make_test_client(bb)
+
+        with patch.dict(os.environ, _ENV, clear=True), patch(
+            "httpx.AsyncClient", side_effect=AssertionError("GET /jira/missions must make 0 outbound HTTP calls")
+        ):
+            resp = client.get("/jira/missions")
+
+        assert resp.status_code == 200
+        by_key = {r["key"]: r for r in resp.json()}
+        assert by_key["PROJ-E1"]["phase"] == "analyzed"
+        assert by_key["PROJ-E2"]["phase"] == "analyzed"
+        assert by_key["PROJ-E3"]["phase"] == "waiting_approval"
+        assert by_key["PROJ-E3"]["event_id"] == "evt-wait-edge"
+        assert by_key["PROJ-E4"]["phase"] == "stalled"
+        assert by_key["PROJ-E4"]["close_reason"] == "missing_event_id"
+        assert by_key["PROJ-E5"]["phase"] == "executing"
+        assert by_key["PROJ-E5"]["event_id"] == "evt-live-empty"
+
+    @pytest.mark.asyncio
+    async def test_m8_list_missions_hides_foreign_live_event_on_todo(self, monkeypatch):
+        """Foreign live active event matching ALPH-6 on To Do is hidden and row derives queued_wip."""
+        from src.iam.cache import RedisAuthzCache
+        from src.iam.memory_repo import InMemoryIAMRepository
+        from src.iam.onboarding_models import OnboardingInput
+        from src.iam.reconciler import JITIdentityReconciler
+        from src.iam.runtime import reset_iam_runtime, set_iam_runtime
+
+        monkeypatch.setenv("IAM_ENABLED", "true")
+        monkeypatch.setenv("IAM_ENFORCE_ONBOARDING", "true")
+        monkeypatch.setattr(auth, "DEX_ENABLED", True)
+        monkeypatch.setattr(auth, "TRUSTED_PROXY_ENABLED", False)
+        monkeypatch.setattr(
+            auth,
+            "_validate_jwt",
+            lambda _tok: {"sub": "a@example.com", "email": "a@example.com", "name": "Alpha", "groups": []},
+        )
+
+        repo = InMemoryIAMRepository()
+        await repo.upsert_jit_user(email="pa@example.com", display_name="PA", full_name="PA", is_platform_admin=True, is_platform_admin_source="bootstrap")
+        await repo.upsert_jit_user(email="a@example.com", display_name="Alpha", full_name="Alpha")
+        await repo.complete_onboarding(email="a@example.com", data=OnboardingInput(display_name="Alpha", ai_governance_ack=True))
+        await repo.create_team(slug="alpha", name="Alpha", idp_groups=[], actor_email="pa@example.com")
+        await repo.upsert_membership(team_slug="alpha", user_email="a@example.com", role="member", source="manual", actor_email="pa@example.com")
+        await repo.create_binding(team_slug="alpha", resource_type="jira_project", resource_key="ALPH", actor_email="pa@example.com")
+
+        redis = fakeredis.aioredis.FakeRedis(decode_responses=True)
+        pool = SimpleNamespace(is_healthy=True, health_snapshot=lambda: {"healthy": True})
+        set_iam_runtime(pool=pool, repo=repo, cache=RedisAuthzCache(redis, JITIdentityReconciler(repo), pool=pool, ttl_s=60, micro_ttl_s=5.0))
+
+        foreign_live = _make_event_doc(
+            "evt-beta-live-6", issue_key="ALPH-6", status=EventStatus.ACTIVE,
+            workspace_scope="team", workspace_id="team:beta", team_id="beta",
+        )
+        bb = _StubJiraBlackboard(
+            snapshot=_make_snapshot([_make_snapshot_item("ALPH-6", status="To Do")]),
+            states={},
+            active_events={"evt-beta-live-6": foreign_live},
+        )
+        app = FastAPI()
+        app.include_router(router)
+        app.dependency_overrides[get_blackboard] = lambda: bb
+
+        iam_env = {**_ENV, "IAM_ENABLED": "true", "IAM_ENFORCE_ONBOARDING": "true"}
+        try:
+            with patch.dict(os.environ, iam_env, clear=True), patch(
+                "httpx.AsyncClient", side_effect=AssertionError("GET /jira/missions must make 0 outbound HTTP calls")
+            ):
+                async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+                    resp = await client.get("/jira/missions", headers={"Authorization": "Bearer valid"})
+        finally:
+            await redis.aclose()
+            reset_iam_runtime()
+
+        assert resp.status_code == 200
+        rows = resp.json()
+        assert len(rows) == 1
+        assert rows[0]["phase"] == "queued_wip"
+        assert rows[0]["event_id"] is None
+        assert rows[0]["event_status"] is None
 
 
 # =============================================================================
@@ -878,7 +1082,10 @@ class TestStep5T9HardenedMutations:
         assert put_calls[0].kwargs["json"]["fields"]["labels"] == ["keep-me"]
         bb.clear_jira_mission_state.assert_awaited_once_with("PROJ-501")
         bb.set_jira_mission_dismissed.assert_awaited_once()
-        assert bb.set_jira_mission_dismissed.await_args.args[0] == "PROJ-501"
+        dismiss_call = bb.set_jira_mission_dismissed.await_args
+        assert dismiss_call.args[0] == "PROJ-501"
+        ttl_arg = dismiss_call.kwargs.get("ttl_seconds", dismiss_call.args[1] if len(dismiss_call.args) > 1 else None)
+        assert ttl_arg == 1800
         hh.dismiss_jira_mission_in_snapshot.assert_awaited_once_with("PROJ-501")
 
     def test_step5_t9_retry_aligns_assignee_preserves_analysis_strips_stale_fields_clears_tombstones_and_wakes(
@@ -998,7 +1205,7 @@ class TestStep5T9HardenedMutations:
     def test_step5_t9_retry_without_analysis_clears_state_and_skips_transition_when_todo(self, monkeypatch):
         monkeypatch.setattr(auth, "DEX_ENABLED", False)
         monkeypatch.setattr(auth, "TRUSTED_PROXY_ENABLED", False)
-        bb = _make_mock_bb(state={"phase": "stalled", "analysis": None, "event_id": "evt-old"})
+        bb = _make_mock_bb(state={"phase": "stalled", "analysis": None, "event_id": "evt-old", "op_nonce": "old-nonce"})
         hh = _make_fake_hh()
         client = _make_test_client(bb, hh=hh)
         call_log: list[tuple[str, str]] = []
@@ -1012,8 +1219,14 @@ class TestStep5T9HardenedMutations:
             resp = client.post("/jira/missions/PROJ-720/retry")
 
         assert resp.status_code == 200
-        bb.clear_jira_mission_state.assert_awaited_once_with("PROJ-720")
-        bb.set_jira_mission_state.assert_not_awaited()
+        bb.clear_jira_mission_state.assert_not_awaited()
+        bb.set_jira_mission_state.assert_awaited_once()
+        saved_key, saved_state = bb.set_jira_mission_state.await_args.args[:2]
+        assert saved_key == "PROJ-720"
+        assert isinstance(saved_state, dict)
+        assert saved_state.get("op_nonce")
+        assert saved_state["op_nonce"] != "old-nonce"
+        assert "event_id" not in saved_state
         assert not any(m == "POST" and u.endswith("/transitions") for m, u in call_log)
         hh.trigger_poll.assert_called_once()
 
@@ -1157,9 +1370,60 @@ class TestStep5T9HardenedMutations:
         with patch.dict(os.environ, _ENV, clear=True), patch("httpx.AsyncClient", return_value=http_client):
             resp = client.post("/jira/missions/PROJ-760/retry")
 
-        assert resp.status_code in (200, 409)
+        assert resp.status_code == 409
         bb.set_jira_mission_state.assert_not_awaited()
         bb.clear_jira_mission_state.assert_not_awaited()
+
+    def test_m8_retry_unchanged_nonce_with_new_event_id_returns_409_active_event(self, monkeypatch):
+        """M8: new_active_event returns 409 active_event_in_progress even when op_nonce is unchanged."""
+        monkeypatch.setattr(auth, "DEX_ENABLED", False)
+        monkeypatch.setattr(auth, "TRUSTED_PROXY_ENABLED", False)
+        initial_state = {"phase": "stalled", "analysis": "cached", "op_nonce": "same-nonce"}
+        concurrent_state = {"phase": "event_created", "event_id": "evt-new-762", "op_nonce": "same-nonce"}
+        bb = _make_mock_bb(state=initial_state)
+        bb.get_jira_mission_state = AsyncMock(side_effect=[initial_state, concurrent_state])
+        hh = _make_fake_hh()
+        client = _make_test_client(bb, hh=hh)
+        http_client = _mock_jira_http_client(status_name="To Do", assignee_id="bot-acct-123")
+
+        with patch.dict(os.environ, _ENV, clear=True), patch("httpx.AsyncClient", return_value=http_client):
+            resp = client.post("/jira/missions/PROJ-762/retry")
+
+        assert resp.status_code == 409
+        assert resp.json().get("detail") == "active_event_in_progress"
+        bb.set_jira_mission_state.assert_not_awaited()
+        bb.clear_jira_mission_state.assert_not_awaited()
+
+    def test_m8_debounce_rolls_back_on_redis_or_upstream_error(self, monkeypatch):
+        """M8: Failed Redis state write or failed upstream Jira mutation rolls back the debounce slot."""
+        monkeypatch.setattr(auth, "DEX_ENABLED", False)
+        monkeypatch.setattr(auth, "TRUSTED_PROXY_ENABLED", False)
+
+        # Subcase A: Redis error before Jira mutation releases debounce slot
+        bb_a = _make_mock_bb(state={"phase": "analyzed", "analysis": "ready"})
+        bb_a.set_jira_mission_state = AsyncMock(side_effect=[RedisError("transient redis"), None])
+        client_a = _make_test_client(bb_a, hh=_make_fake_hh())
+        http_a = _mock_jira_http_client(status_name="Planning", assignee_id="bot-acct-123")
+
+        with patch.dict(os.environ, _ENV, clear=True), patch("httpx.AsyncClient", return_value=http_a):
+            r_err = client_a.post("/jira/missions/PROJ-770/approve")
+            r_ok = client_a.post("/jira/missions/PROJ-770/approve")
+
+        assert r_err.status_code == 503
+        assert r_ok.status_code == 200
+
+        # Subcase B: Upstream Jira PUT failure releases debounce slot
+        bb_b = _make_mock_bb(state={"phase": "analyzed", "analysis": "ready"})
+        client_b = _make_test_client(bb_b, hh=_make_fake_hh())
+        http_fail = _mock_jira_http_client(status_name="Planning", assignee_id=None, put_status_code=500)
+        http_ok = _mock_jira_http_client(status_name="Planning", assignee_id="bot-acct-123")
+
+        with patch.dict(os.environ, _ENV, clear=True), patch("httpx.AsyncClient", side_effect=[http_fail, http_ok]):
+            r_fail = client_b.post("/jira/missions/PROJ-771/approve")
+            r_retry = client_b.post("/jira/missions/PROJ-771/approve")
+
+        assert r_fail.status_code == 502
+        assert r_retry.status_code == 200
 
     def test_retry_succeeds_when_stale_event_created_state_unchanged_across_http(self, monkeypatch):
         """retry_mission does not return false 409 when pre- and post-HTTP hold the same stale event_created."""

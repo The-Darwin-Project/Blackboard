@@ -1146,6 +1146,10 @@ class Headhunter:
                             f"Headhunter {label} circuit breaker OPEN "
                             f"(next_retry_at={cb.next_retry_at})"
                         )
+        if key == "jira" and cycle_err is None:
+            partial = getattr(getattr(self, "_jira", None), "last_cycle_partial_error", None)
+            if isinstance(partial, str) and partial:
+                cycle_err = partial
         try:
             await self._persist_platform_snapshot(key, partial_error=cycle_err)
         except Exception as snap_err:

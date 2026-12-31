@@ -270,11 +270,21 @@ def _derive_mission_row(
     elif status_lower in ("to do", "in progress") and state_phase == "stalled":
         phase = "stalled"
         raw_eid = state.get("event_id") if isinstance(state, dict) else None
-        event_id = raw_eid if isinstance(raw_eid, str) and raw_eid else None
         raw_es = state.get("event_status") if isinstance(state, dict) else None
-        event_status = raw_es if isinstance(raw_es, str) and raw_es else None
         raw_cr = state.get("close_reason") if isinstance(state, dict) else None
-        close_reason = raw_cr if isinstance(raw_cr, str) and raw_cr else None
+        if tenant_active and isinstance(raw_eid, str) and raw_eid:
+            if lookup_res is not None and lookup_res.status == ColdLookupStatus.FOUND:
+                evt = lookup_res.event
+                if evt is not None:
+                    _, evt_key = extract_jira_context(evt)
+                    if evt_key == norm_key and can_view_tenant_item(caller, evt):
+                        event_id = raw_eid
+                        event_status = raw_es if isinstance(raw_es, str) and raw_es else None
+                        close_reason = raw_cr if isinstance(raw_cr, str) and raw_cr else None
+        else:
+            event_id = raw_eid if isinstance(raw_eid, str) and raw_eid else None
+            event_status = raw_es if isinstance(raw_es, str) and raw_es else None
+            close_reason = raw_cr if isinstance(raw_cr, str) and raw_cr else None
     elif status_lower in ("to do", "in progress") and state_phase == "event_created":
         raw_eid = state.get("event_id") if isinstance(state, dict) else None
         if not isinstance(raw_eid, str) or not raw_eid:
@@ -287,11 +297,11 @@ def _derive_mission_row(
                 close_reason = "missing_event_id"
         elif lookup_res is None or lookup_res.status == ColdLookupStatus.UNAVAILABLE:
             phase = "executing"
-            event_id = raw_eid
+            event_id = None if tenant_active else raw_eid
             event_status = None
         elif lookup_res.status == ColdLookupStatus.ABSENT:
             phase = "stalled"
-            event_id = raw_eid
+            event_id = None if tenant_active else raw_eid
             raw_cr = state.get("close_reason") if isinstance(state, dict) else None
             close_reason = (raw_cr if isinstance(raw_cr, str) and raw_cr else None) or "event_missing"
         else:
@@ -405,7 +415,11 @@ async def list_missions(
         key = item["key"]
         status_lower = str(item.get("status") or "").lower()
         state = states_map.get(key)
-        if status_lower in ("to do", "in progress") and isinstance(state, dict) and state.get("phase") == "event_created":
+        state_phase = state.get("phase") if isinstance(state, dict) else None
+        needs_lookup = status_lower in ("to do", "in progress") and (
+            state_phase == "event_created" or (tenant_active and state_phase == "stalled")
+        )
+        if needs_lookup:
             live_evt = live_map.get(normalize_jira_key(key))
             visible_live = (
                 live_evt
@@ -756,7 +770,7 @@ async def dismiss_mission(
     try:
         await blackboard.clear_jira_mission_state(key)
         if getattr(blackboard, "set_jira_mission_dismissed", None) is not None:
-            await blackboard.set_jira_mission_dismissed(key, ttl_seconds=300)
+            await blackboard.set_jira_mission_dismissed(key, ttl_seconds=1800)
     finally:
         if acquired and lock is not None:
             lock.release()
@@ -811,17 +825,21 @@ async def retry_mission(
                 if isinstance(current_event_id, str) and current_event_id:
                     content["event_id"] = current_event_id
             return JSONResponse(status_code=409, content=content)
+        op_nonce = uuid.uuid4().hex
         if isinstance(state, dict) and state.get("analysis"):
             clean_state: dict[str, Any] = {
                 "phase": "analyzed",
                 "analysis": state["analysis"],
+                "op_nonce": op_nonce,
                 "updated_at": _utc_now_iso(),
             }
             if "last_comment_id" in state:
                 clean_state["last_comment_id"] = state["last_comment_id"]
             await blackboard.set_jira_mission_state(key, clean_state)
         else:
-            await blackboard.clear_jira_mission_state(key)
+            await blackboard.set_jira_mission_state(
+                key, {"op_nonce": op_nonce, "updated_at": _utc_now_iso()}
+            )
         if getattr(blackboard, "clear_jira_mission_dismissed", None) is not None:
             await blackboard.clear_jira_mission_dismissed(key)
     finally:

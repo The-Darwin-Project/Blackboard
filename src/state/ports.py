@@ -624,6 +624,16 @@ class EventRepository(Protocol):
         self, issue_key: str, state: dict, ttl_seconds: int = 604800,
     ) -> None: ...
 
+    async def cas_set_jira_mission_state(
+        self,
+        issue_key: str,
+        expected_nonce: str | None,
+        new_state: dict,
+        *,
+        forbid_phases: tuple[str, ...] = (),
+        ttl_seconds: int = 604800,
+    ) -> bool: ...
+
     async def get_jira_mission_states(self, issue_keys: list[str]) -> dict[str, dict | None]: ...
 
     async def set_jira_mission_dismissed(self, issue_key: str, ttl_seconds: int = 300) -> None: ...

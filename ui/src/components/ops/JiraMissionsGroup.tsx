@@ -144,8 +144,11 @@ export default function JiraMissionsGroup({
     isPending: jiraActions.isPending,
   };
 
+  const isEventNavigable = (m: JiraMission) =>
+    Boolean(m.event_id && !(m.phase === 'stalled' && m.close_reason === 'event_missing'));
+
   const handleRowClick = (m: JiraMission) => {
-    if (m.event_id) {
+    if (m.event_id && !(m.phase === 'stalled' && m.close_reason === 'event_missing')) {
       selectEvent(m.event_id);
     } else if (m.analysis) {
       openContentTile(`${m.key}: Analysis`, m.analysis);
@@ -231,7 +234,7 @@ export default function JiraMissionsGroup({
         const phaseStyle = Object.hasOwn(PHASE_STYLES, m.phase)
           ? PHASE_STYLES[m.phase]
           : { label: m.phase ? String(m.phase) : 'unknown', color: '#64748b', bg: '#64748b20' };
-        const tip = m.event_id
+        const tip = isEventNavigable(m)
           ? `Open event ${m.event_id}`
           : m.analysis
             ? 'View analysis plan'

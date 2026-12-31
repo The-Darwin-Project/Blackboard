@@ -934,6 +934,48 @@ describe('EventSidebar - Dynamic Agents Tree with Squads', () => {
       }
     });
 
+    it('falls back to openContentTile or Jira URL instead of selectEvent for stalled + event_missing missions (M7)', () => {
+      const openSpy = vi.spyOn(window, 'open').mockImplementation(() => null);
+      try {
+        setupOpsControl([]);
+        vi.mocked(useJiraMissions).mockReturnValue({
+          data: [
+            baseMission({
+              key: 'PROJ-4',
+              event_id: 'evt-gone-04',
+              phase: 'stalled',
+              close_reason: 'event_missing',
+              analysis: '# Saved Plan',
+            }),
+            baseMission({
+              key: 'PROJ-5',
+              event_id: 'evt-gone-05',
+              phase: 'stalled',
+              close_reason: 'event_missing',
+              analysis: null,
+              issue_url: 'https://jira.example.com/browse/PROJ-5',
+            }),
+          ],
+        } as never);
+        renderSidebar();
+
+        const { section } = groupSection('Jira Missions');
+
+        fireEvent.click(within(section).getByText(/PROJ-4/));
+        expect(selectEventMock).not.toHaveBeenCalled();
+        expect(openContentTileMock).toHaveBeenCalledWith(expect.stringContaining('PROJ-4'), '# Saved Plan');
+        expect(openSpy).not.toHaveBeenCalled();
+
+        openContentTileMock.mockClear();
+        fireEvent.click(within(section).getByText(/PROJ-5/));
+        expect(selectEventMock).not.toHaveBeenCalled();
+        expect(openContentTileMock).not.toHaveBeenCalled();
+        expect(openSpy).toHaveBeenCalledWith('https://jira.example.com/browse/PROJ-5', '_blank', 'noopener,noreferrer');
+      } finally {
+        openSpy.mockRestore();
+      }
+    });
+
     it('renders all 7 semantic phases and WIP indicator when wip_blocked is true', () => {
       const phases = [
         'pending_analysis',

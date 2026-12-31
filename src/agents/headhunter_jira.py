@@ -21,6 +21,7 @@ import os
 import re
 import socket
 import time
+import uuid
 from collections.abc import Awaitable, Callable
 from typing import TYPE_CHECKING, Any
 from urllib.parse import urlparse
@@ -40,7 +41,7 @@ from ..utils.jira_context import (
     normalize_and_validate_jira_key,
     validate_jira_base_url,
 )
-from .headhunter_models import ABNORMAL_CLOSE_REASONS
+from .headhunter_models import ABNORMAL_CLOSE_REASONS, redact_error_text
 from ..utils.pii_redaction import redact_pii, redact_secrets_only
 from ..utils.prompt_sanitize import (
     sanitize_title,
@@ -484,6 +485,7 @@ class HeadhunterJira:
         self._skill_fail_ts: dict[str, float] = {}
         self._last_snapshot_items: list[dict[str, Any]] = []
         self._last_snapshot_pending_count: int = 0
+        self._last_cycle_errors: list[str] = []
         if self._skill_urls:
             logger.info(f"Jira skill labels configured: {list(self._skill_urls.keys())}")
         # Redis-backed state -- survives pod restarts
@@ -587,6 +589,24 @@ class HeadhunterJira:
             return False
         return True
 
+    @property
+    def last_cycle_partial_error(self) -> str | None:
+        """Bounded summary of per-issue errors from the most recent poll cycle, or None."""
+        errors = getattr(self, "_last_cycle_errors", None)
+        if not errors:
+            return None
+        summary = "; ".join(errors[:2])
+        if len(errors) > 2:
+            summary = f"{summary} (+{len(errors) - 2} more)"
+        return redact_error_text(summary, max_len=400)
+
+    def _record_cycle_error(self, issue_key: str, exc: Exception) -> None:
+        errors = getattr(self, "_last_cycle_errors", None)
+        if not isinstance(errors, list):
+            errors = []
+            self._last_cycle_errors = errors
+        errors.append(redact_error_text(f"{issue_key}: {exc}", max_len=160))
+
     async def _commit_issue_state(
         self,
         key: str,
@@ -596,6 +616,29 @@ class HeadhunterJira:
         forbid_downgrade_from: tuple[str, ...] = (),
     ) -> bool:
         """CAS-guarded state write checking dismissed tombstone, forbidden phases, and op_nonce."""
+        cas_fn = getattr(self.blackboard, "cas_set_jira_mission_state", None)
+        if inspect.iscoroutinefunction(cas_fn):
+            payload = dict(new_state)
+            if isinstance(payload.get("analysis"), str):
+                payload["analysis"] = self._cap_utf8_bytes(
+                    payload["analysis"], self._MAX_ANALYSIS_BYTES
+                )
+            payload["updated_at"] = self._utc_now_iso()
+            committed = bool(
+                await cas_fn(
+                    key,
+                    expected_nonce,
+                    payload,
+                    forbid_phases=forbid_downgrade_from,
+                    ttl_seconds=self.REDIS_TTL,
+                )
+            )
+            if not committed:
+                logger.info(
+                    "Jira %s: aborting CAS state write (dismissed, forbidden phase, or nonce mismatch)",
+                    key,
+                )
+            return committed
         if not await self._can_proceed_with_op(
             key, expected_nonce, forbid_phases=forbid_downgrade_from
         ):
@@ -1448,7 +1491,9 @@ class HeadhunterJira:
         """Persist analyzed phase, comment anchor, and capped analysis text to Redis."""
         state: dict[str, Any] = {"phase": "analyzed", "last_comment_id": comment_id}
         if analysis:
-            state["analysis"] = self._cap_utf8_bytes(analysis, self._MAX_ANALYSIS_BYTES)
+            state["analysis"] = self._cap_utf8_bytes(
+                redact_secrets_only(analysis), self._MAX_ANALYSIS_BYTES
+            )
         if duplicate_retried:
             state["duplicate_retried"] = True
         if expected_nonce is not None:
@@ -1664,13 +1709,31 @@ class HeadhunterJira:
                     logger.warning("Skipping comment tail hydration for invalid key %r: %s", key, e)
 
         if state is not None and state.get("phase") in ("event_created", "stalled"):
-            bot_cid = self._find_bot_comment(issue) or state.get("last_comment_id", "")
-            bot_text = state.get("analysis") or self._find_bot_comment_text(issue)
-            reset_state: dict[str, Any] = {"phase": "analyzed", "last_comment_id": bot_cid}
+            latest_analysis = self._latest_bot_comment(issue, skip_non_analysis=True)
+            analysis_body = latest_analysis.get("body", "") if latest_analysis else ""
+            analysis_text = (
+                (
+                    adf_to_markdown(analysis_body).strip()
+                    if isinstance(analysis_body, dict)
+                    else str(analysis_body).strip()
+                )
+                if latest_analysis
+                else ""
+            )
+            bot_cid = (latest_analysis.get("id", "") if latest_analysis else "") or state.get("last_comment_id", "")
+            bot_text = state.get("analysis") or analysis_text
             if bot_text:
-                reset_state["analysis"] = bot_text
+                reset_state: dict[str, Any] = {
+                    "phase": "analyzed",
+                    "last_comment_id": bot_cid,
+                    "analysis": bot_text,
+                }
+                reset_msg = "Jira %s: moved back to Planning -- auto-reset to analyzed"
+            else:
+                reset_state = {"op_nonce": uuid.uuid4().hex}
+                reset_msg = "Jira %s: moved back to Planning with no analysis -- resetting for fresh analysis"
             if await self._commit_issue_state(key, state.get("op_nonce"), reset_state):
-                logger.info("Jira %s: moved back to Planning -- auto-reset to analyzed", key)
+                logger.info(reset_msg, key)
                 state = await self._get_issue_state(key)
             else:
                 return cold_start_checks, comment_hydrations
@@ -1678,10 +1741,16 @@ class HeadhunterJira:
         if state is None or state.get("phase") is None:
             expected_nonce = (state or {}).get("op_nonce")
             if cold_start_checks < 10:
-                bot_comment_id = self._find_bot_comment(issue)
+                bot_comment = self._latest_bot_comment(issue, skip_non_analysis=True)
+                bot_comment_id = bot_comment.get("id", "") if bot_comment else None
                 cold_start_checks += 1
                 if bot_comment_id:
-                    bot_text = self._find_bot_comment_text(issue)
+                    bot_body = bot_comment.get("body", "")
+                    bot_text = (
+                        adf_to_markdown(bot_body).strip()
+                        if isinstance(bot_body, dict)
+                        else str(bot_body).strip()
+                    )
                     committed = await self._record_analysis(
                         key,
                         bot_comment_id,
@@ -1795,6 +1864,7 @@ class HeadhunterJira:
 
     async def poll_and_process(self) -> None:
         """Single cycle: poll all 3 statuses, reconcile, refresh TTLs, spawn if WIP open, build snapshot."""
+        self._last_cycle_errors = []
         planning_issues = await self.poll_planning()
         logger.debug(f"Jira Planning issues: {len(planning_issues)}")
         cold_start_checks = 0
@@ -1807,9 +1877,11 @@ class HeadhunterJira:
                     comment_hydrations=comment_hydrations,
                 )
             except Exception as e:
+                issue_key = issue.get("key", "?") if isinstance(issue, dict) else "?"
+                self._record_cycle_error(str(issue_key), e)
                 logger.warning(
                     "Jira %s: failed to process Planning issue: %s",
-                    issue.get("key", "?") if isinstance(issue, dict) else "?",
+                    issue_key,
                     e,
                 )
 
@@ -1830,7 +1902,9 @@ class HeadhunterJira:
             try:
                 await self._reconcile_in_progress_issue(issue, active_jira_events)
             except Exception as e:
-                logger.warning(f"Jira {issue.get('key', '?')}: failed to reconcile In Progress state: {e}")
+                issue_key = issue.get("key", "?") if isinstance(issue, dict) else "?"
+                self._record_cycle_error(str(issue_key), e)
+                logger.warning(f"Jira {issue_key}: failed to reconcile In Progress state: {e}")
 
         for issue in todo_issues:
             key = issue["key"]
@@ -1871,6 +1945,7 @@ class HeadhunterJira:
                     logger.debug(f"Jira {key}: duplicate recovery plan retries exhausted -- staying parked")
                     continue
             except Exception as e:
+                self._record_cycle_error(str(key), e)
                 logger.warning(f"Jira {key}: failed to inspect Redis state: {e}")
                 continue
 
@@ -1977,6 +2052,7 @@ class HeadhunterJira:
                         event_id,
                     )
             except Exception as e:
+                self._record_cycle_error(str(key), e)
                 logger.warning(f"Jira event creation failed for {key}: {e}")
                 if retrying_dup and analyzed_state_written and not event_created_claimed:
                     try:

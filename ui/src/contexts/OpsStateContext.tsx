@@ -149,7 +149,7 @@ export function OpsControlProvider({ children }: { children: ReactNode }) {
       const existing = prev.find(t => t.title === title);
       if (existing) {
         setHotspot(existing.id);
-        return prev;
+        return prev.map(t => (t.title === title ? { ...t, content } : t));
       }
       const id = `content-${Date.now()}`;
       setHotspot(id);
