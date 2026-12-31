@@ -1161,6 +1161,35 @@ class TestStep5T9HardenedMutations:
         bb.set_jira_mission_state.assert_not_awaited()
         bb.clear_jira_mission_state.assert_not_awaited()
 
+    def test_retry_succeeds_when_stale_event_created_state_unchanged_across_http(self, monkeypatch):
+        """retry_mission does not return false 409 when pre- and post-HTTP hold the same stale event_created."""
+        monkeypatch.setattr(auth, "DEX_ENABLED", False)
+        monkeypatch.setattr(auth, "TRUSTED_PROXY_ENABLED", False)
+        stale_state = {
+            "phase": "event_created",
+            "event_id": "evt-stale-761",
+            "op_nonce": "n1",
+            "analysis": "cached",
+            "last_comment_id": "c-761",
+        }
+        bb = _make_mock_bb(state=stale_state, active_events={})
+        bb.get_jira_mission_state = AsyncMock(side_effect=[dict(stale_state), dict(stale_state)])
+        hh = _make_fake_hh()
+        client = _make_test_client(bb, hh=hh)
+        http_client = _mock_jira_http_client(status_name="To Do", assignee_id="bot-acct-123")
+
+        with patch.dict(os.environ, _ENV, clear=True), patch("httpx.AsyncClient", return_value=http_client):
+            resp = client.post("/jira/missions/PROJ-761/retry")
+
+        assert resp.status_code == 200
+        assert resp.json() == {"status": "retried", "key": "PROJ-761"}
+        bb.set_jira_mission_state.assert_awaited_once()
+        saved_state = bb.set_jira_mission_state.await_args.args[1]
+        assert saved_state["phase"] == "analyzed"
+        assert saved_state["analysis"] == "cached"
+        assert saved_state["last_comment_id"] == "c-761"
+        assert "event_id" not in saved_state
+
 
 # =============================================================================
 # Step 5 ATDD Tests — T-10 (Live Ownership Gate, Null-Safety, 502 Redaction, RBAC)

@@ -794,17 +794,22 @@ async def retry_mission(
     try:
         current = await _read_mission_state(blackboard, key, fail_closed=True)
         expected_nonce = state.get("op_nonce") if isinstance(state, dict) else None
+        expected_phase = state.get("phase") if isinstance(state, dict) else None
+        expected_event_id = state.get("event_id") if isinstance(state, dict) else None
         current_nonce = current.get("op_nonce") if isinstance(current, dict) else None
         current_phase = current.get("phase") if isinstance(current, dict) else None
-        if current_phase == "event_created" or current_nonce != expected_nonce:
+        current_event_id = current.get("event_id") if isinstance(current, dict) else None
+        new_active_event = current_phase == "event_created" and not (
+            expected_phase == "event_created" and current_event_id == expected_event_id
+        )
+        if new_active_event or current_nonce != expected_nonce:
             logger.warning("Skipping retry Redis commit for %s: state changed concurrently (phase=%s)", key, current_phase)
             content: dict[str, Any] = {
-                "detail": "active_event_in_progress" if current_phase == "event_created" else "mission_state_changed",
+                "detail": "active_event_in_progress" if new_active_event else "mission_state_changed",
             }
-            if current_phase == "event_created" and not is_tenant_iam_active():
-                raw_eid = current.get("event_id") if isinstance(current, dict) else None
-                if isinstance(raw_eid, str) and raw_eid:
-                    content["event_id"] = raw_eid
+            if new_active_event and not is_tenant_iam_active():
+                if isinstance(current_event_id, str) and current_event_id:
+                    content["event_id"] = current_event_id
             return JSONResponse(status_code=409, content=content)
         if isinstance(state, dict) and state.get("analysis"):
             clean_state: dict[str, Any] = {

@@ -1392,7 +1392,15 @@ class HeadhunterJira:
                 if isinstance(body, dict) and self._mentions_bot(body):
                     continue
                 text = adf_to_markdown(body).strip() if isinstance(body, dict) else str(body).strip()
-                if not text or "please re-analyze this issue" in text.lower():
+                lower_text = text.lower()
+                if (
+                    not text
+                    or "please re-analyze this issue" in lower_text
+                    or (
+                        "ended without closing this jira issue" in lower_text
+                        and "review the mission in operations center" in lower_text
+                    )
+                ):
                     continue
             return comment
         return None
@@ -1427,6 +1435,8 @@ class HeadhunterJira:
             state["analysis"] = self._cap_utf8_bytes(analysis, self._MAX_ANALYSIS_BYTES)
         if duplicate_retried:
             state["duplicate_retried"] = True
+        if expected_nonce is not None:
+            state["op_nonce"] = expected_nonce
         if use_cas:
             return await self._commit_issue_state(
                 key, expected_nonce, state, forbid_downgrade_from=forbid_downgrade_from
@@ -1911,12 +1921,22 @@ class HeadhunterJira:
                 ):
                     continue
                 mission_label = self._resolve_mission_label(issue)
+                last_comment_id = (state or {}).get("last_comment_id", "")
+                capped_analysis = (
+                    self._cap_utf8_bytes(analysis_text, self._MAX_ANALYSIS_BYTES)
+                    if analysis_text
+                    else ""
+                )
                 if retrying_dup and analyzed_state_written:
                     preclaim: dict[str, Any] = {
                         "phase": "event_created",
                         "event_id": "",
                         "duplicate_retried": True,
                     }
+                    if capped_analysis:
+                        preclaim["analysis"] = capped_analysis
+                    if last_comment_id:
+                        preclaim["last_comment_id"] = last_comment_id
                     if expected_nonce is not None:
                         preclaim["op_nonce"] = expected_nonce
                     if not await self._commit_issue_state(key, expected_nonce, preclaim):
@@ -1924,6 +1944,10 @@ class HeadhunterJira:
                     event_created_claimed = True
                 event_id = await self.create_jira_event(issue, plan_yaml, mission_label=mission_label)
                 new_state: dict[str, Any] = {"phase": "event_created", "event_id": event_id}
+                if capped_analysis:
+                    new_state["analysis"] = capped_analysis
+                if last_comment_id:
+                    new_state["last_comment_id"] = last_comment_id
                 if retrying_dup:
                     new_state["duplicate_retried"] = True
                 if expected_nonce is not None:

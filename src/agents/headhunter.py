@@ -1158,6 +1158,9 @@ class Headhunter:
 
     async def _wait_or_wake(self, delay: float) -> bool:
         """Sleep up to delay seconds, waking early if _poll_wake_signal is set."""
+        if delay <= 0:
+            await asyncio.sleep(0)
+            return False
         wake_task = asyncio.create_task(self._poll_wake_signal.wait())
         sleep_task = asyncio.create_task(asyncio.sleep(delay))
         try:
