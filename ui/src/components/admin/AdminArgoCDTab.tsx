@@ -21,8 +21,9 @@ export default function AdminArgoCDTab({ canManage }: { canManage: boolean }) {
   const [testFeedback, setTestFeedback] = useState<{ slug: string; result: ArgoCDTestResult } | null>(null);
   const [pendingSlugs, setPendingSlugs] = useState<ReadonlySet<string>>(() => new Set());
   const pendingRef = useRef<Set<string>>(new Set()); const deletedRef = useRef<Set<string>>(new Set());
-  const busyRef = useRef(false); const mounted = useRef(true);
+  const busyRef = useRef(false); const deleteBusyRef = useRef(false); const mounted = useRef(true);
   useEffect(() => { mounted.current = true; return () => { mounted.current = false; }; }, []);
+  useEffect(() => { setDeleteErr(null); }, [pendingDelete]);
   const formBusy = createMut.isPending || updateMut.isPending;
   const deleteBusy = Boolean(pendingDelete && pendingSlugs.has(pendingDelete));
 
@@ -52,13 +53,9 @@ export default function AdminArgoCDTab({ canManage }: { canManage: boolean }) {
     finally { busyRef.current = false; if (slug) markSlug(slug, false); }
   };
   const confirmDelete = async () => {
-    if (!canManage || !pendingDelete) return;
-    if (busyRef.current || formBusy || pendingRef.current.has(pendingDelete)) {
-      setDeleteErr('Another save or operation is in progress. Please wait and try again.');
-      return;
-    }
+    if (!canManage || !pendingDelete || deleteBusyRef.current || pendingRef.current.has(pendingDelete)) return;
     const slug = pendingDelete;
-    busyRef.current = true; setDeleteErr(null); markSlug(slug, true);
+    deleteBusyRef.current = true; setDeleteErr(null); markSlug(slug, true);
     try {
       await deleteMut.mutateAsync(slug);
       deletedRef.current.add(slug);
@@ -67,7 +64,7 @@ export default function AdminArgoCDTab({ canManage }: { canManage: boolean }) {
       setEditing(prev => prev?.slug === slug ? null : prev);
       setPendingDelete(prev => prev === slug ? null : prev);
     } catch (e) { if (mounted.current) setDeleteErr(extractIamError(e)); }
-    finally { busyRef.current = false; markSlug(slug, false); }
+    finally { deleteBusyRef.current = false; markSlug(slug, false); }
   };
   const onTest = (slug: string) => void runSlug(slug, async () => {
     const result = await testMut.mutateAsync(slug);
@@ -84,7 +81,7 @@ export default function AdminArgoCDTab({ canManage }: { canManage: boolean }) {
       <ArgoCDTestFeedbackBanner feedback={testFeedback} />
       <AdminCard title={`ArgoCD Instances (${instances.length})`} action={newBtn}>
         {showCreate && <AdminArgoCDForm busy={formBusy} onSubmit={onSave} onCancel={() => setShowCreate(false)} />}
-        {editing && <AdminArgoCDForm key={editing.slug} initial={editing} busy={formBusy} onSubmit={onSave} onCancel={() => setEditing(null)} />}
+        {editing && <AdminArgoCDForm key={editing.slug} initial={editing} busy={formBusy || pendingSlugs.has(editing.slug)} onSubmit={onSave} onCancel={() => setEditing(null)} />}
         {isLoading ? <EmptyHint text="Loading ArgoCD instances..." /> : instances.length === 0 ? <EmptyHint text="No ArgoCD instances registered." /> : (
           <ArgoCDInstanceTable instances={instances} pendingSlugs={pendingSlugs} onTest={onTest}
             onToggleEnabled={(s, v) => onToggle(s, { enabled: v })} onToggleAlerting={(s, v) => onToggle(s, { alerting_enabled: v })}
@@ -94,7 +91,7 @@ export default function AdminArgoCDTab({ canManage }: { canManage: boolean }) {
       </AdminCard>
       <ConfirmDialog open={pendingDelete !== null} title="Delete ArgoCD instance" confirmLabel="Confirm Delete"
         description={`Delete ArgoCD instance "${pendingDelete ?? ''}"?`} tone="danger" busy={deleteBusy} error={deleteErr}
-        onConfirm={() => void confirmDelete()} onCancel={() => { if (!deleteBusy && !busyRef.current) { setDeleteErr(null); setPendingDelete(null); } }} />
+        onConfirm={() => void confirmDelete()} onCancel={() => { if (!deleteBusy && !deleteBusyRef.current) { setDeleteErr(null); setPendingDelete(null); } }} />
     </div>
   );
 }

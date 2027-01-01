@@ -123,7 +123,7 @@ const CortexPage: FC = () => {
 
   const [selectedEdgeId, setSelectedEdgeId] = useState<string | null>(null);
   const [selectedEventId, setSelectedEventId] = useState<string | null>(null);
-  const [railOpen, setRailOpen] = useState(true);
+  const [railOpen, setRailOpen] = useState(() => (typeof window === 'undefined' ? true : window.innerWidth >= 900));
   const [activeTab, setActiveTab] = useState<InspectorRailTab>(() => (urlFocusId ? 'inspector' : 'feed'));
   const [reportViewer, setReportViewer] = useState<{ eventId: string; title: string; content: string } | null>(null);
   const [lookupNeuron, setLookupNeuron] = useState<Neuron | null>(null);

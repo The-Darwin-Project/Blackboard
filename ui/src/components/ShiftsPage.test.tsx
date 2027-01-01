@@ -158,6 +158,20 @@ describe('ShiftsPage states', () => {
     expect(refetch).toHaveBeenCalledTimes(1);
   });
 
+  it('keeps calendar visible with refresh-error banner and invokes refetch on Retry', () => {
+    const refetch = vi.fn();
+    const todayShift: ShiftReportSummary = {
+      ...baseSummary,
+      shift_date: new Date().toISOString().slice(0, 10),
+    };
+    mockUseShiftsList.mockReturnValue({ data: [todayShift], isLoading: false, isError: true, refetch });
+    render(<ShiftsPage />);
+    expect(screen.getByText('3 → 1')).toBeInTheDocument();
+    expect(screen.getByRole('alert').textContent).toContain('Failed to refresh shifts. Showing last loaded calendar.');
+    fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
+    expect(refetch).toHaveBeenCalledTimes(1);
+  });
+
   it('renders useShiftDetail loading, initial error/Retry, and non-blocking refresh error banner', () => {
     const refetchDetail = vi.fn();
     mockUseShiftsList.mockReturnValue({ data: [], isLoading: false, isError: false, refetch: vi.fn() });

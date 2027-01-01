@@ -6,7 +6,7 @@
 import { memo, useContext, useEffect, useRef, useState, useSyncExternalStore, type FC, type KeyboardEvent, type RefObject } from 'react';
 import { Activity, ChevronLeft, ChevronRight, Layers, Search } from 'lucide-react';
 import { useResizablePanel } from '../../hooks/useResizablePanel';
-import { OverlayDepthContext, getFocusableElements, isTopOverlay, pushOverlayEscape } from '../../utils/overlayStack';
+import { OverlayDepthContext, getFocusableElements, isTopOverlay, pushOverlayEscape, trapOverlayTab } from '../../utils/overlayStack';
 import Tabs, { TabPanel, type TabItem } from '../ui/Tabs';
 import CortexLiveFeed from './CortexLiveFeed';
 import EventDrillDown from './EventDrillDown';
@@ -159,18 +159,11 @@ const CortexInspectorRail: FC<CortexInspectorRailProps> = ({
   useEffect(() => {
     if (!open || !isOverlay) return;
     const panel = panelRef.current;
-    const popEscape = pushOverlayEscape(() => onToggleOpenRef.current(), depth + 0.5);
+    const popEscape = pushOverlayEscape(() => onToggleOpenRef.current(), depth);
     if (panel && isTopOverlay(popEscape.token) && !panel.contains(document.activeElement)) {
       (triggerRef.current ?? getFocusableElements(panel)[0] ?? panel).focus();
     }
-    const onTab = (e: globalThis.KeyboardEvent) => {
-      if (e.key !== 'Tab' || !panelRef.current || !isTopOverlay(popEscape.token)) return;
-      const nodes = getFocusableElements(panelRef.current);
-      if (nodes.length === 0) { e.preventDefault(); panelRef.current.focus(); return; }
-      const [first, last, active] = [nodes[0], nodes[nodes.length - 1], document.activeElement];
-      if (e.shiftKey && (active === first || !panelRef.current.contains(active))) { e.preventDefault(); last.focus(); }
-      else if (!e.shiftKey && (active === last || !panelRef.current.contains(active))) { e.preventDefault(); first.focus(); }
-    };
+    const onTab = (e: globalThis.KeyboardEvent) => trapOverlayTab(e, panelRef.current, popEscape.token);
     window.addEventListener('keydown', onTab, true);
     return () => {
       popEscape();

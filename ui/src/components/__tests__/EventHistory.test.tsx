@@ -60,6 +60,7 @@ function LocationProbe() {
   return (
     <div>
       <div data-testid="location">{`${loc.pathname}${loc.search}`}</div>
+      <button type="button" onClick={() => navigate('/reports?id=evt-a')}>Go evt-a</button>
       <button type="button" onClick={() => navigate('/reports?id=evt-b')}>Go evt-b</button>
       <button type="button" onClick={() => navigate('/reports')}>Go list</button>
     </div>
@@ -118,11 +119,12 @@ describe('EventHistory', () => {
     });
     expect(screen.getByTestId('location').textContent).toBe('/reports?service=svc-evt-a&id=evt-b');
 
-    // External navigation updates selected report via ?id=.
-    fireEvent.click(screen.getByRole('button', { name: 'Go evt-b' }));
+    // External navigation switches to a different report via ?id=.
+    fireEvent.click(screen.getByRole('button', { name: 'Go evt-a' }));
     await waitFor(() => {
-      expect(screen.getByTestId('location').textContent).toBe('/reports?service=svc-evt-a&id=evt-b');
+      expect(screen.getByTestId('report-content').textContent).toContain('evt-a');
     });
+    expect(screen.getByTestId('location').textContent).toBe('/reports?service=svc-evt-a&id=evt-a');
 
     // Closing detail clears ?id= while preserving filter params.
     fireEvent.click(screen.getByRole('button', { name: 'Back to full list' }));
@@ -150,6 +152,12 @@ describe('EventHistory', () => {
       expect(screen.getByRole('alert').textContent).toContain('Failed to refresh report.');
     });
     expect(screen.getByTestId('report-content').textContent).toContain('evt-a');
+    const reportCallsBeforeRetry = mockGetReport.mock.calls.length;
+    fireEvent.click(within(screen.getByRole('alert')).getByRole('button', { name: 'Retry' }));
+    await waitFor(() => {
+      expect(mockGetReport).toHaveBeenCalledTimes(reportCallsBeforeRetry + 1);
+      expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+    });
 
     fireEvent.click(screen.getByRole('button', { name: 'Back to full list' }));
     await waitFor(() => {
@@ -161,6 +169,12 @@ describe('EventHistory', () => {
       expect(screen.getByRole('alert').textContent).toContain('Failed to refresh events.');
     });
     expect(within(screen.getByRole('table')).getByText('svc-evt-a')).toBeInTheDocument();
+    const searchCallsBeforeRetry = mockSearchReports.mock.calls.length;
+    fireEvent.click(within(screen.getByRole('alert')).getByRole('button', { name: 'Retry' }));
+    await waitFor(() => {
+      expect(mockSearchReports).toHaveBeenCalledTimes(searchCallsBeforeRetry + 1);
+      expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+    });
   });
 
   it('renders list error state with Retry and report detail error state with Retry', async () => {
@@ -234,9 +248,35 @@ describe('EventHistory', () => {
     const clearBtns = screen.getAllByRole('button', { name: 'Clear filters' });
     fireEvent.click(clearBtns[clearBtns.length - 1]);
     await waitFor(() => {
-      expect(screen.getByText('No closed event reports yet.')).toBeInTheDocument();
+      expect(screen.getByText('No closed event reports in the last 24h.')).toBeInTheDocument();
     });
     expect(screen.getByTestId('location').textContent).toBe('/reports');
+  });
+
+  it('surfaces load-more failure separately and retries next cursor via fetchNextPage', async () => {
+    mockSearchReports
+      .mockResolvedValueOnce({ items: [makeMeta('evt-a')], has_more: true, next_cursor: 'cur-2' })
+      .mockRejectedValueOnce(new Error('page 2 down'))
+      .mockResolvedValueOnce({ items: [makeMeta('evt-c')], has_more: false, next_cursor: null });
+
+    renderHistory(['/reports']);
+    await waitFor(() => {
+      expect(within(screen.getByRole('table')).getByText('svc-evt-a')).toBeInTheDocument();
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: /Load more/ }));
+    await waitFor(() => {
+      expect(screen.getByRole('alert').textContent).toContain('Failed to load more reports.');
+    });
+    expect(screen.getByRole('alert').textContent).not.toContain('Failed to refresh events.');
+
+    fireEvent.click(within(screen.getByRole('alert')).getByRole('button', { name: 'Retry' }));
+    await waitFor(() => {
+      expect(within(screen.getByRole('table')).getByText('svc-evt-c')).toBeInTheDocument();
+    });
+    expect(mockSearchReports).toHaveBeenLastCalledWith(
+      expect.objectContaining({ cursor: 'cur-2' }),
+    );
   });
 
   it('survives localStorage errors when reading or writing view mode', async () => {

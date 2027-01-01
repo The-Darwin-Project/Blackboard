@@ -13,6 +13,7 @@ import { SHIFT_STATUS_COLORS } from '../constants/colors';
 import { parseHttpUrl } from '../utils/safeOpen';
 import type { ShiftReportSummary, ShiftReportFull } from '../api/types';
 import { EmptyState, ErrorState, LoadingSkeleton } from './ui/EmptyErrorState';
+import RefreshErrorBanner from './ui/RefreshErrorBanner';
 
 function getISOWeek(date: Date): string {
   const d = new Date(Date.UTC(date.getFullYear(), date.getMonth(), date.getDate()));
@@ -115,16 +116,10 @@ export default function ShiftsPage() {
       ) : (
         <div className="space-y-3">
           {isError && shifts && (
-            <div role="alert" className="flex items-center justify-between gap-2 rounded-lg border border-red-500/40 bg-red-950/30 px-3 py-2 text-xs text-red-200">
-              <span>Failed to refresh shifts. Showing last loaded calendar.</span>
-              <button
-                type="button"
-                onClick={() => void refetch()}
-                className="text-red-100 underline hover:text-white cursor-pointer"
-              >
-                Retry
-              </button>
-            </div>
+            <RefreshErrorBanner
+              message="Failed to refresh shifts. Showing last loaded calendar."
+              onRetry={() => void refetch()}
+            />
           )}
           <div className="overflow-x-auto">
             <div className="min-w-[640px]">
@@ -172,16 +167,10 @@ export default function ShiftsPage() {
         <ErrorState message="Failed to load shift details." onRetry={() => void refetchDetail()} />
       )}
       {selectedShift && detailError && detail && (
-        <div role="alert" className="flex items-center justify-between gap-2 rounded-lg border border-red-500/40 bg-red-950/30 px-3 py-2 text-xs text-red-200">
-          <span>Failed to refresh shift details. Showing last loaded report.</span>
-          <button
-            type="button"
-            onClick={() => void refetchDetail()}
-            className="text-red-100 underline hover:text-white cursor-pointer"
-          >
-            Retry
-          </button>
-        </div>
+        <RefreshErrorBanner
+          message="Failed to refresh shift details. Showing last loaded report."
+          onRetry={() => void refetchDetail()}
+        />
       )}
       {selectedShift && detailLoading && !detail && (
         <LoadingSkeleton rows={2} heightClass="h-16" label="Loading shift details…" />

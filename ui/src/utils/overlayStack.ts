@@ -72,3 +72,12 @@ export function getFocusableElements(panel: HTMLElement): HTMLElement[] {
     ))
     .sort((a, b) => (a.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING ? -1 : 1));
 }
+
+export function trapOverlayTab(e: KeyboardEvent, panel: HTMLElement | null, token: symbol): void {
+  if (e.key !== 'Tab' || !panel || !isTopOverlay(token)) return;
+  const nodes = getFocusableElements(panel);
+  if (nodes.length === 0) { e.preventDefault(); panel.focus(); return; }
+  const [first, last, active] = [nodes[0], nodes[nodes.length - 1], document.activeElement];
+  if (e.shiftKey && (active === first || !panel.contains(active))) { e.preventDefault(); last.focus(); }
+  else if (!e.shiftKey && (active === last || !panel.contains(active))) { e.preventDefault(); first.focus(); }
+}

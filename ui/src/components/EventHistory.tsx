@@ -20,6 +20,7 @@ import EventHistoryGrid from './EventHistoryGrid';
 import ReportContent from './ReportContent';
 import ReportToolbar from './ReportToolbar';
 import { EmptyState, ErrorState, LoadingSkeleton } from './ui/EmptyErrorState';
+import RefreshErrorBanner from './ui/RefreshErrorBanner';
 
 type ViewMode = 'table' | 'grid';
 type TimeRange = '1h' | '6h' | '24h' | '7d' | '30d';
@@ -71,6 +72,7 @@ export default function EventHistory() {
     fetchNextPage,
     hasNextPage,
     isFetchingNextPage,
+    isFetchNextPageError,
   } = useReportSearch(filters);
 
   const allReports = useMemo(
@@ -135,6 +137,9 @@ export default function EventHistory() {
   });
 
   const hasActiveFilters = Boolean(service || source || searchQuery || timeRange !== '24h');
+  const emptyMessage = (timeRange as string) === 'all'
+    ? 'No closed event reports yet.'
+    : `No closed event reports in the last ${timeRange}.`;
   const clearFilters = useCallback(() => {
     setService('');
     setSource('');
@@ -188,16 +193,11 @@ export default function EventHistory() {
               ) : (
                 <>
                   {reportError && (
-                    <div role="alert" className="mx-6 mt-4 flex items-center justify-between gap-2 rounded-lg border border-red-500/40 bg-red-950/30 px-3 py-2 text-xs text-red-200">
-                      <span>Failed to refresh report. Showing last loaded report.</span>
-                      <button
-                        type="button"
-                        onClick={() => void refetchReport()}
-                        className="text-red-100 underline hover:text-white cursor-pointer"
-                      >
-                        Retry
-                      </button>
-                    </div>
+                    <RefreshErrorBanner
+                      message="Failed to refresh report. Showing last loaded report."
+                      onRetry={() => void refetchReport()}
+                      className="mx-6 mt-4"
+                    />
                   )}
                   <ReportContent report={selectedReport} />
                   <ReportToolbar markdown={selectedReport.markdown} eventId={selectedReport.event_id} />
@@ -209,17 +209,12 @@ export default function EventHistory() {
           <>
             {/* Expanded: full table or grid */}
             <div className="flex-1 flex flex-col overflow-hidden">
-              {isError && data && (
-                <div role="alert" className="mx-4 mt-4 flex items-center justify-between gap-2 rounded-lg border border-red-500/40 bg-red-950/30 px-3 py-2 text-xs text-red-200">
-                  <span>Failed to refresh events. Showing last loaded results.</span>
-                  <button
-                    type="button"
-                    onClick={() => void refetch()}
-                    className="text-red-100 underline hover:text-white cursor-pointer"
-                  >
-                    Retry
-                  </button>
-                </div>
+              {isError && !isFetchNextPageError && data && (
+                <RefreshErrorBanner
+                  message="Failed to refresh events. Showing last loaded results."
+                  onRetry={() => void refetch()}
+                  className="mx-4 mt-4"
+                />
               )}
               {isLoading ? (
                 <div className="p-4">
@@ -235,7 +230,7 @@ export default function EventHistory() {
               ) : allReports.length === 0 ? (
                 <div className="p-6">
                   <EmptyState
-                    message="No closed event reports yet."
+                    message={emptyMessage}
                     isFiltered={hasActiveFilters}
                     filterHint="No events match your active filters."
                     onClearFilter={clearFilters}
@@ -249,6 +244,14 @@ export default function EventHistory() {
             </div>
 
             {/* Load more */}
+            {isFetchNextPageError && (
+              <div className="px-4 pt-3">
+                <RefreshErrorBanner
+                  message="Failed to load more reports."
+                  onRetry={() => void fetchNextPage()}
+                />
+              </div>
+            )}
             {hasNextPage && (
               <div className="p-3 border-t border-border text-center">
                 <button

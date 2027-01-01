@@ -664,7 +664,7 @@ describe('AdminArgoCDTab platform admin CRUD, test connection & G1 secret pointe
     await waitFor(() => expect(screen.getByRole('status').textContent).toMatch(/cnv-eng-gitops: OK/i));
   });
 
-  it('shows inline error inside delete ConfirmDialog when another save is in progress', async () => {
+  it('saving row A does not block Cancel or DELETE on row B', async () => {
     let resolvePatch: ((v: Response) => void) | undefined;
     const fetchMock = stubAdminFetch(platformAdminMe, (url, opts) => {
       if (url === '/api/admin/argocd-instances/openshift-gitops' && opts?.method === 'PATCH') {
@@ -690,17 +690,78 @@ describe('AdminArgoCDTab platform admin CRUD, test connection & G1 secret pointe
     fireEvent.click(within(form).getByRole('button', { name: /^save$/i }));
     await waitFor(() => expect(resolvePatch).toBeDefined());
 
-    fireEvent.click(within(dialog).getByRole('button', { name: 'Confirm Delete' }));
+    // Cancel closes row B's dialog even while row A's save is in-flight.
+    const cancelBtn = within(dialog).getByRole('button', { name: 'Cancel' }) as HTMLButtonElement;
+    expect(cancelBtn.disabled).toBe(false);
+    fireEvent.click(cancelBtn);
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+
+    // Reopening and confirming delete on row B fires DELETE immediately while row A's save is still pending.
+    fireEvent.click(screen.getByRole('button', { name: 'Delete cnv-eng-gitops' }));
+    const dialogAgain = await screen.findByRole('dialog');
+    fireEvent.click(within(dialogAgain).getByRole('button', { name: 'Confirm Delete' }));
     await waitFor(() => {
-      expect(within(dialog).getByRole('alert').textContent).toMatch(/in progress/i);
+      expect(fetchMock).toHaveBeenCalledWith(
+        '/api/admin/argocd-instances/cnv-eng-gitops',
+        expect.objectContaining({ method: 'DELETE' }),
+      );
+      expect(screen.queryByRole('dialog')).toBeNull();
     });
-    expect(screen.getByRole('dialog')).toBeTruthy();
-    const deleteCalls = fetchMock.mock.calls.filter(
-      ([u, o]) => String(u) === '/api/admin/argocd-instances/cnv-eng-gitops' && (o as RequestInit | undefined)?.method === 'DELETE',
-    );
-    expect(deleteCalls).toHaveLength(0);
 
     resolvePatch?.(jsonResp(SAMPLE_INSTANCES[0]));
     await waitFor(() => expect(document.body.contains(form)).toBe(false));
+  });
+
+  it('disables edit form Save button while Test Connection is pending for the edited slug', async () => {
+    let resolveTest: ((v: Response) => void) | undefined;
+    const fetchMock = stubAdminFetch(platformAdminMe, (url, opts) => {
+      if (url === '/api/admin/argocd-instances/openshift-gitops/test' && opts?.method === 'POST') {
+        return new Promise<Response>(res => { resolveTest = res; });
+      }
+      return jsonResp(SAMPLE_INSTANCES);
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    await openArgoCDTab();
+    await waitFor(() => expect(screen.getByText('openshift-gitops')).toBeTruthy());
+
+    fireEvent.click(screen.getByRole('button', { name: 'Edit openshift-gitops' }));
+    const form = document.querySelector('form') as HTMLFormElement;
+    const saveBtn = within(form).getByRole('button', { name: /^save$/i }) as HTMLButtonElement;
+    expect(saveBtn.disabled).toBe(false);
+
+    fireEvent.click(screen.getByRole('button', { name: 'Test connection for openshift-gitops' }));
+    await waitFor(() => expect(resolveTest).toBeDefined());
+    expect(saveBtn.disabled).toBe(true);
+
+    resolveTest?.(jsonResp({ ok: true, latency_ms: 10, app_count: 2, error: null }));
+    await waitFor(() => expect(saveBtn.disabled).toBe(false));
+  });
+
+  it('clears stale deleteErr when opening delete dialog for a different slug', async () => {
+    const fetchMock = stubAdminFetch(platformAdminMe, (url, opts) => {
+      if (url === '/api/admin/argocd-instances/cnv-eng-gitops' && opts?.method === 'DELETE') {
+        return jsonResp({ detail: 'delete_blocked_in_use' }, 409);
+      }
+      return jsonResp(SAMPLE_INSTANCES);
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    await openArgoCDTab();
+    await waitFor(() => expect(screen.getByText('cnv-eng-gitops')).toBeTruthy());
+
+    fireEvent.click(screen.getByRole('button', { name: 'Delete cnv-eng-gitops' }));
+    const dialogB = await screen.findByRole('dialog');
+    fireEvent.click(within(dialogB).getByRole('button', { name: 'Confirm Delete' }));
+    await waitFor(() => {
+      expect(within(dialogB).getByRole('alert').textContent).toMatch(/delete_blocked_in_use/i);
+    });
+
+    fireEvent.click(within(dialogB).getByRole('button', { name: 'Cancel' }));
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+
+    fireEvent.click(screen.getByRole('button', { name: 'Delete openshift-gitops' }));
+    const dialogA = await screen.findByRole('dialog');
+    expect(within(dialogA).queryByRole('alert')).toBeNull();
   });
 });

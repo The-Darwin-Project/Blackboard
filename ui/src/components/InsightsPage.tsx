@@ -32,7 +32,7 @@ export default function InsightsPage() {
   const [exportOpen, setExportOpen] = useState(false);
   const [confirmBulkDelete, setConfirmBulkDelete] = useState(false);
   const exportRef = useRef<HTMLDivElement>(null);
-  const deletingRef = useRef(false);
+  const deletingNamesRef = useRef<Set<string>>(new Set());
   const bulkDeletingRef = useRef(false);
 
   useDismissOnOutsideOrEscape(exportOpen, exportRef, () => setExportOpen(false));
@@ -73,13 +73,13 @@ export default function InsightsPage() {
   }, []);
 
   const handleDelete = useCallback((name: string) => {
-    if (deletingRef.current || deleteMutation.isPending) return;
-    deletingRef.current = true;
+    if (deletingNamesRef.current.has(name)) return;
+    deletingNamesRef.current.add(name);
     setActionError(null);
     deleteMutation.mutate(name, {
       onSuccess: () => setSelected(prev => { const n = new Set(prev); n.delete(name); return n; }),
       onError: () => setActionError(`Delete of '${name}' failed. Please try again.`),
-      onSettled: () => { deletingRef.current = false; },
+      onSettled: () => { deletingNamesRef.current.delete(name); },
     });
   }, [deleteMutation]);
 

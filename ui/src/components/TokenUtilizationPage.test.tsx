@@ -542,4 +542,45 @@ describe('TokenUtilizationPage', () => {
     expect(await screen.findByText('beta-caller')).toBeInTheDocument();
     expect(screen.queryByText('alpha-caller')).not.toBeInTheDocument();
   });
+
+  it('surfaces RefreshErrorBanner when optional telemetry queries fail and retries both on click', async () => {
+    let shouldFail = true;
+    const fetchMock = vi.fn().mockImplementation(async (url: string) => {
+      if (shouldFail) {
+        return { ok: false, status: 503 };
+      }
+      if (url.startsWith('/telemetry/llm')) {
+        return {
+          ok: true,
+          json: async () => ({ pools: {}, callers: { brain: { total_tokens: 100, calls: 1 } } }),
+        };
+      }
+      if (url.startsWith('/telemetry/tokens')) {
+        return {
+          ok: true,
+          json: async () => ({ hours: 168, breakeven_hit_pct: 20, rows: [] }),
+        };
+      }
+      return { ok: false };
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    mockFlowHistory({ data: [makeSnapshot()] });
+
+    renderPage();
+
+    const alert = await screen.findByRole('alert');
+    expect(alert.textContent).toContain('Failed to refresh detailed telemetry.');
+    expect(screen.getByText('Total Tokens')).toBeInTheDocument();
+
+    const callsBeforeRetry = fetchMock.mock.calls.length;
+    shouldFail = false;
+    fireEvent.click(within(alert).getByRole('button', { name: 'Retry' }));
+
+    await waitFor(() => {
+      expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+    });
+    const retryUrls = fetchMock.mock.calls.slice(callsBeforeRetry).map(([u]) => String(u));
+    expect(retryUrls.some((u) => u.startsWith('/telemetry/llm'))).toBe(true);
+    expect(retryUrls.some((u) => u.startsWith('/telemetry/tokens'))).toBe(true);
+  });
 });

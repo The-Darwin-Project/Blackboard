@@ -1,7 +1,7 @@
 // BlackBoard/ui/src/components/__tests__/InsightsPage.test.tsx
 // @ai-rules:
-// 1. [Constraint]: Tests bulk delete Cancel (no mutation), single/bulk delete failure alerts, and busy Cancel guard.
-import { fireEvent, render, screen } from '@testing-library/react';
+// 1. [Constraint]: Tests bulk delete Cancel (no mutation), single/bulk delete failure alerts, per-series single-delete concurrency, and busy Cancel guard.
+import { act, fireEvent, render, screen } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { ReactNode } from 'react';
 import InsightsPage from '../InsightsPage';
@@ -10,6 +10,24 @@ const mockDeleteMutate = vi.fn();
 const mockRenameMutate = vi.fn();
 const mockBulkDeleteMutate = vi.fn();
 const mockBulkState = { isPending: false };
+const mockDeleteState = { isPending: false };
+
+const makeSeries = (name: string) => ({
+  name,
+  unit: 'ms',
+  trend: 'rising' as const,
+  latest_value: 120,
+  min: 80,
+  max: 140,
+  count: 2,
+  span_minutes: 30,
+  points: [
+    { timestamp: '2026-06-15T10:00:00Z', value: 80, service: 'api' },
+    { timestamp: '2026-06-15T10:30:00Z', value: 120, service: 'api' },
+  ],
+});
+
+let mockObservations = [makeSeries('api_latency')];
 
 vi.mock('recharts', async (importOriginal) => {
   const actual = await importOriginal<typeof import('recharts')>();
@@ -34,29 +52,19 @@ vi.mock('../../hooks/useObservations', () => ({
     isError: false,
     data: {
       max_report_series: 10,
-      observations: [
-        {
-          name: 'api_latency',
-          unit: 'ms',
-          trend: 'rising',
-          latest_value: 120,
-          min: 80,
-          max: 140,
-          count: 2,
-          span_minutes: 30,
-          points: [
-            { timestamp: '2026-06-15T10:00:00Z', value: 80, service: 'api' },
-            { timestamp: '2026-06-15T10:30:00Z', value: 120, service: 'api' },
-          ],
-        },
-      ],
+      observations: mockObservations,
     },
   }),
   useObservations: () => ({ isLoading: false, isError: false, data: undefined }),
 }));
 
 vi.mock('../../hooks/useObservationsMutations', () => ({
-  useDeleteObservation: () => ({ mutate: mockDeleteMutate, isPending: false }),
+  useDeleteObservation: () => ({
+    mutate: mockDeleteMutate,
+    get isPending() {
+      return mockDeleteState.isPending;
+    },
+  }),
   useRenameObservation: () => ({ mutate: mockRenameMutate, isPending: false }),
   useBulkDeleteObservations: () => ({
     mutate: mockBulkDeleteMutate,
@@ -70,6 +78,8 @@ describe('InsightsPage', () => {
   beforeEach(() => {
     vi.clearAllMocks();
     mockBulkState.isPending = false;
+    mockDeleteState.isPending = false;
+    mockObservations = [makeSeries('api_latency')];
   });
 
   it('cancels bulk delete dialog without firing mutation', () => {
@@ -145,5 +155,42 @@ describe('InsightsPage', () => {
     fireEvent.click(cancelBtn);
     fireEvent.keyDown(window, { key: 'Escape' });
     expect(screen.getByRole('dialog')).toBeInTheDocument();
+  });
+
+  it('allows concurrent single deletes of different series while deduping same-series delete in-flight', () => {
+    mockObservations = [makeSeries('api_latency'), makeSeries('db_latency')];
+    const settledCallbacks = new Map<string, (() => void) | undefined>();
+    mockDeleteMutate.mockImplementation((name: string, opts?: { onSettled?: () => void }) => {
+      mockDeleteState.isPending = true;
+      settledCallbacks.set(name, opts?.onSettled);
+    });
+
+    const triggerSingleDelete = (name: string) => {
+      fireEvent.click(screen.getByLabelText(`Actions for ${name}`));
+      fireEvent.click(screen.getByRole('button', { name: 'Delete' }));
+      fireEvent.click(screen.getByRole('button', { name: 'Delete' }));
+    };
+
+    render(<InsightsPage />);
+    triggerSingleDelete('api_latency');
+    expect(mockDeleteMutate).toHaveBeenCalledTimes(1);
+    expect(mockDeleteMutate).toHaveBeenNthCalledWith(1, 'api_latency', expect.any(Object));
+
+    // Double-deleting api_latency while still in-flight is ignored.
+    triggerSingleDelete('api_latency');
+    expect(mockDeleteMutate).toHaveBeenCalledTimes(1);
+
+    // Deleting a different series while api_latency is in-flight still fires.
+    triggerSingleDelete('db_latency');
+    expect(mockDeleteMutate).toHaveBeenCalledTimes(2);
+    expect(mockDeleteMutate).toHaveBeenNthCalledWith(2, 'db_latency', expect.any(Object));
+
+    // Once api_latency settles, deleting it again is allowed.
+    act(() => {
+      settledCallbacks.get('api_latency')?.();
+      mockDeleteState.isPending = false;
+    });
+    triggerSingleDelete('api_latency');
+    expect(mockDeleteMutate).toHaveBeenCalledTimes(3);
   });
 });

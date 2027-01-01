@@ -59,16 +59,24 @@ describe('useResizablePanel', () => {
   });
 
   it('does not persist when storageKey is omitted', () => {
-    renderHook(() =>
+    const setItemSpy = vi.spyOn(Storage.prototype, 'setItem');
+    const { result } = renderHook(() =>
       useResizablePanel({ direction: 'vertical', min: 80, max: 400, defaultSize: 120 }),
     );
+    act(() => { result.current.setSize(220); });
+    expect(result.current.size).toBe(220);
+    expect(setItemSpy).not.toHaveBeenCalled();
     expect(localStorage.length).toBe(0);
   });
 
-  it('does not persist when enabled is false', () => {
-    renderHook(() =>
+  it('does not persist or update size via setSize when enabled is false', () => {
+    const setItemSpy = vi.spyOn(Storage.prototype, 'setItem');
+    const { result } = renderHook(() =>
       useResizablePanel({ direction: 'horizontal', min: 100, max: 800, defaultSize: 400, storageKey: 'test:disabled', enabled: false }),
     );
+    act(() => { result.current.setSize(550); });
+    expect(result.current.size).toBe(400);
+    expect(setItemSpy).not.toHaveBeenCalled();
     expect(localStorage.getItem('test:disabled')).toBeNull();
   });
 
@@ -141,10 +149,13 @@ describe('useResizablePanel', () => {
 
   it('ignores startResize while enabled is false', () => {
     const { result } = renderHook(() =>
-      useResizablePanel({ direction: 'horizontal', min: 100, max: 800, defaultSize: 400, enabled: false }),
+      useResizablePanel({ direction: 'horizontal', anchor: 'right', min: 100, max: 800, defaultSize: 400, enabled: false }),
     );
+    mockPanelRect(result.current.panelRef, 1000);
     act(() => { result.current.startResize({ preventDefault: vi.fn() } as unknown as React.MouseEvent); });
+    act(() => { document.dispatchEvent(new MouseEvent('mousemove', { clientX: 500 })); });
     expect(result.current.isResizing).toBe(false);
+    expect(result.current.size).toBe(400);
     expect(document.body.style.cursor).toBe('');
   });
 
@@ -200,6 +211,11 @@ describe('useResizablePanel', () => {
     expect(result.current.maxSize).toBe(450);
     expect(localStorage.getItem('test:narrow')).toBe('520');
 
+    // Pushing at the narrow viewport cap must not overwrite the wider saved desktop width.
+    act(() => { result.current.setSize(474); });
+    expect(result.current.size).toBe(450);
+    expect(localStorage.getItem('test:narrow')).toBe('520');
+
     act(() => {
       Object.defineProperty(window, 'innerWidth', { configurable: true, value: 1440 });
       window.dispatchEvent(new Event('resize'));
@@ -207,5 +223,14 @@ describe('useResizablePanel', () => {
     expect(result.current.maxSize).toBe(560);
     expect(result.current.size).toBe(520);
     expect(localStorage.getItem('test:narrow')).toBe('520');
+
+    // Explicitly shrinking below the narrow cap persists the new width.
+    act(() => {
+      Object.defineProperty(window, 'innerWidth', { configurable: true, value: 1000 });
+      window.dispatchEvent(new Event('resize'));
+    });
+    act(() => { result.current.setSize(420); });
+    expect(result.current.size).toBe(420);
+    expect(localStorage.getItem('test:narrow')).toBe('420');
   });
 });

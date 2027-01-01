@@ -15,6 +15,7 @@ import type { HourlyTokenRollupResponse, LlmTelemetryBreakdown } from '../api/ty
 import SparkCard from './ui/SparkCard';
 import TimeRangePicker from './ui/TimeRangePicker';
 import { EmptyState, ErrorState, LoadingSkeleton } from './ui/EmptyErrorState';
+import RefreshErrorBanner from './ui/RefreshErrorBanner';
 
 const formatCalls = (v: number): string => String(Math.round(v));
 
@@ -25,7 +26,7 @@ export default function TokenUtilizationPage() {
   const { data, isLoading, error, refetch } = useFlowHistory(range.seconds);
   const snapshotsReady = !isLoading && !error && (data?.length ?? 0) > 0;
 
-  const { data: breakdown = null } = useQuery({
+  const { data: breakdown = null, isError: llmError, refetch: refetchLlm } = useQuery({
     queryKey: scopedKey(['telemetry-llm'], queryScopeKey),
     queryFn: async (): Promise<LlmTelemetryBreakdown> => {
       const json = await getLlmTelemetry();
@@ -40,7 +41,7 @@ export default function TokenUtilizationPage() {
     staleTime: 15_000,
   });
 
-  const { data: rollup = null } = useQuery({
+  const { data: rollup = null, isError: rollupError, refetch: refetchRollup } = useQuery({
     queryKey: scopedKey(['token-rollup', 168], queryScopeKey),
     queryFn: async (): Promise<HourlyTokenRollupResponse> => {
       const json = await getTokenRollup(168);
@@ -112,6 +113,16 @@ export default function TokenUtilizationPage() {
         </div>
         <TimeRangePicker ranges={FLOW_TIME_RANGES} activeIndex={rangeIdx} onChange={setRangeIdx} />
       </div>
+
+      {(llmError || rollupError) && (
+        <RefreshErrorBanner
+          message="Failed to refresh detailed telemetry. Showing available metrics."
+          onRetry={() => {
+            void refetchLlm();
+            void refetchRollup();
+          }}
+        />
+      )}
 
       <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
         <SparkCard title="Total Tokens" data={snapshots} dataKey="token_total_delta" color="#60a5fa" mode="rms" formatValue={formatTokenCount} />

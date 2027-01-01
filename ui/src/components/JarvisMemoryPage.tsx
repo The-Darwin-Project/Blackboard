@@ -17,6 +17,7 @@ import { getHandoffReports, getProposals, dismissProposals } from '../api/client
 import type { HandoffReport, EnhancementProposal } from '../api/client';
 import Tabs, { TabPanel, type TabItem } from './ui/Tabs';
 import { EmptyState, ErrorState, LoadingSkeleton } from './ui/EmptyErrorState';
+import RefreshErrorBanner from './ui/RefreshErrorBanner';
 import ConfirmDialog from './ui/ConfirmDialog';
 
 type FilterMode = 'all' | 'handoff' | 'proposals';
@@ -214,9 +215,9 @@ export default function JarvisMemoryPage() {
 
   const isLoading = (showReportsLoading || showProposalsLoading) && timeline.length === 0 && errorBanners.length === 0;
 
-  const errorDetail = reportsErrObj instanceof Error
+  const errorDetail = (reportsRelevant && reportsError && reportsErrObj instanceof Error)
     ? reportsErrObj.message
-    : proposalsErrObj instanceof Error
+    : (proposalsRelevant && proposalsError && proposalsErrObj instanceof Error)
       ? proposalsErrObj.message
       : undefined;
 
@@ -261,19 +262,13 @@ export default function JarvisMemoryPage() {
         ) : (
           <>
             {errorBanners.map((b) => (
-              <div key={b.key} role="alert" className="flex items-center justify-between gap-2 rounded-lg border border-red-500/40 bg-red-950/30 px-3 py-2 text-xs text-red-200">
-                <span>{b.message}</span>
-                <button
-                  type="button"
-                  onClick={b.onRetry}
-                  className="text-red-100 underline hover:text-white cursor-pointer"
-                >
-                  Retry
-                </button>
-              </div>
+              <RefreshErrorBanner key={b.key} message={b.message} onRetry={b.onRetry} />
             ))}
+            {(showReportsLoading || showProposalsLoading) && (
+              <LoadingSkeleton rows={2} heightClass="h-12" label="Loading remaining JARVIS memory…" />
+            )}
             {timeline.length === 0 ? (
-              errorBanners.length === 0 && (
+              errorBanners.length === 0 && !(showReportsLoading || showProposalsLoading) && (
                 <EmptyState
                   message="No JARVIS memory entries yet. Handoff reports appear after JARVIS session rotations; proposals appear when JARVIS identifies feature gaps."
                   isFiltered={filter !== 'all' && totalCount > 0}

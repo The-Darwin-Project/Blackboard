@@ -3,6 +3,7 @@
 // 1. [Constraint]: Verifies narrow-viewport overlay dialog, Escape close, focus trap, and keyboard/drag separator resize.
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { render, screen, fireEvent, cleanup } from '@testing-library/react';
+import Modal from '../../ui/Modal';
 import CortexInspectorRail from '../CortexInspectorRail';
 
 vi.mock('../CortexLiveFeed', () => ({ default: () => <div>Feed</div> }));
@@ -151,5 +152,83 @@ describe('CortexInspectorRail overlay & keyboard controls', () => {
     closeBtn.focus();
     fireEvent.keyDown(window, { key: 'Tab', shiftKey: true });
     expect(document.activeElement).toBe(tabpanel);
+  });
+
+  it('restores focus to the opener button when overlay closes', () => {
+    Object.defineProperty(window, 'innerWidth', { configurable: true, value: 800 });
+    const { rerender } = render(
+      <div>
+        <button type="button">Outside opener</button>
+        <CortexInspectorRail {...baseProps({ open: false })} />
+      </div>,
+    );
+    const opener = screen.getByRole('button', { name: 'Outside opener' });
+    opener.focus();
+
+    rerender(
+      <div>
+        <button type="button">Outside opener</button>
+        <CortexInspectorRail {...baseProps({ open: true })} />
+      </div>,
+    );
+    expect(document.activeElement).toBe(screen.getByRole('button', { name: /Collapse Cortex rail/i }));
+
+    rerender(
+      <div>
+        <button type="button">Outside opener</button>
+        <CortexInspectorRail {...baseProps({ open: false })} />
+      </div>,
+    );
+    expect(document.activeElement).toBe(opener);
+  });
+
+  it('yields Tab and Escape to a Modal opened above the overlay rail (even if rail activates after Modal)', () => {
+    Object.defineProperty(window, 'innerWidth', { configurable: true, value: 800 });
+    const onToggleOpen = vi.fn();
+    const onCloseModal = vi.fn();
+    const { rerender } = render(
+      <div>
+        <Modal open={true} onClose={onCloseModal} title="Report modal">
+          <button type="button">Modal action</button>
+        </Modal>
+        <CortexInspectorRail {...baseProps({ open: false, onToggleOpen })} />
+      </div>,
+    );
+
+    // Activate overlay rail while Modal is already open: rail depth (0) stays below Modal depth (0.5).
+    rerender(
+      <div>
+        <Modal open={true} onClose={onCloseModal} title="Report modal">
+          <button type="button">Modal action</button>
+        </Modal>
+        <CortexInspectorRail {...baseProps({ open: true, onToggleOpen })} />
+      </div>,
+    );
+
+    const modalClose = screen.getByRole('button', { name: 'Close dialog' });
+    const modalAction = screen.getByRole('button', { name: 'Modal action' });
+    expect(document.activeElement).toBe(modalClose);
+
+    // Tab wraps within Modal rather than leaking into the rail underneath.
+    modalAction.focus();
+    fireEvent.keyDown(window, { key: 'Tab' });
+    expect(document.activeElement).toBe(modalClose);
+
+    // First Escape closes the Modal only; rail stays open underneath.
+    fireEvent.keyDown(window, { key: 'Escape' });
+    expect(onCloseModal).toHaveBeenCalledTimes(1);
+    expect(onToggleOpen).not.toHaveBeenCalled();
+
+    // Once Modal closes, Escape closes the overlay rail.
+    rerender(
+      <div>
+        <Modal open={false} onClose={onCloseModal} title="Report modal">
+          <button type="button">Modal action</button>
+        </Modal>
+        <CortexInspectorRail {...baseProps({ open: true, onToggleOpen })} />
+      </div>,
+    );
+    fireEvent.keyDown(window, { key: 'Escape' });
+    expect(onToggleOpen).toHaveBeenCalledTimes(1);
   });
 });

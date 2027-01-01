@@ -75,3 +75,12 @@ def test_extract_tool_groups_ignores_comments():
     };
     """
     assert _extract_tool_groups(sample) == ["real_tool"]
+
+
+def test_strip_ts_comments_preserves_slashes_in_strings():
+    sample = "const url = 'https://example.com'; // trailing comment\nconst q = \"http://example.com/a\"; /* block */"
+    cleaned = _strip_ts_comments(sample)
+    assert "'https://example.com'" in cleaned
+    assert '"http://example.com/a"' in cleaned
+    assert "trailing comment" not in cleaned
+    assert "block" not in cleaned
