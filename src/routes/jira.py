@@ -33,7 +33,7 @@ from ..iam.runtime import is_iam_enabled
 from ..state.archive_cold_tier import UNAVAILABLE_RESULT, lookup_event
 from ..state.archive_models import ColdLookupStatus
 from ..state.blackboard import BlackboardState
-from ..utils.jira_context import extract_jira_context, is_valid_jira_key, normalize_jira_key, validate_jira_base_url
+from ..utils.jira_context import extract_jira_context, is_jira_polling_enabled, is_valid_jira_key, normalize_jira_key, validate_jira_base_url
 from ..utils.tls import resolve_ca_bundle
 from .headhunter_operator_helpers import (
     _acquire_hh_poll_lock,
@@ -487,8 +487,8 @@ def _parse_json_or_502(resp: httpx.Response, *, label: str, key: str) -> Any:
         raise HTTPException(502, "Upstream Jira request failed")
 
 
-async def _fetch_live_jira_issue(client: httpx.AsyncClient, base_url: str, headers: dict[str, str], key: str) -> tuple[list[str], str, str]:
-    """Fetch live labels, status, and assignee from Jira; raise 404/502 with redacted detail."""
+async def _fetch_live_jira_issue(client: httpx.AsyncClient, base_url: str, headers: dict[str, str], key: str) -> tuple[list[str], str, str, str]:
+    """Fetch live labels, status, assignee, and statusCategory.key from Jira; raise 404/502 with redacted detail."""
     resp = await _jira_http_call(
         client,
         "get",
@@ -509,12 +509,18 @@ async def _fetch_live_jira_issue(client: httpx.AsyncClient, base_url: str, heade
     labels = fields.get("labels") if isinstance(fields.get("labels"), list) else []
     status_obj = fields.get("status")
     status_name = str(status_obj.get("name") or "") if isinstance(status_obj, dict) else ""
+    status_category_obj = status_obj.get("statusCategory") if isinstance(status_obj, dict) else None
+    status_category_key = (
+        str(status_category_obj.get("key") or "").strip().lower()
+        if isinstance(status_category_obj, dict)
+        else ""
+    )
     assignee_obj = fields.get("assignee")
     assignee_id = str(assignee_obj.get("accountId") or "") if isinstance(assignee_obj, dict) else ""
     label = os.getenv("HEADHUNTER_JIRA_LABEL", "darwin")
     if label not in labels:
         raise HTTPException(404, f"Jira issue {key} is not tracked by Darwin")
-    return labels, status_name, assignee_id
+    return labels, status_name, assignee_id, status_category_key
 
 
 async def _check_active_event_conflict(
@@ -619,6 +625,7 @@ async def _guard_and_check_state(
     blackboard: Any,
     hh: Any,
     live_status: str,
+    live_status_category: str = "",
     caller: Any = None,
 ) -> tuple[dict | None, float | None, JSONResponse | None]:
     acquired, lock = await _acquire_hh_poll_lock(hh)
@@ -634,7 +641,7 @@ async def _guard_and_check_state(
             return state, None, _conflict_event_response(conflict_eid)
         if action == "retry":
             norm_status = live_status.strip().lower()
-            if norm_status in _TERMINAL_JIRA_STATUSES:
+            if live_status_category.strip().lower() == "done" or norm_status in _TERMINAL_JIRA_STATUSES:
                 return state, None, _invalid_status_response(live_status, "To Do, In Progress, or stalled")
             is_stalled = isinstance(state, dict) and state.get("phase") == "stalled"
             if norm_status not in ("to do", "in progress") and not is_stalled:
@@ -642,25 +649,53 @@ async def _guard_and_check_state(
         check_and_record_debounce(_jira_last_action_ts, (action, key))
         reserved_ts = _jira_last_action_ts.get((action, key))
         try:
+            target_state: dict[str, Any] | None = None
             if action == "reanalyze":
-                new_state: dict[str, Any] = {
+                target_state = {
                     "phase": "reanalyze_requested",
                     "op_nonce": uuid.uuid4().hex,
                     "updated_at": _utc_now_iso(),
                 }
                 if isinstance(state, dict):
                     if "analysis" in state:
-                        new_state["analysis"] = state["analysis"]
+                        target_state["analysis"] = state["analysis"]
                     if "last_comment_id" in state:
-                        new_state["last_comment_id"] = state["last_comment_id"]
-                await blackboard.set_jira_mission_state(key, new_state)
-                return new_state, reserved_ts, None
-            if action in ("approve", "dismiss"):
-                bumped_state = dict(state) if isinstance(state, dict) else {}
-                bumped_state["op_nonce"] = uuid.uuid4().hex
-                bumped_state["updated_at"] = _utc_now_iso()
-                await blackboard.set_jira_mission_state(key, bumped_state)
-                return bumped_state, reserved_ts, None
+                        target_state["last_comment_id"] = state["last_comment_id"]
+            elif action in ("approve", "dismiss", "retry"):
+                target_state = dict(state) if isinstance(state, dict) else {}
+                target_state["op_nonce"] = uuid.uuid4().hex
+                target_state["updated_at"] = _utc_now_iso()
+            if target_state is not None:
+                cas_fn = getattr(blackboard, "cas_set_jira_mission_state", None)
+                if inspect.iscoroutinefunction(cas_fn):
+                    expected_nonce = state.get("op_nonce") if isinstance(state, dict) else None
+                    expected_phase = state.get("phase") if isinstance(state, dict) else None
+                    forbid_phases = () if expected_phase == "event_created" else ("event_created",)
+                    cas_kwargs: dict[str, Any] = {
+                        "forbid_phases": forbid_phases,
+                        "ignore_dismissed": False,
+                    }
+                    if action == "retry":
+                        cas_kwargs["ignore_dismissed"] = True
+                        cas_kwargs["clear_dismissed"] = False
+                    committed = bool(await cas_fn(key, expected_nonce, target_state, **cas_kwargs))
+                    if not committed:
+                        _rollback_debounce(action, key, reserved_ts)
+                        if action in ("approve", "reanalyze", "dismiss"):
+                            is_dismissed_fn = getattr(blackboard, "is_jira_mission_dismissed", None)
+                            if inspect.iscoroutinefunction(is_dismissed_fn):
+                                try:
+                                    if await is_dismissed_fn(key):
+                                        return state, None, JSONResponse(
+                                            status_code=409,
+                                            content={"detail": "mission_dismissed"},
+                                        )
+                                except RedisError:
+                                    raise HTTPException(503, "Blackboard state temporarily unavailable")
+                        return state, None, JSONResponse(status_code=409, content={"detail": "mission_state_changed"})
+                else:
+                    await blackboard.set_jira_mission_state(key, target_state)
+                return target_state, reserved_ts, None
         except RedisError:
             _rollback_debounce(action, key, reserved_ts)
             raise HTTPException(503, "Blackboard state temporarily unavailable")
@@ -674,6 +709,8 @@ async def _guard_and_check_state(
 
 
 def _resolve_cfg_or_503() -> tuple[str, dict[str, str]]:
+    if not is_jira_polling_enabled():
+        raise HTTPException(503, "Jira mission polling is disabled")
     try:
         cfg = _jira_config()
     except ValueError:
@@ -698,7 +735,7 @@ async def approve_mission(
         raise HTTPException(503, "HEADHUNTER_JIRA_BOT_ACCOUNT_ID not configured")
     base_url, headers = _resolve_cfg_or_503()
     async with _make_http_client() as client:
-        _, live_status, live_assignee = await _fetch_live_jira_issue(client, base_url, headers, key)
+        _, live_status, live_assignee, _ = await _fetch_live_jira_issue(client, base_url, headers, key)
         if live_status.lower() != "planning":
             return _invalid_status_response(live_status, "Planning")
         hh = await _get_headhunter_optional(request)
@@ -731,7 +768,7 @@ async def reanalyze_mission(
         raise HTTPException(503, "HEADHUNTER_JIRA_BOT_ACCOUNT_ID not configured")
     base_url, headers = _resolve_cfg_or_503()
     async with _make_http_client() as client:
-        _, live_status, live_assignee = await _fetch_live_jira_issue(client, base_url, headers, key)
+        _, live_status, live_assignee, _ = await _fetch_live_jira_issue(client, base_url, headers, key)
     if live_status.lower() != "planning":
         return _invalid_status_response(live_status, "Planning")
     if live_assignee != bot_account_id:
@@ -758,7 +795,7 @@ async def dismiss_mission(
     base_url, headers = _resolve_cfg_or_503()
     label = os.getenv("HEADHUNTER_JIRA_LABEL", "darwin")
     async with _make_http_client() as client:
-        live_labels, live_status, _ = await _fetch_live_jira_issue(client, base_url, headers, key)
+        live_labels, live_status, _, _ = await _fetch_live_jira_issue(client, base_url, headers, key)
         hh = await _get_headhunter_optional(request)
         _, reserved_ts, early = await _guard_and_check_state("dismiss", key, blackboard, hh, live_status, caller=user)
         if early is not None:
@@ -805,9 +842,17 @@ async def retry_mission(
         raise HTTPException(503, "HEADHUNTER_JIRA_BOT_ACCOUNT_ID not configured")
     base_url, headers = _resolve_cfg_or_503()
     async with _make_http_client() as client:
-        _, live_status, live_assignee = await _fetch_live_jira_issue(client, base_url, headers, key)
+        _, live_status, live_assignee, live_status_category = await _fetch_live_jira_issue(client, base_url, headers, key)
         hh = await _get_headhunter_optional(request)
-        state, reserved_ts, early = await _guard_and_check_state("retry", key, blackboard, hh, live_status, caller=user)
+        state, reserved_ts, early = await _guard_and_check_state(
+            "retry",
+            key,
+            blackboard,
+            hh,
+            live_status,
+            live_status_category=live_status_category,
+            caller=user,
+        )
         if early is not None:
             return early
         try:

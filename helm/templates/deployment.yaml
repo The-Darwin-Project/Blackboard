@@ -886,6 +886,21 @@ spec:
             # Jira Integration (Headhunter Jira Head)
             - name: JIRA_URL
               value: {{ .Values.jira.url | quote }}
+            {{- $jiraAllowedHosts := "" }}
+            {{- if kindIs "slice" .Values.jira.allowedHosts }}
+            {{- $jiraAllowedHosts = trim (join "," .Values.jira.allowedHosts) }}
+            {{- else if and (hasKey .Values.jira "allowedHosts") (not (kindIs "invalid" .Values.jira.allowedHosts)) }}
+            {{- $jiraAllowedHosts = trim (toString .Values.jira.allowedHosts) }}
+            {{- end }}
+            {{- if $jiraAllowedHosts }}
+            - name: JIRA_ALLOWED_HOSTS
+              value: {{ $jiraAllowedHosts | quote }}
+            {{- end }}
+            {{- $jiraHhEnabled := lower (trim (toString .Values.jira.headhunterEnabled)) }}
+            {{- if has $jiraHhEnabled (list "false" "0" "no" "off") }}
+            - name: HEADHUNTER_JIRA_ENABLED
+              value: "false"
+            {{- end }}
             - name: JIRA_EMAIL
               valueFrom:
                 secretKeyRef:

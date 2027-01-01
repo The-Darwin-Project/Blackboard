@@ -1165,5 +1165,151 @@ describe('EventSidebar - Dynamic Agents Tree with Squads', () => {
       expect(screen.getByText('Squad • billing-api (wait0001)')).toBeInTheDocument();
       expect(screen.getByText('Squad • release-app (05e15dcc)')).toBeInTheDocument();
     });
+
+    it('renders dismissible Jira partial_error banner and re-appears on a new error message (M5)', () => {
+      const makeStatus = (partialError: string | null) => ({
+        data: {
+          platforms: {
+            gitlab: { enabled: false, pending_count: 0, queued_count: 0, last_poll_at: null, partial_error: null, breaker: { state: 'closed', consecutive_failures: 0, next_retry_at: null, last_error: null } },
+            github: { enabled: false, pending_count: 0, queued_count: 0, last_poll_at: null, partial_error: null, breaker: { state: 'closed', consecutive_failures: 0, next_retry_at: null, last_error: null } },
+            jira: { enabled: true, pending_count: 1, queued_count: 0, last_poll_at: 1700000000, partial_error: partialError, breaker: { state: 'closed', consecutive_failures: 0, next_retry_at: null, last_error: null } },
+          },
+        },
+      });
+
+      setupOpsControl([]);
+      vi.mocked(useJiraMissions).mockReturnValue({ data: [baseMission()] } as never);
+      vi.mocked(useHeadhunterStatus).mockReturnValue(makeStatus('PROJ-1: timeout') as never);
+
+      const queryClient = new QueryClient({
+        defaultOptions: { queries: { retry: false } },
+      });
+      const wrap = () => (
+        <QueryClientProvider client={queryClient}>
+          <MemoryRouter>
+            <EventSidebar />
+          </MemoryRouter>
+        </QueryClientProvider>
+      );
+      const { rerender } = render(wrap());
+      const { section } = groupSection('Jira Missions');
+      const banner = within(section).getByTestId('jira-partial-error');
+      expect(banner.textContent).toContain('PROJ-1: timeout');
+
+      fireEvent.click(within(banner).getByRole('button', { name: 'Dismiss partial error' }));
+      expect(within(section).queryByTestId('jira-partial-error')).toBeNull();
+
+      // Same message stays dismissed
+      vi.mocked(useHeadhunterStatus).mockReturnValue(makeStatus('PROJ-1: timeout') as never);
+      rerender(wrap());
+      expect(within(section).queryByTestId('jira-partial-error')).toBeNull();
+
+      // Different partial_error message re-appears
+      vi.mocked(useHeadhunterStatus).mockReturnValue(makeStatus('PROJ-2: rate limit') as never);
+      rerender(wrap());
+      const newBanner = within(section).getByTestId('jira-partial-error');
+      expect(newBanner.textContent).toContain('PROJ-2: rate limit');
+    });
+
+    it('keeps aria-live="polite" mounted when partial_error is null and re-displays same error after clearing (L3)', () => {
+      const makeStatus = (partialError: string | null) => ({
+        data: {
+          platforms: {
+            gitlab: { enabled: false, pending_count: 0, queued_count: 0, last_poll_at: null, partial_error: null, breaker: { state: 'closed', consecutive_failures: 0, next_retry_at: null, last_error: null } },
+            github: { enabled: false, pending_count: 0, queued_count: 0, last_poll_at: null, partial_error: null, breaker: { state: 'closed', consecutive_failures: 0, next_retry_at: null, last_error: null } },
+            jira: { enabled: true, pending_count: 1, queued_count: 0, last_poll_at: 1700000000, partial_error: partialError, breaker: { state: 'closed', consecutive_failures: 0, next_retry_at: null, last_error: null } },
+          },
+        },
+      });
+
+      setupOpsControl([]);
+      vi.mocked(useJiraMissions).mockReturnValue({ data: [baseMission()] } as never);
+      vi.mocked(useHeadhunterStatus).mockReturnValue(makeStatus(null) as never);
+
+      const queryClient = new QueryClient({
+        defaultOptions: { queries: { retry: false } },
+      });
+      const wrap = () => (
+        <QueryClientProvider client={queryClient}>
+          <MemoryRouter>
+            <EventSidebar />
+          </MemoryRouter>
+        </QueryClientProvider>
+      );
+      const { rerender } = render(wrap());
+      const { section } = groupSection('Jira Missions');
+
+      // aria-live="polite" container stays mounted even when partial_error is null
+      const liveRegion = section.querySelector('[aria-live="polite"]');
+      expect(liveRegion).not.toBeNull();
+      expect(within(section).queryByTestId('jira-partial-error')).toBeNull();
+
+      // Render error and dismiss it
+      vi.mocked(useHeadhunterStatus).mockReturnValue(makeStatus('PROJ-1: timeout') as never);
+      rerender(wrap());
+      const banner = within(section).getByTestId('jira-partial-error');
+      expect(liveRegion?.contains(banner)).toBe(true);
+      fireEvent.click(within(banner).getByRole('button', { name: 'Dismiss partial error' }));
+      expect(within(section).queryByTestId('jira-partial-error')).toBeNull();
+
+      // Clear partial_error to null
+      vi.mocked(useHeadhunterStatus).mockReturnValue(makeStatus(null) as never);
+      rerender(wrap());
+      expect(section.querySelector('[aria-live="polite"]')).not.toBeNull();
+      expect(within(section).queryByTestId('jira-partial-error')).toBeNull();
+
+      // Exact same error string re-appears after clearing
+      vi.mocked(useHeadhunterStatus).mockReturnValue(makeStatus('PROJ-1: timeout') as never);
+      rerender(wrap());
+      const reappeared = within(section).getByTestId('jira-partial-error');
+      expect(reappeared.textContent).toContain('PROJ-1: timeout');
+    });
+
+    it('re-displays dismissed error A after switching A -> B -> A without null clear (L6)', () => {
+      const makeStatus = (partialError: string | null) => ({
+        data: {
+          platforms: {
+            gitlab: { enabled: false, pending_count: 0, queued_count: 0, last_poll_at: null, partial_error: null, breaker: { state: 'closed', consecutive_failures: 0, next_retry_at: null, last_error: null } },
+            github: { enabled: false, pending_count: 0, queued_count: 0, last_poll_at: null, partial_error: null, breaker: { state: 'closed', consecutive_failures: 0, next_retry_at: null, last_error: null } },
+            jira: { enabled: true, pending_count: 1, queued_count: 0, last_poll_at: 1700000000, partial_error: partialError, breaker: { state: 'closed', consecutive_failures: 0, next_retry_at: null, last_error: null } },
+          },
+        },
+      });
+
+      setupOpsControl([]);
+      vi.mocked(useJiraMissions).mockReturnValue({ data: [baseMission()] } as never);
+      vi.mocked(useHeadhunterStatus).mockReturnValue(makeStatus('Error A: gateway timeout') as never);
+
+      const queryClient = new QueryClient({
+        defaultOptions: { queries: { retry: false } },
+      });
+      const wrap = () => (
+        <QueryClientProvider client={queryClient}>
+          <MemoryRouter>
+            <EventSidebar />
+          </MemoryRouter>
+        </QueryClientProvider>
+      );
+      const { rerender } = render(wrap());
+      const { section } = groupSection('Jira Missions');
+
+      // Dismiss error A
+      const bannerA = within(section).getByTestId('jira-partial-error');
+      expect(bannerA.textContent).toContain('Error A: gateway timeout');
+      fireEvent.click(within(bannerA).getByRole('button', { name: 'Dismiss partial error' }));
+      expect(within(section).queryByTestId('jira-partial-error')).toBeNull();
+
+      // Switch directly to error B (no null clear) -> B appears
+      vi.mocked(useHeadhunterStatus).mockReturnValue(makeStatus('Error B: rate limit') as never);
+      rerender(wrap());
+      const bannerB = within(section).getByTestId('jira-partial-error');
+      expect(bannerB.textContent).toContain('Error B: rate limit');
+
+      // Switch directly back to error A (no null clear) -> A must be visible again
+      vi.mocked(useHeadhunterStatus).mockReturnValue(makeStatus('Error A: gateway timeout') as never);
+      rerender(wrap());
+      const bannerAReappeared = within(section).getByTestId('jira-partial-error');
+      expect(bannerAReappeared.textContent).toContain('Error A: gateway timeout');
+    });
   });
 });

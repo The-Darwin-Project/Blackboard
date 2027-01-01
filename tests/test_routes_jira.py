@@ -256,10 +256,19 @@ def _make_fake_hh() -> MagicMock:
 
 def _make_mock_bb(*, state: dict | None = None, active_events: dict[str, EventDocument] | None = None) -> MagicMock:
     bb = MagicMock()
+    state_box: list[dict | None] = [dict(state) if isinstance(state, dict) else state]
+
+    async def _get_state(_key: str):
+        cur = state_box[0]
+        return dict(cur) if isinstance(cur, dict) else cur
+
+    async def _set_state(_key: str, new_state: dict, **_kw):
+        state_box[0] = dict(new_state) if isinstance(new_state, dict) else new_state
+
     bb.get_headhunter_snapshot = AsyncMock(return_value=None)
-    bb.get_jira_mission_state = AsyncMock(return_value=state)
+    bb.get_jira_mission_state = AsyncMock(side_effect=_get_state)
     bb.get_jira_mission_states = AsyncMock(return_value={})
-    bb.set_jira_mission_state = AsyncMock()
+    bb.set_jira_mission_state = AsyncMock(side_effect=_set_state)
     bb.clear_jira_mission_state = AsyncMock()
     bb.set_jira_mission_dismissed = AsyncMock()
     bb.is_jira_mission_dismissed = AsyncMock(return_value=False)
@@ -300,6 +309,7 @@ def _make_test_client(mock_bb: object, *, hh: object | None = None) -> TestClien
 def _mock_jira_http_client(
     *,
     status_name: str = "Planning",
+    status_category: str | None = None,
     labels: list[str] | None = None,
     assignee_id: str | None = "bot-acct-123",
     put_status_code: int = 200,
@@ -321,10 +331,13 @@ def _mock_jira_http_client(
             resp.json.return_value = {"transitions": effective_transitions}
         else:
             assignee_obj = {"accountId": assignee_id} if assignee_id is not None else None
+            status_obj: dict[str, Any] = {"name": status_name}
+            if status_category is not None:
+                status_obj["statusCategory"] = {"key": status_category}
             resp.json.return_value = {
                 "fields": {
                     "labels": effective_labels,
-                    "status": {"name": status_name},
+                    "status": status_obj,
                     "assignee": assignee_obj,
                 },
             }
@@ -1122,11 +1135,14 @@ class TestStep5T9HardenedMutations:
         assignee_idx = next(i for i, (m, u) in enumerate(call_log) if m == "PUT" and u.endswith("/assignee"))
         transition_idx = next(i for i, (m, u) in enumerate(call_log) if m == "POST" and u.endswith("/transitions"))
         assert assignee_idx < transition_idx
-        bb.set_jira_mission_state.assert_awaited_once()
-        new_state = bb.set_jira_mission_state.await_args.args[1]
+        assert bb.set_jira_mission_state.await_count == 2
+        pre_state = bb.set_jira_mission_state.await_args_list[0].args[1]
+        new_state = bb.set_jira_mission_state.await_args_list[1].args[1]
+        assert isinstance(pre_state.get("op_nonce"), str) and pre_state["op_nonce"]
         assert new_state["phase"] == "analyzed"
         assert new_state["analysis"] == "cached analysis"
         assert new_state["last_comment_id"] == "77"
+        assert new_state["op_nonce"] != pre_state["op_nonce"]
         for stripped in ("event_id", "close_reason", "stalled_at", "duplicate_retried", "plan_failures"):
             assert stripped not in new_state
         bb.clear_jira_mission_dismissed.assert_awaited_once_with("PROJ-601")
@@ -1220,12 +1236,15 @@ class TestStep5T9HardenedMutations:
 
         assert resp.status_code == 200
         bb.clear_jira_mission_state.assert_not_awaited()
-        bb.set_jira_mission_state.assert_awaited_once()
-        saved_key, saved_state = bb.set_jira_mission_state.await_args.args[:2]
+        assert bb.set_jira_mission_state.await_count == 2
+        pre_state = bb.set_jira_mission_state.await_args_list[0].args[1]
+        saved_key, saved_state = bb.set_jira_mission_state.await_args_list[1].args[:2]
         assert saved_key == "PROJ-720"
         assert isinstance(saved_state, dict)
         assert saved_state.get("op_nonce")
+        assert pre_state.get("op_nonce") and pre_state["op_nonce"] != "old-nonce"
         assert saved_state["op_nonce"] != "old-nonce"
+        assert saved_state["op_nonce"] != pre_state["op_nonce"]
         assert "event_id" not in saved_state
         assert not any(m == "POST" and u.endswith("/transitions") for m, u in call_log)
         hh.trigger_poll.assert_called_once()
@@ -1371,7 +1390,9 @@ class TestStep5T9HardenedMutations:
             resp = client.post("/jira/missions/PROJ-760/retry")
 
         assert resp.status_code == 409
-        bb.set_jira_mission_state.assert_not_awaited()
+        # M2: pre-HTTP op_nonce bump ran once; post-HTTP commit was skipped due to concurrent event_created
+        assert bb.set_jira_mission_state.await_count == 1
+        assert bb.set_jira_mission_state.await_args.args[1]["phase"] == "stalled"
         bb.clear_jira_mission_state.assert_not_awaited()
 
     def test_m8_retry_unchanged_nonce_with_new_event_id_returns_409_active_event(self, monkeypatch):
@@ -1391,7 +1412,9 @@ class TestStep5T9HardenedMutations:
 
         assert resp.status_code == 409
         assert resp.json().get("detail") == "active_event_in_progress"
-        bb.set_jira_mission_state.assert_not_awaited()
+        # M2: pre-HTTP op_nonce bump ran once; post-HTTP commit was skipped
+        assert bb.set_jira_mission_state.await_count == 1
+        assert bb.set_jira_mission_state.await_args.args[1]["phase"] == "stalled"
         bb.clear_jira_mission_state.assert_not_awaited()
 
     def test_m8_debounce_rolls_back_on_redis_or_upstream_error(self, monkeypatch):
@@ -1437,7 +1460,6 @@ class TestStep5T9HardenedMutations:
             "last_comment_id": "c-761",
         }
         bb = _make_mock_bb(state=stale_state, active_events={})
-        bb.get_jira_mission_state = AsyncMock(side_effect=[dict(stale_state), dict(stale_state)])
         hh = _make_fake_hh()
         client = _make_test_client(bb, hh=hh)
         http_client = _mock_jira_http_client(status_name="To Do", assignee_id="bot-acct-123")
@@ -1447,8 +1469,8 @@ class TestStep5T9HardenedMutations:
 
         assert resp.status_code == 200
         assert resp.json() == {"status": "retried", "key": "PROJ-761"}
-        bb.set_jira_mission_state.assert_awaited_once()
-        saved_state = bb.set_jira_mission_state.await_args.args[1]
+        assert bb.set_jira_mission_state.await_count == 2
+        saved_state = bb.set_jira_mission_state.await_args_list[1].args[1]
         assert saved_state["phase"] == "analyzed"
         assert saved_state["analysis"] == "cached"
         assert saved_state["last_comment_id"] == "c-761"
@@ -1493,7 +1515,7 @@ class TestStep5T9HardenedMutations:
         hh.trigger_poll.assert_not_called()
 
     def test_retry_returns_409_without_waking_when_cas_returns_false(self, monkeypatch):
-        """retry_mission returns 409 without patching snapshot or waking poller when CAS fails."""
+        """M2: retry_mission returns 409 without mutating Jira or waking poller when pre-HTTP CAS fails."""
         monkeypatch.setattr(auth, "DEX_ENABLED", False)
         monkeypatch.setattr(auth, "TRUSTED_PROXY_ENABLED", False)
         bb = _make_mock_bb(state={"phase": "stalled", "analysis": "cached", "op_nonce": "n1"})
@@ -1506,13 +1528,16 @@ class TestStep5T9HardenedMutations:
             resp = client.post("/jira/missions/PROJ-603/retry")
 
         assert resp.status_code == 409
+        assert resp.json() == {"detail": "mission_state_changed"}
         bb.cas_set_jira_mission_state.assert_awaited_once()
+        http_client.put.assert_not_awaited()
+        http_client.post.assert_not_awaited()
         bb.clear_jira_mission_dismissed.assert_not_awaited()
         hh.patch_jira_mission_in_snapshot.assert_not_awaited()
         hh.trigger_poll.assert_not_called()
 
     def test_retry_returns_409_on_op_nonce_mismatch_with_unchanged_phase(self, monkeypatch):
-        """F7a: retry_mission returns 409 mission_state_changed when op_nonce mismatches with unchanged phase."""
+        """F7a + M2: retry_mission returns 409 mission_state_changed when post-HTTP op_nonce mismatches bumped pre-HTTP nonce."""
         monkeypatch.setattr(auth, "DEX_ENABLED", False)
         monkeypatch.setattr(auth, "TRUSTED_PROXY_ENABLED", False)
         pre_state = {"phase": "stalled", "analysis": "cached", "op_nonce": "n1"}
@@ -1530,13 +1555,15 @@ class TestStep5T9HardenedMutations:
         assert resp.status_code == 409
         assert resp.json().get("detail") == "mission_state_changed"
         bb.set_jira_mission_state.assert_not_awaited()
-        bb.cas_set_jira_mission_state.assert_not_awaited()
+        # Pre-HTTP CAS succeeded once; post-HTTP CAS was NOT called due to nonce mismatch
+        bb.cas_set_jira_mission_state.assert_awaited_once()
+        assert bb.cas_set_jira_mission_state.await_args.kwargs.get("clear_dismissed") is False
         bb.clear_jira_mission_dismissed.assert_not_awaited()
         hh.patch_jira_mission_in_snapshot.assert_not_awaited()
         hh.trigger_poll.assert_not_called()
 
     def test_retry_with_cached_analysis_writes_fresh_op_nonce(self, monkeypatch):
-        """F7b: retry_mission with cached analysis writes a non-empty fresh op_nonce distinct from old-nonce."""
+        """F7b + M2: retry_mission with cached analysis bumps op_nonce pre-HTTP and writes a distinct fresh op_nonce post-HTTP."""
         monkeypatch.setattr(auth, "DEX_ENABLED", False)
         monkeypatch.setattr(auth, "TRUSTED_PROXY_ENABLED", False)
         prior_state = {
@@ -1546,7 +1573,6 @@ class TestStep5T9HardenedMutations:
             "last_comment_id": "c-606",
         }
         bb = _make_mock_bb(state=prior_state)
-        bb.get_jira_mission_state = AsyncMock(side_effect=[dict(prior_state), dict(prior_state)])
         hh = _make_fake_hh()
         client = _make_test_client(bb, hh=hh)
         http_client = _mock_jira_http_client(status_name="To Do", assignee_id="bot-acct-123")
@@ -1556,13 +1582,361 @@ class TestStep5T9HardenedMutations:
 
         assert resp.status_code == 200
         assert resp.json() == {"status": "retried", "key": "PROJ-606"}
-        bb.set_jira_mission_state.assert_awaited_once()
-        saved_state = bb.set_jira_mission_state.await_args.args[1]
+        assert bb.set_jira_mission_state.await_count == 2
+        pre_bumped = bb.set_jira_mission_state.await_args_list[0].args[1]
+        saved_state = bb.set_jira_mission_state.await_args_list[1].args[1]
+        assert isinstance(pre_bumped["op_nonce"], str) and bool(pre_bumped["op_nonce"].strip())
+        assert pre_bumped["op_nonce"] != "old-nonce"
         assert saved_state["phase"] == "analyzed"
         assert saved_state["analysis"] == "cached plan"
         assert saved_state["last_comment_id"] == "c-606"
         assert isinstance(saved_state["op_nonce"], str) and bool(saved_state["op_nonce"].strip())
         assert saved_state["op_nonce"] != "old-nonce"
+        assert saved_state["op_nonce"] != pre_bumped["op_nonce"]
+
+    @pytest.mark.parametrize("action", ("approve", "reanalyze", "dismiss", "retry"))
+    def test_m2_pre_http_cas_conflict_returns_409_zero_mutations_and_rolls_back_debounce(
+        self, monkeypatch, action: str
+    ):
+        """M2: Pre-HTTP CAS failure returns 409 mission_state_changed, skips mutating HTTP, and rolls back debounce."""
+        monkeypatch.setattr(auth, "DEX_ENABLED", False)
+        monkeypatch.setattr(auth, "TRUSTED_PROXY_ENABLED", False)
+        key = f"PROJ-80{('approve', 'reanalyze', 'dismiss', 'retry').index(action)}"
+        state_box: list[dict] = [{"phase": "analyzed", "analysis": "cached", "op_nonce": "n-init"}]
+        bb = _make_mock_bb()
+
+        async def _get_st(_k: str):
+            return dict(state_box[0])
+
+        cas_outcomes = [False, True, True]
+
+        async def _cas(_k: str, _expected: str | None, new_state: dict, **_kw):
+            ok = cas_outcomes.pop(0)
+            if ok:
+                state_box[0] = dict(new_state)
+            return ok
+
+        bb.get_jira_mission_state = AsyncMock(side_effect=_get_st)
+        bb.cas_set_jira_mission_state = AsyncMock(side_effect=_cas)
+        hh = _make_fake_hh()
+        client = _make_test_client(bb, hh=hh)
+        http_client = _mock_jira_http_client(
+            status_name=_action_status(action),
+            assignee_id="bot-acct-123",
+        )
+
+        with patch.dict(os.environ, _ENV, clear=True), patch("httpx.AsyncClient", return_value=http_client):
+            r1 = client.post(f"/jira/missions/{key}/{action}")
+            assert r1.status_code == 409
+            assert r1.json() == {"detail": "mission_state_changed"}
+            http_client.put.assert_not_awaited()
+            http_client.post.assert_not_awaited()
+            bb.cas_set_jira_mission_state.assert_awaited_once()
+
+            # Debounce was rolled back -> immediate retry proceeds (not 202)
+            r2 = client.post(f"/jira/missions/{key}/{action}")
+            assert r2.status_code == 200
+
+    @pytest.mark.parametrize("action", ("approve", "reanalyze", "dismiss"))
+    @pytest.mark.parametrize("initial_phase", ("analyzed", "event_created"))
+    def test_f5_pre_http_cas_forbid_phases_and_blocks_http_on_event_created_conflict(
+        self, monkeypatch, action: str, initial_phase: str
+    ):
+        """F5: Pre-HTTP CAS passes forbid_phases=('event_created',) unless phase is already event_created; False blocks HTTP."""
+        monkeypatch.setattr(auth, "DEX_ENABLED", False)
+        monkeypatch.setattr(auth, "TRUSTED_PROXY_ENABLED", False)
+        key = f"PROJ-90{('approve', 'reanalyze', 'dismiss').index(action)}"
+        bb = _make_mock_bb(state={"phase": initial_phase, "analysis": "cached", "op_nonce": "n-1"})
+        cas_kwargs_seen: list[dict[str, Any]] = []
+
+        async def _cas(_k: str, _expected: str | None, _new_state: dict, **kwargs):
+            cas_kwargs_seen.append(dict(kwargs))
+            return False
+
+        bb.cas_set_jira_mission_state = AsyncMock(side_effect=_cas)
+        bb.is_jira_mission_dismissed = AsyncMock(return_value=False)
+        hh = _make_fake_hh()
+        client = _make_test_client(bb, hh=hh)
+        http_client = _mock_jira_http_client(
+            status_name=_action_status(action),
+            assignee_id="bot-acct-123",
+        )
+
+        with patch.dict(os.environ, _ENV, clear=True), patch("httpx.AsyncClient", return_value=http_client):
+            resp = client.post(f"/jira/missions/{key}/{action}")
+
+        assert resp.status_code == 409
+        assert resp.json() == {"detail": "mission_state_changed"}
+        assert len(cas_kwargs_seen) == 1
+        expected_forbid = () if initial_phase == "event_created" else ("event_created",)
+        assert cas_kwargs_seen[0].get("forbid_phases") == expected_forbid
+        assert "ignore_dismissed" in cas_kwargs_seen[0]
+        assert cas_kwargs_seen[0]["ignore_dismissed"] is False
+        http_client.put.assert_not_awaited()
+        http_client.post.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("action", ("approve", "reanalyze", "dismiss"))
+    async def test_m6_dismissed_tombstone_blocks_mutation_with_real_blackboard_cas(
+        self, monkeypatch, action: str
+    ):
+        """M6: Real BlackboardState CAS rejects approve/reanalyze/dismiss when dismissed tombstone is active."""
+        monkeypatch.setattr(auth, "DEX_ENABLED", False)
+        monkeypatch.setattr(auth, "TRUSTED_PROXY_ENABLED", False)
+        fake_redis = fakeredis.aioredis.FakeRedis(decode_responses=True)
+        bb = BlackboardState(redis=fake_redis)
+        key = f"PROJ-91{('approve', 'reanalyze', 'dismiss').index(action)}"
+        hh = _make_fake_hh()
+        app = FastAPI()
+        app.include_router(router)
+        app.dependency_overrides[get_blackboard] = lambda: bb
+        brain = MagicMock()
+        brain.agents = {"_headhunter": hh}
+        app.dependency_overrides[get_brain] = lambda: brain
+        http_client = _mock_jira_http_client(
+            status_name=_action_status(action),
+            assignee_id="bot-acct-123",
+        )
+        try:
+            await bb.set_jira_mission_state(
+                key,
+                {"phase": "analyzed", "analysis": "cached plan", "op_nonce": "n-active"},
+                ttl_seconds=604800,
+            )
+            await bb.set_jira_mission_dismissed(key, ttl_seconds=1800)
+            with patch.dict(os.environ, _ENV, clear=True), patch("httpx.AsyncClient", return_value=http_client):
+                async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+                    resp = await client.post(f"/jira/missions/{key}/{action}")
+            assert resp.status_code == 409
+            assert resp.json() == {"detail": "mission_dismissed"}
+            http_client.put.assert_not_awaited()
+            http_client.post.assert_not_awaited()
+            # Mission state must remain intact
+            saved = await bb.get_jira_mission_state(key)
+            assert saved is not None and saved["op_nonce"] == "n-active"
+        finally:
+            await fake_redis.aclose()
+
+    @pytest.mark.parametrize("action", ("approve", "reanalyze", "dismiss"))
+    def test_l15_is_dismissed_redis_error_after_cas_miss_returns_503(self, monkeypatch, action: str):
+        """L15: RedisError during is_jira_mission_dismissed check after CAS miss returns 503."""
+        from redis.exceptions import RedisError
+
+        monkeypatch.setattr(auth, "DEX_ENABLED", False)
+        monkeypatch.setattr(auth, "TRUSTED_PROXY_ENABLED", False)
+        key = f"PROJ-93{('approve', 'reanalyze', 'dismiss').index(action)}"
+        bb = _make_mock_bb(state={"phase": "analyzed", "analysis": "cached", "op_nonce": "n-1"})
+        bb.cas_set_jira_mission_state = AsyncMock(return_value=False)
+        bb.is_jira_mission_dismissed = AsyncMock(side_effect=RedisError("redis blip"))
+        hh = _make_fake_hh()
+        client = _make_test_client(bb, hh=hh)
+        http_client = _mock_jira_http_client(
+            status_name=_action_status(action),
+            assignee_id="bot-acct-123",
+        )
+        with patch.dict(os.environ, _ENV, clear=True), patch("httpx.AsyncClient", return_value=http_client):
+            resp = client.post(f"/jira/missions/{key}/{action}")
+        assert resp.status_code == 503
+        http_client.put.assert_not_awaited()
+        http_client.post.assert_not_awaited()
+
+    @pytest.mark.parametrize("initial_phase", ("stalled", "event_created"))
+    def test_l15_retry_post_http_cas_forbid_phases(self, monkeypatch, initial_phase: str):
+        """L15: retry post-HTTP CAS forbids 'event_created' unless prior phase was already 'event_created'."""
+        monkeypatch.setattr(auth, "DEX_ENABLED", False)
+        monkeypatch.setattr(auth, "TRUSTED_PROXY_ENABLED", False)
+        state = {"phase": initial_phase, "analysis": "cached", "op_nonce": "n-0"}
+        if initial_phase == "event_created":
+            state["event_id"] = "evt-old"
+        bb = _make_mock_bb(state=state)
+        bb.get_event = AsyncMock(return_value=None)
+        bb.get_active_events_with_status = AsyncMock(return_value={})
+        cas_calls: list[dict[str, Any]] = []
+        current_state = dict(state)
+
+        async def _get_state(_k: str):
+            return dict(current_state)
+
+        async def _cas(_k: str, expected_nonce: str | None, new_state: dict, **kwargs):
+            cas_calls.append(dict(kwargs))
+            if current_state.get("op_nonce") != expected_nonce:
+                return False
+            current_state.clear()
+            current_state.update(new_state)
+            return True
+
+        bb.get_jira_mission_state = AsyncMock(side_effect=_get_state)
+        bb.cas_set_jira_mission_state = AsyncMock(side_effect=_cas)
+        hh = _make_fake_hh()
+        client = _make_test_client(bb, hh=hh)
+        http_client = _mock_jira_http_client(
+            status_name="To Do",
+            assignee_id="bot-acct-123",
+        )
+        with patch.dict(os.environ, _ENV, clear=True), patch("httpx.AsyncClient", return_value=http_client):
+            resp = client.post("/jira/missions/PROJ-940/retry")
+        assert resp.status_code == 200
+        assert len(cas_calls) == 2
+        expected_forbid = () if initial_phase == "event_created" else ("event_created",)
+        assert cas_calls[0].get("forbid_phases") == expected_forbid
+        assert cas_calls[1].get("forbid_phases") == expected_forbid
+        assert cas_calls[1].get("ignore_dismissed") is True
+
+    @pytest.mark.parametrize("action", ("approve", "reanalyze", "dismiss"))
+    def test_l6_cas_false_when_dismissed_returns_409_mission_dismissed_and_rolls_back_debounce(
+        self, monkeypatch, action: str
+    ):
+        """L6: Pre-HTTP CAS miss with dismissed tombstone returns 409 mission_dismissed, rolls back debounce, zero HTTP writes."""
+        monkeypatch.setattr(auth, "DEX_ENABLED", False)
+        monkeypatch.setattr(auth, "TRUSTED_PROXY_ENABLED", False)
+        key = f"PROJ-92{('approve', 'reanalyze', 'dismiss').index(action)}"
+        bb = _make_mock_bb(state={"phase": "analyzed", "analysis": "cached", "op_nonce": "n-1"})
+        cas_outcomes = [False, False]
+        dismissed_outcomes = [True, False]
+
+        async def _cas(_k: str, _expected: str | None, _new_state: dict, **_kw):
+            return cas_outcomes.pop(0)
+
+        async def _is_dismissed(_k: str):
+            return dismissed_outcomes.pop(0)
+
+        bb.cas_set_jira_mission_state = AsyncMock(side_effect=_cas)
+        bb.is_jira_mission_dismissed = AsyncMock(side_effect=_is_dismissed)
+        hh = _make_fake_hh()
+        client = _make_test_client(bb, hh=hh)
+        http_client = _mock_jira_http_client(
+            status_name=_action_status(action),
+            assignee_id="bot-acct-123",
+        )
+
+        with patch.dict(os.environ, _ENV, clear=True), patch("httpx.AsyncClient", return_value=http_client):
+            r1 = client.post(f"/jira/missions/{key}/{action}")
+            assert r1.status_code == 409
+            assert r1.json() == {"detail": "mission_dismissed"}
+            http_client.put.assert_not_awaited()
+            http_client.post.assert_not_awaited()
+
+            # Debounce rolled back -> immediate retry hits CAS again (not 202) and non-dismissed returns mission_state_changed
+            r2 = client.post(f"/jira/missions/{key}/{action}")
+            assert r2.status_code == 409
+            assert r2.json() == {"detail": "mission_state_changed"}
+
+    @pytest.mark.parametrize("action", ("approve", "reanalyze", "dismiss", "retry"))
+    @pytest.mark.parametrize("disabled_val", ("false", "False", "0", "no", "off"))
+    def test_l2_mutation_routes_return_503_when_jira_polling_disabled(
+        self, monkeypatch, action: str, disabled_val: str
+    ):
+        """L2/L15: approve, reanalyze, dismiss, and retry return 503 for all falsy HEADHUNTER_JIRA_ENABLED values."""
+        monkeypatch.setattr(auth, "DEX_ENABLED", False)
+        monkeypatch.setattr(auth, "TRUSTED_PROXY_ENABLED", False)
+        bb = _make_mock_bb(state={"phase": "analyzed", "analysis": "cached", "op_nonce": "n-1"})
+        hh = _make_fake_hh()
+        client = _make_test_client(bb, hh=hh)
+        http_client = _mock_jira_http_client(
+            status_name=_action_status(action),
+            assignee_id="bot-acct-123",
+        )
+
+        with (
+            patch.dict(os.environ, {**_ENV, "HEADHUNTER_JIRA_ENABLED": disabled_val}, clear=True),
+            patch("httpx.AsyncClient", return_value=http_client),
+        ):
+            resp = client.post(f"/jira/missions/PROJ-950/{action}")
+
+        assert resp.status_code == 503
+        assert "disabled" in resp.json()["detail"].lower()
+        http_client.get.assert_not_awaited()
+        http_client.put.assert_not_awaited()
+        http_client.post.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_m2_retry_preserves_dismissed_tombstone_on_http_failure_and_clears_on_success(
+        self, monkeypatch
+    ):
+        """M2: retry passes ignore_dismissed=True, clear_dismissed=False pre-HTTP and clears tombstone post-HTTP."""
+        monkeypatch.setattr(auth, "DEX_ENABLED", False)
+        monkeypatch.setattr(auth, "TRUSTED_PROXY_ENABLED", False)
+        fake_redis = fakeredis.aioredis.FakeRedis(decode_responses=True)
+        bb = BlackboardState(redis=fake_redis)
+        hh = _make_fake_hh()
+        app = FastAPI()
+        app.include_router(router)
+        app.dependency_overrides[get_blackboard] = lambda: bb
+        brain = MagicMock()
+        brain.agents = {"_headhunter": hh}
+        app.dependency_overrides[get_brain] = lambda: brain
+
+        cas_calls: list[dict[str, Any]] = []
+        real_cas = bb.cas_set_jira_mission_state
+
+        async def _spy_cas(issue_key: str, expected_nonce: str | None, new_state: dict, **kwargs):
+            cas_calls.append({"key": issue_key, "expected_nonce": expected_nonce, "kwargs": dict(kwargs)})
+            return await real_cas(issue_key, expected_nonce, new_state, **kwargs)
+
+        try:
+            await bb.set_jira_mission_state(
+                "PROJ-810",
+                {"phase": "stalled", "analysis": "cached plan", "op_nonce": "n0"},
+                ttl_seconds=604800,
+            )
+            await bb.set_jira_mission_dismissed("PROJ-810", ttl_seconds=1800)
+
+            http_fail = _mock_jira_http_client(
+                status_name="In Progress",
+                assignee_id=None,
+                put_status_code=500,
+            )
+            http_ok = _mock_jira_http_client(
+                status_name="To Do",
+                assignee_id="bot-acct-123",
+            )
+            with (
+                patch.object(bb, "cas_set_jira_mission_state", side_effect=_spy_cas),
+                patch.dict(os.environ, _ENV, clear=True),
+                patch("httpx.AsyncClient", side_effect=[http_fail, http_ok]),
+            ):
+                async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+                    r_fail = await client.post("/jira/missions/PROJ-810/retry")
+                    assert r_fail.status_code == 502
+                    assert await bb.is_jira_mission_dismissed("PROJ-810") is True
+                    assert len(cas_calls) == 1
+                    assert cas_calls[0]["kwargs"].get("ignore_dismissed") is True
+                    assert cas_calls[0]["kwargs"].get("clear_dismissed") is False
+
+                    r_ok = await client.post("/jira/missions/PROJ-810/retry")
+                    assert r_ok.status_code == 200
+                    assert await bb.is_jira_mission_dismissed("PROJ-810") is False
+                    assert len(cas_calls) == 3
+                    assert cas_calls[1]["kwargs"].get("ignore_dismissed") is True
+                    assert cas_calls[1]["kwargs"].get("clear_dismissed") is False
+                    assert cas_calls[2]["kwargs"].get("ignore_dismissed") is True
+                    assert cas_calls[2]["kwargs"].get("clear_dismissed") is not False
+        finally:
+            await fake_redis.aclose()
+
+    def test_low1_retry_rejects_custom_done_status_category_without_http_mutations(self, monkeypatch):
+        """LOW #1: Custom status name with statusCategory.key='done' returns 409 invalid_mission_status on retry."""
+        monkeypatch.setattr(auth, "DEX_ENABLED", False)
+        monkeypatch.setattr(auth, "TRUSTED_PROXY_ENABLED", False)
+        bb = _make_mock_bb(state={"phase": "stalled", "analysis": "cached"})
+        hh = _make_fake_hh()
+        client = _make_test_client(bb, hh=hh)
+        http_client = _mock_jira_http_client(
+            status_name="Shipped",
+            status_category="done",
+            assignee_id="bot-acct-123",
+        )
+
+        with patch.dict(os.environ, _ENV, clear=True), patch("httpx.AsyncClient", return_value=http_client):
+            resp = client.post("/jira/missions/PROJ-820/retry")
+
+        assert resp.status_code == 409
+        assert resp.json().get("detail") == "invalid_mission_status"
+        assert resp.json().get("current_status") == "Shipped"
+        http_client.put.assert_not_awaited()
+        http_client.post.assert_not_awaited()
+        hh.patch_jira_mission_in_snapshot.assert_not_awaited()
+        hh.trigger_poll.assert_not_called()
 
     @pytest.mark.asyncio
     async def test_retry_succeeds_on_tombstoned_mission_with_real_blackboard_cas(self, monkeypatch):

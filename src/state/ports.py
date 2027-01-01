@@ -641,6 +641,7 @@ class EventRepository(Protocol):
         *,
         forbid_phases: tuple[str, ...] = (),
         ignore_dismissed: bool = False,
+        clear_dismissed: bool | None = None,
         ttl_seconds: int = 604800,
     ) -> bool: ...
 

@@ -2546,6 +2546,486 @@ class TestStep4HeadhunterJiraCoordinator:
         with patch.dict(os.environ, gh_jira_env, clear=True):
             assert fn() == (True, False, ["GitHub", "Jira"])
 
+    @pytest.mark.parametrize("disabled_val", ["false", "0", "no", "off"])
+    def test_m1_headhunter_jira_enabled_false_disables_jira(self, disabled_val: str):
+        """M1: HEADHUNTER_JIRA_ENABLED in (false, 0, no, off) disables Jira in both helpers."""
+        from src.agents import headhunter as hh_mod
+        from src.agents.headhunter_jira import is_jira_configured
+
+        jira_env = {
+            "JIRA_URL": "https://jira.example.com",
+            "JIRA_EMAIL": "bot@example.com",
+            "JIRA_API_TOKEN": "tok-123",
+            "HEADHUNTER_JIRA_BOT_ACCOUNT_ID": "bot-acct-1",
+        }
+        with patch.dict(os.environ, {**jira_env, "HEADHUNTER_JIRA_ENABLED": disabled_val}, clear=True):
+            assert is_jira_configured() is False
+            assert hh_mod.should_start_headhunter() == (False, False, [])
+
+        # Unset or "true" preserves enabled behavior
+        with patch.dict(os.environ, jira_env, clear=True):
+            assert is_jira_configured() is True
+            assert hh_mod.should_start_headhunter() == (True, False, ["Jira"])
+
+        with patch.dict(os.environ, {**jira_env, "HEADHUNTER_JIRA_ENABLED": "true"}, clear=True):
+            assert is_jira_configured() is True
+            assert hh_mod.should_start_headhunter() == (True, False, ["Jira"])
+
+    @pytest.mark.asyncio
+    async def test_m3_failed_first_poll_empty_snapshot_preserves_prior_or_zeroes_last_poll_at(self):
+        """M3: Failed uncompleted poll with empty items preserves prior non-empty snapshot or sets last_poll_at=0.0."""
+        prior_snap = {
+            "platform": "jira",
+            "enabled": True,
+            "pending_count": 3,
+            "last_poll_at": 1700000123.0,
+            "partial_error": None,
+            "breaker": {"platform": "jira", "state": "closed", "consecutive_failures": 0},
+            "items": [
+                {
+                    "key": "PROJ-1",
+                    "project_key": "PROJ",
+                    "summary": "Keep me",
+                    "status": "Planning",
+                    "priority": "Medium",
+                    "labels": ["darwin"],
+                    "mission_label": "backend",
+                    "issue_url": "https://jira.example.com/browse/PROJ-1",
+                    "wip_blocked": False,
+                },
+            ],
+        }
+        bb_prior = StubBlackboard()
+        bb_prior.get_headhunter_snapshot = AsyncMock(return_value=prior_snap)
+        bb_prior.save_headhunter_snapshot = AsyncMock()
+        hh_prior = _make_headhunter(blackboard=bb_prior)
+        hh_prior._jira.enabled = MagicMock(return_value=True)
+        hh_prior._jira._last_snapshot_items = []
+        hh_prior._jira._last_snapshot_pending_count = 0
+        hh_prior._jira_poll_completed = False
+        hh_prior._breakers["jira"].state = "open"
+        hh_prior._breakers["jira"].consecutive_failures = 3
+
+        with patch("src.agents.headhunter.time.time", return_value=1700009999.0):
+            await hh_prior._persist_platform_snapshot("jira", partial_error="Jira 502")
+
+        bb_prior.save_headhunter_snapshot.assert_awaited_once()
+        _, preserved_payload = bb_prior.save_headhunter_snapshot.await_args.args[:2]
+        assert [it["key"] for it in preserved_payload["items"]] == ["PROJ-1"]
+        assert preserved_payload["pending_count"] == 3
+        assert preserved_payload["last_poll_at"] == 1700000123.0
+        assert preserved_payload["partial_error"] == "Jira 502"
+        assert preserved_payload["breaker"]["state"] == "open"
+        assert preserved_payload["breaker"]["consecutive_failures"] == 3
+
+        # No prior non-empty snapshot -> persists last_poll_at == 0.0 (not time.time())
+        bb_empty = StubBlackboard()
+        bb_empty.get_headhunter_snapshot = AsyncMock(return_value=None)
+        bb_empty.save_headhunter_snapshot = AsyncMock()
+        hh_empty = _make_headhunter(blackboard=bb_empty)
+        hh_empty._jira.enabled = MagicMock(return_value=True)
+        hh_empty._jira._last_snapshot_items = []
+        hh_empty._jira._last_snapshot_pending_count = 0
+        hh_empty._jira_poll_completed = False
+
+        with patch("src.agents.headhunter.time.time", return_value=1700009999.0):
+            await hh_empty._persist_platform_snapshot("jira", partial_error="Jira timeout")
+
+        bb_empty.save_headhunter_snapshot.assert_awaited_once()
+        _, empty_payload = bb_empty.save_headhunter_snapshot.await_args.args[:2]
+        assert empty_payload["items"] == []
+        assert empty_payload["last_poll_at"] == 0.0
+        assert empty_payload["partial_error"] == "Jira timeout"
+
+    @pytest.mark.asyncio
+    async def test_f4_failed_first_poll_excludes_dismissed_and_decrements_pending_count(self):
+        """F4: Failed uncompleted poll preserving prior snapshot excludes dismissed items and decrements pending_count."""
+        prior_items = [
+            {
+                "key": "PROJ-1",
+                "project_key": "PROJ",
+                "summary": "Keep me",
+                "status": "Planning",
+                "priority": "Medium",
+                "labels": ["darwin"],
+                "mission_label": "backend",
+                "issue_url": "https://jira.example.com/browse/PROJ-1",
+                "wip_blocked": False,
+            },
+            {
+                "key": "PROJ-2",
+                "project_key": "PROJ",
+                "summary": "Dismissed me",
+                "status": "Planning",
+                "priority": "Low",
+                "labels": ["darwin"],
+                "mission_label": "backend",
+                "issue_url": "https://jira.example.com/browse/PROJ-2",
+                "wip_blocked": False,
+            },
+        ]
+        prior_snap = {
+            "platform": "jira",
+            "enabled": True,
+            "pending_count": 3,
+            "last_poll_at": 1700000123.0,
+            "partial_error": None,
+            "breaker": {"platform": "jira", "state": "closed", "consecutive_failures": 0},
+            "items": prior_items,
+        }
+        bb = StubBlackboard()
+        bb.get_headhunter_snapshot = AsyncMock(return_value=prior_snap)
+        bb.save_headhunter_snapshot = AsyncMock()
+        hh = _make_headhunter(blackboard=bb)
+        hh._jira.enabled = MagicMock(return_value=True)
+        hh._jira._last_snapshot_items = []
+        hh._jira._last_snapshot_pending_count = 0
+        hh._jira_poll_completed = False
+        hh.record_dismissed("jira", "PROJ-2")
+
+        await hh._persist_platform_snapshot("jira", partial_error="Jira 502")
+        _, payload = bb.save_headhunter_snapshot.await_args.args[:2]
+        assert [it["key"] for it in payload["items"]] == ["PROJ-1"]
+        assert payload["pending_count"] == 2
+        assert payload["last_poll_at"] == 1700000123.0
+        assert payload["partial_error"] == "Jira 502"
+
+        # Clamp pending_count at 0 when prior pending_count < dismissed_dropped
+        bb.get_headhunter_snapshot = AsyncMock(return_value={**prior_snap, "pending_count": 0})
+        bb.save_headhunter_snapshot.reset_mock()
+        await hh._persist_platform_snapshot("jira", partial_error="Jira 502")
+        _, clamped_payload = bb.save_headhunter_snapshot.await_args.args[:2]
+        assert [it["key"] for it in clamped_payload["items"]] == ["PROJ-1"]
+        assert clamped_payload["pending_count"] == 0
+
+        # L5: Dismissed In Progress item does NOT decrement pending_count;
+        # dismissed Planning or To Do items decrement pending_count by 1 each.
+        l5_items = [
+            {**prior_items[0], "key": "PROJ-KEEP", "status": "Planning"},
+            {**prior_items[1], "key": "PROJ-IP", "status": "In Progress"},
+            {**prior_items[1], "key": "PROJ-TODO", "status": "To Do"},
+            {**prior_items[1], "key": "PROJ-PLAN", "status": "Planning"},
+        ]
+        l5_snap = {**prior_snap, "pending_count": 3, "items": l5_items}
+        hh_l5 = _make_headhunter(blackboard=bb)
+        hh_l5._jira.enabled = MagicMock(return_value=True)
+        hh_l5._jira._last_snapshot_items = []
+        hh_l5._jira._last_snapshot_pending_count = 0
+        hh_l5._jira_poll_completed = False
+        bb.get_headhunter_snapshot = AsyncMock(return_value=l5_snap)
+
+        # Drop only dismissed In Progress -> pending_count unchanged (still 3)
+        hh_l5.record_dismissed("jira", "PROJ-IP")
+        bb.save_headhunter_snapshot.reset_mock()
+        await hh_l5._persist_platform_snapshot("jira", partial_error="Jira 502")
+        _, ip_payload = bb.save_headhunter_snapshot.await_args.args[:2]
+        assert [it["key"] for it in ip_payload["items"]] == ["PROJ-KEEP", "PROJ-TODO", "PROJ-PLAN"]
+        assert ip_payload["pending_count"] == 3
+
+        # Also drop dismissed To Do -> decrements by 1 (3 -> 2)
+        hh_l5.record_dismissed("jira", "PROJ-TODO")
+        bb.save_headhunter_snapshot.reset_mock()
+        await hh_l5._persist_platform_snapshot("jira", partial_error="Jira 502")
+        _, todo_payload = bb.save_headhunter_snapshot.await_args.args[:2]
+        assert [it["key"] for it in todo_payload["items"]] == ["PROJ-KEEP", "PROJ-PLAN"]
+        assert todo_payload["pending_count"] == 2
+
+        # Also drop dismissed Planning -> decrements by 1 (2 -> 1)
+        hh_l5.record_dismissed("jira", "PROJ-PLAN")
+        bb.save_headhunter_snapshot.reset_mock()
+        await hh_l5._persist_platform_snapshot("jira", partial_error="Jira 502")
+        _, plan_payload = bb.save_headhunter_snapshot.await_args.args[:2]
+        assert [it["key"] for it in plan_payload["items"]] == ["PROJ-KEEP"]
+        assert plan_payload["pending_count"] == 1
+
+        # All prior items dismissed -> empty snapshot with last_poll_at=0.0
+        hh.record_dismissed("jira", "PROJ-1")
+        bb.get_headhunter_snapshot = AsyncMock(return_value=prior_snap)
+        bb.save_headhunter_snapshot.reset_mock()
+        await hh._persist_platform_snapshot("jira", partial_error="Jira 502")
+        _, all_dismissed_payload = bb.save_headhunter_snapshot.await_args.args[:2]
+        assert all_dismissed_payload["items"] == []
+        assert all_dismissed_payload["pending_count"] == 0
+        assert all_dismissed_payload["last_poll_at"] == 0.0
+
+    @pytest.mark.asyncio
+    async def test_m1_m2_m7_run_platform_head_jira_fake_clock_multi_cycle(self):
+        """M1+M2+M7: Fake-clock multi-cycle _run_platform_head with real HeadhunterJira.
+
+        Healthy executing In Progress/event_created mission does not dilute last_cycle_all_failed.
+        Backed-off cycles with 0 dependency work are neutral (preserve CB consecutive_failures & last_error).
+        Breaker opens after 3 real failed cycles, stays half_open when probed while backed off,
+        and closes once backoff expires and the LLM recovers.
+        """
+        from src.agents.headhunter_jira import HeadhunterJira
+        from src.state.archive_models import ColdLookupResult, ColdLookupStatus
+
+        fake_mono = [1000.0]
+        fake_wall = [1_700_000_000.0]
+        store: dict[str, dict] = {
+            "PROJ-IP": {
+                "phase": "event_created",
+                "event_id": "evt-ip-1",
+                "op_nonce": "n-ip-1",
+            }
+        }
+
+        class _JiraStubBlackboard(StubBlackboard):
+            async def is_jira_mission_dismissed(self, _key: str) -> bool:
+                return False
+
+            async def get_jira_mission_state(self, key: str) -> dict | None:
+                val = store.get(key.upper())
+                return dict(val) if val is not None else None
+
+            async def cas_set_jira_mission_state(self, key: str, expected_nonce, new_state: dict, **_kw) -> bool:
+                cur = store.get(key.upper())
+                cur_nonce = cur.get("op_nonce") if isinstance(cur, dict) else None
+                if cur_nonce != expected_nonce:
+                    return False
+                store[key.upper()] = dict(new_state)
+                return True
+
+            async def set_jira_mission_state(self, key: str, state: dict, **_kw) -> None:
+                store[key.upper()] = dict(state)
+
+            async def get_active_events_with_status(self) -> dict[str, str]:
+                return {"evt-ip-1": "in_progress"}
+
+        bb = _JiraStubBlackboard()
+        bb.get_headhunter_snapshot = AsyncMock(return_value=None)
+        bb.save_headhunter_snapshot = AsyncMock()
+        bb.get_event = AsyncMock(return_value=MagicMock(status=MagicMock(value="in_progress")))
+
+        hh = _make_headhunter(blackboard=bb)
+        with patch.dict(
+            os.environ,
+            {
+                "JIRA_URL": "https://jira.example.com",
+                "JIRA_EMAIL": "bot@example.com",
+                "JIRA_API_TOKEN": "tok-test",
+                "HEADHUNTER_JIRA_BOT_ACCOUNT_ID": "bot-acct-1",
+                "HEADHUNTER_JIRA_LABEL": "darwin",
+                "HEADHUNTER_JIRA_ENABLED": "true",
+            },
+            clear=False,
+        ):
+            jira = HeadhunterJira(bb)
+        hh._jira = jira
+        cb = hh._breakers["jira"]
+
+        ip_issue = {
+            "key": "PROJ-IP",
+            "fields": {
+                "summary": "Healthy executing mission",
+                "status": {"name": "In Progress"},
+                "priority": {"name": "Medium"},
+                "labels": ["darwin"],
+                "comment": {"comments": [], "total": 0},
+            },
+        }
+        plan_issues = [
+            {
+                "key": f"PROJ-F{i}",
+                "fields": {
+                    "summary": f"Failing mission {i}",
+                    "status": {"name": "Planning"},
+                    "priority": {"name": "Medium"},
+                    "labels": ["darwin"],
+                    "comment": {"comments": [], "total": 0},
+                },
+            }
+            for i in (1, 2)
+        ]
+
+        llm_mode = ["fail"]
+
+        async def _llm(_content: str, _prompt: str) -> str:
+            if llm_mode[0] == "fail":
+                raise RuntimeError("LLM 503 outage")
+            return "Recovered analysis"
+
+        live_lookup = ColdLookupResult(
+            status=ColdLookupStatus.FOUND,
+            event=MagicMock(status=MagicMock(value="in_progress")),
+        )
+
+        with (
+            patch("src.agents.headhunter_models.time.monotonic", side_effect=lambda: fake_mono[0]),
+            patch("src.agents.headhunter_models.time.time", side_effect=lambda: fake_wall[0]),
+            patch("src.agents.headhunter_jira.time.monotonic", side_effect=lambda: fake_mono[0]),
+            patch("src.agents.headhunter_jira.time.time", side_effect=lambda: fake_wall[0]),
+            patch("src.agents.headhunter_jira.lookup_event", new_callable=AsyncMock, return_value=live_lookup),
+            patch.object(jira, "poll_in_progress", new_callable=AsyncMock, return_value=[ip_issue]),
+            patch.object(jira, "poll_todo", new_callable=AsyncMock, return_value=[]),
+            patch.object(jira, "poll_planning", new_callable=AsyncMock, return_value=plan_issues),
+            patch.object(jira, "check_flow_gate", new_callable=AsyncMock, return_value=True),
+            patch.object(jira, "_resolve_system_prompt", new_callable=AsyncMock, return_value="sys"),
+            patch.object(jira, "_run_claude_analysis", new_callable=AsyncMock, side_effect=_llm) as mock_llm,
+            patch.object(jira, "post_comment", new_callable=AsyncMock, return_value="c-ok"),
+        ):
+            async def _tick(delta_s: float) -> None:
+                fake_mono[0] += delta_s
+                fake_wall[0] += delta_s
+                await hh._run_platform_head("jira", "Jira", True, jira.poll_and_process)
+
+            # Cycle 1 (t=0): both Planning fail -> 1st failure (backoff=360s)
+            await _tick(0.0)
+            assert jira.last_cycle_all_failed is True
+            assert jira.last_cycle_is_neutral is False
+            assert cb.state == "closed"
+            assert cb.consecutive_failures == 1
+            first_err = cb.last_error
+            assert first_err and "LLM 503 outage" in first_err
+            assert mock_llm.await_count == 2
+
+            # Cycle 2 (t=300): still in 360s backoff -> NEUTRAL (CB unchanged)
+            with patch.object(cb, "record_success", wraps=cb.record_success) as spy_ok:
+                await _tick(300.0)
+                spy_ok.assert_not_called()
+            assert jira.last_cycle_is_neutral is True
+            assert cb.state == "closed"
+            assert cb.consecutive_failures == 1
+            assert cb.last_error == first_err
+            assert mock_llm.await_count == 2
+
+            # Cycle 3 (t=600): backoff expired (360s < 600s) -> 2nd real failure (backoff=720s -> until t=1320)
+            await _tick(300.0)
+            assert jira.last_cycle_all_failed is True
+            assert cb.state == "closed"
+            assert cb.consecutive_failures == 2
+            assert mock_llm.await_count == 4
+
+            # Cycle 4 (t=900) & Cycle 5 (t=1200): still in 720s backoff -> NEUTRAL
+            for _ in range(2):
+                with patch.object(cb, "record_success", wraps=cb.record_success) as spy_ok:
+                    await _tick(300.0)
+                    spy_ok.assert_not_called()
+                assert jira.last_cycle_is_neutral is True
+                assert cb.consecutive_failures == 2
+                assert cb.last_error == first_err
+            assert mock_llm.await_count == 4
+
+            # Cycle 6 (t=1500): backoff expired (1320 < 1500) -> 3rd real failure -> OPEN (cooldown=300s -> until t=1800, backoff=1440s -> until t=2940)
+            await _tick(300.0)
+            assert jira.last_cycle_all_failed is True
+            assert cb.state == "open"
+            assert cb.consecutive_failures == 3
+            assert mock_llm.await_count == 6
+
+            # Cycle 7 (t=2400): CB cooldown elapsed (1800 < 2400) -> half_open probe;
+            # LLM still backed off (2400 < 2940) -> neutral cycle leaves breaker in half_open
+            llm_mode[0] = "ok"
+            with patch.object(cb, "record_success", wraps=cb.record_success) as spy_ok:
+                await _tick(900.0)
+                spy_ok.assert_not_called()
+            assert jira.last_cycle_is_neutral is True
+            assert cb.state == "half_open"
+            assert cb.consecutive_failures == 3
+            assert cb.last_error == first_err
+            assert mock_llm.await_count == 6
+
+            # Cycle 8 (t=3000): backoff expired (2940 < 3000) -> probe runs, LLM recovers -> CB closes
+            await _tick(600.0)
+            assert jira.last_cycle_all_failed is False
+            assert jira.last_cycle_is_neutral is False
+            assert cb.state == "closed"
+            assert cb.consecutive_failures == 0
+            assert cb.last_error is None
+            assert mock_llm.await_count == 8
+
+    @pytest.mark.asyncio
+    async def test_l4_run_platform_head_jira_all_auth_failed_leaves_cb_unchanged_and_persists_partial_error(self):
+        """L4: last_cycle_all_auth_failed leaves CB state/failures unchanged and _jira_poll_completed False while persisting partial_error."""
+        bb = StubBlackboard()
+        bb.get_headhunter_snapshot = AsyncMock(return_value=None)
+        bb.save_headhunter_snapshot = AsyncMock()
+        hh = _make_headhunter(blackboard=bb)
+        hh._jira.enabled = MagicMock(return_value=True)
+        hh._jira._last_snapshot_items = []
+        hh._jira._last_snapshot_pending_count = 0
+        hh._jira_poll_completed = False
+
+        cb = hh._breakers["jira"]
+        cb.state = "closed"
+        cb.consecutive_failures = 1
+
+        hh._jira._last_cycle_attempted_keys = {"PROJ-1", "PROJ-2"}
+        hh._jira._last_cycle_failed_keys = {"PROJ-1", "PROJ-2"}
+        hh._jira._last_cycle_non_auth_failed_keys = set()
+        hh._jira._last_cycle_auth_failed_keys = {"PROJ-1", "PROJ-2"}
+        hh._jira._last_cycle_errors = ["PROJ-1: HTTP 401", "PROJ-2: HTTP 403"]
+        assert hh._jira.last_cycle_all_auth_failed is True
+        assert hh._jira.last_cycle_all_failed is False
+
+        with (
+            patch.object(cb, "record_failure", wraps=cb.record_failure) as spy_fail,
+            patch.object(cb, "record_success", wraps=cb.record_success) as spy_ok,
+        ):
+            await hh._run_platform_head("jira", "Jira", True, AsyncMock(return_value=None))
+
+        spy_fail.assert_not_called()
+        spy_ok.assert_not_called()
+        assert cb.consecutive_failures == 1
+        assert cb.state == "closed"
+        assert hh._jira_poll_completed is False
+        bb.save_headhunter_snapshot.assert_awaited_once()
+        _, payload = bb.save_headhunter_snapshot.await_args.args[:2]
+        assert isinstance(payload["partial_error"], str) and "PROJ-1" in payload["partial_error"]
+
+    @pytest.mark.asyncio
+    async def test_m4_run_platform_head_jira_all_failed_trips_cb_partial_succeeds(self):
+        """M4: last_cycle_all_failed=True trips CB without setting _jira_poll_completed; partial failure records success."""
+        bb = StubBlackboard()
+        bb.get_headhunter_snapshot = AsyncMock(return_value=None)
+        bb.save_headhunter_snapshot = AsyncMock()
+        hh = _make_headhunter(blackboard=bb)
+        hh._jira.enabled = MagicMock(return_value=True)
+        hh._jira._last_snapshot_items = []
+        hh._jira._last_snapshot_pending_count = 0
+        hh._jira_poll_completed = False
+
+        # Subcase A: all issues failed with non-auth errors -> record_failure, NOT record_success
+        hh._jira._last_cycle_attempted_keys = {"PROJ-1", "PROJ-2"}
+        hh._jira._last_cycle_failed_keys = {"PROJ-1", "PROJ-2"}
+        hh._jira._last_cycle_non_auth_failed_keys = {"PROJ-1", "PROJ-2"}
+        hh._jira._last_cycle_auth_failed_keys = set()
+        hh._jira._last_cycle_errors = ["PROJ-1: boom", "PROJ-2: boom"]
+        assert hh._jira.last_cycle_all_failed is True
+
+        cb = hh._breakers["jira"]
+        with (
+            patch.object(cb, "record_failure", wraps=cb.record_failure) as spy_fail,
+            patch.object(cb, "record_success", wraps=cb.record_success) as spy_ok,
+        ):
+            await hh._run_platform_head("jira", "Jira", True, AsyncMock(return_value=None))
+
+        spy_fail.assert_called_once()
+        spy_ok.assert_not_called()
+        assert hh._jira_poll_completed is False
+        assert cb.consecutive_failures == 1
+
+        # Subcase B: partial failure (1 of 2 failed) -> record_success, _jira_poll_completed=True, partial_error persisted
+        bb.save_headhunter_snapshot.reset_mock()
+        hh._jira._last_cycle_attempted_keys = {"PROJ-1", "PROJ-2"}
+        hh._jira._last_cycle_failed_keys = {"PROJ-1"}
+        hh._jira._last_cycle_non_auth_failed_keys = {"PROJ-1"}
+        hh._jira._last_cycle_auth_failed_keys = set()
+        hh._jira._last_cycle_errors = ["PROJ-1: transient"]
+        assert hh._jira.last_cycle_all_failed is False
+
+        with (
+            patch.object(cb, "record_failure", wraps=cb.record_failure) as spy_fail_2,
+            patch.object(cb, "record_success", wraps=cb.record_success) as spy_ok_2,
+        ):
+            await hh._run_platform_head("jira", "Jira", True, AsyncMock(return_value=None))
+
+        spy_fail_2.assert_not_called()
+        spy_ok_2.assert_called_once()
+        assert hh._jira_poll_completed is True
+        _, payload = bb.save_headhunter_snapshot.await_args.args[:2]
+        assert isinstance(payload["partial_error"], str) and "PROJ-1" in payload["partial_error"]
+
     @pytest.mark.asyncio
     async def test_step4_jira_breaker_pending_count_and_snapshot_persistence(self):
         """Given Headhunter with Jira snapshot items including a dismissed mission
@@ -2908,18 +3388,22 @@ class TestStep4JiraCloseFeedback:
 
         req = httpx.Request("POST", "https://jira.example.com/rest/api/3/issue/PROJ-123/comment")
 
-        # Permanent 404 -> terminal
-        ev_404 = _make_step4_jira_event(event_id="evt-404", close_reason="stale")
-        bb_404 = StubBlackboard()
-        hh_404 = _make_headhunter(blackboard=bb_404)
-        hh_404._jira.post_interruption_feedback = AsyncMock(
-            side_effect=httpx.HTTPStatusError("not found", request=req, response=httpx.Response(404, request=req))
-        )
-        await hh_404._dispatch_feedback(ev_404)
-        assert ev_404.id in bb_404.feedback_sent
+        # Permanent 400 and 404 -> terminal (marked sent)
+        for code in (400, 404):
+            ev_p = _make_step4_jira_event(event_id=f"evt-{code}", close_reason="stale")
+            bb_p = StubBlackboard()
+            hh_p = _make_headhunter(blackboard=bb_p)
+            hh_p._jira.post_interruption_feedback = AsyncMock(
+                side_effect=httpx.HTTPStatusError(
+                    f"http {code}", request=req, response=httpx.Response(code, request=req)
+                )
+            )
+            await hh_p._dispatch_feedback(ev_p)
+            assert ev_p.id in bb_p.feedback_sent
+            assert ev_p.id in bb_p.mark_feedback_sent_calls
 
-        # Transient 429 and 503 -> left unmarked for retry
-        for code in (429, 503):
+        # Retryable 401, 403, 429, and 503 -> left unmarked for retry
+        for code in (401, 403, 429, 503):
             ev_t = _make_step4_jira_event(event_id=f"evt-{code}", close_reason="timeout")
             bb_t = StubBlackboard()
             hh_t = _make_headhunter(blackboard=bb_t)
@@ -2931,5 +3415,93 @@ class TestStep4JiraCloseFeedback:
             await hh_t._dispatch_feedback(ev_t)
             assert ev_t.id not in bb_t.feedback_sent
             assert ev_t.id not in bb_t.feedback_note_sent
+            assert ev_t.id not in bb_t.mark_feedback_sent_calls
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("status_code", [401, 403])
+    async def test_l5_dispatch_jira_feedback_retries_auth_failures_up_to_cap_and_marks_sent(self, status_code: int):
+        """L5/L3: HTTP 401/403 retry up to _MAX_JIRA_FEEDBACK_AUTH_RETRIES (5) spaced >=60s apart then mark_feedback_sent."""
+        import httpx
+        from src.agents.headhunter import (
+            _JIRA_FEEDBACK_AUTH_RETRY_INTERVAL_S,
+            _MAX_JIRA_FEEDBACK_AUTH_RETRIES,
+        )
+
+        assert _MAX_JIRA_FEEDBACK_AUTH_RETRIES == 5
+        assert _JIRA_FEEDBACK_AUTH_RETRY_INTERVAL_S == 60.0
+        fake_mono = [500.0]
+        req = httpx.Request("POST", "https://jira.example.com/rest/api/3/issue/PROJ-123/comment")
+        ev = _make_step4_jira_event(event_id=f"evt-auth-{status_code}", close_reason="timeout")
+        bb = StubBlackboard()
+        hh = _make_headhunter(blackboard=bb)
+        hh._jira.post_interruption_feedback = AsyncMock(
+            side_effect=httpx.HTTPStatusError(
+                f"http {status_code}", request=req, response=httpx.Response(status_code, request=req)
+            )
+        )
+
+        with patch("src.agents.headhunter.time.monotonic", side_effect=lambda: fake_mono[0]):
+            for attempt in range(1, _MAX_JIRA_FEEDBACK_AUTH_RETRIES):
+                await hh._dispatch_feedback(ev)
+                assert ev.id not in bb.feedback_sent
+                assert ev.id not in bb.mark_feedback_sent_calls
+                attempts, next_ts = hh._jira_feedback_auth_attempts[ev.id]
+                assert attempts == attempt
+                assert next_ts == pytest.approx(fake_mono[0] + _JIRA_FEEDBACK_AUTH_RETRY_INTERVAL_S)
+
+                # Rapid retry inside 60s window must NOT call Jira or consume an attempt
+                calls_before = hh._jira.post_interruption_feedback.await_count
+                fake_mono[0] += 59.0
+                await hh._dispatch_feedback(ev)
+                assert hh._jira.post_interruption_feedback.await_count == calls_before
+                assert hh._jira_feedback_auth_attempts[ev.id][0] == attempt
+
+                # Advance past 60s interval for next real attempt
+                fake_mono[0] += 2.0
+
+            # 5th failure exhausts retries -> marks feedback sent and clears counter
+            await hh._dispatch_feedback(ev)
+            assert hh._jira.post_interruption_feedback.await_count == _MAX_JIRA_FEEDBACK_AUTH_RETRIES
+            assert ev.id in bb.feedback_sent
+            assert ev.id in bb.mark_feedback_sent_calls
+            assert ev.id not in hh._jira_feedback_auth_attempts
+
+    @pytest.mark.asyncio
+    async def test_l5_dispatch_jira_feedback_clears_auth_counter_on_recovery(self):
+        """L5/L3: Auth failure followed by success after 60s cooldown clears the per-event auth retry counter."""
+        import httpx
+        from src.agents.headhunter import _JIRA_FEEDBACK_AUTH_RETRY_INTERVAL_S
+
+        fake_mono = [1000.0]
+        req = httpx.Request("POST", "https://jira.example.com/rest/api/3/issue/PROJ-123/comment")
+        ev = _make_step4_jira_event(event_id="evt-auth-recover", close_reason="timeout")
+        bb = StubBlackboard()
+        hh = _make_headhunter(blackboard=bb)
+        hh._jira.post_interruption_feedback = AsyncMock(
+            side_effect=[
+                httpx.HTTPStatusError("http 401", request=req, response=httpx.Response(401, request=req)),
+                None,
+            ]
+        )
+
+        with patch("src.agents.headhunter.time.monotonic", side_effect=lambda: fake_mono[0]):
+            await hh._dispatch_feedback(ev)
+            assert ev.id not in bb.feedback_sent
+            entry = hh._jira_feedback_auth_attempts.get(ev.id)
+            assert entry == (1, fake_mono[0] + _JIRA_FEEDBACK_AUTH_RETRY_INTERVAL_S)
+
+            # Rapid retry within cooldown is deferred
+            fake_mono[0] += 30.0
+            await hh._dispatch_feedback(ev)
+            assert hh._jira.post_interruption_feedback.await_count == 1
+            assert ev.id not in bb.feedback_sent
+
+            # Retry after >=60s succeeds and clears counter entry
+            fake_mono[0] += 31.0
+            await hh._dispatch_feedback(ev)
+            assert hh._jira.post_interruption_feedback.await_count == 2
+            assert ev.id in bb.feedback_note_sent
+            assert ev.id in bb.feedback_sent
+            assert ev.id not in hh._jira_feedback_auth_attempts
 
 

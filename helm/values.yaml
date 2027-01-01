@@ -695,6 +695,8 @@ jira:
   enabled: false
   existingSecret: "" # e.g., "darwin-jira-creds" (keys: email, api-token, bot-account-id)
   url: ""
+  allowedHosts: "" # Comma-separated Jira hostnames allowlist (JIRA_ALLOWED_HOSTS)
+  headhunterEnabled: true # Set false to disable autonomous Jira mission polling when jira.enabled=true is used solely for incident tracking (HEADHUNTER_JIRA_ENABLED)
   label: "darwin"
   model: "claude-sonnet-5-6"
   skills: {} # label -> git raw URL map (e.g., qe_testing: "https://gitlab.../business-analyst.mdc")
