@@ -16,6 +16,7 @@ import { useDeleteObservation, useRenameObservation, useBulkDeleteObservations }
 import { useDismissOnOutsideOrEscape } from '../hooks/useDismissOnOutsideOrEscape';
 import { generateObservationsReport, exportObservations } from '../api/client';
 import ObservationCard from './ObservationCard';
+import ConfirmDialog from './ui/ConfirmDialog';
 
 // Fallback only — the server (BlackboardState.OBS_MAX_REPORT_SERIES) is the source of
 // truth, delivered via ObservationsResponse.max_report_series. Used if that's unavailable.
@@ -29,7 +30,10 @@ export default function InsightsPage() {
   const [generating, setGenerating] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
   const [exportOpen, setExportOpen] = useState(false);
+  const [confirmBulkDelete, setConfirmBulkDelete] = useState(false);
   const exportRef = useRef<HTMLDivElement>(null);
+  const deletingNamesRef = useRef<Set<string>>(new Set());
+  const bulkDeletingRef = useRef(false);
 
   useDismissOnOutsideOrEscape(exportOpen, exportRef, () => setExportOpen(false));
 
@@ -69,8 +73,13 @@ export default function InsightsPage() {
   }, []);
 
   const handleDelete = useCallback((name: string) => {
+    if (deletingNamesRef.current.has(name)) return;
+    deletingNamesRef.current.add(name);
+    setActionError(null);
     deleteMutation.mutate(name, {
       onSuccess: () => setSelected(prev => { const n = new Set(prev); n.delete(name); return n; }),
+      onError: () => setActionError(`Delete of '${name}' failed. Please try again.`),
+      onSettled: () => { deletingNamesRef.current.delete(name); },
     });
   }, [deleteMutation]);
 
@@ -92,11 +101,20 @@ export default function InsightsPage() {
   }, [renameMutation]);
 
   const handleBulkDelete = useCallback(() => {
+    if (selected.size === 0) return;
+    setActionError(null);
+    setConfirmBulkDelete(true);
+  }, [selected]);
+
+  const confirmBulkDeleteAction = useCallback(() => {
+    if (bulkDeletingRef.current || bulkDeleteMutation.isPending) return;
     const names = [...selected];
-    if (!names.length) return;
-    if (!confirm(`Delete ${names.length} observation series? This cannot be undone.`)) return;
+    if (!names.length) { setConfirmBulkDelete(false); return; }
+    bulkDeletingRef.current = true;
     bulkDeleteMutation.mutate(names, {
-      onSuccess: () => setSelected(new Set()),
+      onSuccess: () => { setSelected(new Set()); setConfirmBulkDelete(false); },
+      onError: () => { setActionError('Bulk delete failed. Please try again.'); setConfirmBulkDelete(false); },
+      onSettled: () => { bulkDeletingRef.current = false; },
     });
   }, [selected, bulkDeleteMutation]);
 
@@ -316,6 +334,17 @@ export default function InsightsPage() {
           />
         ))}
       </div>
+
+      <ConfirmDialog
+        open={confirmBulkDelete}
+        title="Delete Observation Series"
+        description={`Delete ${selected.size} observation series? This cannot be undone.`}
+        confirmLabel={`Delete (${selected.size})`}
+        tone="danger"
+        busy={bulkDeleteMutation.isPending}
+        onConfirm={confirmBulkDeleteAction}
+        onCancel={() => { if (!bulkDeleteMutation.isPending && !bulkDeletingRef.current) setConfirmBulkDelete(false); }}
+      />
     </div>
   );
 }

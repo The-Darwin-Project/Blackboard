@@ -15,7 +15,7 @@ import { RefreshCw } from 'lucide-react';
 import SafeMarkdownPreview from './ui/SafeMarkdownPreview';
 import { getCodeString } from 'rehype-rewrite';
 import MermaidBlock from './MermaidBlock';
-import MarkdownViewer from './MarkdownViewer';
+import LazyMarkdownViewer from './LazyMarkdownViewer';
 import { ApprovalDecisionCard } from './approval/ApprovalDecisionCard';
 import { ApprovalResolvedSummary } from './approval/ApprovalResolvedSummary';
 import ExtendedThinkingAccordion from './workspace/ExtendedThinkingAccordion';
@@ -42,7 +42,7 @@ function AttachmentIcon({ filename, content }: { filename: string; content: stri
           <path d="M21.44 11.05l-9.19 9.19a6 6 0 01-8.49-8.49l9.19-9.19a4 4 0 015.66 5.66l-9.2 9.19a2 2 0 01-2.83-2.83l8.49-8.48" />
         </svg>
       </span>
-      {open && <MarkdownViewer filename={filename} content={content} onClose={() => setOpen(false)} />}
+      {open && <LazyMarkdownViewer filename={filename} content={content} onClose={() => setOpen(false)} />}
     </>
   );
 }

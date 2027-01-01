@@ -5,7 +5,8 @@
 import { useEffect, useRef, useState } from 'react';
 import { FileCode, FileText } from 'lucide-react';
 import type { TurnAttachment } from '../api/types';
-import MarkdownViewer from './MarkdownViewer';
+import { parseHttpUrl } from '../utils/safeOpen';
+import LazyMarkdownViewer from './LazyMarkdownViewer';
 
 const DATA_URL_RE = /^data:(image\/(?:png|jpeg|jpg|webp|gif)|application\/pdf);base64,([A-Za-z0-9+/=]+)$/i;
 const isSafeImageSrc = (u?: string | null): u is string => Boolean(u && (/^data:image\/(?:png|jpeg|jpg|webp|gif);base64,[A-Za-z0-9+/=]+$/i.test(u) || /^https?:\/\/|^blob:/i.test(u)));
@@ -26,19 +27,14 @@ export default function TurnAttachments({ attachments, legacyImage }: { attachme
   const timersRef = useRef<Set<ReturnType<typeof setTimeout>>>(new Set());
 
   useEffect(() => {
-    const urls = blobUrlsRef.current;
-    const timers = timersRef.current;
-    return () => {
-      timers.forEach((t) => clearTimeout(t));
-      timers.clear();
-      urls.forEach((u) => URL.revokeObjectURL(u));
-      urls.clear();
-    };
+    const urls = blobUrlsRef.current, timers = timersRef.current;
+    return () => { timers.forEach((t) => clearTimeout(t)); timers.clear(); urls.forEach((u) => URL.revokeObjectURL(u)); urls.clear(); };
   }, []);
 
   const openSafeBlob = (url: string) => {
-    if (url.startsWith('http://') || url.startsWith('https://') || url.startsWith('blob:')) {
-      window.open(url, '_blank', 'noopener,noreferrer');
+    const httpUrl = parseHttpUrl(url)?.href;
+    if (httpUrl || url.startsWith('blob:')) {
+      window.open(httpUrl ?? url, '_blank', 'noopener,noreferrer');
       return;
     }
     const match = DATA_URL_RE.exec(url);
@@ -93,7 +89,7 @@ export default function TurnAttachments({ attachments, legacyImage }: { attachme
             </button>
           )
       )}
-      {viewer && <MarkdownViewer filename={viewer.filename} content={viewer.content} onClose={() => setViewer(null)} />}
+      {viewer && <LazyMarkdownViewer filename={viewer.filename} content={viewer.content} onClose={() => setViewer(null)} />}
     </div>
   );
 }

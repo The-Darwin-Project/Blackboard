@@ -1,138 +1,100 @@
 // BlackBoard/ui/src/components/TokenUtilizationPage.tsx
 // @ai-rules:
-// 1. [Pattern]: Mirrors FlowHistoryPage SparkCard inline pattern (not extracted).
-// 2. [Pattern]: Combines FlowSnapshot SparkCards (aggregate + Claude/Sidecar runtime deltas) with a fail-open
-//    GET /telemetry/llm By Pool & By Caller (+ non-empty teams) breakdown card.
-// 3. [Pattern]: Uses useFlowHistory hook with time range selector (same as FlowHistoryPage).
-import { useEffect, useState } from 'react';
-import { LineChart, Line, ResponsiveContainer, Tooltip, YAxis, XAxis } from 'recharts';
+// 1. [Pattern]: Uses shared SparkCard (mode="rms"), TimeRangePicker, and EmptyErrorState primitives.
+// 2. [Pattern]: Combines FlowSnapshot SparkCards with fail-open TanStack Query calls for
+//    GET /telemetry/llm (By Pool & By Caller) and GET /telemetry/tokens (7d cache rollup).
+// 3. [Pattern]: Query keys scoped via scopedKey(..., queryScopeKey) for IAM workspace isolation.
+import { useState } from 'react';
+import { useQuery } from '@tanstack/react-query';
 import { getLlmTelemetry, getTokenRollup } from '../api/client';
-import { useFlowHistory } from '../hooks/useFlowHistory';
+import { FLOW_TIME_RANGES, useFlowHistory } from '../hooks/useFlowHistory';
+import { useWorkspaceScope } from '../contexts/WorkspaceScopeContext';
+import { scopedKey } from '../utils/workspaceScope';
 import { formatTokenCount } from '../utils/formatTokens';
-import type { FlowSnapshot, HourlyTokenRollupResponse, LlmTelemetryBreakdown } from '../api/types';
+import type { HourlyTokenRollupResponse, LlmTelemetryBreakdown } from '../api/types';
+import SparkCard from './ui/SparkCard';
+import TimeRangePicker from './ui/TimeRangePicker';
+import { EmptyState, ErrorState, LoadingSkeleton } from './ui/EmptyErrorState';
+import RefreshErrorBanner from './ui/RefreshErrorBanner';
 
-const RANGES = [
-  { label: '1h', seconds: 3600 },
-  { label: '6h', seconds: 21600 },
-  { label: '24h', seconds: 86400 },
-  { label: '7d', seconds: 604800 },
-] as const;
-
-function formatTime(ts: number): string {
-  return new Date(ts * 1000).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
-}
-
-const formatTokens = formatTokenCount;
-
-function SparkCard({ title, data, dataKey, color, subtitle }: {
-  title: string; data: FlowSnapshot[]; dataKey: keyof FlowSnapshot; color: string; subtitle?: string;
-}) {
-  const values = data.map(s => (s[dataKey] as number | undefined) ?? 0);
-  const n = values.length;
-  const rangeTotal = values.reduce((a, b) => a + b, 0);
-  const rms = n > 0 ? Math.round(Math.sqrt(values.reduce((a, v) => a + v * v, 0) / n)) : 0;
-  const isCalls = dataKey === 'token_calls_delta';
-  return (
-    <div className="bg-bg-secondary border border-border rounded-lg p-4">
-      <div className="flex items-center justify-between mb-2">
-        <div>
-          <h3 className="text-sm font-medium text-text-primary">{title}</h3>
-          {subtitle && (
-            <div className="text-[10px] text-text-muted font-mono">{subtitle}</div>
-          )}
-        </div>
-        <div className="text-right">
-          <span className="text-lg font-mono" style={{ color }}>
-            {isCalls ? rms : formatTokens(rms)}
-          </span>
-          <span className="text-[10px] text-text-muted ml-1">rms</span>
-          <div className="text-[10px] text-text-muted/70 font-mono">
-            {isCalls ? rangeTotal : formatTokens(rangeTotal)} total
-          </div>
-        </div>
-      </div>
-      <div className="h-16">
-        <ResponsiveContainer width="100%" height="100%">
-          <LineChart data={data}>
-            <YAxis hide domain={['auto', 'auto']} />
-            <XAxis hide dataKey="timestamp" />
-            <Tooltip
-              labelFormatter={(v) => formatTime(v as number)}
-              formatter={(v: number | undefined) => [
-                isCalls ? String(v ?? 0) : formatTokens(v ?? 0),
-                title,
-              ]}
-              contentStyle={{ background: '#1e293b', border: 'none', borderRadius: 8, fontSize: 12 }}
-            />
-            <Line type="monotone" dataKey={dataKey} stroke={color} strokeWidth={1.5} dot={false} isAnimationActive={false} />
-          </LineChart>
-        </ResponsiveContainer>
-      </div>
-    </div>
-  );
-}
+const formatCalls = (v: number): string => String(Math.round(v));
 
 export default function TokenUtilizationPage() {
   const [rangeIdx, setRangeIdx] = useState(0);
-  const [breakdown, setBreakdown] = useState<LlmTelemetryBreakdown | null>(null);
-  const [rollup, setRollup] = useState<HourlyTokenRollupResponse | null>(null);
-  const range = RANGES[rangeIdx];
+  const { queryScopeKey } = useWorkspaceScope();
+  const range = FLOW_TIME_RANGES[rangeIdx];
   const { data, isLoading, error, refetch } = useFlowHistory(range.seconds);
+  const snapshotsReady = !isLoading && !error && (data?.length ?? 0) > 0;
 
-  useEffect(() => {
-    let cancelled = false;
-    (async () => {
-      try {
-        const json = await getLlmTelemetry();
-        if (!cancelled && json && typeof json === 'object') setBreakdown(json);
-      } catch {
-        // Fail-open: SparkCards remain visible when /telemetry/llm is unreachable
+  const { data: breakdown = null, isError: llmError, refetch: refetchLlm } = useQuery({
+    queryKey: scopedKey(['telemetry-llm'], queryScopeKey),
+    queryFn: async (): Promise<LlmTelemetryBreakdown> => {
+      const json = await getLlmTelemetry();
+      if (!json || typeof json !== 'object' || Array.isArray(json)) {
+        throw new Error('Invalid LLM telemetry payload');
       }
-    })();
-    (async () => {
-      try {
-        const json = await getTokenRollup(168);
-        if (
-          !cancelled &&
-          json &&
-          typeof json === 'object' &&
-          Array.isArray(json.rows) &&
-          typeof json.breakeven_hit_pct === 'number'
-        ) {
-          setRollup(json);
-        }
-      } catch {
-        // Fail-open: SparkCards remain visible when /telemetry/tokens is unreachable
+      return json;
+    },
+    enabled: snapshotsReady,
+    retry: false,
+    refetchInterval: 30_000,
+    staleTime: 15_000,
+  });
+
+  const { data: rollup = null, isError: rollupError, refetch: refetchRollup } = useQuery({
+    queryKey: scopedKey(['token-rollup', 168], queryScopeKey),
+    queryFn: async (): Promise<HourlyTokenRollupResponse> => {
+      const json = await getTokenRollup(168);
+      if (
+        !json ||
+        typeof json !== 'object' ||
+        Array.isArray(json) ||
+        !Array.isArray(json.rows) ||
+        typeof json.breakeven_hit_pct !== 'number'
+      ) {
+        throw new Error('Invalid token rollup payload');
       }
-    })();
-    return () => { cancelled = true; };
-  }, []);
+      return json;
+    },
+    enabled: snapshotsReady,
+    retry: false,
+    refetchInterval: 60_000,
+    staleTime: 30_000,
+  });
 
   if (error) {
     return (
-      <div className="p-6 text-text-muted">
-        Token data unavailable. <button type="button" className="underline" onClick={() => void refetch()}>Retry</button>
+      <div className="h-full overflow-y-auto p-6">
+        <ErrorState
+          message="Token data unavailable."
+          onRetry={() => void refetch()}
+        />
       </div>
     );
   }
 
   if (isLoading) {
     return (
-      <div className="p-6 space-y-4">
-        {[...Array(6)].map((_, i) => (
-          <div key={i} className="h-24 bg-bg-secondary animate-pulse rounded-lg" />
-        ))}
+      <div className="h-full overflow-y-auto p-6">
+        <LoadingSkeleton rows={6} heightClass="h-24" label="Loading token utilization…" />
       </div>
     );
   }
 
   const snapshots = data ?? [];
   if (snapshots.length === 0) {
-    return <div className="p-6 text-text-muted">Collecting data... first snapshot in ~60s.</div>;
+    return (
+      <div className="h-full overflow-y-auto p-6 space-y-6">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <h2 className="text-lg font-semibold text-text-primary">Token Utilization</h2>
+          <TimeRangePicker ranges={FLOW_TIME_RANGES} activeIndex={rangeIdx} onChange={setRangeIdx} />
+        </div>
+        <EmptyState message="Collecting data... first snapshot in ~60s." />
+      </div>
+    );
   }
 
-  const cumTotal = snapshots.length > 0
-    ? (snapshots[snapshots.length - 1].token_total_cumulative ?? 0) : 0;
+  const cumTotal = snapshots[snapshots.length - 1].token_total_cumulative ?? 0;
   const totalInput = snapshots.reduce((a, s) => a + (s.token_input_delta ?? 0), 0);
   const totalCached = snapshots.reduce((a, s) => a + (s.token_cached_delta ?? 0), 0);
   const brainInput = snapshots.reduce((a, s) => a + (s.brain_token_input_delta ?? 0), 0);
@@ -142,43 +104,48 @@ export default function TokenUtilizationPage() {
 
   return (
     <div className="h-full overflow-y-auto p-6 space-y-6">
-      <div className="flex items-center justify-between">
+      <div className="flex flex-wrap items-center justify-between gap-2">
         <div>
           <h2 className="text-lg font-semibold text-text-primary">Token Utilization</h2>
           <p className="text-sm text-text-muted mt-0.5">
-            Cumulative since boot: <span className="font-mono text-text-secondary">{formatTokens(cumTotal)}</span>
+            Cumulative since boot: <span className="font-mono text-text-secondary">{formatTokenCount(cumTotal)}</span>
           </p>
         </div>
-        <div className="flex gap-1 bg-bg-secondary border border-border rounded-lg p-1">
-          {RANGES.map((r, i) => (
-            <button key={r.label} onClick={() => setRangeIdx(i)}
-              className={`px-3 py-1 text-sm rounded-md transition-colors ${
-                i === rangeIdx ? 'bg-accent text-white' : 'text-text-muted hover:bg-bg-tertiary'
-              }`}>
-              {r.label}
-            </button>
-          ))}
-        </div>
+        <TimeRangePicker ranges={FLOW_TIME_RANGES} activeIndex={rangeIdx} onChange={setRangeIdx} />
       </div>
 
+      {(llmError || rollupError) && (
+        <RefreshErrorBanner
+          message="Failed to refresh detailed telemetry. Showing available metrics."
+          onRetry={() => {
+            void refetchLlm();
+            void refetchRollup();
+          }}
+        />
+      )}
+
       <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
-        <SparkCard title="Total Tokens" data={snapshots} dataKey="token_total_delta" color="#60a5fa" />
-        <SparkCard title="Input Tokens" data={snapshots} dataKey="token_input_delta" color="#34d399" />
-        <SparkCard title="Output Tokens" data={snapshots} dataKey="token_output_delta" color="#f472b6" />
-        <SparkCard title="Thinking Tokens" data={snapshots} dataKey="token_thinking_delta" color="#a78bfa" />
+        <SparkCard title="Total Tokens" data={snapshots} dataKey="token_total_delta" color="#60a5fa" mode="rms" formatValue={formatTokenCount} />
+        <SparkCard title="Input Tokens" data={snapshots} dataKey="token_input_delta" color="#34d399" mode="rms" formatValue={formatTokenCount} />
+        <SparkCard title="Output Tokens" data={snapshots} dataKey="token_output_delta" color="#f472b6" mode="rms" formatValue={formatTokenCount} />
+        <SparkCard title="Thinking Tokens" data={snapshots} dataKey="token_thinking_delta" color="#a78bfa" mode="rms" formatValue={formatTokenCount} />
         <SparkCard
           title="Cached Tokens"
           data={snapshots}
           dataKey="token_cached_delta"
           color="#fbbf24"
+          mode="rms"
+          formatValue={formatTokenCount}
           subtitle={`${cacheHitPct}% hit (Brain: ${brainHitPct}%)`}
         />
-        <SparkCard title="LLM Calls" data={snapshots} dataKey="token_calls_delta" color="#fb923c" />
+        <SparkCard title="LLM Calls" data={snapshots} dataKey="token_calls_delta" color="#fb923c" mode="rms" formatValue={formatCalls} />
         <SparkCard
           title="Claude Tokens"
           data={snapshots}
           dataKey="claude_token_total_delta"
           color="#e879f9"
+          mode="rms"
+          formatValue={formatTokenCount}
           subtitle="in-process + sidecar:claude"
         />
         <SparkCard
@@ -186,6 +153,8 @@ export default function TokenUtilizationPage() {
           data={snapshots}
           dataKey="sidecar_token_total_delta"
           color="#38bdf8"
+          mode="rms"
+          formatValue={formatTokenCount}
           subtitle="sidecar:agy + sidecar:claude"
         />
       </div>
@@ -199,7 +168,7 @@ export default function TokenUtilizationPage() {
               {Object.entries(breakdown.pools ?? {}).map(([pool, stats]) => (
                 <div key={pool} className="flex justify-between py-0.5 text-text-secondary">
                   <span>{pool}</span>
-                  <span>{formatTokens(stats.tokens_used_60s ?? 0)} / {formatTokens(stats.tpm_limit ?? 0)} ({(stats.utilization_pct ?? 0).toFixed(1)}%)</span>
+                  <span>{formatTokenCount(stats.tokens_used_60s ?? 0)} / {formatTokenCount(stats.tpm_limit ?? 0)} ({(stats.utilization_pct ?? 0).toFixed(1)}%)</span>
                 </div>
               ))}
             </div>
@@ -208,7 +177,7 @@ export default function TokenUtilizationPage() {
               {Object.entries(breakdown.callers ?? {}).map(([caller, stats]) => (
                 <div key={caller} className="flex justify-between py-0.5 text-text-secondary">
                   <span>{caller}</span>
-                  <span>{formatTokens(stats.total_tokens ?? 0)} ({stats.calls ?? 0})</span>
+                  <span>{formatTokenCount(stats.total_tokens ?? 0)} ({stats.calls ?? 0})</span>
                 </div>
               ))}
             </div>
@@ -218,7 +187,7 @@ export default function TokenUtilizationPage() {
                 {Object.entries(breakdown.teams).map(([team, stats]) => (
                   <div key={team} className="flex justify-between py-0.5 text-text-secondary">
                     <span>{team}</span>
-                    <span>{formatTokens(stats.total_tokens ?? 0)} ({stats.calls ?? 0})</span>
+                    <span>{formatTokenCount(stats.total_tokens ?? 0)} ({stats.calls ?? 0})</span>
                   </div>
                 ))}
               </div>
@@ -275,8 +244,8 @@ export default function TokenUtilizationPage() {
                       <td className="py-1.5 pr-3">{row.caller}</td>
                       <td className="py-1.5 pr-3">{row.model}</td>
                       <td className="py-1.5 pr-3">{row.provider}</td>
-                      <td className="py-1.5 pr-3 text-right">{formatTokens(row.input_tokens)}</td>
-                      <td className="py-1.5 pr-3 text-right">{formatTokens(row.cached_tokens)}</td>
+                      <td className="py-1.5 pr-3 text-right">{formatTokenCount(row.input_tokens)}</td>
+                      <td className="py-1.5 pr-3 text-right">{formatTokenCount(row.cached_tokens)}</td>
                       <td className="py-1.5 pr-3 text-right">{hitPct}%</td>
                       <td className="py-1.5 pr-3 text-right">{row.calls}</td>
                       <td className="py-1.5 text-right">

@@ -1,14 +1,18 @@
 // BlackBoard/ui/src/components/timekeeper/TimeKeeperPage.tsx
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { Plus } from 'lucide-react';
 import { useSchedules, useCreateSchedule, useUpdateSchedule, useDeleteSchedule, useToggleSchedule } from '../../hooks/useTimeKeeper';
 import type { ScheduleCreatePayload, ScheduleItem } from '../../api/client';
 import ScheduleStats from './ScheduleStats';
 import ScheduleList from './ScheduleList';
 import ScheduleForm from './ScheduleForm';
+import ConfirmDialog from '../ui/ConfirmDialog';
+import { ErrorState, LoadingSkeleton } from '../ui/EmptyErrorState';
+import RefreshErrorBanner from '../ui/RefreshErrorBanner';
 
 export default function TimeKeeperPage() {
-  const { data: schedules = [], isLoading } = useSchedules();
+  const { data: schedulesData, isLoading, isError, refetch } = useSchedules();
+  const schedules = schedulesData ?? [];
   const createMutation = useCreateSchedule();
   const updateMutation = useUpdateSchedule();
   const deleteMutation = useDeleteSchedule();
@@ -16,7 +20,9 @@ export default function TimeKeeperPage() {
 
   const [showForm, setShowForm] = useState(false);
   const [editItem, setEditItem] = useState<ScheduleItem | null>(null);
+  const [deleteTarget, setDeleteTarget] = useState<ScheduleItem | null>(null);
   const [nowMs, setNowMs] = useState(() => Date.now());
+  const deletingRef = useRef(false);
 
   useEffect(() => {
     const id = setInterval(() => setNowMs(Date.now()), 30_000);
@@ -33,8 +39,18 @@ export default function TimeKeeperPage() {
   }
 
   function handleDelete(id: string) {
-    if (!confirm('Delete this schedule?')) return;
-    deleteMutation.mutate(id);
+    const target = schedules.find((s) => s.id === id) ?? null;
+    deleteMutation.reset();
+    setDeleteTarget(target);
+  }
+
+  function confirmDelete() {
+    if (!deleteTarget || deletingRef.current || deleteMutation.isPending) return;
+    deletingRef.current = true;
+    deleteMutation.mutate(deleteTarget.id, {
+      onSuccess: () => setDeleteTarget(null),
+      onSettled: () => { deletingRef.current = false; },
+    });
   }
 
   return (
@@ -53,17 +69,27 @@ export default function TimeKeeperPage() {
       <ScheduleStats schedules={schedules} nowMs={nowMs} />
 
       {isLoading ? (
-        <div className="text-center text-text-secondary py-12">Loading schedules...</div>
+        <LoadingSkeleton rows={4} heightClass="h-12" label="Loading schedules…" />
+      ) : isError && !schedulesData ? (
+        <ErrorState message="Failed to load schedules." onRetry={() => void refetch()} />
       ) : (
-        <div className="flex-1 min-h-0 rounded-xl bg-bg-secondary border border-border overflow-hidden">
-          <ScheduleList
-            schedules={schedules}
-            nowMs={nowMs}
-            onEdit={(s) => setEditItem(s)}
-            onToggle={(id) => toggleMutation.mutate(id)}
-            onDelete={handleDelete}
-          />
-        </div>
+        <>
+          {isError && schedulesData && (
+            <RefreshErrorBanner
+              message="Failed to refresh schedules. Showing last loaded schedules."
+              onRetry={() => void refetch()}
+            />
+          )}
+          <div className="flex-1 min-h-0 rounded-xl bg-bg-secondary border border-border overflow-hidden">
+            <ScheduleList
+              schedules={schedules}
+              nowMs={nowMs}
+              onEdit={(s) => setEditItem(s)}
+              onToggle={(id) => toggleMutation.mutate(id)}
+              onDelete={handleDelete}
+            />
+          </div>
+        </>
       )}
 
       <div className="text-xs text-text-secondary">
@@ -87,6 +113,22 @@ export default function TimeKeeperPage() {
           isSubmitting={updateMutation.isPending}
         />
       )}
+
+      <ConfirmDialog
+        open={deleteTarget !== null}
+        title="Delete Schedule"
+        description={deleteTarget ? `Delete schedule "${deleteTarget.name}"?` : 'Delete this schedule?'}
+        confirmLabel="Delete"
+        tone="danger"
+        busy={deleteMutation.isPending}
+        error={deleteMutation.isError ? 'Failed to delete schedule. Please try again.' : null}
+        onConfirm={confirmDelete}
+        onCancel={() => {
+          if (deletingRef.current || deleteMutation.isPending) return;
+          deleteMutation.reset();
+          setDeleteTarget(null);
+        }}
+      />
     </div>
   );
 }

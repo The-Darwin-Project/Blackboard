@@ -7,12 +7,18 @@
 /**
  * JARVIS Memory page -- timeline of session handoff reports and enhancement proposals.
  */
-import { useState, useCallback } from 'react';
+import { useState, useCallback, useMemo, useRef } from 'react';
 import { useQuery, useQueryClient, useMutation } from '@tanstack/react-query';
-import { Brain, ChevronDown, ChevronRight, Lightbulb, X } from 'lucide-react';
+import { Brain, ChevronDown, ChevronRight, X } from 'lucide-react';
 import { useWSMessage, useWSReconnect } from '../contexts/WebSocketContext';
+import { useWorkspaceScope } from '../contexts/WorkspaceScopeContext';
+import { scopedKey } from '../utils/workspaceScope';
 import { getHandoffReports, getProposals, dismissProposals } from '../api/client';
 import type { HandoffReport, EnhancementProposal } from '../api/client';
+import Tabs, { TabPanel, type TabItem } from './ui/Tabs';
+import { EmptyState, ErrorState, LoadingSkeleton } from './ui/EmptyErrorState';
+import RefreshErrorBanner from './ui/RefreshErrorBanner';
+import ConfirmDialog from './ui/ConfirmDialog';
 
 type FilterMode = 'all' | 'handoff' | 'proposals';
 
@@ -58,7 +64,7 @@ function HandoffCard({ report }: { report: HandoffReport }) {
   );
 }
 
-function ProposalCard({ proposal, onDismiss }: { proposal: EnhancementProposal; onDismiss?: (ts: number) => void }) {
+function ProposalCard({ proposal, onDismiss, busy }: { proposal: EnhancementProposal; onDismiss?: (proposal: EnhancementProposal) => void; busy?: boolean }) {
   const [expanded, setExpanded] = useState(false);
   const preview = proposal.description.length > 200 && !expanded
     ? proposal.description.slice(0, 200) + '…' : proposal.description;
@@ -78,8 +84,11 @@ function ProposalCard({ proposal, onDismiss }: { proposal: EnhancementProposal; 
         )}
         {onDismiss && (
           <button
-            onClick={() => onDismiss(proposal.timestamp)}
-            className="ml-auto opacity-0 group-hover:opacity-100 transition-opacity text-[11px] text-text-muted hover:text-red-400 flex items-center gap-0.5 px-1.5 py-0.5 rounded hover:bg-red-900/20"
+            type="button"
+            disabled={busy}
+            aria-label={`Dismiss proposal ${proposal.title}`}
+            onClick={() => onDismiss(proposal)}
+            className="ml-auto sm:opacity-0 sm:group-hover:opacity-100 focus:opacity-100 focus-within:opacity-100 transition-opacity text-[11px] text-text-muted hover:text-red-400 flex items-center gap-0.5 px-1.5 py-0.5 rounded hover:bg-red-900/20 disabled:opacity-40"
             title="Dismiss proposal"
           >
             <X className="w-3 h-3" /> Dismiss
@@ -101,27 +110,38 @@ function ProposalCard({ proposal, onDismiss }: { proposal: EnhancementProposal; 
 
 export default function JarvisMemoryPage() {
   const [filter, setFilter] = useState<FilterMode>('all');
+  const [pendingDismiss, setPendingDismiss] = useState<EnhancementProposal | null>(null);
+  const dismissingRef = useRef(false);
   const queryClient = useQueryClient();
+  const { queryScopeKey } = useWorkspaceScope();
 
-  const { data: reports, isLoading: reportsLoading } = useQuery({
-    queryKey: ['jarvis-handoff-reports'],
+  const {
+    data: reports, isLoading: reportsLoading, isError: reportsError, error: reportsErrObj, refetch: refetchReports,
+  } = useQuery({
+    queryKey: scopedKey(['jarvis-handoff-reports'], queryScopeKey),
     queryFn: getHandoffReports,
     staleTime: 30_000,
   });
 
-  const { data: proposals, isLoading: proposalsLoading } = useQuery({
-    queryKey: ['jarvis-proposals'],
+  const {
+    data: proposals, isLoading: proposalsLoading, isError: proposalsError, error: proposalsErrObj, refetch: refetchProposals,
+  } = useQuery({
+    queryKey: scopedKey(['jarvis-proposals'], queryScopeKey),
     queryFn: getProposals,
     staleTime: 30_000,
   });
 
   const dismissMutation = useMutation({
     mutationFn: (timestamps: number[]) => dismissProposals(timestamps),
-    onSuccess: () => queryClient.invalidateQueries({ queryKey: ['jarvis-proposals'] }),
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ['jarvis-proposals'] });
+    },
   });
 
-  const handleDismiss = useCallback((ts: number) => {
-    dismissMutation.mutate([ts]);
+  const handleRequestDismiss = useCallback((proposal: EnhancementProposal) => {
+    if (dismissMutation.isPending || dismissingRef.current) return;
+    dismissMutation.reset();
+    setPendingDismiss(proposal);
   }, [dismissMutation]);
 
   const invalidate = useCallback(() => {
@@ -140,29 +160,72 @@ export default function JarvisMemoryPage() {
     }
   }, [queryClient]));
 
-  const isLoading = reportsLoading || proposalsLoading;
+  const reportsRelevant = filter !== 'proposals';
+  const proposalsRelevant = filter !== 'handoff';
+  const showReportsLoading = reportsRelevant && reportsLoading && !reports;
+  const showProposalsLoading = proposalsRelevant && proposalsLoading && !proposals;
   const reportCount = reports?.length ?? 0;
   const proposalCount = proposals?.length ?? 0;
   const totalCount = reportCount + proposalCount;
+
+  const filterTabs = useMemo<ReadonlyArray<TabItem<FilterMode>>>(() => [
+    { id: 'all', label: 'All', badge: totalCount },
+    { id: 'handoff', label: 'Handoffs', badge: reportCount },
+    { id: 'proposals', label: 'Proposals', badge: proposalCount },
+  ], [totalCount, reportCount, proposalCount]);
 
   type TimelineEntry =
     | { type: 'handoff'; ts: number; data: HandoffReport }
     | { type: 'proposal'; ts: number; data: EnhancementProposal };
 
   const timeline: TimelineEntry[] = [];
-  if (filter !== 'proposals' && reports) {
+  if (reportsRelevant && reports) {
     for (const r of reports) timeline.push({ type: 'handoff', ts: r.timestamp, data: r });
   }
-  if (filter !== 'handoff' && proposals) {
+  if (proposalsRelevant && proposals) {
     for (const p of proposals) timeline.push({ type: 'proposal', ts: p.timestamp, data: p });
   }
   timeline.sort((a, b) => b.ts - a.ts);
+
+  const reportsBlockingError = reportsRelevant && reportsError && !reports;
+  const proposalsBlockingError = proposalsRelevant && proposalsError && !proposals;
+  const fullBlockingError = (reportsRelevant && proposalsRelevant)
+    ? (reportsBlockingError && proposalsBlockingError)
+    : (reportsBlockingError || proposalsBlockingError);
+
+  const errorBanners: Array<{ key: string; message: string; onRetry: () => void }> = [];
+  if (!fullBlockingError && reportsRelevant && reportsError) {
+    errorBanners.push({
+      key: 'handoff',
+      message: reports
+        ? 'Failed to refresh handoff reports. Showing last loaded entries.'
+        : 'Failed to load handoff reports.',
+      onRetry: () => void refetchReports(),
+    });
+  }
+  if (!fullBlockingError && proposalsRelevant && proposalsError) {
+    errorBanners.push({
+      key: 'proposals',
+      message: proposals
+        ? 'Failed to refresh proposals. Showing last loaded entries.'
+        : 'Failed to load proposals.',
+      onRetry: () => void refetchProposals(),
+    });
+  }
+
+  const isLoading = (showReportsLoading || showProposalsLoading) && timeline.length === 0 && errorBanners.length === 0;
+
+  const errorDetail = (reportsRelevant && reportsError && reportsErrObj instanceof Error)
+    ? reportsErrObj.message
+    : (proposalsRelevant && proposalsError && proposalsErrObj instanceof Error)
+      ? proposalsErrObj.message
+      : undefined;
 
   return (
     <div className="h-full flex flex-col overflow-hidden">
       {/* Header */}
       <div className="flex-shrink-0 px-4 py-3 border-b border-border bg-bg-secondary">
-        <div className="flex items-center justify-between">
+        <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-2">
             <Brain className="w-4 h-4 text-purple-400" />
             <h2 className="text-sm font-semibold text-text-primary">JARVIS Memory</h2>
@@ -172,45 +235,79 @@ export default function JarvisMemoryPage() {
               </span>
             )}
           </div>
-          <div className="flex items-center gap-1">
-            {(['all', 'handoff', 'proposals'] as FilterMode[]).map((mode) => (
-              <button key={mode} onClick={() => setFilter(mode)}
-                className={`px-2 py-1 text-[11px] rounded transition-colors ${
-                  filter === mode
-                    ? 'bg-accent/20 text-accent'
-                    : 'text-text-muted hover:text-text-secondary hover:bg-bg-tertiary'
-                }`}>
-                {mode === 'all' ? `All (${totalCount})`
-                  : mode === 'handoff' ? `Handoffs (${reportCount})`
-                  : `Proposals (${proposalCount})`}
-              </button>
-            ))}
-          </div>
+          <Tabs
+            tabs={filterTabs}
+            activeId={filter}
+            onChange={setFilter}
+            ariaLabel="JARVIS memory filters"
+            idPrefix="jarvis-memory"
+            variant="pill"
+          />
         </div>
       </div>
 
       {/* Content */}
-      <div className="flex-1 overflow-y-auto px-4 py-3 space-y-3">
+      <TabPanel id={filter} idPrefix="jarvis-memory" className="flex-1 overflow-y-auto px-4 py-3 space-y-3">
         {isLoading ? (
-          <div className="text-sm text-text-muted text-center py-12">Loading JARVIS memory...</div>
-        ) : timeline.length === 0 ? (
-          <div className="text-center py-12">
-            <Lightbulb className="w-8 h-8 text-text-muted mx-auto mb-2 opacity-40" />
-            <p className="text-sm text-text-muted">No JARVIS memory entries yet.</p>
-            <p className="text-xs text-text-muted mt-1">
-              Handoff reports appear after JARVIS session rotations. Proposals are created when JARVIS identifies feature gaps.
-            </p>
-          </div>
+          <LoadingSkeleton rows={4} label="Loading JARVIS memory…" />
+        ) : fullBlockingError ? (
+          <ErrorState
+            message="Failed to load JARVIS memory."
+            detail={errorDetail}
+            onRetry={() => {
+              if (reportsRelevant && reportsError) refetchReports();
+              if (proposalsRelevant && proposalsError) refetchProposals();
+            }}
+          />
         ) : (
-          timeline.map((entry, i) => (
-            <div key={`${entry.type}-${entry.ts}-${i}`}>
-              {entry.type === 'handoff'
-                ? <HandoffCard report={entry.data as HandoffReport} />
-                : <ProposalCard proposal={entry.data as EnhancementProposal} onDismiss={handleDismiss} />}
-            </div>
-          ))
+          <>
+            {errorBanners.map((b) => (
+              <RefreshErrorBanner key={b.key} message={b.message} onRetry={b.onRetry} />
+            ))}
+            {(showReportsLoading || showProposalsLoading) && (
+              <LoadingSkeleton rows={2} heightClass="h-12" label="Loading remaining JARVIS memory…" />
+            )}
+            {timeline.length === 0 ? (
+              errorBanners.length === 0 && !(showReportsLoading || showProposalsLoading) && (
+                <EmptyState
+                  message="No JARVIS memory entries yet. Handoff reports appear after JARVIS session rotations; proposals appear when JARVIS identifies feature gaps."
+                  isFiltered={filter !== 'all' && totalCount > 0}
+                  filterHint={`No ${filter === 'handoff' ? 'handoff reports' : 'proposals'} recorded yet.`}
+                  onClearFilter={() => setFilter('all')}
+                />
+              )
+            ) : (
+              timeline.map((entry, i) => (
+                <div key={`${entry.type}-${entry.ts}-${i}`}>
+                  {entry.type === 'handoff'
+                    ? <HandoffCard report={entry.data as HandoffReport} />
+                    : <ProposalCard proposal={entry.data as EnhancementProposal} onDismiss={handleRequestDismiss} busy={dismissMutation.isPending} />}
+                </div>
+              ))
+            )}
+          </>
         )}
-      </div>
+      </TabPanel>
+
+      <ConfirmDialog
+        open={pendingDismiss !== null}
+        title="Dismiss Proposal"
+        description={pendingDismiss ? `Dismiss enhancement proposal "${pendingDismiss.title}"?` : undefined}
+        confirmLabel="Dismiss"
+        tone="warning"
+        busy={dismissMutation.isPending}
+        error={dismissMutation.isError ? 'Failed to dismiss proposal. Try again.' : null}
+        onCancel={() => { if (dismissMutation.isPending || dismissingRef.current) return; dismissMutation.reset(); setPendingDismiss(null); }}
+        onConfirm={() => {
+          if (!pendingDismiss || dismissMutation.isPending || dismissingRef.current) return;
+          const targetTs = pendingDismiss.timestamp;
+          dismissingRef.current = true;
+          dismissMutation.mutate([targetTs], {
+            onSuccess: () => setPendingDismiss(prev => (prev?.timestamp === targetTs ? null : prev)),
+            onSettled: () => { dismissingRef.current = false; },
+          });
+        }}
+      />
     </div>
   );
 }

@@ -15,12 +15,12 @@
 //    Never selectEvent a non-event id. An agent with no resolvable role (label falls back to 'oncall') is a click no-op: 'oncall' is not a tile id.
 // 9. [Gotcha]: Squads are shown for every bound_event_id in the registry, even if the event is not in active/recently-closed lists (stale or beyond the 20-item closed window): label falls back to 'Squad • <shortId>'.
 //    Registry is authoritative; OpsStateContext.ephemeralAgents does the active-event filtering for other consumers.
-import { useState, useEffect, useCallback } from 'react';
+import { useState, useEffect, useCallback, useRef } from 'react';
 import { Link } from 'react-router-dom';
 import { useResizablePanel } from '../../hooks/useResizablePanel';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { ChevronLeft, ChevronRight, Bot, Radio, GitMerge, Clock, CheckCircle2, Compass, Terminal, Code2, FlaskConical, Snowflake, Shield, Users, Radar } from 'lucide-react';
-import type { AgentRegistryEntry } from '../../api/types';
+import type { AgentRegistryEntry, KargoStageStatus } from '../../api/types';
 import { useOpsControl } from '../../contexts/OpsStateContext';
 import { useWorkspaceScope } from '../../contexts/WorkspaceScopeContext';
 import { scopedKey } from '../../utils/workspaceScope';
@@ -32,7 +32,7 @@ const {
   useAlignerPending,
   useJenkinsPending,
 } = queueHooks;
-import { getClosedEvents } from '../../api/client';
+import { getClosedEvents, closeEvent, dispatchOpsError } from '../../api/client';
 import { ACTOR_COLORS } from '../../constants/colors';
 import { useSchedules } from '../../hooks/useTimeKeeper';
 import { useJiraMissions } from '../../hooks/useJira';
@@ -44,15 +44,14 @@ import {
 } from './sidebarMenus';
 import HeadhunterQueueGroup from './HeadhunterQueueGroup';
 import JiraMissionsGroup from './JiraMissionsGroup';
-import { MOCK_EVENTS, MOCK_HH_TODOS, MOCK_CLOSED_EVENTS } from './mockData';
-
-const DEV_MODE = import.meta.env.DEV;
+import { MOCK_EVENTS, MOCK_HH_TODOS, MOCK_CLOSED_EVENTS, isExplicitDemoMode } from './mockData';
+import { ConfirmDialog, Modal } from '../ui';
 import ChatInput from '../ChatInput';
 import CollapsibleSection from '../CollapsibleSection';
 import ContextMenu, { type ContextMenuItem } from './ContextMenu';
 
 const MIN_WIDTH = 64;
-const DEFAULT_WIDTH = 500;
+const DEFAULT_WIDTH = 300;
 const EXPANDED_MIN_WIDTH = 250;
 const MAX_WIDTH = 800;
 
@@ -185,7 +184,7 @@ export default function EventSidebar() {
 
   const { size: width, isResizing, startResize, panelRef: sidebarRef } = useResizablePanel({
     direction: 'horizontal', min: EXPANDED_MIN_WIDTH, max: MAX_WIDTH, defaultSize: DEFAULT_WIDTH,
-    storageKey: 'darwin:sidebarWidth', enabled: !collapsed,
+    storageKey: 'darwin:sidebarWidth', enabled: !collapsed, maxViewportRatio: 0.4,
   });
 
   const [ctxMenu, setCtxMenu] = useState<{
@@ -194,10 +193,53 @@ export default function EventSidebar() {
     items: ContextMenuItem[];
     hhTargetKey?: string | number;
   } | null>(null);
+  const [agentInfo, setAgentInfo] = useState<{ name: string; reg?: AgentRegistryEntry } | null>(null);
+  const [closeEventId, setCloseEventId] = useState<string | null>(null);
+  const [closeBusy, setCloseBusy] = useState(false);
+  const [closeError, setCloseError] = useState<string | null>(null);
+  const [kargoPromptStage, setKargoPromptStage] = useState<KargoStageStatus | null>(null);
+  const [kargoError, setKargoError] = useState<string | null>(null);
+  const mountedRef = useRef(true);
+  const closeBusyRef = useRef(false);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => { mountedRef.current = false; };
+  }, []);
   const closeCtxMenu = useCallback(() => setCtxMenu(null), []);
   const clearHhCtxMenu = useCallback(() => {
     setCtxMenu(prev => (prev?.hhTargetKey != null ? null : prev));
   }, []);
+  const requestCloseEvent = useCallback((id: string) => {
+    if (closeBusyRef.current) return;
+    setCloseError(null);
+    setCloseEventId(id);
+  }, []);
+  const openKargoPrompt = useCallback((stage: KargoStageStatus) => {
+    setKargoError(null);
+    setKargoPromptStage(stage);
+  }, []);
+  const confirmCloseEvent = useCallback(() => {
+    if (!closeEventId || closeBusyRef.current) return;
+    const targetId = closeEventId;
+    closeBusyRef.current = true;
+    setCloseBusy(true);
+    setCloseError(null);
+    closeEvent(targetId)
+      .then(() => {
+        invalidateAll();
+        if (mountedRef.current) setCloseEventId(null);
+      })
+      .catch((err: unknown) => {
+        dispatchOpsError(err, targetId);
+        if (mountedRef.current) {
+          setCloseError(err instanceof Error ? err.message : 'Failed to close event');
+        }
+      })
+      .finally(() => {
+        closeBusyRef.current = false;
+        if (mountedRef.current) setCloseBusy(false);
+      });
+  }, [closeEventId, invalidateAll]);
 
   // Data sources
   const { data: activeEvents } = useActiveEvents();
@@ -218,6 +260,7 @@ export default function EventSidebar() {
       <div className="flex-shrink-0 h-full bg-bg-secondary border-r border-border flex flex-col items-center py-3 gap-3"
         style={{ width: MIN_WIDTH }}>
         <button onClick={() => setCollapsed(false)}
+          aria-label="Expand sidebar"
           className="p-1.5 rounded hover:bg-bg-tertiary text-text-muted hover:text-text-secondary transition-colors"
           title="Expand sidebar">
           <ChevronRight size={21} />
@@ -231,7 +274,7 @@ export default function EventSidebar() {
     );
   }
 
-  const isDemoMode = DEV_MODE && (!activeEvents || activeEvents.length === 0);
+  const isDemoMode = isExplicitDemoMode() && (!activeEvents || activeEvents.length === 0);
   const events = isDemoMode ? MOCK_EVENTS : activeEvents || [];
   const demoHH = isDemoMode ? MOCK_HH_TODOS : hhTodos;
   const closedSource = isDemoMode ? MOCK_CLOSED_EVENTS : (closedEvents || []);
@@ -256,8 +299,8 @@ export default function EventSidebar() {
   const renderAgentNode = (a: AgentRegistryEntry) => {
     const role = resolveAgentRole(a);
     const displayRole = role || FALLBACK_ROLE_LABEL;
-    const color = ACTOR_COLORS[role] || FALLBACK_ROLE_COLOR;
-    const AgentIcon = ROLE_ICONS[role] || Bot;
+    const color = Object.hasOwn(ACTOR_COLORS, role) ? ACTOR_COLORS[role] : FALLBACK_ROLE_COLOR;
+    const AgentIcon = Object.hasOwn(ROLE_ICONS, role) ? ROLE_ICONS[role] : Bot;
     const isBusy = a.busy;
     // 'oncall' is only a display label, not a grid tile id: never focus it.
     const focusTile = (id: string | null) => { if (role) setHotspot(id); };
@@ -294,10 +337,23 @@ export default function EventSidebar() {
         }}
         onContextMenu={(e) => {
           e.preventDefault();
-          setCtxMenu({ x: e.clientX, y: e.clientY, items: agentMenuItems(displayRole, a, focusTile) });
+          setCtxMenu({
+            x: e.clientX,
+            y: e.clientY,
+            items: agentMenuItems(displayRole, a, focusTile, (name, reg) => setAgentInfo({ name, reg })),
+          });
         }}
       />
     );
+  };
+
+  const openEventMenu = (e: React.MouseEvent, evt: Parameters<typeof eventMenuItems>[0]) => {
+    e.preventDefault();
+    setCtxMenu({
+      x: e.clientX,
+      y: e.clientY,
+      items: eventMenuItems(evt, selectEvent, requestCloseEvent, { disableMutating: isDemoMode }),
+    });
   };
 
   return (
@@ -306,8 +362,16 @@ export default function EventSidebar() {
       <div className="flex-1 flex flex-col overflow-hidden min-w-0">
         {/* Header */}
         <div className="px-3 py-2 border-b border-border flex items-center justify-between flex-shrink-0">
-          <span className="text-xs font-semibold text-text-secondary uppercase tracking-wider">System</span>
+          <div className="flex items-center gap-2 min-w-0">
+            <span className="text-xs font-semibold text-text-secondary uppercase tracking-wider">System</span>
+            {isDemoMode && (
+              <span className="px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-400 text-[10px] font-semibold uppercase tracking-wide flex-shrink-0">
+                Demo
+              </span>
+            )}
+          </div>
           <button onClick={() => { setCollapsed(true); setCtxMenu(null); }}
+            aria-label="Collapse sidebar"
             className="p-1 rounded hover:bg-bg-tertiary text-text-muted hover:text-text-secondary transition-colors"
             title="Collapse sidebar">
             <ChevronLeft size={18} />
@@ -396,10 +460,7 @@ export default function EventSidebar() {
               {activeEvts.map(evt => (
                 <EventNode key={evt.id} evt={evt} isSelected={selectedEventId === evt.id}
                   onClick={() => selectEvent(evt.id)}
-                  onContextMenu={(e) => {
-                    e.preventDefault();
-                    setCtxMenu({ x: e.clientX, y: e.clientY, items: eventMenuItems(evt, selectEvent, invalidateAll) });
-                  }}
+                  onContextMenu={(e) => openEventMenu(e, evt)}
                 />
               ))}
               {deferredEvts.length > 0 && (
@@ -407,10 +468,7 @@ export default function EventSidebar() {
                   {deferredEvts.map(evt => (
                     <EventNode key={evt.id} evt={evt} isSelected={selectedEventId === evt.id}
                       onClick={() => selectEvent(evt.id)}
-                      onContextMenu={(e) => {
-                        e.preventDefault();
-                        setCtxMenu({ x: e.clientX, y: e.clientY, items: eventMenuItems(evt, selectEvent, invalidateAll) });
-                      }}
+                      onContextMenu={(e) => openEventMenu(e, evt)}
                     />
                   ))}
                 </TreeGroup>
@@ -421,10 +479,7 @@ export default function EventSidebar() {
                   {approvalEvts.map(evt => (
                     <EventNode key={evt.id} evt={evt} isSelected={selectedEventId === evt.id}
                       onClick={() => selectEvent(evt.id)}
-                      onContextMenu={(e) => {
-                        e.preventDefault();
-                        setCtxMenu({ x: e.clientX, y: e.clientY, items: eventMenuItems(evt, selectEvent, invalidateAll) });
-                      }}
+                      onContextMenu={(e) => openEventMenu(e, evt)}
                     />
                   ))}
                 </TreeGroup>
@@ -434,10 +489,7 @@ export default function EventSidebar() {
                   {recentClosed.map(evt => (
                     <EventNode key={evt.id} evt={evt} isSelected={selectedEventId === evt.id}
                       onClick={() => selectEvent(evt.id)}
-                      onContextMenu={(e) => {
-                        e.preventDefault();
-                        setCtxMenu({ x: e.clientX, y: e.clientY, items: eventMenuItems(evt, selectEvent, invalidateAll) });
-                      }}
+                      onContextMenu={(e) => openEventMenu(e, evt)}
                     />
                   ))}
                   <Link to="/reports" className="block px-4 py-1.5 text-[11px] text-accent hover:underline">
@@ -479,7 +531,7 @@ export default function EventSidebar() {
                       sublabelColor="#ef4444"
                       onContextMenu={(e) => {
                         e.preventDefault();
-                        setCtxMenu({ x: e.clientX, y: e.clientY, items: kargoStageMenuItems(s, send, connected) });
+                        setCtxMenu({ x: e.clientX, y: e.clientY, items: kargoStageMenuItems(s, connected && !isDemoMode, openKargoPrompt) });
                       }}
                     />
                   ))}
@@ -533,6 +585,7 @@ export default function EventSidebar() {
               isError={hhError}
               forceCollapsed={!!selectedEventId}
               activeCtxKey={ctxMenu?.hhTargetKey ?? null}
+              disableMutating={isDemoMode}
               onOpenContextMenu={setCtxMenu}
               onClearContextMenu={clearHhCtxMenu}
             />
@@ -574,6 +627,64 @@ export default function EventSidebar() {
 
       {/* Context menu */}
       {ctxMenu && <ContextMenu x={ctxMenu.x} y={ctxMenu.y} items={ctxMenu.items} onClose={closeCtxMenu} />}
+
+      {/* Agent Info modal */}
+      <Modal
+        open={agentInfo !== null}
+        onClose={() => setAgentInfo(null)}
+        title={`Agent: ${agentInfo?.name ?? ''}`}
+        maxWidthClass="max-w-sm"
+      >
+        {agentInfo && (
+          <dl className="grid grid-cols-[auto_1fr] gap-x-3 gap-y-1.5 text-xs">
+            <dt className="text-text-muted">ID</dt>
+            <dd className="font-mono text-text-primary break-all">{agentInfo.reg?.agent_id || 'N/A'}</dd>
+            <dt className="text-text-muted">CLI</dt>
+            <dd className="text-text-secondary">{agentInfo.reg?.cli || 'N/A'}</dd>
+            <dt className="text-text-muted">Model</dt>
+            <dd className="text-text-secondary">{agentInfo.reg?.model || 'N/A'}</dd>
+            <dt className="text-text-muted">Busy</dt>
+            <dd className="text-text-secondary">{String(Boolean(agentInfo.reg?.busy))}</dd>
+          </dl>
+        )}
+      </Modal>
+
+      {/* Force close confirmation */}
+      <ConfirmDialog
+        open={closeEventId !== null}
+        title="Force Close Event"
+        description={closeEventId ? `Force close ${closeEventId}?` : undefined}
+        confirmLabel="Force Close"
+        tone="danger"
+        busy={closeBusy}
+        error={closeError}
+        onConfirm={confirmCloseEvent}
+        onCancel={() => { if (!closeBusyRef.current && !closeBusy) { setCloseEventId(null); setCloseError(null); } }}
+      />
+
+      {/* Kargo create event directive prompt */}
+      <ConfirmDialog
+        open={kargoPromptStage !== null}
+        title={kargoPromptStage ? `Create Event: ${kargoPromptStage.stage}@${kargoPromptStage.project}` : 'Create Event'}
+        description="What should FRIDAY do? (optional)"
+        confirmLabel="Create Event"
+        promptLabel="Directive"
+        promptPlaceholder="Investigate failed stage..."
+        error={kargoError}
+        onConfirm={(directive) => {
+          if (!connected) {
+            setKargoError('Disconnected — cannot create event right now.');
+            return;
+          }
+          const stage = kargoPromptStage;
+          setKargoError(null);
+          setKargoPromptStage(null);
+          if (stage) {
+            send({ type: 'create_kargo_event', project: stage.project, stage: stage.stage, directive: directive || undefined });
+          }
+        }}
+        onCancel={() => { setKargoPromptStage(null); setKargoError(null); }}
+      />
     </div>
   );
 }

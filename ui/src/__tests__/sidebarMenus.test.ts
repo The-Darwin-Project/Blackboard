@@ -47,9 +47,20 @@ describe('agentMenuItems', () => {
     Object.assign(navigator, { clipboard: { writeText } });
     const reg = { agent_id: 'a-123', role: 'architect', busy: false } as AgentRegistryEntry;
     const items = agentMenuItems('architect', reg, vi.fn());
+    expect(items.find(i => i.id === 'info')).toBeUndefined();
     const copyItem = items.find(i => i.id === 'copy');
     copyItem?.onClick();
     expect(writeText).toHaveBeenCalledWith('a-123');
+  });
+
+  it('includes Agent Info item and invokes onShowInfo when provided', () => {
+    const onShowInfo = vi.fn();
+    const reg = { agent_id: 'a-456', role: 'architect', busy: false } as AgentRegistryEntry;
+    const items = agentMenuItems('architect', reg, vi.fn(), onShowInfo);
+    const infoItem = items.find(i => i.id === 'info');
+    expect(infoItem).toBeDefined();
+    infoItem?.onClick();
+    expect(onShowInfo).toHaveBeenCalledWith('architect', reg);
   });
 });
 
@@ -57,8 +68,8 @@ describe('eventMenuItems', () => {
   const buildEventMenu = eventMenuItems as unknown as (
     evt: { id: string; status: string; source: string; evidence?: unknown; approval_requested_sha?: string | null },
     selectEvent: (id: string) => void,
-    onClosed?: () => void,
-    onError?: (err: unknown) => void,
+    onRequestClose?: (eventId: string) => void,
+    options?: { disableMutating?: boolean },
   ) => ReturnType<typeof eventMenuItems>;
 
   it('includes MR link when source is headhunter with gitlab_context', () => {
@@ -130,41 +141,44 @@ describe('eventMenuItems', () => {
     expect(items.find(i => i.label === 'Reject Plan')).toBeUndefined();
   });
 
-  it('Force Close calls closeEvent(evt.id) and invokes onClosed without disabling when WS disconnected', async () => {
-    vi.stubGlobal('confirm', vi.fn(() => true));
-    const closeSpy = vi.spyOn(apiClient, 'closeEvent').mockResolvedValue({ status: 'closed', event_id: 'evt-fc-1' } as never);
-    const onClosed = vi.fn();
+  it('omits Force Close when onRequestClose is absent (no silent closeEvent fallback)', () => {
+    const closeSpy = vi.spyOn(apiClient, 'closeEvent');
     const evt = { id: 'evt-fc-1', status: 'active', source: 'chat' };
-    const items = buildEventMenu(evt, vi.fn(), onClosed);
+    const items = eventMenuItems(evt, vi.fn());
+    expect(items.find(i => i.id === 'stop')).toBeUndefined();
+    expect(closeSpy).not.toHaveBeenCalled();
+  });
+
+  it('routes Force Close through onRequestClose and honors disableMutating without calling closeEvent', () => {
+    const closeSpy = vi.spyOn(apiClient, 'closeEvent');
+    const onRequestClose = vi.fn();
+    const evt = { id: 'evt-fc-2', status: 'active', source: 'chat' };
+    const items = eventMenuItems(evt, vi.fn(), onRequestClose);
     const stopItem = items.find(i => i.id === 'stop');
     expect(stopItem).toBeDefined();
     expect(stopItem?.disabled).toBeFalsy();
     stopItem?.onClick();
-    await Promise.resolve();
-    await new Promise(r => setTimeout(r, 0));
-    expect(closeSpy).toHaveBeenCalledWith('evt-fc-1');
-    expect(onClosed).toHaveBeenCalledTimes(1);
+    expect(onRequestClose).toHaveBeenCalledWith('evt-fc-2');
+    expect(closeSpy).not.toHaveBeenCalled();
+
+    onRequestClose.mockClear();
+    const disabledItems = eventMenuItems(evt, vi.fn(), onRequestClose, { disableMutating: true });
+    const disabledStop = disabledItems.find(i => i.id === 'stop');
+    expect(disabledStop?.disabled).toBe(true);
+    disabledStop?.onClick();
+    expect(onRequestClose).not.toHaveBeenCalled();
   });
 
-  it('Force Close surfaces 403/503 rejection via onError or darwin:opsError CustomEvent', async () => {
-    vi.stubGlobal('confirm', vi.fn(() => true));
-    const err = new apiClient.ApiError(403, 'Forbidden', '/queue/evt-fc-2/close', 'Not authorized');
-    vi.spyOn(apiClient, 'closeEvent').mockRejectedValue(err);
-    const onError = vi.fn();
-    const opsEvents: CustomEvent[] = [];
-    const listener = (e: Event) => opsEvents.push(e as CustomEvent);
-    window.addEventListener('darwin:opsError', listener);
-    try {
-      const evt = { id: 'evt-fc-2', status: 'active', source: 'chat' };
-      const items = buildEventMenu(evt, vi.fn(), vi.fn(), onError);
-      const stopItem = items.find(i => i.id === 'stop');
-      stopItem?.onClick();
-      await Promise.resolve();
-      await new Promise(r => setTimeout(r, 0));
-      expect(onError.mock.calls.length > 0 || opsEvents.length > 0).toBe(true);
-    } finally {
-      window.removeEventListener('darwin:opsError', listener);
-    }
+  it('omits javascript: mr URLs in eventMenuItems', () => {
+    const evt = {
+      id: 'evt-xss-mr',
+      status: 'active',
+      source: 'headhunter',
+      evidence: { gitlab_context: { target_url: 'javascript:alert(1)' } },
+    };
+    const items = eventMenuItems(evt, vi.fn());
+    expect(items.find(i => i.id === 'open-mr')).toBeUndefined();
+    expect(items.find(i => i.id === 'copy-mr')).toBeUndefined();
   });
 });
 
@@ -546,26 +560,37 @@ describe('getHeadhunterItemKey', () => {
 });
 
 describe('kargoStageMenuItems', () => {
-  it('includes create-event item', () => {
-    const send = vi.fn();
-    const stage: KargoStageStatus = {
-      project: 'proj', stage: 'stage-1', promotion: 'promo-1',
-      phase: 'Failed', message: '', failed_step: 'verify', service: 'svc', mr_url: '',
-    };
-    const items = kargoStageMenuItems(stage, send, true);
+  const baseStage: KargoStageStatus = {
+    project: 'proj', stage: 'stage-1', promotion: 'promo-1',
+    phase: 'Failed', message: '', failed_step: 'verify', service: 'svc', mr_url: '',
+  };
+
+  it('omits create-event when onRequestCreateEvent is absent', () => {
+    const items = kargoStageMenuItems(baseStage, true);
+    expect(items.find(i => i.id === 'create-event')).toBeUndefined();
+  });
+
+  it('includes create-event item invoking onRequestCreateEvent when connected', () => {
+    const onReq = vi.fn();
+    const items = kargoStageMenuItems(baseStage, true, onReq);
     const createItem = items.find(i => i.id === 'create-event');
     expect(createItem).toBeDefined();
     expect(createItem?.disabled).toBe(false);
+    createItem?.onClick();
+    expect(onReq).toHaveBeenCalledWith(baseStage);
   });
 
-  it('includes MR link when mr_url is present', () => {
-    const stage: KargoStageStatus = {
-      project: 'proj', stage: 'stage-1', promotion: 'promo-1',
-      phase: 'Failed', message: '', failed_step: '', service: 'svc', mr_url: 'https://gitlab.com/mr/99',
-    };
-    const items = kargoStageMenuItems(stage, vi.fn(), true);
-    const mrItem = items.find(i => i.id === 'open-mr');
-    expect(mrItem).toBeDefined();
+  it('disables create-event when connected is false', () => {
+    const items = kargoStageMenuItems(baseStage, false, vi.fn());
+    expect(items.find(i => i.id === 'create-event')?.disabled).toBe(true);
+  });
+
+  it('includes MR link only when mr_url is valid http(s)', () => {
+    const stage: KargoStageStatus = { ...baseStage, mr_url: 'https://gitlab.com/mr/99' };
+    expect(kargoStageMenuItems(stage, true).find(i => i.id === 'open-mr')).toBeDefined();
+
+    const unsafeStage: KargoStageStatus = { ...baseStage, mr_url: 'javascript:alert(1)' };
+    expect(kargoStageMenuItems(unsafeStage, true).find(i => i.id === 'open-mr')).toBeUndefined();
   });
 });
 

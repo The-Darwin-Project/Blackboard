@@ -160,7 +160,7 @@ function renderTurnBubble(
 // Layer 1 & 2: Domain Scenarios & DSL
 // =============================================================================
 describe('TurnBubble: Unified Actor Bubble Cards (ATDD T-1 - T-9)', () => {
-  it('H-1 Test A: .mermaid attachment -> fixed text fence (NO mermaid fence)', () => {
+  it('H-1 Test A: .mermaid attachment -> fixed text fence (NO mermaid fence)', async () => {
     const attachments = [{
       name: 'diagram.mermaid',
       mime_type: 'text/plain',
@@ -174,7 +174,7 @@ describe('TurnBubble: Unified Actor Bubble Cards (ATDD T-1 - T-9)', () => {
     const chip = screen.getByText('diagram.mermaid');
     fireEvent.click(chip);
     
-    const content = screen.getByTestId('markdown-viewer-content').textContent;
+    const content = (await screen.findByTestId('markdown-viewer-content')).textContent;
     expect(content).toContain('````text\ngraph TD\n<img src=x onerror="window.__xss=1">\n````');
     expect(content).not.toContain('````mermaid');
   });
@@ -524,14 +524,14 @@ describe('TurnBubble: human turns never show agent-only badges (T-14)', () => {
 describe('TurnBubble: AttachmentIcon (T-15)', () => {
   it.each([['user'], ['developer']])(
     'T-15: Given a %s turn with an attachment, When the icon is clicked, Then the viewer opens with that file; absent when attachment is null',
-    (actor) => {
+    async (actor) => {
       const attachment = { filename: 'plan.md', content: 'x' };
       const { unmount } = renderTurnBubble({ actor, action: 'message', thoughts: 'see attached' }, { attachment });
 
       const icon = screen.getByTitle('plan.md');
       expect(screen.queryByTestId('markdown-viewer')).toBeNull();
       fireEvent.click(icon);
-      expect(screen.getByTestId('markdown-viewer-filename').textContent).toBe('plan.md');
+      expect((await screen.findByTestId('markdown-viewer-filename')).textContent).toBe('plan.md');
       expect(screen.getByTestId('markdown-viewer-content').textContent).toBe('x');
 
       fireEvent.click(screen.getByText('close-viewer'));
@@ -1142,7 +1142,7 @@ describe('TurnBubble & TurnAttachments safe viewer (T-6)', () => {
     expect(revokeObjectUrlMock).toHaveBeenCalledWith('blob:http://localhost/mock-2');
   });
 
-  it('T-6c: Given a text attachment containing ``` and <script>alert(1)</script>, When clicked, Then MarkdownViewer receives N+1 dynamically fenced content', () => {
+  it('T-6c: Given a text attachment containing ``` and <script>alert(1)</script>, When clicked, Then MarkdownViewer receives N+1 dynamically fenced content', async () => {
     const maliciousText = '```\n<script>alert(1)</script>\n```\n';
     renderTurnBubble({
       actor: 'user',
@@ -1161,7 +1161,7 @@ describe('TurnBubble & TurnAttachments safe viewer (T-6)', () => {
 
     fireEvent.click(screen.getByText('evil.log'));
 
-    expect(screen.getByTestId('markdown-viewer')).toBeInTheDocument();
+    expect(await screen.findByTestId('markdown-viewer')).toBeInTheDocument();
     expect(screen.getByTestId('markdown-viewer-filename').textContent).toBe('evil.log');
     const renderedContent = screen.getByTestId('markdown-viewer-content').textContent ?? '';
 

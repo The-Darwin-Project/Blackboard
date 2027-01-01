@@ -3,7 +3,7 @@
 // 1. [Pattern]: StrictMode-safe one-shot auto-fit (marks fitted inside callback, skipped when focusNodeId is set)
 //    + smooth camera pan on focusNodeId/focusTarget change.
 // 2. [Constraint]: Cleans up pending auto-fit timeout on unmount; icon buttons carry explicit aria-labels.
-import { useEffect, useRef, type CSSProperties, type FC, type RefObject } from 'react';
+import { useEffect, useRef, type FC, type RefObject } from 'react';
 import { useSigma } from '@react-sigma/core';
 import { DEFAULT_LENS_DURATION_MS } from './lensAnimator';
 
@@ -13,19 +13,7 @@ export interface NavigationControlsProps {
   lensTransitionUntilRef?: RefObject<number>;
 }
 
-const navBtnStyle: CSSProperties = {
-  width: 28,
-  height: 28,
-  borderRadius: 4,
-  background: '#1e293b',
-  border: '1px solid #334155',
-  color: '#94a3b8',
-  fontSize: 16,
-  lineHeight: '26px',
-  textAlign: 'center',
-  cursor: 'pointer',
-  padding: 0,
-};
+const navBtnClass = 'w-7 h-7 rounded bg-bg-secondary border border-border text-text-secondary hover:text-text-primary hover:bg-bg-tertiary focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-accent text-base leading-6 text-center cursor-pointer p-0 transition-colors';
 
 export const NavigationControls: FC<NavigationControlsProps> = ({ focusNodeId, focusTarget, lensTransitionUntilRef }) => {
   const sigma = useSigma();
@@ -74,10 +62,10 @@ export const NavigationControls: FC<NavigationControlsProps> = ({ focusNodeId, f
   const fitToView = () => sigma.getCamera().animatedReset({ duration: 300 });
 
   return (
-    <div style={{ position: 'absolute', bottom: 12, right: 12, zIndex: 10, display: 'flex', flexDirection: 'column', gap: 4 }}>
-      <button type="button" onClick={zoomIn} style={navBtnStyle} title="Zoom in" aria-label="Zoom in">+</button>
-      <button type="button" onClick={zoomOut} style={navBtnStyle} title="Zoom out" aria-label="Zoom out">−</button>
-      <button type="button" onClick={fitToView} style={navBtnStyle} title="Fit to view" aria-label="Fit to view">⊙</button>
+    <div className="absolute bottom-3 right-3 z-10 flex flex-col gap-1">
+      <button type="button" onClick={zoomIn} className={navBtnClass} title="Zoom in" aria-label="Zoom in">+</button>
+      <button type="button" onClick={zoomOut} className={navBtnClass} title="Zoom out" aria-label="Zoom out">−</button>
+      <button type="button" onClick={fitToView} className={navBtnClass} title="Fit to view" aria-label="Fit to view">⊙</button>
     </div>
   );
 };

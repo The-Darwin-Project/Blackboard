@@ -1,11 +1,12 @@
 // BlackBoard/ui/src/components/timekeeper/ScheduleForm.tsx
-import { useId, useState } from 'react';
+import { useEffect, useId, useRef, useState } from 'react';
 import { Sparkles, Loader2 } from 'lucide-react';
 import { useRefineInstructions } from '../../hooks/useTimeKeeper';
 import { useAuth } from '../../contexts/AuthContext';
 import type { ScheduleCreatePayload, ScheduleItem } from '../../api/client';
 import { parseHttpUrl } from '../../utils/safeOpen';
 import Modal from '../ui/Modal';
+import { parseFireAtEpoch } from './scheduleTime';
 
 interface Props {
   onClose: () => void;
@@ -53,6 +54,15 @@ export default function ScheduleForm({ onClose, onSubmit, editItem, isSubmitting
   const refineMutation = useRefineInstructions();
   const [refinedText, setRefinedText] = useState<string | null>(null);
   const [refineError, setRefineError] = useState('');
+  const mountedRef = useRef(true);
+  const refineSeqRef = useRef(0);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   function handleTemplate(tpl: (typeof TEMPLATES)[number]) {
     setInstructions(tpl.instructions);
@@ -61,6 +71,7 @@ export default function ScheduleForm({ onClose, onSubmit, editItem, isSubmitting
 
   async function handleRefine() {
     if (!instructions.trim()) return;
+    const seq = ++refineSeqRef.current;
     setRefineError('');
     setRefinedText(null);
     try {
@@ -70,8 +81,10 @@ export default function ScheduleForm({ onClose, onSubmit, editItem, isSubmitting
         mr_url: mrUrl || null,
         service: service || null,
       });
+      if (!mountedRef.current || seq !== refineSeqRef.current) return;
       setRefinedText(res.refined);
     } catch (err: unknown) {
+      if (!mountedRef.current || seq !== refineSeqRef.current) return;
       const rawDetail = err && typeof err === 'object' && 'detail' in err ? (err as { detail?: unknown }).detail : undefined;
       const msg =
         (typeof rawDetail === 'string' && rawDetail.trim() ? rawDetail : undefined) ||
@@ -96,19 +109,15 @@ export default function ScheduleForm({ onClose, onSubmit, editItem, isSubmitting
     }
     let fireAtEpoch: number | null = null;
     if (scheduleType === 'one_shot') {
-      const trimmedFireAt = fireAt.trim();
-      if (!trimmedFireAt) {
+      if (!fireAt.trim()) {
         setFormError('Date and time (UTC) are required for one-shot schedules.');
         return;
       }
-      const hasTz = /(?:Z|[+-]\d{2}:?\d{2})$/i.test(trimmedFireAt);
-      const fireAtIso = hasTz ? trimmedFireAt : `${trimmedFireAt}Z`;
-      const ms = Date.parse(fireAtIso);
-      if (!Number.isFinite(ms)) {
+      fireAtEpoch = parseFireAtEpoch(fireAt);
+      if (fireAtEpoch === null) {
         setFormError('Please provide a valid date and time.');
         return;
       }
-      fireAtEpoch = ms / 1000;
     }
     const emails = notifyEmails
       .split(',')

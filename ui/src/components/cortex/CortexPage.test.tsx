@@ -592,4 +592,17 @@ describe('CortexPage Unified 3-Lens Cutover (T-13a / T-13b / T-13d)', () => {
       });
     }
   });
+
+  it('initializes railOpen to false on narrow viewports (< 900px) so overlay does not steal focus on load', async () => {
+    const origInnerWidth = window.innerWidth;
+    Object.defineProperty(window, 'innerWidth', { configurable: true, value: 800 });
+    try {
+      renderCortexRoute('/cortex');
+      await waitFor(() => expect(capturedGraphProps.current).not.toBeNull());
+      expect(screen.queryByRole('dialog', { name: /Cortex Inspector Rail/i })).toBeNull();
+      expect(screen.getByRole('button', { name: /Expand Cortex rail/i }).getAttribute('aria-expanded')).toBe('false');
+    } finally {
+      Object.defineProperty(window, 'innerWidth', { configurable: true, value: origInnerWidth });
+    }
+  });
 });

@@ -15,6 +15,8 @@ import { useIamMe } from '../../hooks/useIam';
 import { useTopology } from '../../hooks';
 import { useOpsControl } from '../../contexts/OpsStateContext';
 import { useAuth } from '../../contexts/AuthContext';
+import { parseHttpUrl } from '../../utils/safeOpen';
+import { ConfirmDialog } from '../ui';
 
 const MIN_HEIGHT = 32;
 const DEFAULT_HEIGHT = 180;
@@ -32,9 +34,14 @@ export default function ActivityPanel() {
   const displayLabel = iamMe?.display_name || userName || iamMe?.email || '';
   const showUserPill = (isAuthenticated || Boolean(config?.trustedProxyEnabled && iamMe?.email)) && Boolean(displayLabel);
 
-  const [expanded, setExpanded] = useState(
-    () => localStorage.getItem('darwin:activityExpanded') !== 'false',
-  );
+  const [confirmAction, setConfirmAction] = useState<'stop' | 'logout' | null>(null);
+  const [expanded, setExpanded] = useState(() => {
+    try {
+      return localStorage.getItem('darwin:activityExpanded') !== 'false';
+    } catch {
+      return true;
+    }
+  });
 
   useEffect(() => {
     const handler = () => setExpanded(e => !e);
@@ -46,13 +53,26 @@ export default function ActivityPanel() {
     storageKey: 'darwin:activityHeight', enabled: expanded,
   });
 
-  const isOnline = !isError;
-  const statusColor = isOnline ? 'text-status-healthy' : 'text-status-critical';
-  const StatusIcon = isOnline ? (isFetching ? Activity : CheckCircle2) : AlertCircle;
-  const ConnectionIcon = isOnline ? Wifi : WifiOff;
+  const isOnline = connected && !isError;
+  const isApiError = connected && isError;
+  const isReconnecting = !connected && !isError;
+  const statusLabel = isOnline ? 'Online' : isApiError ? 'API Error' : isReconnecting ? 'Reconnecting' : 'Offline';
+  const statusColor = isOnline ? 'text-status-healthy' : isReconnecting ? 'text-status-pending' : 'text-status-critical';
+  const statusPillBorder = isOnline
+    ? 'border-status-healthy/30 bg-status-healthy/10'
+    : isReconnecting
+      ? 'border-status-pending/30 bg-status-pending/10'
+      : 'border-status-critical/30 bg-status-critical/10';
+  const StatusIcon = isOnline ? (isFetching ? Activity : CheckCircle2) : isReconnecting ? Activity : AlertCircle;
+  const ConnectionIcon = connected ? Wifi : WifiOff;
+  const safeFeedbackUrl = parseHttpUrl(config?.feedbackFormUrl)?.href ?? null;
 
   useEffect(() => {
-    localStorage.setItem('darwin:activityExpanded', String(expanded));
+    try {
+      localStorage.setItem('darwin:activityExpanded', String(expanded));
+    } catch {
+      // Storage unavailable (private browsing / quota).
+    }
   }, [expanded]);
 
 
@@ -74,6 +94,7 @@ export default function ActivityPanel() {
       <div className="flex items-center px-3 flex-shrink-0 gap-3" style={{ height: MIN_HEIGHT }}>
         {/* Left: Activity toggle */}
         <button onClick={() => setExpanded(!expanded)}
+          aria-expanded={expanded}
           className="flex items-center gap-1.5 text-xs font-semibold text-text-secondary hover:text-text-primary transition-colors cursor-pointer bg-transparent border-none p-0">
           <ToggleIcon size={14} />
           <span>Activity</span>
@@ -87,6 +108,7 @@ export default function ActivityPanel() {
         }} />
 
         <button type="button" onClick={toggleAutoHotspot}
+          aria-pressed={autoHotspot}
           title={autoHotspot ? 'Auto-focus active agent (ON)' : 'Auto-focus active agent (OFF)'}
           className={`flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-medium transition-colors border ${
             autoHotspot
@@ -99,10 +121,7 @@ export default function ActivityPanel() {
 
         {showStop && (
           <button type="button"
-            onClick={() => {
-              if (!window.confirm('Emergency stop will cancel all active tasks. Continue?')) return;
-              send({ type: 'emergency_stop' });
-            }}
+            onClick={() => setConfirmAction('stop')}
             disabled={!connected}
             title={!connected ? 'Not connected' : 'Cancel all active tasks'}
             className={`flex items-center gap-1 px-2 py-0.5 rounded text-[11px] font-semibold transition-colors ${
@@ -119,12 +138,10 @@ export default function ActivityPanel() {
         <div className="flex-1" />
 
         {/* Right: WS status + User + Version */}
-        <div className={`flex items-center gap-1 px-2 py-0.5 rounded-full border text-[11px] ${
-          isOnline ? 'border-status-healthy/30 bg-status-healthy/10' : 'border-status-critical/30 bg-status-critical/10'
-        }`}>
+        <div className={`flex items-center gap-1 px-2 py-0.5 rounded-full border text-[11px] ${statusPillBorder}`}>
           <ConnectionIcon className={`w-3.5 h-3.5 ${statusColor}`} />
-          <StatusIcon className={`w-3.5 h-3.5 ${statusColor} ${isFetching ? 'animate-pulse' : ''}`} />
-          <span className={`font-medium ${statusColor}`}>{isOnline ? 'Online' : 'Offline'}</span>
+          <StatusIcon className={`w-3.5 h-3.5 ${statusColor} ${(isFetching || isReconnecting) ? 'animate-pulse' : ''}`} />
+          <span className={`font-medium ${statusColor}`}>{statusLabel}</span>
         </div>
 
         {showUserPill && (
@@ -133,7 +150,8 @@ export default function ActivityPanel() {
             <span className="text-[11px] font-medium text-indigo-300">{displayLabel}</span>
             {isAuthenticated && (
               <button type="button"
-                onClick={() => { if (window.confirm('Logout?')) logout(); }}
+                onClick={() => setConfirmAction('logout')}
+                aria-label="Logout"
                 title="Logout"
                 className="p-0.5 rounded hover:bg-indigo-500/20 transition-colors cursor-pointer">
                 <LogOut className="w-3 h-3 text-indigo-400" />
@@ -144,8 +162,8 @@ export default function ActivityPanel() {
 
         <span className="text-[10px] text-text-muted">
           {config?.appVersion && <>v{config.appVersion}</>}
-          {config?.feedbackFormUrl && (
-            <> · <a href={config.feedbackFormUrl} target="_blank" rel="noopener noreferrer"
+          {safeFeedbackUrl && (
+            <> · <a href={safeFeedbackUrl} target="_blank" rel="noopener noreferrer"
               className="underline hover:text-text-secondary">Feedback</a></>
           )}
         </span>
@@ -158,17 +176,33 @@ export default function ActivityPanel() {
           <div className="flex-1 overflow-auto border-r border-border">
             <ActivityStream />
           </div>
-          {/* Right: Flow health + system logs */}
+          {/* Right: Flow health */}
           <div className="flex-1 overflow-auto flex flex-col">
-            <div className="flex-shrink-0 border-b border-border">
-              <FlowHealthWidget />
-            </div>
-            <div className="flex-1 overflow-auto p-3 text-[12px] text-text-muted flex items-center justify-center">
-              <span className="italic">System logs and quick actions</span>
-            </div>
+            <FlowHealthWidget />
           </div>
         </div>
       )}
+
+      <ConfirmDialog
+        open={confirmAction !== null}
+        title={confirmAction === 'stop' ? 'Emergency Stop' : 'Confirm Logout'}
+        description={
+          confirmAction === 'stop'
+            ? 'Emergency stop will cancel all active tasks. Continue?'
+            : 'Sign out of your current session?'
+        }
+        confirmLabel={confirmAction === 'stop' ? 'Stop All Tasks' : 'Logout'}
+        tone={confirmAction === 'stop' ? 'danger' : 'warning'}
+        error={confirmAction === 'stop' && !connected ? 'Disconnected — reconnect before stopping all tasks.' : null}
+        onConfirm={() => {
+          const action = confirmAction;
+          if (action === 'stop' && !connected) return;
+          setConfirmAction(null);
+          if (action === 'stop') send({ type: 'emergency_stop' });
+          else if (action === 'logout') logout();
+        }}
+        onCancel={() => setConfirmAction(null)}
+      />
     </div>
   );
 }

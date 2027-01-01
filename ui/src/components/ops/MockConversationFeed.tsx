@@ -1,6 +1,6 @@
 // BlackBoard/ui/src/components/ops/MockConversationFeed.tsx
 // @ai-rules:
-// 1. [Constraint]: Dev-only mock conversation feed. Renders static turns from mockData.ts.
+// 1. [Constraint]: Explicit demo mode mock conversation feed. Renders static turns from mockData.ts.
 // 2. [Pattern]: Mimics ConversationFeed's visual structure without API calls or WS handling.
 // 3. [Gotcha]: NOT a production component. Remove when backend is available.
 import { ACTOR_COLORS, STATUS_COLORS } from '../../constants/colors';

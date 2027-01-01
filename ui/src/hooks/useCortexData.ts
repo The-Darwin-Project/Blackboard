@@ -1,8 +1,10 @@
 // BlackBoard/ui/src/hooks/useCortexData.ts
 // @ai-rules:
-// 1. [Pattern]: TanStack Query for REST, useWSMessage for real-time pulses.
-// 2. [Constraint]: getCognitiveGraph and getPulses are fetched via fetchApi pattern from client.ts.
-// 3. [Pattern]: usePulseStream accumulates batches in a ref to avoid re-renders on every pulse.
+// 1. [Pattern]: TanStack Query for REST, useWSMessage/useWSReconnect for real-time pulses and backfill.
+// 2. [Constraint]: useCognitiveTopology and useRecentPulses are scope-keyed via scopedKey; placeholderData never crosses scopes.
+// 3. [Pattern]: usePulseStream resets batches and advances backfillGenRef on queryScopeKey switch to drop stale scope responses.
+// 4. [Pattern]: usePulseGlow stores pulse timestamps in glowMapRef and schedules a 2s auto-expiry timer to clear stale glows.
+// 5. [Pattern]: useCortexStatus aborts initial REST fetch on unmount and yields to live WS cortex_status updates.
 import { useQuery } from '@tanstack/react-query';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useWSMessage, useWSReconnect } from '../contexts/WebSocketContext';

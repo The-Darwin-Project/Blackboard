@@ -4,7 +4,7 @@
 //    T-14b (?tab= URL sync), and T-14c (View in Cortex card deep-links with stopPropagation).
 // 2. [Constraint]: testSetup.ts only provides toBeInTheDocument/toBeDisabled/toHaveValue -- use
 //    getAttribute('href') rather than toHaveAttribute. Always clear localStorage in beforeEach/afterEach.
-import { render, screen, fireEvent, waitFor } from '@testing-library/react';
+import { render, screen, fireEvent, waitFor, act } from '@testing-library/react';
 import { MemoryRouter, Routes, Route, useLocation } from 'react-router-dom';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
@@ -80,6 +80,10 @@ let activeMemories = mockMemories;
 let activeLessons = mockLessons;
 let activeKnowledge = mockKnowledge;
 
+const createLessonMock = { mutate: vi.fn(), reset: vi.fn(), isPending: false, isError: false };
+const deleteLessonMock = { mutate: vi.fn(), reset: vi.fn(), isPending: false, isError: false };
+const deleteKnowledgeMock = { mutate: vi.fn(), reset: vi.fn(), isPending: false, isError: false };
+
 vi.mock('../../hooks/useMemory', () => ({
   useMemoriesScroll: () => ({
     data: { pages: [{ items: activeMemories, has_more: false, next_cursor: null }] },
@@ -98,8 +102,8 @@ vi.mock('../../hooks/useMemory', () => ({
     hasNextPage: false,
     isFetchingNextPage: false,
   }),
-  useCreateLesson: () => ({ mutate: vi.fn(), isPending: false, isError: false }),
-  useDeleteLesson: () => ({ mutate: vi.fn(), isPending: false, isError: false }),
+  useCreateLesson: () => createLessonMock,
+  useDeleteLesson: () => deleteLessonMock,
   useKnowledgeScroll: () => ({
     data: { pages: [{ items: activeKnowledge, has_more: false, next_cursor: null }] },
     isLoading: false,
@@ -110,7 +114,7 @@ vi.mock('../../hooks/useMemory', () => ({
   }),
   useCreateKnowledge: () => ({ mutate: vi.fn(), isPending: false, isError: false }),
   useUpdateKnowledge: () => ({ mutate: vi.fn(), isPending: false, isError: false }),
-  useDeleteKnowledge: () => ({ mutate: vi.fn(), isPending: false, isError: false }),
+  useDeleteKnowledge: () => deleteKnowledgeMock,
 }));
 
 vi.mock('../notebook/NotebookPanel', () => ({ default: () => <div>NotebookPanel</div> }));
@@ -151,6 +155,9 @@ describe('MemoryPage Navigation Bridge & Card Deep-Links (T-14a / T-14b / T-14c)
     activeMemories = mockMemories;
     activeLessons = mockLessons;
     activeKnowledge = mockKnowledge;
+    Object.assign(createLessonMock, { isPending: false, isError: false });
+    Object.assign(deleteLessonMock, { isPending: false, isError: false });
+    Object.assign(deleteKnowledgeMock, { isPending: false, isError: false });
   });
 
   afterEach(() => {
@@ -189,30 +196,30 @@ describe('MemoryPage Navigation Bridge & Card Deep-Links (T-14a / T-14b / T-14c)
       expect(screen.getByText(/Reference Facts/)).toBeInTheDocument();
     });
 
-    it('falls back to Memories tab on an invalid ?tab= value and marks aria-current', () => {
+    it('falls back to Memories tab on an invalid ?tab= value and marks aria-selected', () => {
       renderMemoryRoute('/memory?tab=invalid-tab');
       expect(screen.getByText(/Event Memories/)).toBeInTheDocument();
-      const memoriesBtn = screen.getByRole('button', { name: /^Memories$/i });
-      expect(memoriesBtn.getAttribute('type')).toBe('button');
-      expect(memoriesBtn.getAttribute('aria-current')).toBe('page');
-      expect(screen.getByRole('button', { name: /^Lessons$/i }).getAttribute('aria-current')).toBeNull();
+      const memoriesTab = screen.getByRole('tab', { name: /^Memories$/i });
+      expect(memoriesTab.getAttribute('type')).toBe('button');
+      expect(memoriesTab.getAttribute('aria-selected')).toBe('true');
+      expect(screen.getByRole('tab', { name: /^Lessons$/i }).getAttribute('aria-selected')).toBe('false');
     });
 
-    it('syncs ?tab= query parameter and aria-current when switching tabs', async () => {
+    it('syncs ?tab= query parameter and aria-selected when switching tabs', async () => {
       renderMemoryRoute('/memory');
 
-      fireEvent.click(screen.getByRole('button', { name: /^Lessons$/i }));
+      fireEvent.click(screen.getByRole('tab', { name: /^Lessons$/i }));
       await waitFor(() =>
         expect(screen.getByTestId('route-probe').textContent).toBe('/memory?tab=lessons'),
       );
-      expect(screen.getByRole('button', { name: /^Lessons$/i }).getAttribute('aria-current')).toBe('page');
+      expect(screen.getByRole('tab', { name: /^Lessons$/i }).getAttribute('aria-selected')).toBe('true');
       expect(screen.getByText(/Lessons Learned/)).toBeInTheDocument();
 
-      fireEvent.click(screen.getByRole('button', { name: /^Facts$/i }));
+      fireEvent.click(screen.getByRole('tab', { name: /^Facts$/i }));
       await waitFor(() =>
         expect(screen.getByTestId('route-probe').textContent).toBe('/memory?tab=facts'),
       );
-      expect(screen.getByRole('button', { name: /^Facts$/i }).getAttribute('aria-current')).toBe('page');
+      expect(screen.getByRole('tab', { name: /^Facts$/i }).getAttribute('aria-selected')).toBe('true');
       expect(screen.getByText(/Reference Facts/)).toBeInTheDocument();
     });
   });
@@ -356,6 +363,81 @@ describe('MemoryPage Navigation Bridge & Card Deep-Links (T-14a / T-14b / T-14c)
       expect(factUrl.hash).toBe('');
       expect(factUrl.searchParams.get('view')).toBe('nebulae');
       expect(factUrl.searchParams.get('focus')).toBe(`knowledge:${specialFactId}`);
+    });
+  });
+
+  describe('Delete dialogs & create error reset guards', () => {
+    it('LessonsView: Cancel resets failed delete error, busy Cancel is ignored, create Cancel calls reset', () => {
+      const qc = createQueryClient();
+      createLessonMock.isError = true;
+      const { rerender } = render(
+        <QueryClientProvider client={qc}><MemoryRouter><LessonsView /></MemoryRouter></QueryClientProvider>,
+      );
+
+      fireEvent.click(screen.getByRole('button', { name: /New Lesson/i }));
+      expect(screen.getByRole('alert').textContent).toMatch(/Failed to store lesson/i);
+      fireEvent.click(screen.getByRole('button', { name: 'Cancel' }));
+      expect(createLessonMock.reset).toHaveBeenCalledTimes(1);
+
+      fireEvent.click(screen.getByRole('button', { name: /Delete lesson/i }));
+      deleteLessonMock.reset.mockClear();
+      deleteLessonMock.isError = true;
+      rerender(<QueryClientProvider client={qc}><MemoryRouter><LessonsView /></MemoryRouter></QueryClientProvider>);
+      expect(screen.getByRole('alert').textContent).toMatch(/Failed to delete lesson/i);
+      fireEvent.click(screen.getByRole('button', { name: 'Cancel' }));
+      expect(deleteLessonMock.reset).toHaveBeenCalledTimes(1);
+      expect(screen.queryByRole('dialog')).toBeNull();
+
+      deleteLessonMock.isError = false;
+      deleteLessonMock.isPending = true;
+      rerender(<QueryClientProvider client={qc}><MemoryRouter><LessonsView /></MemoryRouter></QueryClientProvider>);
+      fireEvent.click(screen.getByRole('button', { name: /Delete lesson/i }));
+      fireEvent.click(screen.getByRole('button', { name: 'Cancel' }));
+      expect(screen.getByRole('dialog')).toBeTruthy();
+    });
+
+    it('LessonsView & KnowledgeView: confirm guards double-click and clears only on matching onSuccess', () => {
+      const qc = createQueryClient();
+      activeLessons = [
+        mockLessons[0],
+        {
+          id: 'les-uuid-100',
+          payload: { ...mockLessons[0].payload, lesson_id: 'les-uuid-100', title: 'Second lesson item' },
+        },
+      ];
+      const { unmount } = render(
+        <QueryClientProvider client={qc}><MemoryRouter><LessonsView /></MemoryRouter></QueryClientProvider>,
+      );
+      fireEvent.click(screen.getByRole('button', { name: /Delete lesson Check cluster DNS/i }));
+      const lConfirm = screen.getByRole('button', { name: 'Delete' });
+      fireEvent.click(lConfirm);
+      fireEvent.click(lConfirm);
+      expect(deleteLessonMock.mutate).toHaveBeenCalledTimes(1);
+      const firstLessonOpts = deleteLessonMock.mutate.mock.calls[0][1] as { onSuccess: () => void; onSettled: () => void };
+      act(() => {
+        firstLessonOpts.onSuccess();
+        firstLessonOpts.onSettled();
+      });
+      expect(screen.queryByRole('dialog')).toBeNull();
+
+      fireEvent.click(screen.getByRole('button', { name: /Delete lesson Second lesson item/i }));
+      expect(screen.getByRole('dialog')).toBeTruthy();
+      act(() => { firstLessonOpts.onSuccess(); });
+      expect(screen.getByRole('dialog')).toBeTruthy();
+      unmount();
+
+      render(<QueryClientProvider client={qc}><MemoryRouter><KnowledgeView /></MemoryRouter></QueryClientProvider>);
+      fireEvent.click(screen.getByRole('button', { name: /Delete fact/i }));
+      const kConfirm = screen.getByRole('button', { name: 'Delete' });
+      fireEvent.click(kConfirm);
+      fireEvent.click(kConfirm);
+      expect(deleteKnowledgeMock.mutate).toHaveBeenCalledTimes(1);
+      const factOpts = deleteKnowledgeMock.mutate.mock.calls[0][1] as { onSuccess: () => void; onSettled: () => void };
+      act(() => {
+        factOpts.onSuccess();
+        factOpts.onSettled();
+      });
+      expect(screen.queryByRole('dialog')).toBeNull();
     });
   });
 });

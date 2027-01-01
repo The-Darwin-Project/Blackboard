@@ -1,9 +1,9 @@
 // BlackBoard/ui/src/components/ops/sidebarMenus.tsx
 // @ai-rules:
 // 1. [Pattern]: Context menu item builders for EventSidebar. One function per node type.
-// 2. [Constraint]: Pure functions returning ContextMenuItem arrays. No hooks, no state.
+// 2. [Constraint]: Pure functions returning ContextMenuItem arrays. No hooks, no state, no native browser dialogs.
 // 3. [Pattern]: Each menu item has an icon (lucide), label, color, and optional danger flag.
-// 4. [Pattern]: kargoStageMenuItems sends create_kargo_event WS command. Conditional MR link.
+// 4. [Pattern]: kargoStageMenuItems invokes onRequestCreateEvent callback (opens ConfirmDialog in EventSidebar). Conditional MR link.
 // 5. [Pattern]: alignerPendingMenuItems — Copy only (Create Event deferred to v2, needs full WS+Brain chain).
 // 6. [Pattern]: jenkinsQueueMenuItems — Open in Jenkins (safeOpen, XSS prevention) + Copy Job Name.
 // 7. [Pattern]: Exported Headhunter helpers shared with EventSidebar:
@@ -19,12 +19,24 @@ import {
   Square, ExternalLink, PlusCircle, FileText, RefreshCw, XCircle, CheckCircle2, RotateCcw, ArrowUpCircle,
 } from 'lucide-react';
 import { ACTOR_COLORS } from '../../constants/colors';
+import { sanitizeClipboardText } from '../../utils/clipboard';
 import { parseHttpUrl, safeHttpUrl, safeOpen } from '../../utils/safeOpen';
-import { closeEvent, dispatchOpsError, type HeadhunterTodo } from '../../api/client';
+import type { HeadhunterTodo } from '../../api/client';
 import type { AgentRegistryEntry, KargoStageStatus, JiraMission, JenkinsPendingItem, PendingApproval } from '../../api/types';
 import type { ContextMenuItem } from './ContextMenu';
 
 const GITHUB_HOSTS = new Set(['github.com', 'www.github.com']);
+
+const copySafe = (value: string): void => {
+  try {
+    navigator.clipboard?.writeText?.(sanitizeClipboardText(value))?.catch(() => {});
+  } catch {
+    // Clipboard unavailable or blocked; copy is best-effort.
+  }
+};
+
+const actorColor = (name: string): string =>
+  Object.hasOwn(ACTOR_COLORS, name) ? ACTOR_COLORS[name] : '#6b7280';
 
 /** For github.com URLs returns the third path segment kind ('issues' | 'pull' | ...); null otherwise. */
 function githubPathKind(url: string | null | undefined): string | null {
@@ -54,26 +66,28 @@ export function isGitHubIssue(todo: HeadhunterTodo): boolean {
 }
 
 export function agentMenuItems(
-  name: string, reg: AgentRegistryEntry | undefined, setHotspot: (id: string | null) => void,
+  name: string,
+  reg: AgentRegistryEntry | undefined,
+  setHotspot: (id: string | null) => void,
+  onShowInfo?: (name: string, reg: AgentRegistryEntry | undefined) => void,
 ): ContextMenuItem[] {
-  const color = ACTOR_COLORS[name] || '#6b7280';
+  const color = actorColor(name);
   return [
     { id: 'focus', label: 'Focus in Grid', icon: <Focus size={18} />, color, onClick: () => setHotspot(name) },
-    { id: 'info', label: 'Agent Info', icon: <Info size={18} />, color: '#94a3b8', onClick: () => {
-      window.alert(`Agent: ${name}\nID: ${reg?.agent_id || 'N/A'}\nCLI: ${reg?.cli || 'N/A'}\nModel: ${reg?.model || 'N/A'}\nBusy: ${reg?.busy || false}`);
-    }},
+    ...(onShowInfo ? [{
+      id: 'info', label: 'Agent Info', icon: <Info size={18} />, color: '#94a3b8',
+      onClick: () => onShowInfo(name, reg),
+    }] : []),
     { id: 'sep1', label: '', icon: null, separator: true, onClick: () => {} },
-    { id: 'copy', label: 'Copy Agent ID', icon: <Copy size={18} />, color: '#64748b', onClick: () => {
-      navigator.clipboard.writeText(reg?.agent_id || name);
-    }},
+    { id: 'copy', label: 'Copy Agent ID', icon: <Copy size={18} />, color: '#64748b', onClick: () => copySafe(reg?.agent_id || name) },
   ];
 }
 
 export function eventMenuItems(
   evt: { id: string; status: string; source: string; subject_type?: string; evidence?: unknown; approval_requested_sha?: string | null; pending_approval?: PendingApproval | null },
   selectEvent: (id: string) => void,
-  onClosed?: () => void,
-  onError?: (err: unknown) => void,
+  onRequestClose?: (eventId: string) => void,
+  options?: { disableMutating?: boolean },
 ): ContextMenuItem[] {
   const ev = evt.evidence as Record<string, unknown> | undefined;
   const gc = ev?.gitlab_context as Record<string, unknown> | undefined;
@@ -81,8 +95,7 @@ export function eventMenuItems(
   const ghic = ev?.github_issue_context as Record<string, unknown> | undefined;
   const jc = ev?.jira_context as Record<string, unknown> | undefined;
   const nonEmpty = (v: unknown): string | null => (typeof v === 'string' && v ? v : null);
-  const rawJiraUrl = nonEmpty(jc?.issue_url);
-  const validJiraUrl = safeHttpUrl(rawJiraUrl);
+  const validJiraUrl = safeHttpUrl(nonEmpty(jc?.issue_url));
   // Label follows the evidence field the URL came from, so an empty github_context ({}) or a GitLab URL
   // can never be mislabelled as GitHub. Only the generic target_url falls back to host/path inspection.
   type MrKind = 'gitlab' | 'pr' | 'issue';
@@ -95,16 +108,16 @@ export function eventMenuItems(
       [nonEmpty(ghic?.html_url), 'issue'],
       [nonEmpty(ev?.target_url), null],
     ];
-    const hit = candidates.find(([url]) => url);
+    const hit = candidates.find(([url]) => safeHttpUrl(url) !== null);
     if (hit) {
-      mrUrl = hit[0];
+      mrUrl = safeHttpUrl(hit[0]);
       const pathKind = githubPathKind(mrUrl);
       mrKind = hit[1] ?? (pathKind === null ? 'gitlab' : pathKind === 'issues' ? 'issue' : 'pr');
     }
   }
-  const pendingUrl = nonEmpty(evt.pending_approval?.target_url);
-  if (!mrUrl && parseHttpUrl(pendingUrl)) {
-    mrUrl = pendingUrl;
+  const safePendingUrl = safeHttpUrl(nonEmpty(evt.pending_approval?.target_url));
+  if (!mrUrl && safePendingUrl) {
+    mrUrl = safePendingUrl;
     const pathKind = githubPathKind(mrUrl);
     if (evt.pending_approval?.target_platform === 'github' || pathKind !== null) {
       mrKind = pathKind === 'issues' ? 'issue' : 'pr';
@@ -113,6 +126,7 @@ export function eventMenuItems(
     }
   }
   const mrLabel = mrKind === 'issue' ? 'Open Issue in GitHub' : mrKind === 'pr' ? 'Open PR in GitHub' : 'Open MR in GitLab';
+  const disableMutating = Boolean(options?.disableMutating);
 
   return [
     { id: 'chat', label: 'Open Chat', icon: <MessageSquare size={18} />, color: '#3b82f6', onClick: () => selectEvent(evt.id) },
@@ -120,26 +134,20 @@ export function eventMenuItems(
     { id: 'sep1', label: '', icon: null, separator: true, onClick: () => {} },
     ...(validJiraUrl ? [
       { id: 'open-jira', label: 'Open in Jira', icon: <ExternalLink size={18} />, color: '#2684FF', onClick: () => safeOpen(validJiraUrl) },
-      { id: 'copy-jira', label: 'Copy URL', icon: <Copy size={18} />, color: '#64748b', onClick: () => { navigator.clipboard?.writeText?.(validJiraUrl)?.catch(() => {}); } },
+      { id: 'copy-jira', label: 'Copy URL', icon: <Copy size={18} />, color: '#64748b', onClick: () => copySafe(validJiraUrl) },
       { id: 'sep-jira', label: '', icon: null, separator: true, onClick: () => {} },
     ] : []),
     ...(mrUrl ? [
       { id: 'open-mr', label: mrLabel, icon: <ExternalLink size={18} />, color: '#f59e0b', onClick: () => safeOpen(mrUrl) },
-      { id: 'copy-mr', label: 'Copy URL', icon: <Copy size={18} />, color: '#64748b', onClick: () => { navigator.clipboard?.writeText?.(mrUrl)?.catch(() => {}); } },
+      { id: 'copy-mr', label: 'Copy URL', icon: <Copy size={18} />, color: '#64748b', onClick: () => copySafe(mrUrl) },
       { id: 'sep-mr', label: '', icon: null, separator: true, onClick: () => {} },
     ] : []),
-    { id: 'stop', label: 'Force Close', icon: <Square size={18} />, danger: true,
-      onClick: () => {
-        if (!window.confirm(`Force close ${evt.id}?`)) return;
-        closeEvent(evt.id)
-          .then(() => onClosed?.())
-          .catch((err: unknown) => {
-            dispatchOpsError(err, evt.id);
-            onError?.(err);
-          });
-      }},
-    { id: 'sep2', label: '', icon: null, separator: true, onClick: () => {} },
-    { id: 'copy', label: 'Copy Event ID', icon: <Copy size={18} />, color: '#64748b', onClick: () => navigator.clipboard.writeText(evt.id) },
+    ...(onRequestClose ? [
+      { id: 'stop', label: 'Force Close', icon: <Square size={18} />, danger: true, disabled: disableMutating,
+        onClick: () => { if (!disableMutating) onRequestClose(evt.id); } },
+      { id: 'sep2', label: '', icon: null, separator: true, onClick: () => {} },
+    ] : []),
+    { id: 'copy', label: 'Copy Event ID', icon: <Copy size={18} />, color: '#64748b', onClick: () => copySafe(evt.id) },
   ];
 }
 
@@ -183,9 +191,7 @@ export function hhMenuItems(todo: HeadhunterTodo, handlers?: HeadhunterMenuHandl
       { id: 'sep1', label: '', icon: null, separator: true, onClick: () => {} },
     ] : []),
     { id: 'copy', label: copyLabel, icon: <Copy size={18} />, color: '#64748b', disabled: !todo.target_url, onClick: () => {
-      if (todo.target_url && navigator.clipboard?.writeText) {
-        navigator.clipboard.writeText(todo.target_url).catch(() => {});
-      }
+      if (todo.target_url) copySafe(todo.target_url);
     }},
   ];
 
@@ -194,15 +200,15 @@ export function hhMenuItems(todo: HeadhunterTodo, handlers?: HeadhunterMenuHandl
     items.push({ id: 'sep2', label: '', icon: null, separator: true, onClick: () => {} });
     if (handlers.promote) {
       const fn = handlers.promote;
-      items.push({ id: 'promote', label: 'Promote', icon: <ArrowUpCircle size={18} />, color: '#22c55e', disabled, onClick: () => fn(target) });
+      items.push({ id: 'promote', label: 'Promote', icon: <ArrowUpCircle size={18} />, color: '#22c55e', disabled, onClick: () => { if (!disabled) fn(target); } });
     }
     if (handlers.requeue) {
       const fn = handlers.requeue;
-      items.push({ id: 'requeue', label: 'Requeue', icon: <RotateCcw size={18} />, color: '#6366f1', disabled, onClick: () => fn(target) });
+      items.push({ id: 'requeue', label: 'Requeue', icon: <RotateCcw size={18} />, color: '#6366f1', disabled, onClick: () => { if (!disabled) fn(target); } });
     }
     if (handlers.dismiss) {
       const fn = handlers.dismiss;
-      items.push({ id: 'dismiss', label: 'Dismiss', icon: <XCircle size={18} />, danger: true, disabled, onClick: () => fn(target) });
+      items.push({ id: 'dismiss', label: 'Dismiss', icon: <XCircle size={18} />, danger: true, disabled, onClick: () => { if (!disabled) fn(target); } });
     }
   }
 
@@ -232,44 +238,41 @@ export function getHeadhunterItemKey(todo: HeadhunterTodo, idx: number): string 
 
 export function alignerPendingMenuItems(item: { target: string; key: string }): ContextMenuItem[] {
   return [
-    { id: 'copy-target', label: 'Copy Service Name', icon: <Copy size={18} />, color: '#64748b', onClick: () => navigator.clipboard.writeText(item.target) },
+    { id: 'copy-target', label: 'Copy Service Name', icon: <Copy size={18} />, color: '#64748b', onClick: () => copySafe(item.target) },
   ];
 }
 
 export function jenkinsQueueMenuItems(item: JenkinsPendingItem): ContextMenuItem[] {
+  const safeUrl = safeHttpUrl(item.url);
   return [
-    ...(item.url ? [
-      { id: 'open-jenkins', label: 'Open in Jenkins', icon: <ExternalLink size={18} />, color: '#D33833', onClick: () => safeOpen(item.url) },
+    ...(safeUrl ? [
+      { id: 'open-jenkins', label: 'Open in Jenkins', icon: <ExternalLink size={18} />, color: '#D33833', onClick: () => safeOpen(safeUrl) },
       { id: 'sep1', label: '', icon: null, separator: true, onClick: () => {} },
     ] : []),
-    { id: 'copy-job', label: 'Copy Job Name', icon: <Copy size={18} />, color: '#64748b', onClick: () => navigator.clipboard.writeText(item.job_name || item.target) },
+    { id: 'copy-job', label: 'Copy Job Name', icon: <Copy size={18} />, color: '#64748b', onClick: () => copySafe(item.job_name || item.target) },
   ];
 }
 
 export function kargoStageMenuItems(
   stage: KargoStageStatus,
-  send: (data: Record<string, unknown>) => void,
   connected: boolean,
+  onRequestCreateEvent?: (stage: KargoStageStatus) => void,
 ): ContextMenuItem[] {
+  const safeMrUrl = safeHttpUrl(stage.mr_url);
   return [
-    {
-      id: 'create-event', label: 'Create Event', icon: <PlusCircle size={18} />, color: '#3b82f6',
-      disabled: !connected,
-      onClick: () => {
-        const directive = window.prompt(
-          `Create event for ${stage.stage}@${stage.project}\n\nWhat should FRIDAY do? (optional)`,
-        );
-        if (directive !== null) {
-          send({ type: 'create_kargo_event', project: stage.project, stage: stage.stage, directive: directive || undefined });
-        }
+    ...(onRequestCreateEvent ? [
+      {
+        id: 'create-event', label: 'Create Event', icon: <PlusCircle size={18} />, color: '#3b82f6',
+        disabled: !connected,
+        onClick: () => onRequestCreateEvent(stage),
       },
-    },
-    { id: 'sep1', label: '', icon: null, separator: true, onClick: () => {} },
+      { id: 'sep1', label: '', icon: null, separator: true, onClick: () => {} },
+    ] : []),
     { id: 'copy-stage', label: 'Copy Stage Name', icon: <Copy size={18} />, color: '#64748b',
-      onClick: () => navigator.clipboard.writeText(`${stage.stage}@${stage.project}`) },
-    ...(stage.mr_url ? [
+      onClick: () => copySafe(`${stage.stage}@${stage.project}`) },
+    ...(safeMrUrl ? [
       { id: 'open-mr', label: 'Open MR in GitLab', icon: <ExternalLink size={18} />, color: '#f59e0b',
-        onClick: () => safeOpen(stage.mr_url) },
+        onClick: () => safeOpen(safeMrUrl) },
     ] : []),
   ];
 }

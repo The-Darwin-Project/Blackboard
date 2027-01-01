@@ -6,8 +6,10 @@
  * Slide-over drawer for service details.
  * Shows ArgoCD health/sync status, dependencies, and recent events.
  */
+import { useContext, useEffect, useLayoutEffect, useRef } from 'react';
 import { X, Activity, HeartPulse, RefreshCw, Layers, Clock, GitBranch, Zap } from 'lucide-react';
 import { useService, useEvents } from '../hooks';
+import { OverlayDepthContext, getFocusableElements, isTopOverlay, pushOverlayEscape } from '../utils/overlayStack';
 import type { ArchitectureEvent, ArgoCDOperation } from '../api/types';
 
 // Event type to human-readable label mapping
@@ -32,18 +34,68 @@ interface NodeInspectorProps {
 function NodeInspector({ serviceName, onClose, inline }: NodeInspectorProps) {
   const { data: service, isLoading } = useService(serviceName);
   const { data: events } = useEvents(50, serviceName ?? undefined);
+  const depth = useContext(OverlayDepthContext);
+  const panelRef = useRef<HTMLDivElement>(null);
+  const triggerRef = useRef<HTMLElement | null>(null);
+  const onCloseRef = useRef(onClose);
+
+  useLayoutEffect(() => {
+    onCloseRef.current = onClose;
+  });
+
+  useEffect(() => {
+    if (!serviceName || inline) return;
+    const panel = panelRef.current;
+    const active = document.activeElement;
+    if (active instanceof HTMLElement && !panel?.contains(active)) triggerRef.current = active;
+    else if (!panel?.contains(active)) triggerRef.current = null;
+    const popEscape = pushOverlayEscape(() => onCloseRef.current(), depth + 0.5);
+    if (panel && isTopOverlay(popEscape.token)) panel.focus();
+    const onTab = (e: KeyboardEvent) => {
+      if (e.key !== 'Tab' || !panelRef.current || !isTopOverlay(popEscape.token)) return;
+      const nodes = getFocusableElements(panelRef.current);
+      if (nodes.length === 0) { e.preventDefault(); panelRef.current.focus(); return; }
+      const [first, last, cur] = [nodes[0], nodes[nodes.length - 1], document.activeElement];
+      if (e.shiftKey && (cur === first || !panelRef.current.contains(cur))) { e.preventDefault(); last.focus(); }
+      else if (!e.shiftKey && (cur === last || !panelRef.current.contains(cur))) { e.preventDefault(); first.focus(); }
+    };
+    window.addEventListener('keydown', onTab, true);
+    return () => {
+      popEscape();
+      window.removeEventListener('keydown', onTab, true);
+      const prev = triggerRef.current;
+      const cur = document.activeElement;
+      if (prev?.isConnected && !(prev as HTMLButtonElement).disabled && (!cur || cur === document.body || panel?.contains(cur))) {
+        prev.focus();
+      }
+    };
+  }, [serviceName, inline, depth]);
 
   if (!serviceName) return null;
 
   const wrapperClass = inline
     ? 'h-full flex flex-col bg-bg-secondary'
-    : 'fixed right-0 top-0 h-full w-80 bg-bg-secondary border-l border-border z-50 shadow-xl overflow-hidden flex flex-col animate-in slide-in-from-right duration-200';
+    : 'fixed right-0 top-0 h-full w-80 bg-bg-secondary border-l border-border shadow-xl overflow-hidden flex flex-col animate-in slide-in-from-right duration-200 outline-none';
 
   return (
-    <>
-      {!inline && <div className="fixed inset-0 bg-black/50 z-40" onClick={onClose} />}
+    <OverlayDepthContext.Provider value={inline ? depth : depth + 1}>
+      {!inline && (
+        <div
+          className="fixed inset-0 bg-black/50"
+          style={{ zIndex: 1000 + depth * 20 }}
+          onClick={onClose}
+        />
+      )}
 
-      <div className={wrapperClass}>
+      <div
+        ref={panelRef}
+        className={wrapperClass}
+        style={inline ? undefined : { zIndex: 1001 + depth * 20 }}
+        role={inline ? 'region' : 'dialog'}
+        aria-modal={inline ? undefined : true}
+        aria-label={`Service details: ${serviceName}`}
+        tabIndex={inline ? undefined : -1}
+      >
         {/* Header */}
         <div className="px-4 py-3 border-b border-border flex items-center justify-between flex-shrink-0">
           <div className="flex items-center gap-2">
@@ -51,7 +103,10 @@ function NodeInspector({ serviceName, onClose, inline }: NodeInspectorProps) {
             <h3 className="font-semibold text-text-primary">{serviceName}</h3>
           </div>
           <button
+            type="button"
             onClick={onClose}
+            aria-label="Close inspector"
+            title="Close inspector"
             className="p-1 rounded hover:bg-bg-tertiary transition-colors"
           >
             <X className="w-5 h-5 text-text-muted" />
@@ -155,7 +210,7 @@ function NodeInspector({ serviceName, onClose, inline }: NodeInspectorProps) {
           )}
         </div>
       </div>
-    </>
+    </OverlayDepthContext.Provider>
   );
 }
 

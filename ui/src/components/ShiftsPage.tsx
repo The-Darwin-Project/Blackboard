@@ -10,7 +10,10 @@ import { useState, useMemo } from 'react';
 import { Clock, ChevronLeft, ChevronRight, Moon, AlertTriangle } from 'lucide-react';
 import { useCurrentShift, useShiftsList, useShiftDetail } from '../hooks/useShifts';
 import { SHIFT_STATUS_COLORS } from '../constants/colors';
+import { parseHttpUrl } from '../utils/safeOpen';
 import type { ShiftReportSummary, ShiftReportFull } from '../api/types';
+import { EmptyState, ErrorState, LoadingSkeleton } from './ui/EmptyErrorState';
+import RefreshErrorBanner from './ui/RefreshErrorBanner';
 
 function getISOWeek(date: Date): string {
   const d = new Date(Date.UTC(date.getFullYear(), date.getMonth(), date.getDate()));
@@ -54,8 +57,11 @@ export default function ShiftsPage() {
   const [selectedShift, setSelectedShift] = useState<{ date: string; window: string } | null>(null);
 
   const { data: current } = useCurrentShift();
-  const { data: shifts, isLoading } = useShiftsList(week);
-  const { data: detail } = useShiftDetail(selectedShift?.date ?? '', selectedShift?.window ?? '');
+  const { data: shifts, isLoading, isError, refetch } = useShiftsList(week);
+  const { data: detail, isLoading: detailLoading, isError: detailError, refetch: refetchDetail } = useShiftDetail(
+    selectedShift?.date ?? '',
+    selectedShift?.window ?? '',
+  );
 
   const todayStr = useMemo(() => new Date().toISOString().slice(0, 10), []);
   const weekDates = useMemo(() => getWeekDates(week), [week]);
@@ -89,63 +95,86 @@ export default function ShiftsPage() {
 
       {/* Week Navigation */}
       <div className="flex items-center gap-2">
-        <button onClick={() => setWeek(w => shiftWeek(w, -1))}
+        <button type="button" aria-label="Previous week" onClick={() => setWeek(w => shiftWeek(w, -1))}
           className="p-1.5 rounded hover:bg-bg-tertiary text-text-muted">
           <ChevronLeft className="w-4 h-4" />
         </button>
         <span className="text-sm font-medium text-text-primary min-w-[90px] text-center">{week}</span>
-        <button onClick={() => setWeek(w => shiftWeek(w, 1))}
+        <button type="button" aria-label="Next week" onClick={() => setWeek(w => shiftWeek(w, 1))}
           className="p-1.5 rounded hover:bg-bg-tertiary text-text-muted">
           <ChevronRight className="w-4 h-4" />
         </button>
-        <button onClick={() => setWeek(getISOWeek(new Date()))}
+        <button type="button" onClick={() => setWeek(getISOWeek(new Date()))}
           className="px-2 py-1 rounded text-xs text-accent hover:bg-accent/10">Today</button>
       </div>
 
       {/* Calendar Grid */}
       {isLoading ? (
-        <div className="grid grid-cols-7 gap-2">
-          {Array.from({ length: 14 }).map((_, i) => (
-            <div key={i} className="h-24 rounded-lg bg-bg-secondary animate-pulse" />
-          ))}
-        </div>
+        <LoadingSkeleton rows={2} heightClass="h-24" label="Loading shifts…" />
+      ) : isError && !shifts ? (
+        <ErrorState message="Failed to load shifts." onRetry={() => void refetch()} />
       ) : (
-        <div>
-          {/* Day headers */}
-          <div className="grid grid-cols-7 gap-2 mb-1">
-            {weekDates.map((d, i) => (
-              <div key={i} className="text-center">
-                <div className="text-[10px] text-text-muted">{dayNames[i]}</div>
-                <div className={`text-xs font-medium ${d.toISOString().slice(0, 10) === todayStr ? 'text-accent' : 'text-text-secondary'}`}>
-                  {d.getUTCDate()}
-                </div>
+        <div className="space-y-3">
+          {isError && shifts && (
+            <RefreshErrorBanner
+              message="Failed to refresh shifts. Showing last loaded calendar."
+              onRetry={() => void refetch()}
+            />
+          )}
+          <div className="overflow-x-auto">
+            <div className="min-w-[640px]">
+              {/* Day headers */}
+              <div className="grid grid-cols-7 gap-2 mb-1">
+                {weekDates.map((d, i) => (
+                  <div key={i} className="text-center">
+                    <div className="text-[10px] text-text-muted">{dayNames[i]}</div>
+                    <div className={`text-xs font-medium ${d.toISOString().slice(0, 10) === todayStr ? 'text-accent' : 'text-text-secondary'}`}>
+                      {d.getUTCDate()}
+                    </div>
+                  </div>
+                ))}
               </div>
-            ))}
-          </div>
-          {/* Morning row */}
-          <div className="grid grid-cols-7 gap-2 mb-2">
-            {weekDates.map((d) => {
-              const dateStr = d.toISOString().slice(0, 10);
-              const shift = shiftMap[`${dateStr}:morning`];
-              return <ShiftCard key={`m-${dateStr}`} dateStr={dateStr} window="morning" shift={shift}
-                onClick={() => setSelectedShift({ date: dateStr, window: 'morning' })}
-                isSelected={selectedShift?.date === dateStr && selectedShift?.window === 'morning'} />;
-            })}
-          </div>
-          {/* Evening row */}
-          <div className="grid grid-cols-7 gap-2">
-            {weekDates.map((d) => {
-              const dateStr = d.toISOString().slice(0, 10);
-              const shift = shiftMap[`${dateStr}:evening`];
-              return <ShiftCard key={`e-${dateStr}`} dateStr={dateStr} window="evening" shift={shift}
-                onClick={() => setSelectedShift({ date: dateStr, window: 'evening' })}
-                isSelected={selectedShift?.date === dateStr && selectedShift?.window === 'evening'} />;
-            })}
+              {/* Morning row */}
+              <div className="grid grid-cols-7 gap-2 mb-2">
+                {weekDates.map((d) => {
+                  const dateStr = d.toISOString().slice(0, 10);
+                  const shift = shiftMap[`${dateStr}:morning`];
+                  return <ShiftCard key={`m-${dateStr}`} dateStr={dateStr} window="morning" shift={shift}
+                    onClick={() => setSelectedShift({ date: dateStr, window: 'morning' })}
+                    isSelected={selectedShift?.date === dateStr && selectedShift?.window === 'morning'} />;
+                })}
+              </div>
+              {/* Evening row */}
+              <div className="grid grid-cols-7 gap-2">
+                {weekDates.map((d) => {
+                  const dateStr = d.toISOString().slice(0, 10);
+                  const shift = shiftMap[`${dateStr}:evening`];
+                  return <ShiftCard key={`e-${dateStr}`} dateStr={dateStr} window="evening" shift={shift}
+                    onClick={() => setSelectedShift({ date: dateStr, window: 'evening' })}
+                    isSelected={selectedShift?.date === dateStr && selectedShift?.window === 'evening'} />;
+                })}
+              </div>
+            </div>
+            {(shifts?.length ?? 0) === 0 && (
+              <EmptyState message="No shift reports recorded for this week." className="mt-3" />
+            )}
           </div>
         </div>
       )}
 
       {/* Detail Panel */}
+      {selectedShift && detailError && !detail && (
+        <ErrorState message="Failed to load shift details." onRetry={() => void refetchDetail()} />
+      )}
+      {selectedShift && detailError && detail && (
+        <RefreshErrorBanner
+          message="Failed to refresh shift details. Showing last loaded report."
+          onRetry={() => void refetchDetail()}
+        />
+      )}
+      {selectedShift && detailLoading && !detail && (
+        <LoadingSkeleton rows={2} heightClass="h-16" label="Loading shift details…" />
+      )}
       {selectedShift && detail && <ShiftDetailPanel report={detail} onClose={() => setSelectedShift(null)} />}
     </div>
   );
@@ -235,10 +264,13 @@ export function ShiftDetailPanel({ report, onClose }: { report: ShiftReportFull;
                 <p className="text-text-muted">
                   {inc.affected_events.length} events: {inc.affected_events.join(', ')}
                 </p>
-                {(inc.jira_url || inc.smartsheet_url) && (
-                  <a href={inc.jira_url || inc.smartsheet_url} target="_blank" rel="noopener noreferrer"
-                    className="text-accent hover:underline">View in Jira</a>
-                )}
+                {(() => {
+                  const safeUrl = parseHttpUrl(inc.jira_url)?.href ?? parseHttpUrl(inc.smartsheet_url)?.href;
+                  return safeUrl ? (
+                    <a href={safeUrl} target="_blank" rel="noopener noreferrer"
+                      className="text-accent hover:underline">View in Jira</a>
+                  ) : null;
+                })()}
               </div>
             </details>
           ))}

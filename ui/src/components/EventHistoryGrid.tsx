@@ -1,6 +1,6 @@
 // BlackBoard/ui/src/components/EventHistoryGrid.tsx
 // @ai-rules:
-// 1. [Pattern]: Card layout extracted from ReportGrid.tsx. Same tile design, different data source.
+// 1. [Pattern]: Card grid tile layout for EventHistory (legacy ReportGrid retired).
 // 2. [Constraint]: No search/sort UI here -- that lives in EventHistoryToolbar.
 // 3. [Pattern]: Uses shared DOMAIN_COLORS, SEVERITY_COLORS, SourceIcon.
 import type { ReportMeta } from '../api/types';

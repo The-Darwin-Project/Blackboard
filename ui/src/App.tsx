@@ -22,7 +22,6 @@ import OnboardingWizard from './components/onboarding/OnboardingWizard';
 import Layout from './components/Layout';
 import Dashboard from './components/Dashboard';
 import GuidePage from './components/GuidePage';
-import ReportsPage from './components/ReportsPage';
 import EventHistory from './components/EventHistory';
 import LoginPage from './components/LoginPage';
 import IncidentsPage from './components/IncidentsPage';
@@ -196,11 +195,7 @@ function AuthGate() {
               <Route path="/" element={<Layout />}>
                 <Route index element={<Dashboard />} />
                 <Route path="topology" element={<TopologyView />} />
-                <Route path="reports" element={
-                  import.meta.env.VITE_EVENT_HISTORY_ENABLED === 'true'
-                    ? <EventHistory />
-                    : <ReportsPage />
-                } />
+                <Route path="reports" element={<EventHistory />} />
                 <Route path="incidents" element={<IncidentsPage />} />
                 <Route path="insights" element={<InsightsPage />} />
                 <Route path="wip" element={

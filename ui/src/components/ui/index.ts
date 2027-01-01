@@ -22,3 +22,5 @@ export { default as CommandPalette, OPEN_COMMAND_PALETTE_EVENT } from './Command
 export type { CommandPaletteItem } from './CommandPalette';
 export { default as ConnectionDegradedBanner } from './ConnectionDegradedBanner';
 export { default as HeaderAccountControls } from './HeaderAccountControls';
+export { default as RefreshErrorBanner } from './RefreshErrorBanner';
+export type { RefreshErrorBannerProps } from './RefreshErrorBanner';

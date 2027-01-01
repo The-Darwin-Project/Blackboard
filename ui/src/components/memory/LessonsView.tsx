@@ -5,9 +5,11 @@
 // 3. [Pattern]: useLessonsScroll (useInfiniteQuery) replaces the old full-collection useLessons.
 //    Channel filter is post-fetch (no Qdrant index on `channel`) -- pages may look sparse when
 //    filtered, an accepted limitation (see plan T-5b).
-import { useState, useMemo } from 'react';
+import { useState, useMemo, useRef } from 'react';
 import { Link } from 'react-router-dom';
-import { Plus, Trash2, BookOpen, Search, Loader2, Network } from 'lucide-react';
+import { Plus, Trash2, Search, Loader2, Network } from 'lucide-react';
+import ConfirmDialog from '../ui/ConfirmDialog';
+import { EmptyState, ErrorState, LoadingSkeleton } from '../ui/EmptyErrorState';
 import { useLessonsScroll, useCreateLesson, useDeleteLesson } from '../../hooks/useMemory';
 import { useDebouncedValue } from '../../hooks/useDebouncedValue';
 
@@ -27,21 +29,36 @@ export default function LessonsView() {
   const debouncedSearch = useDebouncedValue(search);
 
   const {
-    data, isLoading, isError, fetchNextPage, hasNextPage, isFetchingNextPage,
+    data, isLoading, isError, error, refetch, fetchNextPage, hasNextPage, isFetchingNextPage,
   } = useLessonsScroll({ channel: channelFilter || undefined, q: debouncedSearch || undefined });
   const createMutation = useCreateLesson();
   const deleteMutation = useDeleteLesson();
   const [showForm, setShowForm] = useState(false);
   const [form, setForm] = useState<LessonForm>(EMPTY_FORM);
   const [expanded, setExpanded] = useState<string | null>(null);
+  const [pendingDelete, setPendingDelete] = useState<{ id: string; title: string } | null>(null);
+  const deletingRef = useRef(false);
 
   const items = useMemo(() => data?.pages.flatMap(p => p.items) ?? [], [data]);
+  const isFiltered = Boolean(channelFilter || search.trim());
 
   if (isLoading) {
-    return <div className="flex items-center justify-center h-full text-text-muted text-sm">Loading lessons...</div>;
+    return (
+      <div className="p-4">
+        <LoadingSkeleton rows={4} label="Loading lessons…" />
+      </div>
+    );
   }
   if (isError) {
-    return <div className="flex items-center justify-center h-full text-red-400 text-sm">Failed to load lessons.</div>;
+    return (
+      <div className="p-4">
+        <ErrorState
+          message="Failed to load lessons."
+          detail={error instanceof Error ? error.message : undefined}
+          onRetry={() => refetch()}
+        />
+      </div>
+    );
   }
 
   const submitLesson = () => {
@@ -117,25 +134,29 @@ export default function LessonsView() {
                 placeholder="evt-1b7bb120, evt-f2e5db65" />
             </div>
           </div>
-          <div className="flex gap-2 pt-1">
+          <div className="flex flex-wrap items-center gap-2 pt-1">
             <button onClick={submitLesson} disabled={!form.title || !form.pattern || createMutation.isPending}
               className="px-3 py-1.5 rounded text-xs font-medium bg-green-500/20 text-green-400 hover:bg-green-500/30 transition-colors disabled:opacity-50">
               {createMutation.isPending ? 'Storing...' : 'Store Lesson'}
             </button>
-            <button onClick={() => { setShowForm(false); setForm(EMPTY_FORM); }}
+            <button onClick={() => { createMutation.reset?.(); setShowForm(false); setForm(EMPTY_FORM); }}
               className="px-3 py-1.5 rounded text-xs font-medium text-text-muted hover:bg-bg-tertiary transition-colors">
               Cancel
             </button>
+            {createMutation.isError && (
+              <span role="alert" className="text-xs text-rose-400">Failed to store lesson. Try again.</span>
+            )}
           </div>
         </div>
       )}
 
       {items.length === 0 && !showForm ? (
-        <div className="flex flex-col items-center justify-center py-16 gap-2 text-text-muted">
-          <BookOpen size={24} className="opacity-50" />
-          <span className="text-sm">No lessons learned yet.</span>
-          <span className="text-xs">Create one manually or use the Extract wizard to extract from a document.</span>
-        </div>
+        <EmptyState
+          message="No lessons learned yet. Create one manually or use the Extract wizard to extract from a document."
+          isFiltered={isFiltered}
+          filterHint="No lessons match your active filters."
+          onClearFilter={() => { setSearch(''); setChannelFilter(''); }}
+        />
       ) : (
         <div className="space-y-2">
           {items.map((l) => {
@@ -165,14 +186,17 @@ export default function LessonsView() {
                       title="View in Cortex">
                       <Network size={11} /> View in Cortex
                     </Link>
-                    <button onClick={(e) => {
+                    <button
+                      type="button"
+                      onClick={(e) => {
                         e.stopPropagation();
-                        if (window.confirm(`Delete lesson "${p.title}"? This cannot be undone.`)) {
-                          deleteMutation.mutate(p.lesson_id);
-                        }
+                        deleteMutation.reset?.();
+                        setPendingDelete({ id: p.lesson_id, title: p.title });
                       }}
                       className="p-1.5 rounded text-text-muted hover:text-red-400 hover:bg-red-400/10 transition-colors"
-                      title="Delete lesson">
+                      aria-label={`Delete lesson ${p.title}`}
+                      title="Delete lesson"
+                    >
                       <Trash2 size={12} />
                     </button>
                   </div>
@@ -199,6 +223,26 @@ export default function LessonsView() {
           )}
         </div>
       )}
+
+      <ConfirmDialog
+        open={pendingDelete !== null}
+        title="Delete Lesson"
+        description={pendingDelete ? `Delete lesson "${pendingDelete.title}"? This cannot be undone.` : undefined}
+        confirmLabel="Delete"
+        tone="danger"
+        busy={deleteMutation.isPending}
+        error={deleteMutation.isError ? 'Failed to delete lesson. Try again.' : null}
+        onCancel={() => { if (deleteMutation.isPending || deletingRef.current) return; deleteMutation.reset?.(); setPendingDelete(null); }}
+        onConfirm={() => {
+          if (!pendingDelete || deleteMutation.isPending || deletingRef.current) return;
+          const targetId = pendingDelete.id;
+          deletingRef.current = true;
+          deleteMutation.mutate(targetId, {
+            onSuccess: () => setPendingDelete(prev => (prev?.id === targetId ? null : prev)),
+            onSettled: () => { deletingRef.current = false; },
+          });
+        }}
+      />
     </div>
   );
 }
