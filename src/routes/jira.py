@@ -33,7 +33,7 @@ from ..iam.runtime import is_iam_enabled
 from ..state.archive_cold_tier import UNAVAILABLE_RESULT, lookup_event
 from ..state.archive_models import ColdLookupStatus
 from ..state.blackboard import BlackboardState
-from ..utils.jira_context import extract_jira_context, is_valid_jira_key, normalize_jira_key, validate_jira_base_url
+from ..utils.jira_context import extract_jira_context, is_jira_polling_enabled, is_valid_jira_key, normalize_jira_key, validate_jira_base_url
 from ..utils.tls import resolve_ca_bundle
 from .headhunter_operator_helpers import (
     _acquire_hh_poll_lock,
@@ -709,12 +709,7 @@ async def _guard_and_check_state(
 
 
 def _resolve_cfg_or_503() -> tuple[str, dict[str, str]]:
-    if os.getenv("HEADHUNTER_JIRA_ENABLED", "true").strip().lower() in (
-        "false",
-        "0",
-        "no",
-        "off",
-    ):
+    if not is_jira_polling_enabled():
         raise HTTPException(503, "Jira mission polling is disabled")
     try:
         cfg = _jira_config()

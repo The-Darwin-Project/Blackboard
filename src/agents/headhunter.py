@@ -10,7 +10,9 @@
 # 6. [Pattern]: Per-head self-recovering half-open circuit breaker (HeadhunterCircuitBreaker)
 #    across GitLab, GitHub, and Jira: 3 consecutive non-401/403 failures -> open with exponential
 #    cooldown (300s/900s/1800s) -> half_open probe -> closed on success. HTTP 401/403
-#    auth/permission errors are exempt on GitLab and GitHub.
+#    auth/permission errors are exempt on GitLab, GitHub, and Jira. On Jira, systemic failure
+#    requires >= 2 attempted dependency calls all failing non-auth; neutral backed-off cycles
+#    (0 attempted dependency calls with >= 1 backoff skip) leave breaker state untouched.
 # 7. [Pattern]: Feedback loop uses poll-interval safety net for cross-pod catch-up.
 # 8. [Gotcha]: For open MRs, mark_as_done is called in feedback (on close), NOT during poll;
 #    terminal (merged/closed) MRs and unauthorized-only @mention todos have no event lifecycle so
@@ -19,8 +21,9 @@
 #    (github_issue_context vs github_context vs gitlab_context vs jira_context via
 #    extract_jira_context). _dispatch_jira_feedback posts a single Tier-1 AI-attributed
 #    interruption note via post_interruption_feedback() on abnormal closes lacking anchored
-#    Brain close activity (otherwise marks sent). _process_closed_events isolates per-event
-#    exceptions so one failure cannot starve remaining events.
+#    Brain close activity (otherwise marks sent), capping 401/403 retries at 5 attempts spaced
+#    60s apart. _process_closed_events isolates per-event exceptions so one failure cannot
+#    starve remaining events.
 # 10. [Pattern]: issue_title and issue metadata sanitized via prompt_sanitize.sanitize_untrusted_line in
 #     _build_issue_analysis_prompt; issue body via sanitize_untrusted_block.
 # 11. [Pattern]: Phase B uses gate_closed flag — no per-item Redis gate re-check after first closure.
@@ -105,6 +108,7 @@ from .headhunter_models import (
     PlatformBreakerStatus,
     PlatformQueueItem,
     PlatformSnapshot,
+    SYSTEMIC_FAILURE_MIN_BATCH,
     VcsContext,
     VcsWorkItem,
     redact_error_text,
@@ -120,8 +124,9 @@ logger = logging.getLogger(__name__)
 from .headhunter_utils import _COMMENT_LIMIT, _DESC_SAFETY_CAP, _safe_int  # noqa: E402
 
 
-_SYSTEMIC_FAILURE_MIN_BATCH = 2
+_SYSTEMIC_FAILURE_MIN_BATCH = SYSTEMIC_FAILURE_MIN_BATCH
 _MAX_JIRA_FEEDBACK_AUTH_RETRIES = 5
+_JIRA_FEEDBACK_AUTH_RETRY_INTERVAL_S = 60.0
 _MAX_JIRA_FEEDBACK_AUTH_ENTRIES = 500
 _PLAN_MAX_CHARS = 65_536
 _DISMISSED_KEY_TTL_S = 300.0
@@ -395,7 +400,7 @@ class Headhunter:
         self._jira_poll_completed: bool = False
         self._jira_last_poll_at: float | None = None
         self._jira_last_partial_error: str | None = None
-        self._jira_feedback_auth_attempts: dict[str, int] = {}
+        self._jira_feedback_auth_attempts: dict[str, tuple[int, float]] = {}
 
         # Platform adapters
         self._gitlab = GitLabPlatform(blackboard, enabled=gitlab_enabled)
@@ -1026,18 +1031,20 @@ class Headhunter:
                     existing_raw_items = (
                         existing_snap.get("items") if isinstance(existing_snap, dict) else None
                     )
-                    existing_dict_count = sum(
+                    existing_list = existing_raw_items if isinstance(existing_raw_items, list) else []
+                    preserved_items = self._build_jira_snapshot_items(existing_list)
+                    dismissed_pending_dropped = sum(
                         1
-                        for it in (existing_raw_items if isinstance(existing_raw_items, list) else [])
+                        for it in existing_list
                         if isinstance(it, dict)
+                        and self._is_dismissed("jira", it)
+                        and str(it.get("status") or "").strip().lower() in ("planning", "to do")
                     )
-                    preserved_items = self._build_jira_snapshot_items(existing_raw_items)
-                    dismissed_dropped = existing_dict_count - len(preserved_items)
                     if preserved_items:
                         final_items = preserved_items
                         ex_pending = existing_snap.get("pending_count")
                         final_pending = (
-                            max(0, ex_pending - dismissed_dropped)
+                            max(0, ex_pending - dismissed_pending_dropped)
                             if isinstance(ex_pending, int) and not isinstance(ex_pending, bool)
                             else len(preserved_items)
                         )
@@ -1219,6 +1226,12 @@ class Headhunter:
                         "Headhunter %s auth error across all attempted issues — not counting toward circuit breaker",
                         label,
                     )
+                elif key == "jira" and getattr(self._jira, "last_cycle_is_neutral", False) is True:
+                    logger.debug(
+                        "Headhunter %s backed-off cycle with 0 attempted dependency calls — leaving breaker unchanged",
+                        label,
+                    )
+                    cycle_err = cb.last_error
                 else:
                     cb.record_success()
                     if key == "jira":
@@ -2288,15 +2301,24 @@ class Headhunter:
             attempts_map = {}
             self._jira_feedback_auth_attempts = attempts_map
         if not await self.blackboard.is_feedback_note_sent(event.id):
+            entry = attempts_map.get(event.id)
+            if isinstance(entry, tuple) and len(entry) == 2 and time.monotonic() < entry[1]:
+                logger.debug(
+                    "Headhunter Jira interruption note auth retry deferred for %s (cooldown active)",
+                    event.id,
+                )
+                return
             try:
                 await self._jira.post_interruption_feedback(event, close_reason)
             except Exception as exc:
                 status = getattr(getattr(exc, "response", None), "status_code", None)
                 if status in (401, 403):
-                    attempts = attempts_map.get(event.id, 0) + 1
+                    prev_attempts = entry[0] if isinstance(entry, tuple) and len(entry) == 2 else 0
+                    attempts = prev_attempts + 1
+                    next_ts = time.monotonic() + _JIRA_FEEDBACK_AUTH_RETRY_INTERVAL_S
                     if event.id not in attempts_map and len(attempts_map) >= _MAX_JIRA_FEEDBACK_AUTH_ENTRIES:
                         attempts_map.pop(next(iter(attempts_map)), None)
-                    attempts_map[event.id] = attempts
+                    attempts_map[event.id] = (attempts, next_ts)
                     if attempts >= _MAX_JIRA_FEEDBACK_AUTH_RETRIES:
                         attempts_map.pop(event.id, None)
                         logger.warning(

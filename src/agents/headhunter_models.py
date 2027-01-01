@@ -16,6 +16,8 @@ from typing import Any, Literal
 
 BreakerState = Literal["closed", "open", "half_open"]
 
+SYSTEMIC_FAILURE_MIN_BATCH = 2
+
 ABNORMAL_CLOSE_REASONS: frozenset[str] = frozenset({
     "stale",
     "timeout",

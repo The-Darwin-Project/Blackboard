@@ -896,7 +896,8 @@ spec:
             - name: JIRA_ALLOWED_HOSTS
               value: {{ $jiraAllowedHosts | quote }}
             {{- end }}
-            {{- if eq (toString .Values.jira.headhunterEnabled) "false" }}
+            {{- $jiraHhEnabled := lower (trim (toString .Values.jira.headhunterEnabled)) }}
+            {{- if has $jiraHhEnabled (list "false" "0" "no" "off") }}
             - name: HEADHUNTER_JIRA_ENABLED
               value: "false"
             {{- end }}

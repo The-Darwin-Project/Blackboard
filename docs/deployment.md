@@ -231,8 +231,8 @@ Helm block: `headhunter.github.enabled`, `headhunter.github.repos`, `headhunter.
 | Variable | Description | Default |
 | --- | --- | --- |
 | `JIRA_URL` | Jira Cloud base URL (validated by `validate_jira_base_url()`; invalid URL disables Jira head) | (required if enabled) |
-| `JIRA_ALLOWED_HOSTS` | Comma-separated allowed Jira hostnames for `validate_jira_base_url()` (must include the `JIRA_URL` host, otherwise the Jira head is disabled; with Helm `--set`, escape commas as `\,` or supply a YAML list/string via `-f values.yaml`) | (empty) |
-| `HEADHUNTER_JIRA_ENABLED` | Enable autonomous Jira mission polling; set `false` when `jira.enabled=true` is used solely for incident tracking | `true` |
+| `JIRA_ALLOWED_HOSTS` | Optional comma-separated allowed Jira hostnames for `validate_jira_base_url()` (when set, must include the `JIRA_URL` host, otherwise the Jira head is disabled; with Helm `--set`, escape commas as `\,` or supply a YAML list/string via `-f values.yaml`) | (empty) |
+| `HEADHUNTER_JIRA_ENABLED` | Enable autonomous Jira mission polling; set `false` when `jira.enabled=true` is used solely for incident tracking (also returns `503` on Jira mission mutation routes) | `true` |
 | `JIRA_EMAIL` | Jira API user email | (required if enabled) |
 | `JIRA_API_TOKEN` | Jira API token | (required if enabled) |
 | `HEADHUNTER_JIRA_LABEL` | Label filter for tracked issues | `darwin` |

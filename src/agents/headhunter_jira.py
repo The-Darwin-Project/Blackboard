@@ -1,11 +1,14 @@
 # BlackBoard/src/agents/headhunter_jira.py
 # @ai-rules:
 # 1. [Pattern]: Headhunter Jira daemon head; lazy Claude adapter; AIR GAP (httpx only, no k8s).
-# 2. [Pattern]: Three-status WIP-decoupled poll (Planning -> analyze+comment; To Do -> reconcile/spawn Brain event; In Progress -> reconcile/orphan-stall, never auto-spawn) with Cloud v3 nextPageToken/isLast pagination, comment-tail hydration, and per-issue try/except isolation across all three loops.
+# 2. [Pattern]: Three-status WIP-decoupled poll in In Progress -> To Do -> Planning order
+#    (In Progress -> reconcile/orphan-stall, never auto-spawn; To Do -> reconcile/spawn Brain
+#    event; Planning -> analyze+comment) with Cloud v3 nextPageToken/isLast pagination,
+#    comment-tail hydration, and per-issue try/except isolation across all three loops.
 # 3. [Pattern]: Re-eval gate: watchers @mentioning bot trigger re-analysis (ADF recursive walk).
 # 4. [Constraint]: All config from env vars; shared is_jira_configured() helper and _request() httpx wrapper (HTTPS + validate_jira_base_url + resolve_ca_bundle() + follow_redirects=False). Label-driven skills (HEADHUNTER_JIRA_SKILL_<LABEL>, 5m cache, 1h stale fallback, 60s fail cooldown, 20480-char cap -> return None without caching BA fallback; GITLAB_HOST pinning). Pre- and post-ADF Planning sentinel defanging runs in post_comment().
 # 5. [Pattern]: Global WIP flow gate (MAX_ACTIVE_EVENTS) gates only To Do event creation; reconcile, TTL refresh (darwin:headhunter:jira:{key}, 7d TTL), and snapshot assembly always run. Tri-state lookup marks stalled; all reconciler/TTL writes route through CAS _commit_issue_state() checking dismissed tombstones and op_nonce. Bounded 1-shot duplicate-close recovery preserves plan_failures budget up to _MAX_RECOVERY_PLAN_FAILURES.
-# 6. [Pattern]: Cold-start recovery anchors to latest bot comment (0 Jira calls, unlimited in-memory anchoring) and runs reeval check same cycle; fresh analyses use _MAX_ANALYSES_PER_CYCLE=5 with per-issue backoff and To Do budget reservation (_TODO_ANALYSIS_RESERVE=2). ABNORMAL_CLOSE_REASONS shared from headhunter_models.
+# 6. [Pattern]: Cold-start recovery anchors to latest bot comment (0 Jira calls, unlimited in-memory anchoring) and runs reeval check same cycle; fresh analyses share _MAX_ANALYSES_PER_CYCLE=5 via _can_claim_analysis_slot/_claim_analysis_slot (To Do runs first, Planning uses remaining slots) with capped-exponent per-issue backoff bypassed on explicit reanalyze_requested/watcher @mention. Attempt tracking counts external dependency calls only; neutral backed-off cycles (0 attempted, >=1 backoff skip) leave the breaker untouched. SYSTEMIC_FAILURE_MIN_BATCH and ABNORMAL_CLOSE_REASONS shared from headhunter_models.
 # 7. [Pattern]: Plan generation uses produce_execution_plan tool with tool_choice={"type": "auto"} (Claude 5.x rejects "tool"/"any"); both tool and YAML-fallback paths fail closed via _validate_plan_yaml().
 # 8. [Pattern]: ADF bodies render via utils.adf.adf_to_markdown().
 """Headhunter Jira: polls Jira issues assigned to bot with a label filter."""
@@ -37,11 +40,17 @@ from ..utils.jira_context import (
     _RFC1123_FQDN_RE,
     escape_jql_string,
     extract_jira_context,
+    is_jira_polling_enabled,
     is_valid_jira_key,
     normalize_and_validate_jira_key,
     validate_jira_base_url,
 )
-from .headhunter_models import ABNORMAL_CLOSE_REASONS, HeadhunterCircuitBreaker, redact_error_text
+from .headhunter_models import (
+    ABNORMAL_CLOSE_REASONS,
+    HeadhunterCircuitBreaker,
+    SYSTEMIC_FAILURE_MIN_BATCH,
+    redact_error_text,
+)
 from ..utils.pii_redaction import redact_pii, redact_secrets_only
 from ..utils.prompt_sanitize import (
     sanitize_title,
@@ -171,12 +180,7 @@ def is_jira_configured(
     bot_account_id: str | None = None,
 ) -> bool:
     """Return True if Jira mission polling is enabled, all 4 required vars are set, and URL is valid."""
-    if os.getenv("HEADHUNTER_JIRA_ENABLED", "true").strip().lower() in (
-        "false",
-        "0",
-        "no",
-        "off",
-    ):
+    if not is_jira_polling_enabled():
         return False
     url = os.getenv("JIRA_URL", "") if jira_url is None else jira_url
     email = os.getenv("JIRA_EMAIL", "") if jira_email is None else jira_email
@@ -469,8 +473,7 @@ class HeadhunterJira:
     _MAX_JQL_PAGES = 10
     _MAX_COMMENT_HYDRATIONS_PER_CYCLE = 25
     _MAX_ANALYSES_PER_CYCLE = 5
-    _TODO_ANALYSIS_RESERVE = 2
-    _SYSTEMIC_FAILURE_MIN_BATCH = 2
+    _SYSTEMIC_FAILURE_MIN_BATCH = SYSTEMIC_FAILURE_MIN_BATCH
     _ANALYSIS_BACKOFF_BASE_S = 360.0
     _ANALYSIS_BACKOFF_MAX_S = 3600.0
     _ANALYSIS_BACKOFF_MAX_ENTRIES = 200
@@ -500,12 +503,11 @@ class HeadhunterJira:
         self._last_snapshot_pending_count: int = 0
         self._last_cycle_errors: list[str] = []
         self._last_cycle_attempted_keys: set[str] = set()
-        self._last_cycle_failed_keys: set[str] = set()
         self._last_cycle_non_auth_failed_keys: set[str] = set()
         self._last_cycle_auth_failed_keys: set[str] = set()
+        self._last_cycle_had_backoff_skip: bool = False
         self._analysis_fail_backoff: dict[str, tuple[int, float]] = {}
         self._cycle_analyses_run: int = 0
-        self._cycle_planning_analysis_cap: int = self._MAX_ANALYSES_PER_CYCLE
         if self._skill_urls:
             logger.info(f"Jira skill labels configured: {list(self._skill_urls.keys())}")
         # Redis-backed state -- survives pod restarts
@@ -647,6 +649,14 @@ class HeadhunterJira:
             and len(non_auth) == 0
         )
 
+    @property
+    def last_cycle_is_neutral(self) -> bool:
+        """True iff no dependency work ran and at least one issue was skipped for backoff."""
+        attempted = getattr(self, "_last_cycle_attempted_keys", None)
+        if not isinstance(attempted, set) or len(attempted) > 0:
+            return False
+        return bool(getattr(self, "_last_cycle_had_backoff_skip", False))
+
     def _mark_issue_attempted(self, issue_key: str) -> None:
         attempted = getattr(self, "_last_cycle_attempted_keys", None)
         if not isinstance(attempted, set):
@@ -666,10 +676,6 @@ class HeadhunterJira:
         if not isinstance(attempted, set):
             attempted = set()
             self._last_cycle_attempted_keys = attempted
-        failed = getattr(self, "_last_cycle_failed_keys", None)
-        if not isinstance(failed, set):
-            failed = set()
-            self._last_cycle_failed_keys = failed
         auth_failed = getattr(self, "_last_cycle_auth_failed_keys", None)
         if not isinstance(auth_failed, set):
             auth_failed = set()
@@ -680,7 +686,6 @@ class HeadhunterJira:
             self._last_cycle_non_auth_failed_keys = non_auth_failed
         norm_key = str(issue_key).strip().upper() or "?"
         attempted.add(norm_key)
-        failed.add(norm_key)
         if HeadhunterCircuitBreaker.is_auth_exempt(exc):
             auth_failed.add(norm_key)
         else:
@@ -706,9 +711,10 @@ class HeadhunterJira:
             return
         prev_count = backoff[norm_key][0] if norm_key in backoff else 0
         count = prev_count + 1
+        exp = min(count - 1, 10)
         delay = min(
             self._ANALYSIS_BACKOFF_MAX_S,
-            self._ANALYSIS_BACKOFF_BASE_S * (2 ** (count - 1)),
+            self._ANALYSIS_BACKOFF_BASE_S * (2 ** exp),
         )
         backoff[norm_key] = (count, time.monotonic() + delay)
         while len(backoff) > self._ANALYSIS_BACKOFF_MAX_ENTRIES:
@@ -719,6 +725,31 @@ class HeadhunterJira:
         backoff = getattr(self, "_analysis_fail_backoff", None)
         if isinstance(backoff, dict):
             backoff.pop(str(key).strip().upper(), None)
+
+    def _can_claim_analysis_slot(self, key: str, *, bypass_backoff: bool = False) -> bool:
+        """Check backoff (clearing if bypassed) and per-cycle budget without incrementing."""
+        if bypass_backoff:
+            self._clear_analysis_backoff(key)
+        elif self._is_analysis_backed_off(key):
+            self._last_cycle_had_backoff_skip = True
+            logger.debug("Jira %s: skipping fresh analysis (backoff active)", key)
+            return False
+        used = getattr(self, "_cycle_analyses_run", 0)
+        if used >= self._MAX_ANALYSES_PER_CYCLE:
+            logger.info(
+                "Jira %s: skipping fresh analysis (per-cycle cap %d reached)",
+                key,
+                self._MAX_ANALYSES_PER_CYCLE,
+            )
+            return False
+        return True
+
+    def _claim_analysis_slot(self, key: str, *, bypass_backoff: bool = False) -> bool:
+        """Atomically check and consume one fresh analysis slot for this cycle."""
+        if not self._can_claim_analysis_slot(key, bypass_backoff=bypass_backoff):
+            return False
+        self._cycle_analyses_run = getattr(self, "_cycle_analyses_run", 0) + 1
+        return True
 
     async def _commit_issue_state(
         self,
@@ -1291,22 +1322,12 @@ class HeadhunterJira:
         issue: dict,
         *,
         expected_nonce: str | None,
+        bypass_backoff: bool = False,
     ) -> tuple[str, str] | None:
         """Invoke analyze_and_comment(issue) with backoff, per-cycle cap, and ContextVar pre-comment CAS check."""
         key = issue["key"]
-        if self._is_analysis_backed_off(key):
-            logger.debug("Jira %s: skipping fresh analysis (backoff active)", key)
+        if not self._claim_analysis_slot(key, bypass_backoff=bypass_backoff):
             return None
-        used = getattr(self, "_cycle_analyses_run", 0)
-        cap = getattr(self, "_cycle_planning_analysis_cap", self._MAX_ANALYSES_PER_CYCLE)
-        if used >= cap:
-            logger.info(
-                "Jira %s: skipping fresh analysis (per-cycle planning cap %d reached)",
-                key,
-                cap,
-            )
-            return None
-        self._cycle_analyses_run = used + 1
         self._mark_issue_attempted(key)
         token = _PRE_COMMENT_CHECK.set(
             lambda: self._can_proceed_with_op(
@@ -1843,7 +1864,6 @@ class HeadhunterJira:
             if isinstance(c_total, int) and not isinstance(c_total, bool) and c_total > len(c_list):
                 try:
                     if await self._hydrate_comment_tail(issue):
-                        self._mark_issue_attempted(key)
                         comment_hydrations += 1
                 except ValueError as e:
                     logger.warning("Skipping comment tail hydration for invalid key %r: %s", key, e)
@@ -1872,7 +1892,6 @@ class HeadhunterJira:
             else:
                 reset_state = {"op_nonce": uuid.uuid4().hex}
                 reset_msg = "Jira %s: moved back to Planning with no analysis -- resetting for fresh analysis"
-            self._mark_issue_attempted(key)
             if await self._commit_issue_state(key, state.get("op_nonce"), reset_state):
                 logger.info(reset_msg, key)
                 state = await self._get_issue_state(key)
@@ -1890,7 +1909,6 @@ class HeadhunterJira:
                     if isinstance(bot_body, dict)
                     else str(bot_body).strip()
                 )
-                self._mark_issue_attempted(key)
                 committed = await self._record_analysis(
                     key,
                     bot_comment_id,
@@ -1906,7 +1924,9 @@ class HeadhunterJira:
             else:
                 logger.info(f"Jira cold-start: no bot comment found for {key}, running fresh analysis")
             if state is None or state.get("phase") is None:
-                result = await self._analyze_and_comment_guarded(issue, expected_nonce=expected_nonce)
+                result = await self._analyze_and_comment_guarded(
+                    issue, expected_nonce=expected_nonce, bypass_backoff=False
+                )
                 if result:
                     await self._record_analysis(
                         key,
@@ -1920,7 +1940,9 @@ class HeadhunterJira:
 
         if state.get("phase") == "reanalyze_requested":
             started_nonce = state.get("op_nonce")
-            result = await self._analyze_and_comment_guarded(issue, expected_nonce=started_nonce)
+            result = await self._analyze_and_comment_guarded(
+                issue, expected_nonce=started_nonce, bypass_backoff=True
+            )
             if result:
                 await self._record_analysis(
                     key,
@@ -1944,7 +1966,7 @@ class HeadhunterJira:
                 if reeval_signal:
                     logger.info(f"Jira reeval signal detected for {key} after comment {last_cid}")
                     result = await self._analyze_and_comment_guarded(
-                        issue, expected_nonce=expected_nonce
+                        issue, expected_nonce=expected_nonce, bypass_backoff=True
                     )
                     if result:
                         await self._record_analysis(
@@ -1976,7 +1998,6 @@ class HeadhunterJira:
         expected_nonce = (state or {}).get("op_nonce")
         live_eid = active_jira_events.get(norm_key)
         if state is None:
-            self._mark_issue_attempted(key)
             if live_eid:
                 await self._commit_issue_state(key, None, {"phase": "event_created", "event_id": live_eid})
             else:
@@ -1990,10 +2011,8 @@ class HeadhunterJira:
             await self._commit_issue_state(key, expected_nonce, state)
             return
         if phase == "event_created":
-            self._mark_issue_attempted(key)
             await self._reconcile_event_created(key, state, allow_duplicate_retry=False)
             return
-        self._mark_issue_attempted(key)
         if live_eid:
             updated = dict(state)
             updated["phase"] = "event_created"
@@ -2006,38 +2025,16 @@ class HeadhunterJira:
             await self._commit_issue_state(key, expected_nonce, stalled)
 
     async def poll_and_process(self) -> None:
-        """Single cycle: poll all 3 statuses, reconcile, refresh TTLs, spawn if WIP open, build snapshot."""
+        """Single cycle: poll In Progress -> To Do -> Planning, reconcile, spawn if WIP open, build snapshot."""
         self._last_cycle_errors = []
         self._last_cycle_attempted_keys = set()
-        self._last_cycle_failed_keys = set()
         self._last_cycle_non_auth_failed_keys = set()
         self._last_cycle_auth_failed_keys = set()
+        self._last_cycle_had_backoff_skip = False
         self._cycle_analyses_run = 0
-        planning_issues = await self.poll_planning()
-        todo_issues = await self.poll_todo()
-        in_progress_issues = await self.poll_in_progress()
-        todo_reserve = min(self._TODO_ANALYSIS_RESERVE, len(todo_issues)) if todo_issues else 0
-        self._cycle_planning_analysis_cap = max(1, self._MAX_ANALYSES_PER_CYCLE - todo_reserve)
-        logger.debug(
-            f"Jira Planning issues: {len(planning_issues)}, "
-            f"To Do issues: {len(todo_issues)}, In Progress issues: {len(in_progress_issues)}"
-        )
-        comment_hydrations = 0
-        for issue in planning_issues:
-            try:
-                comment_hydrations = await self._process_planning_issue(
-                    issue,
-                    comment_hydrations=comment_hydrations,
-                )
-            except Exception as e:
-                issue_key = issue.get("key", "?") if isinstance(issue, dict) else "?"
-                self._record_cycle_error(str(issue_key), e)
-                logger.warning(
-                    "Jira %s: failed to process Planning issue: %s",
-                    issue_key,
-                    e,
-                )
 
+        in_progress_issues = await self.poll_in_progress()
+        todo_issues = await self.poll_todo()
         active_jira_events: dict[str, str] = {}
         if todo_issues or in_progress_issues:
             active_jira_events = await self._get_active_jira_events()
@@ -2064,7 +2061,6 @@ class HeadhunterJira:
                 live_eid = active_jira_events.get(norm_key)
                 if live_eid:
                     if state is None or state.get("phase") != "event_created" or state.get("event_id") != live_eid:
-                        self._mark_issue_attempted(key)
                         healed = dict(state or {})
                         healed["phase"] = "event_created"
                         healed["event_id"] = live_eid
@@ -2078,7 +2074,6 @@ class HeadhunterJira:
                 retrying_dup = bool(state and state.get("duplicate_retried"))
                 recovering_event_id: str | None = None
                 if state and state.get("phase") == "event_created":
-                    self._mark_issue_attempted(key)
                     allow_retry, recovering_event_id = await self._reconcile_event_created(
                         key, state, allow_duplicate_retry=True
                     )
@@ -2116,18 +2111,8 @@ class HeadhunterJira:
                 analysis_text = current_analysis
                 if not analysis_text:
                     analysis_text = self._find_bot_comment_text(issue)
-                used_analyses = getattr(self, "_cycle_analyses_run", 0)
-                if not analysis_text:
-                    if self._is_analysis_backed_off(key):
-                        logger.debug("Jira %s: skipping fresh To Do analysis (backoff active)", key)
-                        continue
-                    if used_analyses >= self._MAX_ANALYSES_PER_CYCLE:
-                        logger.info(
-                            "Jira %s: skipping fresh To Do analysis (per-cycle cap %d reached)",
-                            key,
-                            self._MAX_ANALYSES_PER_CYCLE,
-                        )
-                        continue
+                if not analysis_text and not self._can_claim_analysis_slot(key):
+                    continue
                 if recovering_event_id:
                     logger.info(
                         f"Jira {key}: recovering from prior duplicate-closed event "
@@ -2146,9 +2131,10 @@ class HeadhunterJira:
                         claim_state = {**(state or {}), "duplicate_retried": True}
                         if not await self._commit_issue_state(key, expected_nonce, claim_state):
                             continue
-                self._mark_issue_attempted(key)
                 if not analysis_text:
-                    self._cycle_analyses_run = used_analyses + 1
+                    if not self._claim_analysis_slot(key):
+                        continue
+                    self._mark_issue_attempted(key)
                     system_prompt = await self._resolve_system_prompt(issue)
                     try:
                         analysis_text = redact_secrets_only(
@@ -2171,6 +2157,8 @@ class HeadhunterJira:
                         continue
                     analyzed_state_written = True
                     current_analysis = analysis_text
+                else:
+                    self._mark_issue_attempted(key)
                 safe_analysis = sanitize_untrusted_block(
                     strip_all_xml_tags(str(analysis_text or "")[:64000]), max_len=16000
                 )
@@ -2244,6 +2232,27 @@ class HeadhunterJira:
                         await self._commit_issue_state(key, expected_nonce, failed_state)
                     except Exception as state_err:
                         logger.warning(f"Jira {key}: failed to record recovery plan failure count: {state_err}")
+
+        planning_issues = await self.poll_planning()
+        logger.debug(
+            f"Jira In Progress issues: {len(in_progress_issues)}, "
+            f"To Do issues: {len(todo_issues)}, Planning issues: {len(planning_issues)}"
+        )
+        comment_hydrations = 0
+        for issue in planning_issues:
+            try:
+                comment_hydrations = await self._process_planning_issue(
+                    issue,
+                    comment_hydrations=comment_hydrations,
+                )
+            except Exception as e:
+                issue_key = issue.get("key", "?") if isinstance(issue, dict) else "?"
+                self._record_cycle_error(str(issue_key), e)
+                logger.warning(
+                    "Jira %s: failed to process Planning issue: %s",
+                    issue_key,
+                    e,
+                )
 
         await self._assemble_snapshot(
             planning_issues,

@@ -74,6 +74,7 @@ export default function JiraMissionsGroup({
   }>({ jira: null, breaker: null, poll: null });
   const [debouncedNotice, setDebouncedNotice] = useState<string | null>(null);
   const [dismissedPartialError, setDismissedPartialError] = useState<string | null>(null);
+  const [prevPartialError, setPrevPartialError] = useState<string | null>(null);
 
   const { data: hhStatus } = useHeadhunterStatus();
   const triggerHhPoll = useTriggerHeadhunterPoll();
@@ -128,8 +129,11 @@ export default function JiraMissionsGroup({
   const jiraBreakerState = hhStatus?.platforms?.jira?.breaker?.state;
   const isBreakerDegraded = jiraBreakerState === 'open' || jiraBreakerState === 'half_open';
   const jiraPartialError = hhStatus?.platforms?.jira?.partial_error?.trim() || null;
-  if (jiraPartialError === null && dismissedPartialError !== null) {
-    setDismissedPartialError(null);
+  if (jiraPartialError !== prevPartialError) {
+    setPrevPartialError(jiraPartialError);
+    if (dismissedPartialError !== null) {
+      setDismissedPartialError(null);
+    }
   }
 
   const wrapAction = (fn: (key: string) => Promise<JiraActionResponse | void> | void) => (key: string) => {

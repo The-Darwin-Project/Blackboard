@@ -312,8 +312,9 @@ Shared auth/guards (`src/routes/headhunter_operator_helpers.py` + `src/routes/ji
 - **Conflict, lock & debounce responses:**
   - `202 Accepted` (`{"status": "debounced", "key": key, "debounced": true}`): bounded per-`(action, key)` 10s debounce (TTL-pruned, LRU max 1024 entries).
   - `409 Conflict` with `Retry-After: 5`: `_poll_lock` busy beyond 5s.
-  - `409 Conflict` flat JSON: `{"detail": "active_event_in_progress", "event_id": "..."}` or `{"detail": "invalid_mission_status", "current_status": "...", "expected": "..."}` (plus `invalid_mission_assignee` on `reanalyze`).
+  - `409 Conflict` flat JSON: `{"detail": "active_event_in_progress", "event_id": "..."}`, `{"detail": "invalid_mission_status", "current_status": "...", "expected": "..."}`, `{"detail": "mission_dismissed"}` (pre-HTTP CAS miss caused by an active dismissed tombstone on `approve`/`reanalyze`/`dismiss`), or `{"detail": "mission_state_changed"}` (plus `invalid_mission_assignee` on `reanalyze`).
   - `502 Bad Gateway`: redacted generic `"Upstream Jira request failed"` on Jira `401`/`403`/`5xx`/transport errors (upstream body is never echoed).
+  - `503 Service Unavailable`: Jira mission polling disabled (`HEADHUNTER_JIRA_ENABLED=false`), missing Jira config/bot account ID, or unavailable Blackboard state.
 - **Action semantics:** `approve` and `retry` execute `PUT /assignee` (handling `204 No Content`) **before** transitioning to `To Do` (requiring `HEADHUNTER_JIRA_BOT_ACCOUNT_ID`, else `503`). `reanalyze` posts **zero** Jira self-comments (stamps `phase="reanalyze_requested"` + `op_nonce` preserving prior `analysis`/`last_comment_id` and wakes the poller). `dismiss` removes the mission label, clears Redis state, sets an 1800s (30 min) tombstone, and evicts from the Headhunter snapshot. `retry` aligns assignee + `To Do`, keeps cached `analysis`/`last_comment_id` (clearing `event_id`/`close_reason`/`stalled_at`/retry counters), clears both Redis and in-memory tombstones, and wakes the poller.
 
 ### Headhunter Status, Breaker Reset & Flow Fields

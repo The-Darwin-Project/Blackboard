@@ -21,6 +21,13 @@ _INTERNAL_DNS_SUFFIXES = (".internal", ".local", ".svc", ".cluster.local", ".lan
 _SAFE_BASE_PATH_RE = re.compile(r"(?:/[A-Za-z0-9._-]+)*")
 
 
+def is_jira_polling_enabled() -> bool:
+    """Return False when HEADHUNTER_JIRA_ENABLED is set to a falsy token."""
+    return os.getenv("HEADHUNTER_JIRA_ENABLED", "true").strip().lower() not in (
+        "false", "0", "no", "off"
+    )
+
+
 def validate_jira_base_url(jira_url: object, *, allowed_hosts: set[str] | None = None) -> str:
     """Validate Jira base URL (HTTPS alpha-TLD FQDN, safe path, strict allowlist; no IP/internal)."""
     if not isinstance(jira_url, str):

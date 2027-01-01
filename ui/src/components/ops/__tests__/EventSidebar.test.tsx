@@ -1264,5 +1264,52 @@ describe('EventSidebar - Dynamic Agents Tree with Squads', () => {
       const reappeared = within(section).getByTestId('jira-partial-error');
       expect(reappeared.textContent).toContain('PROJ-1: timeout');
     });
+
+    it('re-displays dismissed error A after switching A -> B -> A without null clear (L6)', () => {
+      const makeStatus = (partialError: string | null) => ({
+        data: {
+          platforms: {
+            gitlab: { enabled: false, pending_count: 0, queued_count: 0, last_poll_at: null, partial_error: null, breaker: { state: 'closed', consecutive_failures: 0, next_retry_at: null, last_error: null } },
+            github: { enabled: false, pending_count: 0, queued_count: 0, last_poll_at: null, partial_error: null, breaker: { state: 'closed', consecutive_failures: 0, next_retry_at: null, last_error: null } },
+            jira: { enabled: true, pending_count: 1, queued_count: 0, last_poll_at: 1700000000, partial_error: partialError, breaker: { state: 'closed', consecutive_failures: 0, next_retry_at: null, last_error: null } },
+          },
+        },
+      });
+
+      setupOpsControl([]);
+      vi.mocked(useJiraMissions).mockReturnValue({ data: [baseMission()] } as never);
+      vi.mocked(useHeadhunterStatus).mockReturnValue(makeStatus('Error A: gateway timeout') as never);
+
+      const queryClient = new QueryClient({
+        defaultOptions: { queries: { retry: false } },
+      });
+      const wrap = () => (
+        <QueryClientProvider client={queryClient}>
+          <MemoryRouter>
+            <EventSidebar />
+          </MemoryRouter>
+        </QueryClientProvider>
+      );
+      const { rerender } = render(wrap());
+      const { section } = groupSection('Jira Missions');
+
+      // Dismiss error A
+      const bannerA = within(section).getByTestId('jira-partial-error');
+      expect(bannerA.textContent).toContain('Error A: gateway timeout');
+      fireEvent.click(within(bannerA).getByRole('button', { name: 'Dismiss partial error' }));
+      expect(within(section).queryByTestId('jira-partial-error')).toBeNull();
+
+      // Switch directly to error B (no null clear) -> B appears
+      vi.mocked(useHeadhunterStatus).mockReturnValue(makeStatus('Error B: rate limit') as never);
+      rerender(wrap());
+      const bannerB = within(section).getByTestId('jira-partial-error');
+      expect(bannerB.textContent).toContain('Error B: rate limit');
+
+      // Switch directly back to error A (no null clear) -> A must be visible again
+      vi.mocked(useHeadhunterStatus).mockReturnValue(makeStatus('Error A: gateway timeout') as never);
+      rerender(wrap());
+      const bannerAReappeared = within(section).getByTestId('jira-partial-error');
+      expect(bannerAReappeared.textContent).toContain('Error A: gateway timeout');
+    });
   });
 });
